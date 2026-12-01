@@ -137,6 +137,9 @@ describe('PR-11b mock: exact integers in the raw admin JSON', () => {
     expect(adminRequestOperation('PATCH', '/admin/users/b0000000-0000-4000-8000-000000000001')).toBe('adminUpdateUser');
     expect(adminRequestOperation('POST', '/admin/quota-adjustments')).toBe('adminAdjustQuota');
     expect(adminRequestOperation('POST', '/admin/invitations/d0000000-0000-4000-8000-000000000101/reissue')).toBe('adminReissueInvitation');
+    // Spellings the dispatcher also accepts.
+    expect(adminRequestOperation('POST', '/admin/quota-adjustments/')).toBe('adminAdjustQuota');
+    expect(adminRequestOperation('PATCH', '//admin//switches')).toBe('adminUpdateSwitches');
     expect(adminRequestOperation('GET', '/admin/users')).toBeNull();
     expect(adminRequestOperation('POST', '/feedback')).toBeNull();
   });

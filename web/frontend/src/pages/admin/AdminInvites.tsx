@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import type { QueryClient } from '@tanstack/react-query';
 import { ApiClientError } from '../../api/client';
 import type { components } from '../../generated/openapi';
 import { invitationEmailValid, invitationKindLabel, invitationRef, invitationRefs, invitationStateLabel, reasonError } from '../../domain/admin';
@@ -25,8 +25,6 @@ function InvitesBody() {
   const [creating, setCreating] = useState(false);
   const [action, setAction] = useState<{ kind: 'revoke' | 'reissue'; invitation: S['Invitation'] } | null>(null);
   const [issued, setIssued] = useState<Issued | null>(null);
-  const client = useQueryClient();
-  const { accountKey } = useAppData();
   // A denial (or an ended session) withdraws the secret for good; a later transport failure cannot show it again.
   const denied = invitations.isError && isAdminDenial(invitations.error);
   const lost = useAdminAccessLost();
@@ -42,11 +40,8 @@ function InvitesBody() {
       return row && row.state === 'issued' && row.revision === current.invitation.revision ? current : null;
     });
   }, [fresh]);
-  /** The confirmed receipt supersedes an older cached row (metadata only; the token never enters the cache). */
-  const issue = (created: Created, reissued: boolean) => {
-    client.setQueryData<S['InvitationPage']>(['account', accountKey, 'admin', 'invitations'], page => page && ({ ...page, items: page.items.some(item => item.id === created.invitation.id) ? page.items.map(item => item.id === created.invitation.id && item.revision <= created.invitation.revision ? created.invitation : item) : [created.invitation, ...page.items] }));
-    setIssued({ ...created, reissued });
-  };
+  // The receipt's metadata is merged by the write itself (mergeInvitation); only the token is handed here.
+  const issue = (created: Created, reissued: boolean) => setIssued({ ...created, reissued });
   // A revoke or reissue of the token's invitation withdraws the token as soon as it is sent, whatever its outcome.
   const withdraw = (id: string) => setIssued(current => current?.invitation.id === id ? null : current);
   // A token is offered only while its invitation is still the issued revision the token belongs to.
@@ -56,10 +51,8 @@ function InvitesBody() {
   const rows = readableCache(invitations)?.items ?? [];
   const refs = invitationRefs(rows.map(item => item.id));
   // A create whose reply was lost names its invitation (full ID): offer the reissue on exactly that row.
-  const reissueById = (id: string) => {
-    const row = rows.find(item => item.id === id);
-    return row && (row.state === 'issued' || row.state === 'expired') ? () => { setCreating(false); setAction({ kind: 'reissue', invitation: row }); } : null;
-  };
+  const findInvitation = (id: string) => rows.find(item => item.id === id);
+  const reissue = (row: S['Invitation']) => { setCreating(false); setAction({ kind: 'reissue', invitation: row }); };
   return <ReadOnlyWhile stale={invitations.isError}>
     {issued && tokenCurrent && <TokenPanel key={`${issued.invitation.id}:${issued.invitation.revision}`} issued={issued} label={refs.get(issued.invitation.id) ?? invitationRef(issued.invitation.id)} onDismiss={() => setIssued(null)} />}
     <section className={styles.panel} aria-labelledby="admin-invites-title">
@@ -79,27 +72,35 @@ function InvitesBody() {
         </table></div>}
       </AdminData>
     </section>
-    {creating && <CreateDialog onClose={() => setCreating(false)} reissueById={reissueById} onIssued={created => { setCreating(false); issue(created, false); }} />}
+    {creating && <CreateDialog onClose={() => setCreating(false)} findInvitation={findInvitation} onReissue={reissue} onIssued={created => { setCreating(false); issue(created, false); }} />}
     {action?.kind === 'revoke' && <RevokeDialog key={action.invitation.id} invitation={action.invitation} onClose={() => setAction(null)} onDispatch={withdraw} onRevoked={id => { setAction(null); withdraw(id); }} />}
     {action?.kind === 'reissue' && <ReissueDialog key={action.invitation.id} invitation={action.invitation} onClose={() => setAction(null)} onDispatch={withdraw} onIssued={created => { setAction(null); issue(created, true); }} />}
   </ReadOnlyWhile>;
 }
 
 type Created = { token: string; invitation: S['Invitation'] };
+/**
+ * A confirmed create or reissue supersedes an older cached row (metadata only; the token never enters the
+ * cache). It runs as the write's `apply`, so the receipt is kept even when its token is not shown.
+ */
+const mergeInvitation = (client: QueryClient, accountKey: string, invitation: S['Invitation']) =>
+  client.setQueryData<S['InvitationPage']>(['account', accountKey, 'admin', 'invitations'], page => page && ({ ...page, items: page.items.some(item => item.id === invitation.id) ? page.items.map(item => item.id === invitation.id && item.revision <= invitation.revision ? invitation : item) : [invitation, ...page.items] }));
 const created = (reply: S['InvitationCreated']): Created => ({ token: reply.one_time_token, invitation: reply.invitation });
 
-function CreateDialog({ onClose, onIssued, reissueById }: { onClose: () => void; onIssued: (created: Created) => void; reissueById: (id: string) => (() => void) | null }) {
+function CreateDialog({ onClose, onIssued, findInvitation, onReissue }: { onClose: () => void; onIssued: (created: Created) => void; findInvitation: (id: string) => S['Invitation'] | undefined; onReissue: (row: S['Invitation']) => void }) {
   const [kind, setKind] = useState<S['InvitationCreate']['kind']>('email_bound');
   const [email, setEmail] = useState('');
   const [reason, setReason] = useState('');
   const write = useAdminWrite<S['InvitationCreate'], S['InvitationCreated']>({
     operationId: 'adminCreateInvitation', targetId: () => null,
     send: (api, body, key, token) => api.adminCreateInvitation(body, key, token),
+    apply: (client, accountKey, reply) => mergeInvitation(client, accountKey, reply.invitation),
     onSuccess: reply => onIssued(created(reply)),
   });
   const emailValid = invitationEmailValid(email.trim());
   const conflictId = write.error instanceof ApiClientError && write.error.code === 'SECRET_ALREADY_ISSUED' ? write.error.conflictId : null;
-  const reissue = conflictId ? reissueById(conflictId) : null;
+  const conflictRow = conflictId ? findInvitation(conflictId) : undefined;
+  const reissuable = conflictRow !== undefined && (conflictRow.state === 'issued' || conflictRow.state === 'expired');
   return <AdminActionDialog open onClose={onClose} write={write} title="创建邀请" description="邮箱邀请只能由该邮箱注册；单次邀请任何人都可使用一次。邀请默认 7 天内有效。"
     prepare={<>
       <fieldset className={styles.stack} style={{ border: 0, padding: 0, margin: 0 }}>
@@ -112,7 +113,8 @@ function CreateDialog({ onClose, onIssued, reissueById }: { onClose: () => void;
         {email !== '' && !emailValid && <span className={styles.error}>请输入有效的邮箱地址（@ 前最多 64 个字符）。</span>}</div>}
       <ReasonField id="invite-reason" value={reason} onChange={setReason} error={reasonError(reason)} />
     </>}
-    failedAction={conflictId && <button type="button" className={styles.button} data-testid="invite-conflict-reissue" disabled={!reissue} onClick={() => reissue?.()}>{reissue ? '重新签发这个邀请' : '列表中还没有这个邀请'}</button>}
+    failedAction={conflictId && <button type="button" className={styles.button} data-testid="invite-conflict-reissue" disabled={!reissuable} onClick={() => conflictRow && onReissue(conflictRow)}>
+      {reissuable ? '重新签发这个邀请' : conflictRow ? `该邀请${invitationStateLabel[conflictRow.state]}，不能重新签发` : '列表中还没有这个邀请'}</button>}
     prepareValid={(kind === 'single_use' || emailValid) && reasonError(reason) === null}
     build={() => kind === 'email_bound' ? { kind, email: email.trim(), reason } : { kind, reason }} />;
 }
@@ -138,6 +140,7 @@ function ReissueDialog({ invitation, onClose, onIssued, onDispatch }: { invitati
     operationId: 'adminReissueInvitation', targetId: () => invitation.id,
     send: (api, body, key, token) => api.adminReissueInvitation(invitation.id, body, key, token),
     onDispatch: () => onDispatch(invitation.id),
+    apply: (client, accountKey, reply) => mergeInvitation(client, accountKey, reply.invitation),
     onSuccess: reply => onIssued(created(reply)),
   });
   return <AdminActionDialog open onClose={onClose} write={write} title="重新签发邀请"

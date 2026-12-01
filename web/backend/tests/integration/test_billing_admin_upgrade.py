@@ -102,6 +102,24 @@ def test_admin_mount_refuses_read_only_runtime_transactions(fee_api):
 
 
 @pytest.mark.parametrize('fee_api', ['formal'], indirect=True)
+def test_admin_mount_refuses_runtime_without_quota_projection_grant(fee_api):
+    # authorize_quota alone is not enough: the projection after a committed adjustment reads the budget too.
+    api = fee_api
+    signature = 'billing_api.lock_budget(timestamptz)'
+    with api.c.pg.admin.begin() as db:
+        db.exec_driver_sql(f'REVOKE EXECUTE ON FUNCTION {signature} FROM classroom_web_runtime')
+    try:
+        with api.c.pg.db.engine.connect() as runtime:
+            assert runtime.scalar(sa.text("""SELECT has_function_privilege(current_user,
+                'billing_api.authorize_quota(text,uuid)', 'EXECUTE')"""))
+        with pytest.raises(ValueError, match=r'EXECUTE on billing_api\.lock_budget\(timestamptz\)'):
+            create_app(auth=api.a.service, origin='https://testserver', contract=api.contract, billing_admin=api.admin)
+    finally:
+        with api.c.pg.admin.begin() as db:
+            db.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION {signature} TO classroom_web_runtime')
+
+
+@pytest.mark.parametrize('fee_api', ['formal'], indirect=True)
 def test_admin_mount_refuses_runtime_without_authorize_quota_execute(fee_api):
     api = fee_api
     signature = 'billing_api.authorize_quota(text,uuid)'

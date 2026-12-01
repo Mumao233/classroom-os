@@ -69,9 +69,9 @@ function harness(Page: () => ReturnType<typeof createElement>) {
   };
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   const value = { api, accountKey: 'acct', online: true, now: () => Date.now(), capture: {}, localRisk: {}, dataSourceLabel: null, adminReauth } as unknown as AppData;
-  render(createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null, createElement(AppDataProvider, { value }, createElement(Page)))));
+  const view = render(createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null, createElement(AppDataProvider, { value }, createElement(Page)))));
   const invalidate = (...parts: string[]) => act(() => client.invalidateQueries({ queryKey: ['account', 'acct', 'admin', ...parts] }));
-  return { backend, base, api, client, invalidate, elsewhere, user: userEvent.setup() };
+  return { backend, base, api, client, view, invalidate, elsewhere, user: userEvent.setup() };
 }
 type Harness = ReturnType<typeof harness>;
 
@@ -335,4 +335,34 @@ it('[r0] a failed re-read after a conflict can be retried inside the dialog, kee
   await waitFor(() => expect((screen.getByTestId('admin-rebase') as HTMLButtonElement).disabled).toBe(false));
   await h.user.click(screen.getByTestId('admin-rebase'));
   expect((within(screen.getByTestId('admin-action')).getByLabelText('操作理由') as HTMLTextAreaElement).value).toBe('合成：冲突后读取失败');
+});
+
+it('[r1] a create confirmed after its page was left keeps the invitation in the list cache, never its token', async () => {
+  const h = harness(AdminInvites);
+  await screen.findByTestId('admin-invitations');
+  let release: (() => void) | null = null;
+  h.api.adminCreateInvitation = ((...args: never[]) => new Promise((resolve, reject) => { release = () => { h.base.adminCreateInvitation!(...args).then(resolve, reject); }; })) as Method;
+  await h.user.click(screen.getByRole('button', { name: '创建邀请' }));
+  await h.user.click(screen.getByLabelText('单次邀请'));
+  await prepare(h, '合成：离开页面后的回复');
+  await verify(h);
+  await waitFor(() => expect(release).not.toBeNull());
+  h.view.unmount();
+  await act(async () => { release!(); });
+  await waitFor(() => expect((h.client.getQueryData(['account', 'acct', 'admin', 'invitations']) as S['InvitationPage']).items).toHaveLength(5));
+  expect(JSON.stringify(h.client.getQueryCache().getAll().map(query => query.state.data))).not.toContain('one_time_token');
+});
+
+it('[r1] a lost create naming an invitation that can no longer be reissued says why', async () => {
+  const h = harness(AdminInvites);
+  const revoked = 'd0000000-0000-4000-8000-000000000103';
+  await screen.findByTestId('admin-invitations');
+  h.api.adminCreateInvitation = async () => { throw httpError(409, 'SECRET_ALREADY_ISSUED', { conflict_id: revoked }); };
+  await h.user.click(screen.getByRole('button', { name: '创建邀请' }));
+  await h.user.click(screen.getByLabelText('单次邀请'));
+  await prepare(h, '合成：已撤销的邀请');
+  await verify(h);
+  const button = await screen.findByTestId('invite-conflict-reissue') as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  expect(button.textContent).toContain('不能重新签发');
 });

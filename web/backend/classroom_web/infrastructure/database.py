@@ -118,6 +118,10 @@ class Database:
                              PgTaskRepository(connection, context.owner_id, catalog, events, receipts),
                              events, receipts)
 
+    QUOTA_PROJECTION_FUNCTIONS = ('billing_api.authorize_quota(text,uuid)', 'billing_api.lock_budget(timestamptz)',
+                                  'billing_api.lock_switches()', 'public.classroom_web_owner_active()')
+    QUOTA_PROJECTION_TABLES = ('public.quota_periods', 'public.reservation_allocations', 'public.quota_reservations')
+
     def require_billing_installation(self, gateway_installation, challenge):
         """Verify the runtime used for the quota projection at admin route mount.
 
@@ -127,18 +131,26 @@ class Database:
         """
         try:
             with self._runtime_connection() as connection:
-                installation, can_authorize, read_only, unshared = connection.execute(text("""
-                    SELECT billing_api.installation_id(), pg_catalog.has_function_privilege(
-                        current_user, pg_catalog.to_regprocedure('billing_api.authorize_quota(text,uuid)'), 'EXECUTE'),
-                      pg_catalog.current_setting('transaction_read_only'), pg_catalog.pg_try_advisory_xact_lock(:challenge)
+                installation, read_only, unshared = connection.execute(text("""
+                    SELECT billing_api.installation_id(), pg_catalog.current_setting('transaction_read_only'),
+                      pg_catalog.pg_try_advisory_xact_lock(:challenge)
                 """), {'challenge': challenge}).one()
+                # Everything admin_quota() and PgBillingRepository.quota() use after a committed adjustment.
+                missing_functions = [name for name in self.QUOTA_PROJECTION_FUNCTIONS if connection.scalar(text(
+                    "SELECT pg_catalog.has_function_privilege(current_user, pg_catalog.to_regprocedure(:name), 'EXECUTE')"),
+                    {'name': name}) is not True]
+                missing_tables = [name for name in self.QUOTA_PROJECTION_TABLES if connection.scalar(text(
+                    "SELECT pg_catalog.has_table_privilege(current_user, pg_catalog.to_regclass(:name), 'SELECT')"),
+                    {'name': name}) is not True]
         except (SQLAlchemyError, PermissionError):
             raise ValueError('Billing admin could not verify the billing installation through the runtime connection. '
                              'See docs/web-alpha/pr11a/README.md') from None
         if installation != gateway_installation or unshared is not False:
             raise ValueError('Billing admin gateway and runtime must use the same billing installation.')
-        if can_authorize is not True:
-            raise ValueError('Billing admin runtime requires EXECUTE on billing_api.authorize_quota(text,uuid).')
+        if missing_functions:
+            raise ValueError('Billing admin runtime requires EXECUTE on ' + ', '.join(missing_functions) + '.')
+        if missing_tables:
+            raise ValueError('Billing admin runtime requires SELECT on ' + ', '.join(missing_tables) + '.')
         if read_only != 'off':
             raise ValueError('Billing admin runtime transactions must not be read-only.')
 

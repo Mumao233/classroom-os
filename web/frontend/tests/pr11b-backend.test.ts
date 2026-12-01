@@ -151,7 +151,7 @@ describe('PR-11b user status, quota and switches', () => {
     expect(after.limit - before.limit).toBe(1_800_000);
     expect(after.remaining - before.remaining).toBe(1_800_000);
     expect(after.settled).toBe(before.settled);
-    expect(err(write('adminAdjustQuota', A_ID, 'POST', '/admin/quota-adjustments', { ...body, period_start: '2020-01-01T00:00:00Z' }).reply)).toBe('NOT_FOUND');
+    expect(err(write('adminAdjustQuota', A_ID, 'POST', '/admin/quota-adjustments', { ...body, period_start: '2020-01-01T00:00:00Z' }).reply)).toBe('STORAGE_UNAVAILABLE');
     expect(err(call('C', 'POST', '/admin/quota-adjustments', { ...body, additional_units: 0 }))).toBe('VALIDATION_FAILED');
     const audit = items<S['AuditRecord']>(call('C', 'GET', '/admin/audit'));
     expect(audit[0]).toMatchObject({ actor_id: C_ID, operation: 'adminAdjustQuota', target_type: 'user', target_id: A_ID, reason: '合成：期中复习追加' });

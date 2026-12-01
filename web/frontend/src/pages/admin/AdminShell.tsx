@@ -131,7 +131,7 @@ export function AdminActionDialog<B>({ open, onClose, title, description, write,
           {conflict && isRevisionConflict(write.error) && <button type="button" className={styles.button} data-testid="admin-rebase" disabled={!conflict.ready || !online}
             onClick={() => { write.cancel(); conflict.rebase(); }}>{conflict.ready ? '按最新状态重新核对' : '等待最新状态'}</button>}
           {/* The re-read after a conflict may itself fail: read again (a GET, allowed while the page is read-only) without resending the write. */}
-          {conflict && isRevisionConflict(write.error) && !conflict.ready && <button type="button" className={styles.buttonSecondary} data-testid="admin-conflict-reload" disabled={!reachable} onClick={conflict.reload}>重新读取最新状态</button>}
+          {conflict && isRevisionConflict(write.error) && (!conflict.ready || !online) && <button type="button" className={styles.buttonSecondary} data-testid="admin-conflict-reload" disabled={!reachable} onClick={conflict.reload}>重新读取最新状态</button>}
           {failedAction}
           <button type="button" className={styles.buttonSecondary} onClick={close}>关闭</button>
         </div>

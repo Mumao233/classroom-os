@@ -157,7 +157,10 @@ export function rawIntegersOk(text: string, operation: AdminOperationId | 'reaut
   return !number || !('number' in number) || exactInteger(number.number);
 }
 /** The admin write a Mock request is (for the raw JSON check), `reauthenticate`, or null for other requests. */
-export function adminRequestOperation(method: string, path: string): AdminOperationId | 'reauthenticate' | null {
+export function adminRequestOperation(method: string, rawPath: string): AdminOperationId | 'reauthenticate' | null {
+  // The dispatcher matches `path.split('/').filter(Boolean)`: normalise the same way, so a spelling it accepts
+  // (a trailing or doubled slash) never skips this check.
+  const path = `/${rawPath.split('/').filter(Boolean).join('/')}`;
   if (method === 'POST' && path === '/auth/reauth') return 'reauthenticate';
   if (method === 'PATCH' && path === '/admin/switches') return 'adminUpdateSwitches';
   if (method === 'PATCH' && /^\/admin\/users\/[^/]+$/.test(path)) return 'adminUpdateUser';
@@ -501,7 +504,10 @@ export function createAdminBackend(host: AdminHost, accountUsers: S['User'][]) {
           const target = user(body.user_id as string);
           if (target?.status !== 'active') return fail(404, 'NOT_FOUND', '用户不存在或未启用');
           const quota = quotaOf(target.id);
-          // billing_api.adjustment_period compares timestamptz at microsecond precision; no period is NOT_FOUND.
+          // billing_api.adjustment_period locks the month's platform budget first: a month without one fails in
+          // storage (lock_budget's SELECT STRICT, 503). Then it compares timestamptz at microsecond precision;
+          // no period is NOT_FOUND.
+          if (!usage.has(beijingMonthStart(body.period_start as string))) return fail(503, 'STORAGE_UNAVAILABLE', '该月份的平台预算尚未开启');
           const bucket = quota.buckets.find(item => item.kind === body.bucket_kind && samePeriod(item.period_start, body.period_start as string));
           if (!bucket) return fail(404, 'NOT_FOUND', '该周期没有对应的额度桶');
           const units = body.additional_units as number;
