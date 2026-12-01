@@ -86,6 +86,8 @@ def main():
         url = validate_test_database_target(f'postgresql+psycopg://{login}@127.0.0.1:{port}/pr02a_pr11a_control',environ=env)
         env['PR02A_TEST_ADMIN_URL'] = url.render_as_string(hide_password=False)
         env['PR03A_THIRD_ROUND_PG_LOG'] = str(postgres_log)
+        # PR-11c's operations suite reads the same server log to check that no private text was logged.
+        env['PR11C_POSTGRES_LOG'] = str(postgres_log)
         env['PR03A_THIRD_ROUND_EVIDENCE'] = str(postgres_log.parent/('pr11a-'+tag+'-observations'))
         selected = ['tests/unit/test_billing_policy.py','tests/integration/test_billing.py'] if args.suite == 'billing' else [
             'tests','--ignore=tests/integration/test_auth_browser.py']

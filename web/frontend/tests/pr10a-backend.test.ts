@@ -38,7 +38,7 @@ describe('PR-10a mock classroom lifecycle', () => {
   });
 
   it('pause with a stale fence is rejected; stop seals a manifest from durable receipts and is idempotent', () => {
-    const { backend, call, newClass, start, stopBody } = harness();
+    const { backend, call, newClass, start, stopBody, acquire } = harness();
     const created = newClass();
     const lease = start(created.id);
     const stale = call('A', 'POST', `/class-sessions/${created.id}/capture/pause`, { capture_epoch_id: lease.capture_epoch_id, fence_token: lease.fence_token + 1, last_local_seq: 0, last_sample: 0, client_monotonic_ms: 0 });
@@ -51,7 +51,10 @@ describe('PR-10a mock classroom lifecycle', () => {
     const ended = call('A', 'GET', `/class-sessions/${created.id}`).body as S['ClassSession'];
     expect(ended.capture_ended_at).not.toBeNull();
     expect(ended.flows).toMatchObject({ capture: 'ended', upload: 'pending' });
-    expect(err(call('A', 'POST', `/class-sessions/${created.id}/capture/acquire`, harness().acquire)).code).toBe('LEASE_CONFLICT');
+    const restarted = call('A', 'POST', `/class-sessions/${created.id}/capture/acquire`, acquire);
+    expect(restarted).toMatchObject({ status: 201, body: { fence_token: lease.fence_token + 1 } });
+    expect((restarted.body as S['CaptureLease']).capture_epoch_id).not.toBe(lease.capture_epoch_id);
+    expect(call('A', 'POST', `/class-sessions/${created.id}/capture/stop`, stopBody(lease), '', key)).toEqual(first);
   });
 
   it('marks accept a time point without a final and reject an invented anchor', () => {

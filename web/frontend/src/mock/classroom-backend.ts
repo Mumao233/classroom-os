@@ -19,6 +19,7 @@ export type ClassroomHost = {
   courseExists: (id: string) => boolean;
   firstCourseId: () => string | null;
   quota: () => S['QuotaView'];
+  newCaptureEnabled: () => boolean;
   /** PR-11b (0.4.0): whether a service may admit new billable work (billing master and its own switch). */
   service?: (switch_: 'asr_streaming_enabled' | 'asr_filetrans_enabled' | 'ai_interaction_enabled' | 'ai_summary_enabled') => boolean;
   addQuestion: (question: S['Question']) => void;
@@ -31,7 +32,8 @@ export type ClassroomHost = {
 export type ClassroomHelpers = {
   now: () => string;
   newId: () => string;
-  error: (status: number, code: ErrorCode, message: string, currentRevision?: number | null) => ClassroomReply;
+  error: (status: number, code: ErrorCode, message: string, currentRevision?: number | null,
+    details?: Partial<Pick<S['Error']['error'], 'retryable' | 'conflict_id'>>) => ClassroomReply;
   idempotent: (key: string | null, scope: string, body: unknown, run: () => ClassroomReply) => ClassroomReply;
 };
 
@@ -46,6 +48,8 @@ export type ClassroomStore = {
   assets: S['MediaAsset'][];
   manifests: Map<string, S['AudioManifest']>;
   leases: Map<string, S['CaptureLease']>;
+  /** Last released owner lease, for takeover ID checks and the next fence when no lease is held. */
+  releasedLease?: S['CaptureLease'];
   plans: Map<string, PlanRecord>;
   tasks: S['Task'][];
   /** Development bridge: durable sequence numbers known to the in-page capture runtime, per capture epoch. */
@@ -62,8 +66,8 @@ export type ClassroomStore = {
   retired: Map<string, Array<{ epochId: string; expected: number | null }>>;
   /** Sealed manifest of every epoch, retired or stopped. */
   epochManifests: Map<string, S['AudioManifest']>;
-  /** Immutable timeline position of each epoch (list order: timeline offset, fence, epoch ID). */
-  epochOrder: Map<string, { offset: number; fence: number; expires: string | null; samples: number }>;
+  /** Immutable timeline position and the last progress reported for each capture epoch. */
+  epochOrder: Map<string, { offset: number; fence: number; expires: string | null; samples: number; lastSeq?: number; monotonicMs?: number }>;
   /** Development controls for the manifest list (browser tests): a page-size cap and failing continuations. */
   manifestDev: { pageSize: number | null; failContinuations: boolean };
   /** Epochs whose original audio was deleted or revoked: reads of them fail. */
@@ -250,6 +254,25 @@ function manifestOf(store: ClassroomStore, classId: string, epochId: string): S[
   return { class_session_id: classId, capture_epoch_id: epochId, sealed: false, expected_last_seq: null, durable_ranges: durable, missing_ranges: holes, unknown_provider_ranges: [], audio_expires_at: expires };
 }
 
+/** On the first restart of a historical fixture, keep its single seeded manifest by epoch as well. */
+function preserveSeededEpoch(store: ClassroomStore, session: S['ClassSession']) {
+  const previous = store.manifests.get(session.id);
+  if (!previous || store.epochs.has(previous.capture_epoch_id)) return;
+  store.epochs.set(previous.capture_epoch_id, session.id);
+  store.epochManifests.set(previous.capture_epoch_id, previous);
+  store.captured.set(session.id, session.effective_capture_ms * 16);
+}
+
+/** Retain the owner's fence and the completed samples when an epoch ceases to hold the lease. */
+function retireLease(store: ClassroomStore, lease: S['CaptureLease']) {
+  const classId = lease.class_session_id;
+  const samples = (store.captured.get(classId) ?? 0) + (store.epochOrder.get(lease.capture_epoch_id)?.samples ?? 0);
+  store.captured.set(classId, samples);
+  store.releasedLease = lease;
+  store.leases.delete(classId);
+  return samples;
+}
+
 /** Development fixture: historical classrooms with retained audio get one recorded epoch each. */
 export function seedHistoricalManifests(store: ClassroomStore, sessions: readonly S['ClassSession'][]) {
   for (const session of sessions) {
@@ -289,14 +312,31 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
   const findSession = (classId: string) => host.sessions().find(item => item.id === classId && item.deleted_at === null && host.courseExists(item.course_id));
   const touchSession = (session: S['ClassSession'], change: Partial<S['ClassSession']>) => { const next = { ...session, ...change, revision: session.revision + 1, updated_at: h.now() }; host.saveSession(next); return next; };
   const notFound = () => h.error(404, 'NOT_FOUND', '课堂不存在');
+  const leaseTime = route.startsWith('POST /class-sessions/:id/capture/') ? Date.parse(h.now()) : 0;
+  const expired = (lease: S['CaptureLease']) => Date.parse(lease.expires_at) <= leaseTime;
+  const staleFence = () => h.error(409, 'STALE_FENCE', '采集租约已失效');
+  const leaseDeadline = () => iso(leaseTime + 30_000);
+  // Like active() on the producer, every successful receipt resolves to the current live lease.
+  const leaseChecked = (reply: ClassroomReply) => {
+    if (reply.status >= 300) return reply;
+    const lease = store.leases.get(id);
+    return lease && lease.id === (reply.body as S['CaptureLease']).id && !expired(lease) ? ok(lease, reply.status) : staleFence();
+  };
   // A stop receipt names an epoch's manifest: its current readability is rechecked, also on replay.
   const stopChecked = (reply: ClassroomReply) => reply.status === 200 && unreadable(manifestOf(store, id, (reply.body as S['AudioManifest']).capture_epoch_id)) ? h.error(410, 'GONE', '这次采集的原音已过保留期限或已删除') : reply;
   const unreadable = (manifest: S['AudioManifest']) => store.revokedAudio.has(manifest.capture_epoch_id) || (manifest.audio_expires_at !== null && Date.parse(manifest.audio_expires_at) <= Date.parse(h.now()));
   // A new epoch starts at the end of the classroom's capture timeline (also after a takeover).
   const timelineEnd = (classId: string, session: S['ClassSession']) => Math.max(session.effective_capture_ms, Math.floor((store.captured.get(classId) ?? 0) / 16),
-    ...epochIdsOf(store, classId).map(epochId => { const order = store.epochOrder.get(epochId); return order ? order.offset + Math.floor(order.samples / 16) : 0; }));
-  /** Records the last sample observed for an epoch (pause, resume, stop): the next epoch starts after it. */
-  const observe = (epochId: string, sample: number) => { const order = store.epochOrder.get(epochId); if (order && sample > order.samples) store.epochOrder.set(epochId, { ...order, samples: sample }); };
+    ...epochIdsOf(store, classId).map(epochId => { const order = store.epochOrder.get(epochId); return order ? order.offset + Math.ceil(order.samples / 16) : 0; }));
+  const regressed = (command: S['CaptureCommand']) => {
+    const previous = store.epochOrder.get(command.capture_epoch_id);
+    return previous && (command.last_sample < previous.samples || command.last_local_seq < (previous.lastSeq ?? 0)
+      || command.client_monotonic_ms < (previous.monotonicMs ?? 0));
+  };
+  const observe = (command: S['CaptureCommand']) => {
+    const order = store.epochOrder.get(command.capture_epoch_id);
+    if (order) Object.assign(order, { samples: command.last_sample, lastSeq: command.last_local_seq, monotonicMs: command.client_monotonic_ms });
+  };
   const epochDeadline = () => iso(Date.parse(h.now()) + 7 * DAY);
   void method;
   // Access is rechecked before any route or idempotent replay runs: a revoked classroom never
@@ -325,69 +365,83 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
       return ok(session, 201);
     }));
 
-    case 'POST /class-sessions/:id/capture/acquire': return h.idempotent(key, `acquire:${id}`, body, () => {
+    case 'POST /class-sessions/:id/capture/acquire': return leaseChecked(h.idempotent(key, `acquire:${id}`, body, () => {
       const session = findSession(id); if (!session) return notFound();
       if (!only(body, ['device_id', 'microphone_consent_version', 'recovery_consent_version', 'asr_consent_version', 'confirm_takeover', 'expected_lease_id'])
         || !isUuid(body.device_id) || typeof body.confirm_takeover !== 'boolean'
         || !['microphone_consent_version', 'recovery_consent_version', 'asr_consent_version'].every(name => typeof body[name] === 'string' && (body[name] as string).length > 0)) return h.error(400, 'VALIDATION_FAILED', '采集请求无效');
-      if (session.capture_ended_at !== null) return h.error(409, 'LEASE_CONFLICT', '该课堂的采集已结束');
-      for (const [classId, item] of store.leases) if (Date.parse(item.expires_at) <= Date.parse(h.now())) store.leases.delete(classId);
-      const holder = [...store.leases.values()][0];
+      const holder = store.leases.values().next().value;
+      const previous = holder ?? store.releasedLease;
+      if (!host.newCaptureEnabled() && (holder?.class_session_id !== id || expired(holder))) return h.error(503, 'SERVICE_DISABLED', '新采集已暂停', null, { retryable: true });
       if (holder) {
-        if (body.confirm_takeover !== true || body.expected_lease_id !== holder.id) return h.error(409, 'LEASE_CONFLICT', '已有课堂正在采集；接管需要明确确认');
-        store.leases.delete(holder.class_session_id);
+        if (body.confirm_takeover !== true || body.expected_lease_id !== holder.id) return h.error(409, 'LEASE_CONFLICT', '已有课堂正在采集；接管需要明确确认', null, { conflict_id: holder.id });
+        retireLease(store, holder);
+      } else if (body.expected_lease_id != null && body.expected_lease_id !== previous?.id) {
+        return h.error(409, 'LEASE_CONFLICT', '预期的租约不匹配', null, { conflict_id: previous?.id ?? null });
       }
-      const previous = holder?.class_session_id === id ? holder : undefined;
+      preserveSeededEpoch(store, session);
       const lease: S['CaptureLease'] = { id: h.newId(), class_session_id: id, capture_epoch_id: h.newId(), fence_token: (previous?.fence_token ?? 0) + 1,
-        expires_at: iso(Date.parse(h.now()) + 30_000), renew_after_seconds: 10, timeline_offset_ms: timelineEnd(id, session), sample_rate: 16000, channel_count: 1, encoding: 'pcm_s16le' };
+        expires_at: leaseDeadline(), renew_after_seconds: 10, timeline_offset_ms: timelineEnd(id, session), sample_rate: 16000, channel_count: 1, encoding: 'pcm_s16le' };
       store.leases.set(id, lease);
       store.epochs.set(lease.capture_epoch_id, id);
       store.epochOrder.set(lease.capture_epoch_id, { offset: lease.timeline_offset_ms, fence: lease.fence_token, expires: epochDeadline(), samples: 0 });
-      touchSession(session, { started_at: session.started_at ?? h.now(), flows: { ...session.flows, capture: 'recording' } });
+      touchSession(session, { started_at: session.started_at ?? h.now(), capture_ended_at: null, flows: { ...session.flows, capture: 'recording' } });
       return ok(lease, 201);
-    });
+    }));
 
+    case 'POST /class-sessions/:id/capture/renew':
     case 'POST /class-sessions/:id/capture/pause':
-    case 'POST /class-sessions/:id/capture/resume': return h.idempotent(key, `${route}:${id}`, body, () => {
+    case 'POST /class-sessions/:id/capture/resume': return leaseChecked(h.idempotent(key, `${route}:${id}`, body, () => {
       const session = findSession(id); if (!session) return notFound();
       const lease = store.leases.get(id);
       if (!only(body, CAPTURE_KEYS) || !isUuid(body.capture_epoch_id) || !CAPTURE_KEYS.slice(1).every(name => nonNegative(body[name]))) return h.error(400, 'VALIDATION_FAILED', '采集命令无效');
-      if (!lease || lease.capture_epoch_id !== body.capture_epoch_id || lease.fence_token !== body.fence_token) return h.error(409, 'STALE_FENCE', '采集租约已失效');
+      const renewing = route.endsWith('/renew');
+      if (!lease || lease.capture_epoch_id !== body.capture_epoch_id || lease.fence_token !== body.fence_token || expired(lease)) return staleFence();
+      const command = body as S['CaptureCommand'];
+      if (regressed(command)) return h.error(422, 'VALIDATION_FAILED', '采集进度不能倒退');
       const paused = route.endsWith('/pause');
-      if (paused !== (session.flows.capture === 'recording')) return h.error(409, 'LEASE_CONFLICT', paused ? '采集未在进行' : '采集未暂停');
-      touchSession(session, { flows: { ...session.flows, capture: paused ? 'paused' : 'recording' } });
-      observe(lease.capture_epoch_id, body.last_sample as number);
-      if (paused) return ok(lease);
+      if (!renewing) {
+        if (session.flows.capture !== (paused ? 'recording' : 'paused')) return h.error(409, 'LEASE_CONFLICT', paused ? '采集未在进行' : '采集未暂停');
+        touchSession(session, { flows: { ...session.flows, capture: paused ? 'paused' : 'recording' } });
+      }
+      observe(command);
+      if (renewing || paused) {
+        const renewed = { ...lease, expires_at: leaseDeadline() };
+        store.leases.set(id, renewed);
+        return ok(renewed);
+      }
       // Same as the capture service: resuming retires the paused epoch and issues a new epoch and fence.
-      store.captured.set(id, (store.captured.get(id) ?? 0) + (body.last_sample as number));
-      const retiredExpected = (body.last_sample as number) > 0 ? body.last_local_seq as number : null;
+      retireLease(store, lease);
+      const retiredExpected = command.last_sample > 0 ? command.last_local_seq : null;
       store.retired.set(id, [...(store.retired.get(id) ?? []), { epochId: lease.capture_epoch_id, expected: retiredExpected }]);
       sealEpoch(store, id, lease.capture_epoch_id, retiredExpected, store.epochOrder.get(lease.capture_epoch_id)?.expires ?? null, false);
-      const next: S['CaptureLease'] = { ...lease, id: h.newId(), capture_epoch_id: h.newId(), fence_token: lease.fence_token + 1, timeline_offset_ms: Math.floor((store.captured.get(id) ?? 0) / 16) };
+      const next: S['CaptureLease'] = { ...lease, id: h.newId(), capture_epoch_id: h.newId(), fence_token: lease.fence_token + 1, timeline_offset_ms: timelineEnd(id, session),
+        expires_at: leaseDeadline() };
       store.leases.set(id, next);
       store.epochs.set(next.capture_epoch_id, id);
       store.epochOrder.set(next.capture_epoch_id, { offset: next.timeline_offset_ms, fence: next.fence_token, expires: epochDeadline(), samples: 0 });
       return ok(next);
-    });
+    }));
 
     case 'POST /class-sessions/:id/capture/stop': return stopChecked(h.idempotent(key, `stop:${id}`, body, () => {
       const session = findSession(id); if (!session) return notFound();
       const lease = store.leases.get(id);
       if (!only(body, [...CAPTURE_KEYS, 'manifest_sha256', 'known_gaps']) || !isUuid(body.capture_epoch_id) || !CAPTURE_KEYS.slice(1).every(name => nonNegative(body[name]))
         || !isHex64(body.manifest_sha256) || !Array.isArray(body.known_gaps)) return h.error(400, 'VALIDATION_FAILED', '停止请求无效');
-      if (!lease || lease.capture_epoch_id !== body.capture_epoch_id || lease.fence_token !== body.fence_token) return h.error(409, 'STALE_FENCE', '采集租约已失效');
+      if (!lease || lease.capture_epoch_id !== body.capture_epoch_id || lease.fence_token !== body.fence_token || expired(lease)) return staleFence();
+      const command = body as S['CaptureCommand'];
+      if (regressed(command)) return h.error(422, 'VALIDATION_FAILED', '采集进度不能倒退');
       // Like the capture service, an epoch without samples has no expected last chunk.
-      const expected = (body.last_sample as number) > 0 ? body.last_local_seq as number : null;
+      const expected = command.last_sample > 0 ? command.last_local_seq : null;
       const ended = h.now();
       // The epoch keeps the hard deadline it was issued with; a stop never extends retention.
       const expires = store.epochOrder.get(lease.capture_epoch_id)?.expires ?? iso(Date.parse(ended) + 7 * DAY);
-      observe(lease.capture_epoch_id, body.last_sample as number);
+      observe(command);
       const manifest = sealEpoch(store, id, lease.capture_epoch_id, expected, expires);
       store.manifests.set(id, manifest);
       store.knownGaps.set(lease.capture_epoch_id, body.known_gaps as Array<{ start_sample: number; end_sample: number; reason: string }>);
-      store.leases.delete(id);
       // Effective duration comes from captured samples across epochs (16 kHz), never from wall time.
-      const samples = (store.captured.get(id) ?? 0) + (body.last_sample as number);
+      const samples = retireLease(store, lease);
       touchSession(session, { capture_ended_at: ended, audio_expires_at: expires, effective_capture_ms: Math.floor(samples / 16),
         known_gap_count: (body.known_gaps as unknown[]).length, flows: { ...session.flows, capture: 'ended', upload: outstandingChunks(store, id) ? 'pending' : 'durable', asr: session.flows.asr === 'streaming' ? 'draining' : session.flows.asr } });
       return ok(manifest);
@@ -962,6 +1016,7 @@ export function finishAsr(host: ClassroomHost, h: ClassroomHelpers, classId: str
 export function ensureDemoClassroom(store: ClassroomStore, host: ClassroomHost, h: ClassroomHelpers, input: { classId: string; title: string; captureEpochId: string; fenceToken: number }) {
   let session = host.sessions().find(item => item.id === input.classId);
   const courseId = host.firstCourseId();
+  if (store.epochManifests.has(input.captureEpochId) || store.manifests.get(input.classId)?.capture_epoch_id === input.captureEpochId) return false;
   if (!session && !courseId) return false;
   if (!session) {
     const created = h.now();
@@ -970,13 +1025,8 @@ export function ensureDemoClassroom(store: ClassroomStore, host: ClassroomHost, 
     host.addSession(session);
   } else if (session.deleted_at !== null) return false;
   else if (session.capture_ended_at !== null) {
-    // Demo fixture only: each PR-09a quick start is a new demo run on the same synthetic classroom.
-    if (store.manifests.get(input.classId)?.capture_epoch_id === input.captureEpochId) return false;
-    store.manifests.delete(input.classId);
-    for (const [epochId, classId] of [...store.epochs]) if (classId === input.classId) { store.epochs.delete(epochId); store.epochManifests.delete(epochId); store.epochOrder.delete(epochId); }
-    store.captured.delete(input.classId);
-    store.retired.delete(input.classId);
-    session = { ...session, revision: session.revision + 1, updated_at: h.now(), capture_ended_at: null, audio_expires_at: null, effective_capture_ms: 0, flows: { ...session.flows, capture: 'recording', upload: 'pending', asr: 'idle' } };
+    preserveSeededEpoch(store, session);
+    session = { ...session, revision: session.revision + 1, updated_at: h.now(), capture_ended_at: null, flows: { ...session.flows, capture: 'recording', upload: 'pending', asr: 'idle' } };
     host.saveSession(session);
   }
   const lease = store.leases.get(input.classId);
@@ -988,7 +1038,7 @@ export function ensureDemoClassroom(store: ClassroomStore, host: ClassroomHost, 
   }
   if (!lease || lease.capture_epoch_id !== input.captureEpochId || lease.fence_token !== input.fenceToken) {
     store.leases.set(input.classId, { id: h.newId(), class_session_id: input.classId, capture_epoch_id: input.captureEpochId, fence_token: Math.max(1, input.fenceToken),
-      expires_at: iso(Date.parse(h.now()) + 30_000), renew_after_seconds: 10, timeline_offset_ms: 0, sample_rate: 16000, channel_count: 1, encoding: 'pcm_s16le' });
+      expires_at: iso(Date.parse(h.now()) + 30_000), renew_after_seconds: 10, timeline_offset_ms: session.effective_capture_ms, sample_rate: 16000, channel_count: 1, encoding: 'pcm_s16le' });
   }
   return true;
 }
@@ -1020,12 +1070,14 @@ export function recordDurable(store: ClassroomStore, host: ClassroomHost, h: Cla
  * explicitly instead of looking captured elsewhere.
  */
 export function releaseLease(store: ClassroomStore, host: ClassroomHost, h: ClassroomHelpers, classId: string) {
-  const released = store.leases.delete(classId);
+  const lease = store.leases.get(classId);
+  if (!lease) return false;
+  retireLease(store, lease);
   const session = host.sessions().find(item => item.id === classId);
-  if (released && session && session.capture_ended_at === null && (session.flows.capture === 'recording' || session.flows.capture === 'paused')) {
+  if (session && session.capture_ended_at === null && (session.flows.capture === 'recording' || session.flows.capture === 'paused')) {
     host.saveSession({ ...session, revision: session.revision + 1, updated_at: h.now(), flows: { ...session.flows, capture: 'failed' } });
   }
-  return released;
+  return true;
 }
 
 /** Development bridge: an audio deletion event revokes reads of that epoch's original audio. */
@@ -1065,7 +1117,8 @@ export function projectTask(store: ClassroomStore, host: ClassroomHost, h: Class
 /** Development bridge: a classroom deletion event revokes server access before any cleanup. */
 export function revokeClassroom(store: ClassroomStore, host: ClassroomHost, h: ClassroomHelpers, classId: string) {
   const session = host.sessions().find(item => item.id === classId);
-  store.leases.delete(classId);
+  const lease = store.leases.get(classId);
+  if (lease) retireLease(store, lease);
   if (!session || session.deleted_at !== null) return false;
   const now = h.now();
   host.saveSession({ ...session, deleted_at: now, revision: session.revision + 1, updated_at: now });
