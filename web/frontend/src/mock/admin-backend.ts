@@ -168,7 +168,7 @@ export function adminRequestOperation(method: string, path: string): AdminOperat
   return null;
 }
 /**
- * A timestamptz at the producer's microsecond precision (further digits rounded), or null. Two spellings
+ * A timestamptz at the producer's microsecond precision (further digits rounded like PostgreSQL), or null. Two spellings
  * of one instant compare equal; one microsecond apart they do not.
  */
 export function timestampMicros(value: string): bigint | null {
@@ -176,8 +176,11 @@ export function timestampMicros(value: string): bigint | null {
   if (!match) return null;
   const millis = Date.parse(`${match[1]}${match[3]}`);
   if (Number.isNaN(millis)) return null;
-  const fraction = (match[2] ?? '').padEnd(7, '0');
-  return BigInt(millis) * 1000n + BigInt(fraction.slice(0, 6)) + (Number(fraction[6]) >= 5 ? 1n : 0n);
+  // ParseFractionalSecond: rint(strtod("0.<digits>") * 1e6), i.e. ties to even, in the same double arithmetic.
+  const scaled = match[2] ? Number(`0.${match[2]}`) * 1_000_000 : 0;
+  const nearest = Math.round(scaled);
+  const micros = Math.abs(scaled % 1) === 0.5 && nearest % 2 !== 0 ? nearest - 1 : nearest;
+  return BigInt(millis) * 1000n + BigInt(micros);
 }
 const samePeriod = (a: string, b: string) => { const left = timestampMicros(a); return left !== null && left === timestampMicros(b); };
 const only = (body: Record<string, unknown>, keys: string[]) => Object.keys(body).every(key => keys.includes(key));

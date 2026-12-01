@@ -76,8 +76,8 @@ class BillingAdmin:
         self.auth, self.database, self.repository = auth, database, repository
 
     def require_current_schema(self):
-        installation = self.repository.require_current_schema()
-        self.database.require_billing_installation(installation)
+        # The runtime check runs while the gateway holds a live challenge lock in its own transaction.
+        self.repository.require_current_schema(self.database.require_billing_installation)
 
     def _principal(self, ctx, *, write=False):
         if write:

@@ -819,7 +819,10 @@ describe('PR-11b follow-ups (mock fidelity)', () => {
     const { timestampMicros } = await import('../src/mock/admin-backend');
     expect(timestampMicros('2026-10-31T16:00:00Z')).toBe(timestampMicros('2026-11-01T00:00:00.000000+08:00'));
     expect(timestampMicros('2026-10-31T16:00:00.0000004Z')).toBe(timestampMicros('2026-10-31T16:00:00Z'));
-    expect(timestampMicros('2026-10-31T16:00:00.0000005Z')).toBe(timestampMicros('2026-10-31T16:00:00.000001Z'));
+    // PostgreSQL rounds a half microsecond to even: .0000005 is .000000, .0000015 is .000002.
+    expect(timestampMicros('2026-10-31T16:00:00.0000005Z')).toBe(timestampMicros('2026-10-31T16:00:00Z'));
+    expect(timestampMicros('2026-10-31T16:00:00.0000015Z')).toBe(timestampMicros('2026-10-31T16:00:00.000002Z'));
+    expect(timestampMicros('2026-10-31T16:00:00.0000006Z')).toBe(timestampMicros('2026-10-31T16:00:00.000001Z'));
     expect(timestampMicros('not a time')).toBeNull();
     const { call, write } = harness();
     const bucket = (call('C', 'GET', `/admin/users/${A_ID}/quota`).body as S['QuotaView']).buckets.find(item => item.kind === 'interactive_month_count')!;

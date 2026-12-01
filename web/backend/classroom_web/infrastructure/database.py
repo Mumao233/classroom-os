@@ -118,21 +118,29 @@ class Database:
                              PgTaskRepository(connection, context.owner_id, catalog, events, receipts),
                              events, receipts)
 
-    def require_billing_installation(self, gateway_installation):
-        """Verify the runtime used for the quota projection at admin route mount."""
+    def require_billing_installation(self, gateway_installation, challenge):
+        """Verify the runtime used for the quota projection at admin route mount.
+
+        The gateway holds the advisory lock `challenge` in its open transaction: only a runtime connected
+        to the same live database fails to take it. The quota projection locks rows (FOR SHARE), so a
+        read-only runtime transaction is refused as well.
+        """
         try:
             with self._runtime_connection() as connection:
-                installation, can_authorize = connection.execute(text("""
+                installation, can_authorize, read_only, unshared = connection.execute(text("""
                     SELECT billing_api.installation_id(), pg_catalog.has_function_privilege(
-                        current_user, pg_catalog.to_regprocedure('billing_api.authorize_quota(text,uuid)'), 'EXECUTE')
-                """)).one()
+                        current_user, pg_catalog.to_regprocedure('billing_api.authorize_quota(text,uuid)'), 'EXECUTE'),
+                      pg_catalog.current_setting('transaction_read_only'), pg_catalog.pg_try_advisory_xact_lock(:challenge)
+                """), {'challenge': challenge}).one()
         except (SQLAlchemyError, PermissionError):
             raise ValueError('Billing admin could not verify the billing installation through the runtime connection. '
                              'See docs/web-alpha/pr11a/README.md') from None
-        if installation != gateway_installation:
+        if installation != gateway_installation or unshared is not False:
             raise ValueError('Billing admin gateway and runtime must use the same billing installation.')
         if can_authorize is not True:
             raise ValueError('Billing admin runtime requires EXECUTE on billing_api.authorize_quota(text,uuid).')
+        if read_only != 'off':
+            raise ValueError('Billing admin runtime transactions must not be read-only.')
 
     def admin_quota(self, session_hash, recipient_id):
         """Read only the quota projection while the verified session and both users are locked."""

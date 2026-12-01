@@ -94,7 +94,7 @@ unknown 和 submitted 的 hold 依据最终计量核对。释放入口会锁定�
 
 显式注入 `BillingAdmin` 时，应用工厂通过受限网关核对 `billing_api.adjust_quota(uuid,uuid,uuid,bigint,text)` 和 `billing_api.apply_admin(jsonb)` 的版本注释。两份 SQL 的当前要求都是 `classroom-admin-0.4.0-sql-5`。此版调整了额度写入的锁序，并兼容旧应用省略 `target_id` 的开关和额度写入。须安装相应函数体，手工改注释会误报能力。
 
-每次在新库安装时，SQL 生成一个非保密 UUID。挂载时，网关与实际读取额度的运行时连接分别调用 `billing_api.installation_id()`，两个 UUID 必须相同。运行时还须有 `billing_api.authorize_quota(text,uuid)` 的 `EXECUTE` 权限。版本、安装标识或权限检查失败，或任一连接不可达，都会阻止管理路由挂载。
+每次在新库安装时，SQL 生成一个非保密 UUID。挂载时，网关与实际读取额度的运行时连接分别调用 `billing_api.installation_id()`，两个 UUID 必须相同。运行时还须有 `billing_api.authorize_quota(text,uuid)` 的 `EXECUTE` 权限。从备份恢复的克隆库保留同一个 UUID，因此挂载时网关还在自己的事务里持有一个随机的事务级 advisory 锁，运行时必须拿不到这把锁，才算连到同一个在线数据库。运行时事务也不能是只读的，因为额度投影要对用户行加锁。版本、安装标识或权限检查失败，或任一连接不可达，都会阻止管理路由挂载。
 
 sql-4 引入的采集开关仍在事务内持有共享行锁，支持管理员 CAS 写入。升级后当前存储值立即生效，包括此前已关闭的库。sql-3 引入的管理用户列表、邀请重放的资源引用和用户锁序继续有效。
 

@@ -125,12 +125,12 @@ function authorizing<A extends unknown[], T>(client: QueryClient, hash: string, 
     const started = access.seq;
     const data = await fn(...args);
     if ((access.authorized.get(hash) ?? 0) < started) access.authorized.set(hash, started);
-    readSucceeded(access, hash, started);
+    access.refusals.delete(hash);
+    readSucceeded(access, started);
     return data;
   };
 }
-function readSucceeded(access: Access, hash: string, started: number) {
-  access.refusals.delete(hash);
+function readSucceeded(access: Access, started: number) {
   // An admin read started after the refusal succeeded: access is back (e.g. MFA re-enabled).
   if (access.lost && started > access.gate) { access.lost = false; notify(access); }
 }
@@ -187,13 +187,17 @@ export function useAdminAudit() {
       const started = access.seq;
       const page = await api.adminAudit(pageParam, signal);
       pageStarted.set(page, started);
-      readSucceeded(access, hash, started);
+      // The refusal count is reset only once the whole (re-)read has succeeded (effect below): one good
+      // page of a refetch whose next page is refused again must not restart the automatic re-read.
+      readSucceeded(access, started);
       return page;
     },
     getNextPageParam: (last: S['AuditRecordPage']) => last.next_cursor,
     // Structural sharing would keep an older page object (and its older start) when a re-read is equal.
     structuralSharing: false,
   });
+  const { isSuccess, dataUpdatedAt } = query;
+  useEffect(() => { if (isSuccess) accessOf(client).refusals.delete(hash); }, [client, hash, isSuccess, dataUpdatedAt]);
   const pages = query.data?.pages ?? [];
   const authorizedAt = pages.length === 0 ? 0 : Math.min(...pages.map(page => pageStarted.get(page) ?? 0));
   return useAuthorized(client, api, accountKey, hash, query, authorizedAt);

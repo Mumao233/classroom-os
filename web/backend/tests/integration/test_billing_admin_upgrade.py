@@ -15,6 +15,7 @@ from classroom_web.domain.auth import AuthRejected
 from classroom_web.entrypoints.http import create_app
 from classroom_web.infrastructure.auth_crypto import digest, random_token
 from classroom_web.infrastructure.billing_schema import candidate_ddl, integration_ddl
+from classroom_web.infrastructure.database import Database
 from test_authentication import BASE, auth
 from test_billing_integration import ROOT, fee_api, fee_control, headers, pg, prove, sign_in
 
@@ -65,6 +66,39 @@ def test_admin_mount_refuses_other_runtime_installation(fee_api):
         mixed = BillingAdmin(api.a.service, other.db, api.c.gateway)
         with pytest.raises(ValueError, match='same billing installation'):
             create_app(auth=api.a.service, origin='https://testserver', contract=api.contract, billing_admin=mixed)
+
+
+@pytest.mark.parametrize('fee_api', ['formal'], indirect=True)
+def test_admin_mount_refuses_runtime_on_a_clone_with_the_same_installation_id(fee_api):
+    # A restored clone keeps the installation UUID literal: only the live challenge lock tells them apart.
+    api = fee_api
+    with api.c.gateway.engine.connect() as gateway:
+        installation = gateway.scalar(sa.text('SELECT billing_api.installation_id()'))
+    with migrated_database() as other:
+        with other.admin.begin() as db:
+            db.exec_driver_sql(candidate_ddl() + integration_ddl(), execution_options={'no_parameters': True})
+            db.exec_driver_sql(f"CREATE OR REPLACE FUNCTION billing_api.installation_id() RETURNS uuid "
+                               f"LANGUAGE sql IMMUTABLE RETURN '{installation}'::uuid")
+        with other.db.engine.connect() as runtime:
+            assert runtime.scalar(sa.text('SELECT billing_api.installation_id()')) == installation
+        clone = BillingAdmin(api.a.service, other.db, api.c.gateway)
+        with pytest.raises(ValueError, match='same billing installation'):
+            create_app(auth=api.a.service, origin='https://testserver', contract=api.contract, billing_admin=clone)
+
+
+@pytest.mark.parametrize('fee_api', ['formal'], indirect=True)
+def test_admin_mount_refuses_read_only_runtime_transactions(fee_api):
+    api = fee_api
+    url = api.c.pg.db.engine.url.update_query_dict({'options': '-c default_transaction_read_only=on'})
+    read_only = Database(url.render_as_string(hide_password=False))
+    try:
+        with read_only.engine.connect() as runtime:
+            assert runtime.scalar(sa.text("SELECT current_setting('transaction_read_only')")) == 'on'
+        admin = BillingAdmin(api.a.service, read_only, api.c.gateway)
+        with pytest.raises(ValueError, match='must not be read-only'):
+            create_app(auth=api.a.service, origin='https://testserver', contract=api.contract, billing_admin=admin)
+    finally:
+        read_only.dispose()
 
 
 @pytest.mark.parametrize('fee_api', ['formal'], indirect=True)

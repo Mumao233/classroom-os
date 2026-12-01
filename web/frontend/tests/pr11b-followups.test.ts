@@ -116,11 +116,10 @@ it('[P1] a create reply arriving after an access refusal never shows its one-tim
   h.api.me = () => new Promise(() => {});
   await h.invalidate('invitations');
   await waitFor(() => expect(screen.queryByTestId('admin-action')).toBeNull());
-  // The reply arrives late; access then comes back and the list, with the new invitation, is read again.
-  await act(async () => { release!(); });
+  // The list can be read again, but the refusal is not yet reconciled when the reply arrives. The refresh
+  // after the reply then shows the list, with the new invitation, to the (again authorised) administrator.
   h.api.adminInvitations = h.base.adminInvitations!;
-  h.api.me = h.base.me!;
-  await h.invalidate('invitations');
+  await act(async () => { release!(); });
   await waitFor(() => expect(within(screen.getByTestId('admin-invitations')).getAllByRole('row')).toHaveLength(6));
   expect(screen.queryByTestId('invite-token')).toBeNull();
 });
@@ -148,6 +147,7 @@ it('[P2] audit pages kept from before a refusal stay hidden when only the first 
     if (olderPages === 'fail') throw networkError();
     return { items: [record('0e000000-0000-4000-8000-000000000002', '合成：第二页')], next_cursor: null };
   }) as Method;
+  await screen.findByRole('region', { name: '管理操作记录' });
   const audit = () => within(screen.getByRole('region', { name: '管理操作记录' }));
   await audit().findByText('合成：第一页');
   await h.user.click(audit().getByRole('button', { name: '加载更早的记录' }));
@@ -267,4 +267,69 @@ it('[P3] the invitation form refuses an email whose local part is longer than 64
   await h.user.clear(email);
   await h.user.type(email, `${'a'.repeat(64)}@example.invalid`);
   expect((screen.getByRole('button', { name: '下一步：验证身份' }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+it('[r0] a switch toggled back before a conflict is not carried onto the new revision', async () => {
+  const h = harness(AdminRuntime);
+  const sent = vi.fn(h.base.adminUpdateSwitches!);
+  h.api.adminUpdateSwitches = sent;
+  await screen.findByTestId('admin-switches');
+  const billing = screen.getByRole('checkbox', { name: /^收费总闸/ });
+  await h.user.click(billing);
+  await h.user.click(billing);
+  await h.user.click(screen.getByRole('checkbox', { name: /^实时转写/ }));
+  await h.user.click(screen.getByRole('button', { name: '保存变更' }));
+  await prepare(h, '合成：来回切换');
+  // Another administrator turns billing off meanwhile.
+  const before = h.backend.handle('C', 'GET', '/admin/switches', new URLSearchParams(), undefined, null, null)!.body as S['AdminSwitches'];
+  h.elsewhere('adminUpdateSwitches', null, 'PATCH', '/admin/switches', { base_revision: before.revision, reason: '其他管理员', billing_enabled: false });
+  await verify(h);
+  await screen.findByTestId('switches-latest');
+  await h.user.click(screen.getByTestId('admin-rebase'));
+  expect(screen.getByTestId('switch-changes').textContent).not.toContain('收费总闸');
+  await h.user.click(screen.getByRole('button', { name: '下一步：验证身份' }));
+  await verify(h);
+  await waitFor(() => expect(screen.queryByTestId('admin-action')).toBeNull());
+  const second = (sent.mock.calls as unknown as Array<[S['AdminSwitchesPatch']]>)[1]![0];
+  expect(second).not.toHaveProperty('billing_enabled');
+  expect((h.backend.handle('C', 'GET', '/admin/switches', new URLSearchParams(), undefined, null, null)!.body as S['AdminSwitches']).billing_enabled).toBe(false);
+});
+
+it('[r0] an audit refetch whose later page is refused again is not re-read automatically', async () => {
+  const h = harness(AdminRuntime);
+  const record = (id: string, reason: string) => ({ id, actor_id: null, operation: 'adminUpdateSwitches', target_type: 'platform', target_id: null, reason, created_at: '2026-10-28T08:00:00Z' });
+  let refuseOlder = false;
+  const older = vi.fn(async () => { if (refuseOlder) throw httpError(403, 'FORBIDDEN'); return { items: [record('0e000000-0000-4000-8000-000000000002', '合成：第二页')], next_cursor: null }; });
+  h.api.adminAudit = (async (cursor: string | null) => cursor === null ? { items: [record('0e000000-0000-4000-8000-000000000001', '合成：第一页')], next_cursor: 'page-2' } : older()) as Method;
+  await screen.findByRole('region', { name: '管理操作记录' });
+  const audit = () => within(screen.getByRole('region', { name: '管理操作记录' }));
+  await audit().findByText('合成：第一页');
+  await h.user.click(audit().getByRole('button', { name: '加载更早的记录' }));
+  await audit().findByText('合成：第二页');
+  refuseOlder = true;
+  await h.invalidate('audit');
+  // The refused re-read, then one automatic reconciliation, then nothing more without the administrator.
+  await waitFor(() => expect(older).toHaveBeenCalledTimes(3));
+  await act(() => new Promise(resolve => setTimeout(resolve, 300)));
+  expect(older).toHaveBeenCalledTimes(3);
+  expect(audit().queryByText('合成：第二页')).toBeNull();
+});
+
+it('[r0] a failed re-read after a conflict can be retried inside the dialog, keeping the reason', async () => {
+  const h = harness(AdminUsers);
+  const row = await screen.findByTestId(`admin-user-${B_ID}`);
+  await h.user.click(within(row).getByRole('button', { name: '停用' }));
+  await prepare(h, '合成：冲突后读取失败');
+  const listed = (h.backend.handle('C', 'GET', '/admin/users', new URLSearchParams('limit=100'), undefined, null, null)!.body as S['UserPage']).items.find(item => item.id === B_ID)!;
+  const stopped = h.elsewhere('adminUpdateUser', B_ID, 'PATCH', `/admin/users/${B_ID}`, { base_revision: listed.revision, status: 'disabled', reason: '其他管理员' }) as S['User'];
+  h.elsewhere('adminUpdateUser', B_ID, 'PATCH', `/admin/users/${B_ID}`, { base_revision: stopped.revision, status: 'active', reason: '其他管理员' });
+  h.api.adminUsers = async () => { throw networkError(); };
+  await verify(h);
+  expect(await screen.findByTestId('admin-failed')).toBeTruthy();
+  expect((screen.getByTestId('admin-rebase') as HTMLButtonElement).disabled).toBe(true);
+  h.api.adminUsers = h.base.adminUsers!;
+  await h.user.click(await screen.findByTestId('admin-conflict-reload'));
+  await waitFor(() => expect((screen.getByTestId('admin-rebase') as HTMLButtonElement).disabled).toBe(false));
+  await h.user.click(screen.getByTestId('admin-rebase'));
+  expect((within(screen.getByTestId('admin-action')).getByLabelText('操作理由') as HTMLTextAreaElement).value).toBe('合成：冲突后读取失败');
 });

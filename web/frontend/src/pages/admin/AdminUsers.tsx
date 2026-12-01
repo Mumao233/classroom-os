@@ -46,7 +46,7 @@ function UsersBody() {
       </AdminData>
     </section>
     {quotaUser && users.data?.items.find(user => user.id === quotaUser.id)?.status === 'active' && <QuotaPanel key={quotaUser.id} user={quotaUser} onClose={() => setQuotaUser(null)} />}
-    {statusTarget && <StatusDialog key={statusTarget.id} user={statusTarget} latest={readableCache(users)?.items.find(item => item.id === statusTarget.id)} onClose={() => setStatusTarget(null)} />}
+    {statusTarget && <StatusDialog key={statusTarget.id} user={statusTarget} latest={readableCache(users)?.items.find(item => item.id === statusTarget.id)} reload={() => void users.refetch()} onClose={() => setStatusTarget(null)} />}
   </ReadOnlyWhile>;
 }
 
@@ -54,7 +54,7 @@ function UsersBody() {
  * The status change chosen when the dialog opened (stop or restore) stays fixed. After a CAS conflict the
  * reason is kept and the request is rebased onto the re-read revision, once the operator has compared it.
  */
-function StatusDialog({ user, latest, onClose }: { user: S['User']; latest: S['User'] | undefined; onClose: () => void }) {
+function StatusDialog({ user, latest, reload, onClose }: { user: S['User']; latest: S['User'] | undefined; reload: () => void; onClose: () => void }) {
   const [from] = useState(user.status);
   const next = from === 'active' ? 'disabled' : 'active';
   const [base, setBase] = useState(user);
@@ -83,6 +83,7 @@ function StatusDialog({ user, latest, onClose }: { user: S['User']; latest: S['U
       ready: latest !== undefined && latest.revision > base.revision,
       detail: latest && latest.revision > base.revision ? <p className={styles.muted} data-testid="user-status-latest">最新状态：{statusLabel[latest.status]}（版本 {latest.revision}）。理由已保留，核对后可以按最新状态重新提交。</p> : null,
       rebase: () => { if (latest) setBase(latest); },
+      reload,
     }}
     prepareValid={error === null && applicable} build={() => ({ base_revision: base.revision, status: next, reason })} />;
 }

@@ -62,7 +62,7 @@ export function AdminActionDialog<B>({ open, onClose, title, description, write,
    * re-read state (`detail`) and explicitly rebases onto it. The rebased request is a new intent (new key
    * and proof); `ready` waits for the re-read.
    */
-  conflict?: { ready: boolean; detail?: ReactNode; rebase: () => void };
+  conflict?: { ready: boolean; detail?: ReactNode; rebase: () => void; reload: () => void };
   /** An extra action offered next to “close” after a definitive failure. */
   failedAction?: ReactNode;
 }) {
@@ -129,7 +129,9 @@ export function AdminActionDialog<B>({ open, onClose, title, description, write,
         {conflict && isRevisionConflict(write.error) && conflict.detail}
         <div className={styles.row}>
           {conflict && isRevisionConflict(write.error) && <button type="button" className={styles.button} data-testid="admin-rebase" disabled={!conflict.ready || !online}
-            onClick={() => { write.cancel(); conflict.rebase(); }}>{conflict.ready ? '按最新状态重新核对' : '正在读取最新状态…'}</button>}
+            onClick={() => { write.cancel(); conflict.rebase(); }}>{conflict.ready ? '按最新状态重新核对' : '等待最新状态'}</button>}
+          {/* The re-read after a conflict may itself fail: read again (a GET, allowed while the page is read-only) without resending the write. */}
+          {conflict && isRevisionConflict(write.error) && !conflict.ready && <button type="button" className={styles.buttonSecondary} data-testid="admin-conflict-reload" disabled={!reachable} onClick={conflict.reload}>重新读取最新状态</button>}
           {failedAction}
           <button type="button" className={styles.buttonSecondary} onClick={close}>关闭</button>
         </div>

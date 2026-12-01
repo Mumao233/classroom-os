@@ -78,12 +78,15 @@ function Switches() {
   const rebased = draft !== null && current !== undefined && current.revision !== draft.base.revision;
   const lost = useAdminAccessLost();
   useEffect(() => { if (lost) { setConfirming(null); setDraft(null); } }, [lost]);
-  // Keeps the operator's explicit edits and moves them onto the latest revision; an edit that now equals
-  // the server value simply drops out of the change list.
+  // Moves the operator's actual changes onto the latest revision: only fields that differed from the base
+  // they were made against (a toggle switched back is no change and must not overwrite another
+  // administrator's value). A change that now equals the server value drops out of the change list.
+  const intended = (from: { base: S['AdminSwitches']; edits: Partial<SwitchDraft> }): Partial<SwitchDraft> =>
+    Object.fromEntries(switchKeys.filter(key => key in from.edits && from.edits[key] !== from.base[key]).map(key => [key, from.edits[key]]));
   const rebase = () => {
     if (!current || !draft) return;
-    setDraft({ base: current, edits: draft.edits });
-    setConfirming(open => open && { base: current, edits: open.edits });
+    setDraft({ base: current, edits: intended(draft) });
+    setConfirming(open => open && { base: current, edits: intended(open) });
   };
   return <ReadOnlyWhile stale={switches.isError}><section className={styles.panel} aria-labelledby="admin-switches-title">
     <h2 id="admin-switches-title">平台开关</h2>
@@ -108,11 +111,11 @@ function Switches() {
       </div>
     </div>}
     {/* One dialog for the whole edit: a rebase after a conflict keeps the reason typed in it. */}
-    {confirming && <SwitchDialog base={confirming.base} edits={confirming.edits} latest={current} onRebase={rebase} onClose={() => setConfirming(null)} onSaved={() => { setConfirming(null); setDraft(null); }} />}
+    {confirming && <SwitchDialog base={confirming.base} edits={confirming.edits} latest={current} reload={() => void switches.refetch()} onRebase={rebase} onClose={() => setConfirming(null)} onSaved={() => { setConfirming(null); setDraft(null); }} />}
   </section></ReadOnlyWhile>;
 }
 
-function SwitchDialog({ base, edits, latest, onRebase, onClose, onSaved }: { base: S['AdminSwitches']; edits: Partial<SwitchDraft>; latest: S['AdminSwitches'] | undefined; onRebase: () => void; onClose: () => void; onSaved: () => void }) {
+function SwitchDialog({ base, edits, latest, reload, onRebase, onClose, onSaved }: { base: S['AdminSwitches']; edits: Partial<SwitchDraft>; latest: S['AdminSwitches'] | undefined; reload: () => void; onRebase: () => void; onClose: () => void; onSaved: () => void }) {
   const draft = { ...draftOf(base), ...edits };
   const [reason, setReason] = useState('');
   const write = useAdminWrite<S['AdminSwitchesPatch'], S['AdminSwitches']>({
@@ -131,6 +134,7 @@ function SwitchDialog({ base, edits, latest, onRebase, onClose, onSaved }: { bas
       ready: latest !== undefined && latest.revision !== base.revision,
       detail: latest && latest.revision !== base.revision ? <p className={styles.muted} data-testid="switches-latest">最新版本 {latest.revision}。理由和修改都已保留；重新核对后，变更列表按最新状态显示，确认后再提交。</p> : null,
       rebase: onRebase,
+      reload,
     }}
     prepareValid={error === null && changes.length > 0}
     build={() => ({ base_revision: base.revision, reason, ...Object.fromEntries(changes.map(key => [key, draft[key]])) })} />;
