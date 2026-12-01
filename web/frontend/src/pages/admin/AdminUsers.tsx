@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ApiClientError } from '../../api/client';
 import type { components } from '../../generated/openapi';
 import { additionalUnits, bucketLabel, formatUnits, isDurationBucket, reasonError, roleLabel, statusLabel } from '../../domain/admin';
 import { formatDate, formatDateTime } from '../../domain/dashboard';
@@ -72,6 +73,9 @@ function StatusDialog({ user, latest, reload, onClose }: { user: S['User']; late
   const error = reasonError(reason);
   // Rebased onto a revision where the change no longer applies (e.g. another administrator already did it).
   const applicable = base.status === from;
+  // Rebase only onto a read that reached the revision the conflict named (when the server named one).
+  const conflictRevision = write.error instanceof ApiClientError ? write.error.currentRevision : null;
+  const rebaseReady = latest !== undefined && latest.revision > base.revision && (conflictRevision === null || latest.revision >= conflictRevision);
   return <AdminActionDialog open onClose={onClose} write={write} danger={next === 'disabled'}
     title={next === 'disabled' ? `停用账号 ${user.email}` : `恢复账号 ${user.email}`}
     description={next === 'disabled' ? '停用后该账号的全部会话立即失效，不能再登录；数据保留，可以再恢复。' : '恢复后该账号可以重新登录，原有数据不变。'}
@@ -80,8 +84,8 @@ function StatusDialog({ user, latest, reload, onClose }: { user: S['User']; late
       <ReasonField id="user-status-reason" value={reason} onChange={setReason} error={error} />
     </>}
     conflict={{
-      ready: latest !== undefined && latest.revision > base.revision,
-      detail: latest && latest.revision > base.revision ? <p className={styles.muted} data-testid="user-status-latest">最新状态：{statusLabel[latest.status]}（版本 {latest.revision}）。理由已保留，核对后可以按最新状态重新提交。</p> : null,
+      ready: rebaseReady,
+      detail: latest && rebaseReady ? <p className={styles.muted} data-testid="user-status-latest">最新状态：{statusLabel[latest.status]}（版本 {latest.revision}）。理由已保留，核对后可以按最新状态重新提交。</p> : null,
       rebase: () => { if (latest) setBase(latest); },
       reload,
     }}

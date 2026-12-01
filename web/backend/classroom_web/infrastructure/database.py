@@ -129,8 +129,12 @@ class Database:
         to the same live database fails to take it. The quota projection locks rows (FOR SHARE), so a
         read-only runtime transaction is refused as well.
         """
+        from .billing_repository import billing_runtime_safe
+
         try:
             with self._runtime_connection() as connection:
+                # The same role and ownership check PgBillingRepository applies to the projection.
+                ledger_role = billing_runtime_safe(connection)
                 installation, read_only, unshared = connection.execute(text("""
                     SELECT billing_api.installation_id(), pg_catalog.current_setting('transaction_read_only'),
                       pg_catalog.pg_try_advisory_xact_lock(:challenge)
@@ -147,6 +151,8 @@ class Database:
                              'See docs/web-alpha/pr11a/README.md') from None
         if installation != gateway_installation or unshared is not False:
             raise ValueError('Billing admin gateway and runtime must use the same billing installation.')
+        if not ledger_role:
+            raise ValueError('Billing admin runtime must be an unprivileged billing runtime login that owns no ledger table.')
         if missing_functions:
             raise ValueError('Billing admin runtime requires EXECUTE on ' + ', '.join(missing_functions) + '.')
         if missing_tables:

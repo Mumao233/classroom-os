@@ -507,7 +507,8 @@ export function createAdminBackend(host: AdminHost, accountUsers: S['User'][]) {
           // billing_api.adjustment_period locks the month's platform budget first: a month without one fails in
           // storage (lock_budget's SELECT STRICT, 503). Then it compares timestamptz at microsecond precision;
           // no period is NOT_FOUND.
-          if (!usage.has(beijingMonthStart(body.period_start as string))) return fail(503, 'STORAGE_UNAVAILABLE', '该月份的平台预算尚未开启');
+          const instant = timestampMicros(body.period_start as string);
+          if (instant === null || !usage.has(beijingMonthStart(new Date(Number(instant / 1000n)).toISOString()))) return fail(503, 'STORAGE_UNAVAILABLE', '该月份的平台预算尚未开启');
           const bucket = quota.buckets.find(item => item.kind === body.bucket_kind && samePeriod(item.period_start, body.period_start as string));
           if (!bucket) return fail(404, 'NOT_FOUND', '该周期没有对应的额度桶');
           const units = body.additional_units as number;

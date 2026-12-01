@@ -71,7 +71,7 @@ const adminKey = (...parts: unknown[]) => ['admin', ...parts];
  * authorises a projection.
  */
 type Access = {
-  seq: number; gate: number; lost: boolean; denied: Map<string, number>; authorized: Map<string, number>; seen: Map<string, number>;
+  seq: number; gate: number; lost: boolean; denied: Map<string, number>; authorized: Map<string, number>;
   /** Account-wide refusals of a projection since its last successful read: after the second, it is no longer re-read automatically. */
   refusals: Map<string, number>;
   version: number; listeners: Set<() => void>;
@@ -79,7 +79,7 @@ type Access = {
 const accessByClient = new WeakMap<QueryClient, Access>();
 const accessOf = (client: QueryClient) => {
   let access = accessByClient.get(client);
-  if (!access) { access = { seq: 0, gate: 0, lost: false, denied: new Map(), authorized: new Map(), seen: new Map(), refusals: new Map(), version: 0, listeners: new Set() }; accessByClient.set(client, access); }
+  if (!access) { access = { seq: 0, gate: 0, lost: false, denied: new Map(), authorized: new Map(), refusals: new Map(), version: 0, listeners: new Set() }; accessByClient.set(client, access); }
   return access;
 };
 /** Where each page of a paged admin read started: a page shown after a refusal must itself have started after it. */
@@ -117,13 +117,34 @@ function useAccess(client: QueryClient) {
 }
 /** Whether admin access is currently lost: dialogs and displayed secrets close until it is reconfirmed. */
 export function useAdminAccessLost() { return useAccess(useQueryClient()).lost; }
+/** Refusals already recorded (each rejection is its own error object): the render-time fallback never counts one twice. */
+const recordedRefusals = new WeakSet<object>();
+/**
+ * Records a refused admin read at once, where the request rejects: before any observer is notified, so a
+ * write reply settling in the same tick (and writing its receipt over the failed query) already sees the
+ * new access generation.
+ */
+function recordRefusal(client: QueryClient, api: ApiClient, accountKey: string, hash: string, error: unknown) {
+  if (!isAdminDenial(error) || typeof error !== 'object' || error === null || recordedRefusals.has(error)) return;
+  recordedRefusals.add(error);
+  const access = accessOf(client);
+  if (isAccessDenial(error)) {
+    access.refusals.set(hash, (access.refusals.get(hash) ?? 0) + 1);
+    denyAdminAccess(client, api, accountKey);
+    return;
+  }
+  access.seq += 1;
+  access.denied.set(hash, access.seq);
+  notify(access);
+}
 /** Wraps a GET so its start (not its arrival, and never a cache write) is what may authorise the projection. */
-function authorizing<A extends unknown[], T>(client: QueryClient, hash: string, fn: (...args: A) => Promise<T>) {
+function authorizing<A extends unknown[], T>(client: QueryClient, api: ApiClient, accountKey: string, hash: string, fn: (...args: A) => Promise<T>) {
   return async (...args: A) => {
     const access = accessOf(client);
     access.seq += 1;
     const started = access.seq;
-    const data = await fn(...args);
+    let data: T;
+    try { data = await fn(...args); } catch (failure) { recordRefusal(client, api, accountKey, hash, failure); throw failure; }
     if ((access.authorized.get(hash) ?? 0) < started) access.authorized.set(hash, started);
     access.refusals.delete(hash);
     readSucceeded(access, started);
@@ -140,19 +161,9 @@ function readSucceeded(access: Access, started: number) {
  */
 function useAuthorized<Q extends { data: unknown; isError: boolean; error: unknown; errorUpdatedAt: number }>(client: QueryClient, api: ApiClient, accountKey: string, hash: string, query: Q, authorizedAt?: number): Q {
   const access = useAccess(client);
-  const { isError, error, errorUpdatedAt } = query;
-  useEffect(() => {
-    if (!isError || !isAdminDenial(error) || access.seen.get(hash) === errorUpdatedAt) return;
-    access.seen.set(hash, errorUpdatedAt);
-    if (isAccessDenial(error)) {
-      access.refusals.set(hash, (access.refusals.get(hash) ?? 0) + 1);
-      denyAdminAccess(client, api, accountKey);
-      return;
-    }
-    access.seq += 1;
-    access.denied.set(hash, access.seq);
-    notify(access);
-  }, [access, client, api, accountKey, hash, isError, error, errorUpdatedAt]);
+  const { isError, error } = query;
+  // Fallback for a refusal that did not pass through the request wrapper; one already recorded is skipped.
+  useEffect(() => { if (isError) recordRefusal(client, api, accountKey, hash, error); }, [client, api, accountKey, hash, isError, error]);
   const refusedAt = Math.max(access.gate, access.denied.get(hash) ?? 0);
   const masked = refusedAt > 0 && (authorizedAt ?? access.authorized.get(hash) ?? 0) < refusedAt;
   return masked ? { ...query, data: undefined } : query;
@@ -162,7 +173,7 @@ function useAdminQuery<T>(parts: unknown[], fn: (api: ApiClient, signal: AbortSi
   const client = useQueryClient();
   const key = ['account', accountKey, ...adminKey(...parts)];
   const hash = JSON.stringify(key);
-  const query = useQuery({ queryKey: key, queryFn: authorizing(client, hash, ({ signal }: { signal: AbortSignal }) => fn(api, signal)), enabled });
+  const query = useQuery({ queryKey: key, queryFn: authorizing(client, api, accountKey, hash, ({ signal }: { signal: AbortSignal }) => fn(api, signal)), enabled });
   return useAuthorized(client, api, accountKey, hash, query);
 }
 export const useAdminUsers = (enabled = true) => useAdminQuery(['users'], (api, signal) => api.adminUsers(signal), enabled);
@@ -185,7 +196,8 @@ export function useAdminAudit() {
       const access = accessOf(client);
       access.seq += 1;
       const started = access.seq;
-      const page = await api.adminAudit(pageParam, signal);
+      let page: S['AuditRecordPage'];
+      try { page = await api.adminAudit(pageParam, signal); } catch (failure) { recordRefusal(client, api, accountKey, hash, failure); throw failure; }
       pageStarted.set(page, started);
       // The refusal count is reset only once the whole (re-)read has succeeded (effect below): one good
       // page of a refetch whose next page is refused again must not restart the automatic re-read.

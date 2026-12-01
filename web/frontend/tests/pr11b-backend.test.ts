@@ -833,6 +833,12 @@ describe('PR-11b follow-ups (mock fidelity)', () => {
     const applied = write('adminAdjustQuota', A_ID, 'POST', '/admin/quota-adjustments', at(sameInstant)).reply;
     expect(applied.status).toBe(201);
     expect((applied.body as S['QuotaView']).buckets.find(item => item.kind === bucket.kind)!.limit).toBe(bucket.limit + 1);
+    // The budget month is the one of the instant PostgreSQL rounds to: a tenth of a microsecond before the
+    // (unopened) next month rounds into it.
+    const { beijingMonthStart } = await import('../src/mock/admin-backend');
+    const lastSecond = new Date(Date.parse(beijingMonthStart(bucket.period_start, -1)) - 1000).toISOString();
+    expect(err(write('adminAdjustQuota', A_ID, 'POST', '/admin/quota-adjustments', at(lastSecond.replace('.000Z', '.9999999Z'))).reply)).toBe('STORAGE_UNAVAILABLE');
+    expect(err(write('adminAdjustQuota', A_ID, 'POST', '/admin/quota-adjustments', at(lastSecond.replace('.000Z', '.9999994Z'))).reply)).toBe('NOT_FOUND');
   });
 
   it('an email-bound invitation needs a local part of at most 64 characters', () => {

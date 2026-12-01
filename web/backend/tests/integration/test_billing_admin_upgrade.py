@@ -16,6 +16,7 @@ from classroom_web.entrypoints.http import create_app
 from classroom_web.infrastructure.auth_crypto import digest, random_token
 from classroom_web.infrastructure.billing_schema import candidate_ddl, integration_ddl
 from classroom_web.infrastructure.database import Database
+from classroom_web.test_support import SYNTHETIC_PASSWORD
 from test_authentication import BASE, auth
 from test_billing_integration import ROOT, fee_api, fee_control, headers, pg, prove, sign_in
 
@@ -117,6 +118,33 @@ def test_admin_mount_refuses_runtime_without_quota_projection_grant(fee_api):
     finally:
         with api.c.pg.admin.begin() as db:
             db.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION {signature} TO classroom_web_runtime')
+
+
+@pytest.mark.parametrize('fee_api', ['formal'], indirect=True)
+def test_admin_mount_refuses_directly_granted_runtime_without_billing_role(fee_api):
+    # Every privilege the projection uses, granted directly: the billing repository still refuses this login
+    # (no runtime role), so the mount must refuse it before an adjustment could commit and then answer 503.
+    api = fee_api
+    login = 'pr02a_direct_runtime_' + uuid4().hex[:12]
+    with api.c.pg.admin.begin() as db:
+        db.exec_driver_sql(f'CREATE ROLE "{login}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS')
+        db.exec_driver_sql(f'GRANT USAGE ON SCHEMA billing_api TO "{login}"')
+        for signature in ('billing_api.installation_id()', 'billing_api.authorize_quota(text,uuid)',
+                          'billing_api.lock_budget(timestamptz)', 'billing_api.lock_switches()',
+                          'public.classroom_web_owner_active()'):
+            db.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION {signature} TO "{login}"')
+        db.exec_driver_sql(f'GRANT SELECT ON public.quota_periods, public.reservation_allocations, '
+                           f'public.quota_reservations TO "{login}"')
+    direct = Database(api.c.pg.runtime_url.set(username=login, password=SYNTHETIC_PASSWORD).render_as_string(hide_password=False))
+    try:
+        admin = BillingAdmin(api.a.service, direct, api.c.gateway)
+        with pytest.raises(ValueError, match='unprivileged billing runtime login'):
+            create_app(auth=api.a.service, origin='https://testserver', contract=api.contract, billing_admin=admin)
+    finally:
+        direct.dispose()
+        with api.c.pg.admin.begin() as db:
+            db.exec_driver_sql(f'DROP OWNED BY "{login}"')
+            db.exec_driver_sql(f'DROP ROLE "{login}"')
 
 
 @pytest.mark.parametrize('fee_api', ['formal'], indirect=True)

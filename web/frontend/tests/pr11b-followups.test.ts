@@ -366,3 +366,28 @@ it('[r1] a lost create naming an invitation that can no longer be reissued says 
   expect(button.disabled).toBe(true);
   expect(button.textContent).toContain('不能重新签发');
 });
+
+it('[r2] a refused list read and a create reply settling in the same tick never show the token', async () => {
+  const h = harness(AdminInvites);
+  await screen.findByTestId('admin-invitations');
+  let releaseCreate: (() => void) | null = null;
+  h.api.adminCreateInvitation = ((...args: never[]) => new Promise((resolve, reject) => { releaseCreate = () => { h.base.adminCreateInvitation!(...args).then(resolve, reject); }; })) as Method;
+  await h.user.click(screen.getByRole('button', { name: '创建邀请' }));
+  await h.user.click(screen.getByLabelText('单次邀请'));
+  await prepare(h, '合成：同一时刻的拒绝与回复');
+  await verify(h);
+  await waitFor(() => expect(releaseCreate).not.toBeNull());
+  // A list re-read is in flight too; MFA is withdrawn, and the administrator cannot be re-confirmed yet.
+  let refuseList: (() => void) | null = null;
+  h.api.adminInvitations = () => new Promise((_resolve, reject) => { refuseList = () => reject(httpError(403, 'MFA_REQUIRED')); });
+  h.api.me = () => new Promise(() => {});
+  void h.client.invalidateQueries({ queryKey: ['account', 'acct', 'admin', 'invitations'] });
+  await waitFor(() => expect(refuseList).not.toBeNull());
+  // Both settle before React renders again.
+  await act(async () => { refuseList!(); releaseCreate!(); });
+  await waitFor(() => expect(screen.queryByTestId('admin-action')).toBeNull());
+  h.api.adminInvitations = h.base.adminInvitations!;
+  await h.invalidate('invitations');
+  await waitFor(() => expect(within(screen.getByTestId('admin-invitations')).getAllByRole('row')).toHaveLength(6));
+  expect(screen.queryByTestId('invite-token')).toBeNull();
+});

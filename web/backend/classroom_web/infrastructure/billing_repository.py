@@ -23,13 +23,9 @@ def json_value(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), default=str, allow_nan=False)
 
 
-class PgBillingRepository:
-    def __init__(self, transaction, *, synthetic_only=True):
-        self.tx = transaction
-        self.connection = transaction.connection
-        self.owner_id = transaction.catalog.owner_id
-        self.synthetic_only = synthetic_only
-        safe = self.connection.scalar(text('''SELECT NOT r.rolsuper AND NOT r.rolbypassrls
+def billing_runtime_safe(connection):
+    """The login may use the ledger: unprivileged, one of the two billing runtime roles, owner of no ledger table."""
+    return connection.scalar(text('''SELECT NOT r.rolsuper AND NOT r.rolbypassrls
             AND (pg_has_role(current_user,'classroom_web_runtime','USAGE')
                  OR pg_has_role(current_user,'classroom_billing_reconciler','USAGE'))
             AND NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -37,8 +33,16 @@ class PgBillingRepository:
                   ('price_catalog','quota_periods','quota_reservations','reservation_allocations',
                    'usage_receipts','quota_adjustments','billing_permits','platform_budgets','exposures','switches','audit','alerts')
                   AND pg_has_role(current_user,c.relowner,'USAGE'))
-            FROM pg_roles r WHERE r.rolname=current_user'''))
-        if safe is not True:
+            FROM pg_roles r WHERE r.rolname=current_user''')) is True
+
+
+class PgBillingRepository:
+    def __init__(self, transaction, *, synthetic_only=True):
+        self.tx = transaction
+        self.connection = transaction.connection
+        self.owner_id = transaction.catalog.owner_id
+        self.synthetic_only = synthetic_only
+        if not billing_runtime_safe(self.connection):
             raise PermissionError('billing runtime must be unprivileged and must not own ledger tables')
 
     def _rows(self, sql, **params):

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { ApiClientError } from '../../api/client';
 import type { components } from '../../generated/openapi';
 import { healthLabel, healthWarnings, heartbeatAge, invitationRefs, operationLabel, reasonError, targetTypeLabel } from '../../domain/admin';
 import { formatDateTime } from '../../domain/dashboard';
@@ -127,12 +128,15 @@ function SwitchDialog({ base, edits, latest, reload, onRebase, onClose, onSaved 
   const changes = switchKeys.filter(key => key in edits && draft[key] !== base[key]);
   const describe = (key: keyof SwitchDraft) => `${switchFields.find(field => field.key === key)!.label}：${base[key] ? '开' : '关'} → ${draft[key] ? '开' : '关'}`;
   const error = reasonError(reason);
+  // Rebase only onto a read that reached the revision the conflict named (when the server named one).
+  const conflictRevision = write.error instanceof ApiClientError ? write.error.currentRevision : null;
+  const rebaseReady = latest !== undefined && latest.revision > base.revision && (conflictRevision === null || latest.revision >= conflictRevision);
   return <AdminActionDialog open onClose={onClose} write={write} danger={changes.some(key => draft[key] === false)}
     title="修改平台开关" description="开关对所有用户立即生效，并记入审计记录。"
     prepare={<><ul data-testid="switch-changes">{changes.map(key => <li key={key}>{describe(key)}</li>)}</ul><ReasonField id="switch-reason" value={reason} onChange={setReason} error={error} /></>}
     conflict={{
-      ready: latest !== undefined && latest.revision !== base.revision,
-      detail: latest && latest.revision !== base.revision ? <p className={styles.muted} data-testid="switches-latest">最新版本 {latest.revision}。理由和修改都已保留；重新核对后，变更列表按最新状态显示，确认后再提交。</p> : null,
+      ready: rebaseReady,
+      detail: latest && rebaseReady ? <p className={styles.muted} data-testid="switches-latest">最新版本 {latest.revision}。理由和修改都已保留；重新核对后，变更列表按最新状态显示，确认后再提交。</p> : null,
       rebase: onRebase,
       reload,
     }}
