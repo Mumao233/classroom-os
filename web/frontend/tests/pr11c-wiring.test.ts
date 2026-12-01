@@ -237,7 +237,7 @@ describe('PR-11c search result authorization before navigation', () => {
     expect(ledger.searchHitFilter()(transcriptHit)).toBe(false);
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
-    ledger.recordSearchServed([transcriptHit, review]);
+    ledger.recordSearchServed([transcriptHit, review], ledger.searchStarted());
     const gone = api({ classSession: vi.fn(async () => { throw new ApiClientError('http', 404); }) });
     await expect(authorizeSearchResult(client, ACCOUNT, gone, transcriptHit, signal())).rejects.toMatchObject({ status: 404 });
     const filter = ledger.searchHitFilter();
@@ -354,7 +354,7 @@ describe('PR-11c search result authorization before navigation', () => {
     const stop = ledger.install();
     const SIBLING = 'aaaaaaaa-0000-4000-8000-0000000000dd';
     const sibling: SearchResult = { ...review, revision_id: SIBLING, locator: `review/${DOC}/${SIBLING}` };
-    ledger.recordSearchServed([review, sibling]);
+    ledger.recordSearchServed([review, sibling], ledger.searchStarted());
     const listener = vi.fn();
     ledger.subscribe(listener);
     const without = api({ reviewRevisions: vi.fn(async () => ({ items: [{ id: SIBLING, document_id: DOC }], next_cursor: null })) });
@@ -369,6 +369,35 @@ describe('PR-11c search result authorization before navigation', () => {
     const both = api({ reviewRevisions: vi.fn(async () => ({ items: [{ id: REVISION, document_id: DOC }, { id: SIBLING, document_id: DOC }], next_cursor: null })) });
     await expect(authorizeSearchResult(client, ACCOUNT, both, review, signal())).resolves.toBeUndefined();
     expect(ledger.searchHitFilter()(review)).toBe(false);
+    stop();
+  });
+
+  it('a search reply arriving after a newer complete revision list cannot bring back a revision that list omitted', async () => {
+    const client = new QueryClient();
+    const ledger = createRevocationLedger({ client, accountKey: ACCOUNT });
+    const stop = ledger.install();
+    const SIBLING = 'aaaaaaaa-0000-4000-8000-0000000000dd';
+    const LATER = 'aaaaaaaa-0000-4000-8000-0000000000ee';
+    const sibling: SearchResult = { ...review, revision_id: SIBLING, locator: `review/${DOC}/${SIBLING}` };
+    const later: SearchResult = { ...review, revision_id: LATER, locator: `review/${DOC}/${LATER}` };
+    // The palette search is sent while the reader is still loading.
+    const startedAt = ledger.searchStarted();
+    await client.fetchQuery({ queryKey: ['account', ACCOUNT, 'review-revisions', DOC], queryFn: async () => ({ items: [{ id: SIBLING, document_id: DOC }], next_cursor: null }) });
+    const listener = vi.fn();
+    ledger.subscribe(listener);
+    ledger.recordSearchServed([review, sibling], startedAt);
+    expect(listener).toHaveBeenCalled();
+    let filter = ledger.searchHitFilter();
+    expect(filter(review)).toBe(true);
+    expect(filter(sibling)).toBe(false);
+    // A search sent after that list may name a revision created since: it is not hidden.
+    ledger.recordSearchServed([later], ledger.searchStarted());
+    expect(ledger.searchHitFilter()(later)).toBe(false);
+    // A newer complete list that offers the revision again makes it readable again.
+    await client.fetchQuery({ queryKey: ['account', ACCOUNT, 'review-revisions', DOC], staleTime: 0, queryFn: async () => ({ items: [{ id: REVISION, document_id: DOC }, { id: SIBLING, document_id: DOC }, { id: LATER, document_id: DOC }], next_cursor: null }) });
+    filter = ledger.searchHitFilter();
+    expect(filter(review)).toBe(false);
+    expect(filter(later)).toBe(false);
     stop();
   });
 

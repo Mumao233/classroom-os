@@ -75,9 +75,12 @@ export type RevocationLedger = {
    * Hits a search returned name resources the server served this account: a later denial of one of
    * them (e.g. its classroom refused when a hit is opened) revokes it, so every hit depending on it
    * disappears, not only the one that was opened. A review revision a later fresh revision list omits
-   * is hidden the same way, in every view.
+   * is hidden the same way, in every view, and so is one a search started (`searchStarted`) before the
+   * latest complete revision list returns although that list no longer offered it.
    */
-  recordSearchServed(hits: readonly SearchHitRef[]): void;
+  recordSearchServed(hits: readonly SearchHitRef[], startedAt: number): void;
+  /** A mark taken just before a search request is sent, for `recordSearchServed`. */
+  searchStarted(): number;
   /** Notified after every revocation sweep and reset. Returns the unsubscribe. */
   subscribe(listener: () => void): () => void;
   /** Changes whenever revocations change (for `useSyncExternalStore`). */
@@ -293,14 +296,37 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
    */
   const knownRevisions = new Map<string, Set<string>>();
   const missingRevisions = new Map<string, Set<string>>();
+  /**
+   * The latest complete revision list per document and when it arrived (a ledger tick): a search reply that
+   * was requested before then cannot bring back a revision that list no longer offered.
+   */
+  const lastOffer = new Map<string, { at: number; offered: ReadonlySet<string> }>();
+  let tick = 0;
   const knowRevision = (docId: string, revisionId: string) => { const known = knownRevisions.get(docId) ?? new Set<string>(); known.add(revisionId); knownRevisions.set(docId, known); };
+  const markMissing = (docId: string, revisionId: string) => {
+    const missing = missingRevisions.get(docId) ?? new Set<string>();
+    if (missing.has(revisionId)) return false;
+    missing.add(revisionId); missingRevisions.set(docId, missing);
+    return true;
+  };
   /** A fresh complete list of the document's revisions: what it omits of the known ones is missing now. Returns whether that changed. */
   const offerRevisions = (docId: string, offered: ReadonlySet<string>) => {
     const before = missingRevisions.get(docId) ?? new Set<string>();
     const missing = new Set([...(knownRevisions.get(docId) ?? [])].filter(revisionId => !offered.has(revisionId)));
     for (const revisionId of offered) knowRevision(docId, revisionId);
+    lastOffer.set(docId, { at: ++tick, offered: new Set(offered) });
     if (missing.size) missingRevisions.set(docId, missing); else missingRevisions.delete(docId);
     return missing.size !== before.size || [...missing].some(revisionId => !before.has(revisionId));
+  };
+  /**
+   * A revision a search served: hidden if the search was sent before a complete list that omits it arrived.
+   * That list may have been read before the revision existed, so a valid new revision can stay hidden until
+   * the next complete list read offers it (fail-closed). Returns whether the hidden set changed.
+   */
+  const serveRevision = (docId: string, revisionId: string, startedAt: number) => {
+    knowRevision(docId, revisionId);
+    const offer = lastOffer.get(docId);
+    return !!offer && offer.at > startedAt && !offer.offered.has(revisionId) && markMissing(docId, revisionId);
   };
   let searchResets = 0;
   const listeners = new Set<() => void>();
@@ -804,22 +830,25 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
       semesters.clear(); courses.clear(); classes.clear(); documents.clear(); versions.clear(); audio.clear();
       notified.clear(); movedCourse.clear(); movedSemester.clear(); served.clear(); unverified.clear(); unverifiedCourses.clear();
       strictOnArrival = new WeakMap(); revokedQueries = new WeakMap(); droppedQueries = new WeakSet(); unauthenticated = false;
-      deniedRevisionDocs.clear(); knownRevisions.clear(); missingRevisions.clear();
+      deniedRevisionDocs.clear(); knownRevisions.clear(); missingRevisions.clear(); lastOffer.clear();
       searchResets++;
       changed();
     },
     isSearchHitRevoked: hit => searchHitFilter()(hit),
     searchHitFilter,
-    recordSearchServed(hits) {
+    searchStarted: () => tick,
+    recordSearchServed(hits, startedAt) {
+      let hidden = false;
       for (const hit of hits) {
         if (hit.class_session_id) served.add(`class-session:${hit.class_session_id}`);
         if (hit.object_type === 'course') served.add(`course:${hit.object_id}`);
         else if (hit.object_type === 'class_session') served.add(`class-session:${hit.object_id}`);
         else if (hit.object_type === 'review_document' || hit.object_type === 'card') {
           served.add(`review-document:${hit.object_id}`);
-          if (hit.revision_id) knowRevision(hit.object_id, hit.revision_id);
+          if (hit.revision_id && serveRevision(hit.object_id, hit.revision_id, startedAt)) hidden = true;
         }
       }
+      if (hidden) changed();
     },
     subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     version: () => changes,

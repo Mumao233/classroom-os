@@ -105,9 +105,11 @@ export function createOperations(client: QueryClient, accountKey: string, api: A
   const notifications = ['account', accountKey, 'notifications'];
   return {
     search: async (query, signal) => {
+      const startedAt = revocation?.searchStarted() ?? 0;
       const page = await observed(revocation, () => api.search(query, signal));
-      // What the hits name was served to this account: a later denial of it revokes every dependent hit.
-      revocation?.recordSearchServed(page.items);
+      // What the hits name was served to this account: a later denial of it revokes every dependent hit, and
+      // a revision a newer complete revision list already omitted stays hidden.
+      revocation?.recordSearchServed(page.items, startedAt);
       return page;
     },
     // Reads through the cache: the ledger already observes them.

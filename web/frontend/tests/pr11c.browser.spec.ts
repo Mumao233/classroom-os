@@ -7,6 +7,9 @@ const BASE = 'http://127.0.0.1:19309';
 const RED_BLACK = 'c0000000-0000-4000-8000-000000000004';
 const PHYSICS = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3';
 const PERSONAL_NOTE = 'e0000000-0000-4000-8000-000000000003';
+const SUMMARY = 'e0000000-0000-4000-8000-000000000001';
+const ADOPTED = 'e1000000-0000-4000-8000-000000000001';
+const CANDIDATE = 'e1000000-0000-4000-8000-000000000005';
 const shots = resolve(process.cwd(), '../../outputs/pr11c/screenshots');
 mkdirSync(shots, { recursive: true });
 const shot = (page: Page, name: string) => page.screenshot({ path: resolve(shots, `${name}.png`), fullPage: true });
@@ -134,6 +137,41 @@ test.describe('PR-11c search, notifications and feedback', () => {
     // Seeded notices name what they are about.
     await expect(list.getByText('课堂原音即将到期')).toBeVisible();
     await expect(list.getByRole('listitem')).toHaveCount(4);
+  });
+
+  test('the review reader offers excerpts only from the shown revision, never from the comparison', async ({ page }) => {
+    await ready(page, `/review/items/${SUMMARY}`);
+    await page.getByRole('button', { name: '比较版本' }).click();
+    await page.getByLabel('旧版本').selectOption(ADOPTED);
+    await page.getByLabel('新版本').selectOption(CANDIDATE);
+    await expect(page.getByTestId('compare')).toContainText('几何意义');
+    const selectIn = (selector: string) => page.evaluate(target => {
+      const root = document.querySelector(target)!;
+      const range = document.createRange();
+      range.selectNodeContents(root);
+      getSelection()!.removeAllRanges(); getSelection()!.addRange(range);
+      return getSelection()!.toString().trim().length;
+    }, selector);
+    // Comparison text may come from another revision: it is not bound to the shown one, so nothing is offered.
+    expect(await selectIn('[data-testid="compare"] pre')).toBeGreaterThan(0);
+    await page.getByRole('button', { name: /反馈问题/ }).click();
+    await expect(page.getByRole('heading', { name: '问题反馈' })).toBeVisible();
+    await expect(page.getByLabel('确认随反馈发送此片段')).toHaveCount(0);
+    await page.goBack();
+    // Source items can be removed independently of the revision: they are not offered either.
+    await expect(page.getByTestId('reader')).toBeVisible();
+    await page.getByTestId('toggle-sources').click();
+    await expect(page.getByTestId('source-item').first()).toBeVisible();
+    expect(await selectIn('[data-testid="source-item"]')).toBeGreaterThan(0);
+    await page.getByRole('button', { name: /反馈问题/ }).click();
+    await expect(page.getByRole('heading', { name: '问题反馈' })).toBeVisible();
+    await expect(page.getByLabel('确认随反馈发送此片段')).toHaveCount(0);
+    await page.goBack();
+    // Text of the shown revision's reading area is offered (still requiring consent).
+    await expect(page.getByTestId('reader')).toBeVisible();
+    expect(await selectIn('[data-testid="reader"]')).toBeGreaterThan(0);
+    await page.getByRole('button', { name: /反馈问题/ }).click();
+    await expect(page.getByLabel('确认随反馈发送此片段')).not.toBeChecked();
   });
 
   test('feedback sends no excerpt by default and confirms submission', async ({ page }) => {

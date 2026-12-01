@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type UIEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject, type UIEvent } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { components } from '../../generated/openapi';
@@ -58,7 +58,10 @@ export function ReviewReader() {
   const [comparing, setComparing] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'success' | 'warning' | 'danger'; text: string } | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const page = useRef<HTMLElement>(null);
+  // Feedback excerpts come only from the shown revision's own text (body and cards): text selected elsewhere
+  // (the comparison, which shows other revisions, or the source panel, whose items can be removed on their
+  // own) would be bound to a revision it does not depend on alone.
+  const reading = useRef<HTMLElement>(null);
   useEffect(() => { heading.current?.focus({ preventScroll: true }); }, [documentId]);
 
   const readableRevisions = readableCache(revisions);
@@ -101,7 +104,7 @@ export function ReviewReader() {
 
   const role = shown ? revisionRole(doc, shown) : null;
   const sourceNote = sourceStatusText[doc.source_status];
-  return <main ref={page} id="main-content" className={styles.page}>
+  return <main id="main-content" className={styles.page}>
     <div className={pages.heading}>
       <div className={pages.wrap}>
         <p>{course.data?.name ?? '课程'} · {session.data?.title || '课堂'} · {kindLabel[doc.kind]}</p>
@@ -113,7 +116,7 @@ export function ReviewReader() {
         <Link className={pages.buttonSecondary} to={`/classrooms/${doc.class_session_id}/review`}>本课复习</Link>
         <button type="button" className={pages.buttonSecondary} aria-pressed={doc.understood} disabled={!online || understood.isPending} onClick={() => understood.mutate(!doc.understood)} data-testid="toggle-understood">
           {doc.understood ? '改回尚未理解' : '标记为已理解'}</button>
-        <FeedbackLink within={page} className={pages.buttonGhost} source={{ object_type: doc.kind === 'card' ? 'card' : 'review_document', object_id: doc.id, class_session_id: doc.class_session_id, locator: `review/${doc.id}`, revision_id: shown?.id ?? null }} />
+        <FeedbackLink within={reading} className={pages.buttonGhost} source={{ object_type: doc.kind === 'card' ? 'card' : 'review_document', object_id: doc.id, class_session_id: doc.class_session_id, locator: `review/${doc.id}`, revision_id: shown?.id ?? null }} />
       </div>
     </div>
     <DataSourceNote />
@@ -139,7 +142,7 @@ export function ReviewReader() {
       {comparing && <Compare revisions={list} doc={doc} />}
     </section>
 
-    <ReadOnlyWhile stale={stale}>{shown ? <ReadingArea key={shown.id} doc={doc} revision={shown} role={role!} showSources={showSources} setShowSources={setShowSources} memory={memory} session={session.data} />
+    <ReadOnlyWhile stale={stale}>{shown ? <ReadingArea key={shown.id} area={reading} doc={doc} revision={shown} role={role!} showSources={showSources} setShowSources={setShowSources} memory={memory} session={session.data} />
       : <div className={pages.empty}><h3>还没有可阅读的版本</h3><p>生成的候选或保存的个人稿会出现在这里。</p></div>}
 
     {editorAccess === 'checking' ? <div className={pages.empty} data-testid="editor-checking"><p role="status">正在读取版本，个人稿编辑稍后可用。</p></div> :
@@ -149,8 +152,8 @@ export function ReviewReader() {
   </main>;
 }
 
-function ReadingArea({ doc, revision, role, showSources, setShowSources, memory, session }: {
-  doc: Doc; revision: Revision; role: ReturnType<typeof revisionRole>; showSources: boolean; setShowSources: (value: boolean) => void;
+function ReadingArea({ area, doc, revision, role, showSources, setShowSources, memory, session }: {
+  area: RefObject<HTMLElement | null>; doc: Doc; revision: Revision; role: ReturnType<typeof revisionRole>; showSources: boolean; setShowSources: (value: boolean) => void;
   memory: ReturnType<typeof useReadingMemory>; session: S['ClassSession'] | undefined;
 }) {
   const app = useAppData();
@@ -186,7 +189,7 @@ function ReadingArea({ doc, revision, role, showSources, setShowSources, memory,
   const sections = structured?.notes ?? [];
   const cards = structured?.cards ?? [];
   return <div className={styles.readerLayout} data-sources={showSources ? 'open' : 'closed'}>
-    <section aria-labelledby="reading-heading" className={pages.stack} style={{ minWidth: 0 }}>
+    <section ref={area} aria-labelledby="reading-heading" className={pages.stack} style={{ minWidth: 0 }}>
       <div className={pages.spread}>
         <h2 id="reading-heading" style={{ margin: 0, fontSize: 17 }}>{roleLabel[role]}</h2>
         <div className={pages.row}>
