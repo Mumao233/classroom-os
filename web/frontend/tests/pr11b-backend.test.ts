@@ -151,7 +151,7 @@ describe('PR-11b user status, quota and switches', () => {
     expect(after.limit - before.limit).toBe(1_800_000);
     expect(after.remaining - before.remaining).toBe(1_800_000);
     expect(after.settled).toBe(before.settled);
-    expect(err(write('adminAdjustQuota', A_ID, 'POST', '/admin/quota-adjustments', { ...body, period_start: '2020-01-01T00:00:00Z' }).reply)).toBe('VALIDATION_FAILED');
+    expect(err(write('adminAdjustQuota', A_ID, 'POST', '/admin/quota-adjustments', { ...body, period_start: '2020-01-01T00:00:00Z' }).reply)).toBe('NOT_FOUND');
     expect(err(call('C', 'POST', '/admin/quota-adjustments', { ...body, additional_units: 0 }))).toBe('VALIDATION_FAILED');
     const audit = items<S['AuditRecord']>(call('C', 'GET', '/admin/audit'));
     expect(audit[0]).toMatchObject({ actor_id: C_ID, operation: 'adminAdjustQuota', target_type: 'user', target_id: A_ID, reason: '合成：期中复习追加' });
@@ -788,5 +788,54 @@ describe('PR-11b rejected identity writes are rolled back like the producer', ()
     const retry = call('C', 'PATCH', `/admin/users/${B_ID}`, body, '', key, proof.token);
     expect(err(retry)).toBe('REVISION_CONFLICT');
     expect((retry.body as S['Error']).error.current_revision).toBe(2);
+  });
+});
+
+describe('PR-11b follow-ups (mock fidelity)', () => {
+  it('a committed switch write is replayed with its consumed proof after the proof has expired', () => {
+    const { call, write, advance } = harness();
+    const switches = call('C', 'GET', '/admin/switches').body as S['AdminSwitches'];
+    const body = { base_revision: switches.revision, ai_summary_enabled: !switches.ai_summary_enabled, reason: '合成：回执重放' };
+    const first = write('adminUpdateSwitches', null, 'PATCH', '/admin/switches', body);
+    expect(first.reply.status).toBe(200);
+    advance(600_000);
+    // billing_api.apply_admin returns the stored snapshot for the matching consumed proof.
+    expect(call('C', 'PATCH', '/admin/switches', body, '', first.key, first.token)).toEqual(first.reply);
+    // Other operations still refuse an expired proof, consumed or not.
+    const patch = { base_revision: 1, status: 'disabled', reason: '合成：过期' };
+    const user = write('adminUpdateUser', B_ID, 'PATCH', `/admin/users/${B_ID}`, patch);
+    expect(user.reply.status).toBe(200);
+    advance(600_000);
+    expect(err(call('C', 'PATCH', `/admin/users/${B_ID}`, patch, '', user.key, user.token))).toBe('REAUTH_REQUIRED');
+    // An expired switch proof that was never used is refused as well.
+    const fresh = call('C', 'GET', '/admin/switches').body as S['AdminSwitches'];
+    const unused = write('adminUpdateSwitches', null, 'PATCH', '/admin/switches', { base_revision: fresh.revision + 5, ai_summary_enabled: true, reason: '合成：冲突' });
+    expect(err(unused.reply)).toBe('REVISION_CONFLICT');
+    advance(600_000);
+    expect(err(call('C', 'PATCH', '/admin/switches', { base_revision: fresh.revision + 5, ai_summary_enabled: true, reason: '合成：冲突' }, '', unused.key, unused.token))).toBe('REAUTH_REQUIRED');
+  });
+
+  it('a quota period is matched at microsecond precision; no matching period is NOT_FOUND', async () => {
+    const { timestampMicros } = await import('../src/mock/admin-backend');
+    expect(timestampMicros('2026-10-31T16:00:00Z')).toBe(timestampMicros('2026-11-01T00:00:00.000000+08:00'));
+    expect(timestampMicros('2026-10-31T16:00:00.0000004Z')).toBe(timestampMicros('2026-10-31T16:00:00Z'));
+    expect(timestampMicros('2026-10-31T16:00:00.0000005Z')).toBe(timestampMicros('2026-10-31T16:00:00.000001Z'));
+    expect(timestampMicros('not a time')).toBeNull();
+    const { call, write } = harness();
+    const bucket = (call('C', 'GET', `/admin/users/${A_ID}/quota`).body as S['QuotaView']).buckets.find(item => item.kind === 'interactive_month_count')!;
+    const at = (iso: string) => ({ user_id: A_ID, bucket_kind: bucket.kind, period_start: iso, additional_units: 1, reason: '合成：周期精度' });
+    const start = bucket.period_start.replace('Z', '.000001Z');
+    expect(err(write('adminAdjustQuota', A_ID, 'POST', '/admin/quota-adjustments', at(start)).reply)).toBe('NOT_FOUND');
+    const sameInstant = bucket.period_start.replace('Z', '.000000Z');
+    const applied = write('adminAdjustQuota', A_ID, 'POST', '/admin/quota-adjustments', at(sameInstant)).reply;
+    expect(applied.status).toBe(201);
+    expect((applied.body as S['QuotaView']).buckets.find(item => item.kind === bucket.kind)!.limit).toBe(bucket.limit + 1);
+  });
+
+  it('an email-bound invitation needs a local part of at most 64 characters', () => {
+    const { write } = harness();
+    const create = (email: string) => write('adminCreateInvitation', null, 'POST', '/admin/invitations', { kind: 'email_bound', email, reason: '合成：邮箱' });
+    expect(err(create(`${'a'.repeat(65)}@example.invalid`).reply)).toBe('VALIDATION_FAILED');
+    expect(create(`${'a'.repeat(64)}@example.invalid`).reply.status).toBe(201);
   });
 });

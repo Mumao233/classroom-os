@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { components } from '../../generated/openapi';
-import { healthLabel, healthWarnings, heartbeatAge, invitationRef, operationLabel, reasonError, targetTypeLabel } from '../../domain/admin';
+import { healthLabel, healthWarnings, heartbeatAge, invitationRefs, operationLabel, reasonError, targetTypeLabel } from '../../domain/admin';
 import { formatDateTime } from '../../domain/dashboard';
 import { describeAdminError, useAdminAccessLost, useAdminAudit, useAdminHealth, useAdminSwitches, useAdminUsers, useAdminWrite } from '../../features/admin';
 import { describeError, ReadOnlyWhile, readableCache, useAppData } from '../../features/data';
@@ -78,6 +78,13 @@ function Switches() {
   const rebased = draft !== null && current !== undefined && current.revision !== draft.base.revision;
   const lost = useAdminAccessLost();
   useEffect(() => { if (lost) { setConfirming(null); setDraft(null); } }, [lost]);
+  // Keeps the operator's explicit edits and moves them onto the latest revision; an edit that now equals
+  // the server value simply drops out of the change list.
+  const rebase = () => {
+    if (!current || !draft) return;
+    setDraft({ base: current, edits: draft.edits });
+    setConfirming(open => open && { base: current, edits: open.edits });
+  };
   return <ReadOnlyWhile stale={switches.isError}><section className={styles.panel} aria-labelledby="admin-switches-title">
     <h2 id="admin-switches-title">平台开关</h2>
     {!shown ? (switches.isError ? <QueryError error={switches.error} retry={() => void switches.refetch()} /> : <Loading label="正在读取平台开关…" />) : <div className={styles.stack} data-testid="admin-switches">
@@ -91,17 +98,21 @@ function Switches() {
         <dt>转写 / AI 汇总</dt><dd data-testid="switch-groups">转写{groupState(shown.asr_streaming_enabled, shown.asr_filetrans_enabled)} · AI {groupState(shown.ai_interaction_enabled, shown.ai_summary_enabled)}</dd>
       </dl>
       <p className={`${styles.small} ${styles.muted}`}>阶段切换（10 人 / 30 人）要等阶段切换规则确定后才开放。各服务还要同时满足收费总闸和额度预算才会接收新任务。</p>
-      {rebased && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="switches-rebased"><div>开关已被其他管理员更新。保存会被拒绝，请放弃修改后按最新状态重新编辑。</div></div>}
+      {rebased && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="switches-rebased"><div className={styles.stack}>
+        <span>开关已被其他管理员更新（最新版本 {current?.revision}）。你的修改是按旧版本做的，保存前请按最新状态核对。</span>
+        <div className={styles.row}><button type="button" className={styles.buttonSecondary} disabled={!online} onClick={rebase}>按最新状态保留我的修改</button></div>
+      </div></div>}
       <div className={styles.row}>
         <button type="button" className={styles.button} disabled={!online || !current || changed.length === 0} onClick={() => draft && setConfirming({ base: draft.base, edits: draft.edits })}>保存变更</button>
         {draft && <button type="button" className={styles.buttonSecondary} onClick={() => setDraft(null)}>放弃修改</button>}
       </div>
     </div>}
-    {confirming && <SwitchDialog key={confirming.base.revision} base={confirming.base} edits={confirming.edits} onClose={() => setConfirming(null)} onSaved={() => { setConfirming(null); setDraft(null); }} />}
+    {/* One dialog for the whole edit: a rebase after a conflict keeps the reason typed in it. */}
+    {confirming && <SwitchDialog base={confirming.base} edits={confirming.edits} latest={current} onRebase={rebase} onClose={() => setConfirming(null)} onSaved={() => { setConfirming(null); setDraft(null); }} />}
   </section></ReadOnlyWhile>;
 }
 
-function SwitchDialog({ base, edits, onClose, onSaved }: { base: S['AdminSwitches']; edits: Partial<SwitchDraft>; onClose: () => void; onSaved: () => void }) {
+function SwitchDialog({ base, edits, latest, onRebase, onClose, onSaved }: { base: S['AdminSwitches']; edits: Partial<SwitchDraft>; latest: S['AdminSwitches'] | undefined; onRebase: () => void; onClose: () => void; onSaved: () => void }) {
   const draft = { ...draftOf(base), ...edits };
   const [reason, setReason] = useState('');
   const write = useAdminWrite<S['AdminSwitchesPatch'], S['AdminSwitches']>({
@@ -116,6 +127,11 @@ function SwitchDialog({ base, edits, onClose, onSaved }: { base: S['AdminSwitche
   return <AdminActionDialog open onClose={onClose} write={write} danger={changes.some(key => draft[key] === false)}
     title="修改平台开关" description="开关对所有用户立即生效，并记入审计记录。"
     prepare={<><ul data-testid="switch-changes">{changes.map(key => <li key={key}>{describe(key)}</li>)}</ul><ReasonField id="switch-reason" value={reason} onChange={setReason} error={error} /></>}
+    conflict={{
+      ready: latest !== undefined && latest.revision !== base.revision,
+      detail: latest && latest.revision !== base.revision ? <p className={styles.muted} data-testid="switches-latest">最新版本 {latest.revision}。理由和修改都已保留；重新核对后，变更列表按最新状态显示，确认后再提交。</p> : null,
+      rebase: onRebase,
+    }}
     prepareValid={error === null && changes.length > 0}
     build={() => ({ base_revision: base.revision, reason, ...Object.fromEntries(changes.map(key => [key, draft[key]])) })} />;
 }
@@ -129,6 +145,8 @@ function Audit() {
   const who = (id: string | null) => id === null ? '—' : emails.get(id) ?? (users.status === 'success' ? `已不在列表中的账号（${short(id)}）` : `账号 ${short(id)}`);
   // Rows stay visible only while the latest failure (if any) was the transport; a denial hides them all.
   const items = readableCache(audit)?.pages.flatMap(page => page.items) ?? [];
+  // Invitation references that would look alike on this page are shown in full.
+  const refs = invitationRefs(items.flatMap(item => item.target_type === 'invitation' && item.target_id ? [item.target_id] : []));
   return <section className={styles.panel} aria-labelledby="admin-audit-title">
     <h2 id="admin-audit-title">管理操作记录</h2>
     <p className={`${styles.small} ${styles.muted}`}>记录操作人、对象和理由，不记录密码、验证码、邀请令牌或任何学习内容。</p>
@@ -140,7 +158,7 @@ function Audit() {
           <tbody>{items.map(item => <tr key={item.id}>
             <td>{formatDateTime(item.created_at)}</td>
             <td>{operationLabel[item.operation] ?? item.operation}</td>
-            <td>{targetTypeLabel[item.target_type] ?? item.target_type}{item.target_type === 'user' && item.target_id ? `：${who(item.target_id)}` : item.target_type === 'invitation' && item.target_id ? ` ${invitationRef(item.target_id)}` : ''}</td>
+            <td>{targetTypeLabel[item.target_type] ?? item.target_type}{item.target_type === 'user' && item.target_id ? `：${who(item.target_id)}` : item.target_type === 'invitation' && item.target_id ? ` ${refs.get(item.target_id)}` : ''}</td>
             <td className={styles.wrap}>{item.reason}</td>
             <td>{who(item.actor_id)}</td>
           </tr>)}</tbody>

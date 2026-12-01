@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { ApiClientError } from '../../api/client';
 import type { components } from '../../generated/openapi';
-import { invitationKindLabel, invitationRef, invitationStateLabel, reasonError } from '../../domain/admin';
+import { invitationEmailValid, invitationKindLabel, invitationRef, invitationRefs, invitationStateLabel, reasonError } from '../../domain/admin';
 import { formatDateTime } from '../../domain/dashboard';
 import { isAdminDenial, useAdminAccessLost, useAdminInvitations, useAdminWrite } from '../../features/admin';
 import { ReadOnlyWhile, readableCache, useAppData } from '../../features/data';
@@ -50,16 +51,24 @@ function InvitesBody() {
   const withdraw = (id: string) => setIssued(current => current?.invitation.id === id ? null : current);
   // A token is offered only while its invitation is still the issued revision the token belongs to.
   const listed = readableCache(invitations)?.items.find(item => item.id === issued?.invitation.id);
-  const tokenCurrent = issued !== null && !denied && (listed === undefined || (listed.state === 'issued' && listed.revision === issued.invitation.revision));
+  // Never while admin access is lost: a token is shown only to an administrator whose access still stands.
+  const tokenCurrent = issued !== null && !denied && !lost && (listed === undefined || (listed.state === 'issued' && listed.revision === issued.invitation.revision));
+  const rows = readableCache(invitations)?.items ?? [];
+  const refs = invitationRefs(rows.map(item => item.id));
+  // A create whose reply was lost names its invitation (full ID): offer the reissue on exactly that row.
+  const reissueById = (id: string) => {
+    const row = rows.find(item => item.id === id);
+    return row && (row.state === 'issued' || row.state === 'expired') ? () => { setCreating(false); setAction({ kind: 'reissue', invitation: row }); } : null;
+  };
   return <ReadOnlyWhile stale={invitations.isError}>
-    {issued && tokenCurrent && <TokenPanel key={`${issued.invitation.id}:${issued.invitation.revision}`} issued={issued} onDismiss={() => setIssued(null)} />}
+    {issued && tokenCurrent && <TokenPanel key={`${issued.invitation.id}:${issued.invitation.revision}`} issued={issued} label={refs.get(issued.invitation.id) ?? invitationRef(issued.invitation.id)} onDismiss={() => setIssued(null)} />}
     <section className={styles.panel} aria-labelledby="admin-invites-title">
       <div className={styles.sectionHead}><h2 id="admin-invites-title">邀请</h2><button type="button" className={styles.button} disabled={!online} onClick={() => setCreating(true)}>创建邀请</button></div>
       <AdminData query={invitations} label="正在读取邀请…">{page => page.items.length === 0 ? <Empty title="还没有邀请" description="创建邀请后，把一次性令牌通过可信渠道交给受邀人。" /> :
         <div className={styles.tableWrap}><table className={styles.table} data-testid="admin-invitations">
           <thead><tr><th>编号</th><th>类型</th><th>邮箱</th><th>状态</th><th>创建时间</th><th>有效至</th><th>操作</th></tr></thead>
           <tbody>{page.items.map(item => <tr key={item.id} data-testid={`admin-invitation-${item.id}`}>
-            <td>{invitationRef(item.id)}</td><td>{invitationKindLabel[item.kind]}</td><td>{item.email_hint ?? '—'}</td>
+            <td>{refs.get(item.id)}</td><td>{invitationKindLabel[item.kind]}</td><td>{item.email_hint ?? '—'}</td>
             <td><Badge tone={stateTone[item.state]}>{invitationStateLabel[item.state]}</Badge></td>
             <td>{formatDateTime(item.created_at)}</td><td>{formatDateTime(item.expires_at)}</td>
             <td><div className={styles.row}>
@@ -70,7 +79,7 @@ function InvitesBody() {
         </table></div>}
       </AdminData>
     </section>
-    {creating && <CreateDialog onClose={() => setCreating(false)} onIssued={created => { setCreating(false); issue(created, false); }} />}
+    {creating && <CreateDialog onClose={() => setCreating(false)} reissueById={reissueById} onIssued={created => { setCreating(false); issue(created, false); }} />}
     {action?.kind === 'revoke' && <RevokeDialog key={action.invitation.id} invitation={action.invitation} onClose={() => setAction(null)} onDispatch={withdraw} onRevoked={id => { setAction(null); withdraw(id); }} />}
     {action?.kind === 'reissue' && <ReissueDialog key={action.invitation.id} invitation={action.invitation} onClose={() => setAction(null)} onDispatch={withdraw} onIssued={created => { setAction(null); issue(created, true); }} />}
   </ReadOnlyWhile>;
@@ -79,7 +88,7 @@ function InvitesBody() {
 type Created = { token: string; invitation: S['Invitation'] };
 const created = (reply: S['InvitationCreated']): Created => ({ token: reply.one_time_token, invitation: reply.invitation });
 
-function CreateDialog({ onClose, onIssued }: { onClose: () => void; onIssued: (created: Created) => void }) {
+function CreateDialog({ onClose, onIssued, reissueById }: { onClose: () => void; onIssued: (created: Created) => void; reissueById: (id: string) => (() => void) | null }) {
   const [kind, setKind] = useState<S['InvitationCreate']['kind']>('email_bound');
   const [email, setEmail] = useState('');
   const [reason, setReason] = useState('');
@@ -88,7 +97,9 @@ function CreateDialog({ onClose, onIssued }: { onClose: () => void; onIssued: (c
     send: (api, body, key, token) => api.adminCreateInvitation(body, key, token),
     onSuccess: reply => onIssued(created(reply)),
   });
-  const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && email.trim().length <= 254;
+  const emailValid = invitationEmailValid(email.trim());
+  const conflictId = write.error instanceof ApiClientError && write.error.code === 'SECRET_ALREADY_ISSUED' ? write.error.conflictId : null;
+  const reissue = conflictId ? reissueById(conflictId) : null;
   return <AdminActionDialog open onClose={onClose} write={write} title="创建邀请" description="邮箱邀请只能由该邮箱注册；单次邀请任何人都可使用一次。邀请默认 7 天内有效。"
     prepare={<>
       <fieldset className={styles.stack} style={{ border: 0, padding: 0, margin: 0 }}>
@@ -98,9 +109,10 @@ function CreateDialog({ onClose, onIssued }: { onClose: () => void; onIssued: (c
       </fieldset>
       {kind === 'email_bound' && <div className={styles.field}><label htmlFor="invite-email">受邀邮箱</label>
         <input id="invite-email" type="email" autoComplete="off" value={email} onChange={event => setEmail(event.target.value)} aria-invalid={email !== '' && !emailValid ? true : undefined} />
-        {email !== '' && !emailValid && <span className={styles.error}>请输入有效的邮箱地址。</span>}</div>}
+        {email !== '' && !emailValid && <span className={styles.error}>请输入有效的邮箱地址（@ 前最多 64 个字符）。</span>}</div>}
       <ReasonField id="invite-reason" value={reason} onChange={setReason} error={reasonError(reason)} />
     </>}
+    failedAction={conflictId && <button type="button" className={styles.button} data-testid="invite-conflict-reissue" disabled={!reissue} onClick={() => reissue?.()}>{reissue ? '重新签发这个邀请' : '列表中还没有这个邀请'}</button>}
     prepareValid={(kind === 'single_use' || emailValid) && reasonError(reason) === null}
     build={() => kind === 'email_bound' ? { kind, email: email.trim(), reason } : { kind, reason }} />;
 }
@@ -135,12 +147,12 @@ function ReissueDialog({ invitation, onClose, onIssued, onDispatch }: { invitati
 }
 
 /** Shown once: the token is not cached, not persisted and cannot be shown again after dismissal. */
-function TokenPanel({ issued, onDismiss }: { issued: Issued; onDismiss: () => void }) {
+function TokenPanel({ issued, label, onDismiss }: { issued: Issued; label: string; onDismiss: () => void }) {
   const [copied, setCopied] = useState<'yes' | 'failed' | null>(null);
   const copy = () => { navigator.clipboard.writeText(issued.token).then(() => setCopied('yes'), () => setCopied('failed')); };
   return <section className={`${styles.banner} ${styles.bannerWarning}`} role="status" aria-labelledby="invite-token-title" data-testid="invite-token">
     <div className={styles.stack}>
-      <strong id="invite-token-title">{issued.reissued ? '新的一次性令牌' : '邀请已创建'}（{invitationRef(issued.invitation.id)}）：只显示这一次</strong>
+      <strong id="invite-token-title">{issued.reissued ? '新的一次性令牌' : '邀请已创建'}（{label}）：只显示这一次</strong>
       <span>{invitationKindLabel[issued.invitation.kind]}{issued.invitation.email_hint ? `（${issued.invitation.email_hint}）` : ''}，有效至 {formatDateTime(issued.invitation.expires_at)}。请通过可信渠道交给受邀人；关闭后无法再次查看，只能重新签发。</span>
       <div className={styles.field}><label htmlFor="invite-token-value">一次性令牌</label><input id="invite-token-value" readOnly value={issued.token} onFocus={event => event.target.select()} /></div>
       <div className={styles.row}>

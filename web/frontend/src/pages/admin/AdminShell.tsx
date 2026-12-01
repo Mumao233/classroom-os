@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { Link, NavLink } from 'react-router';
+import { ApiClientError } from '../../api/client';
 import { describeAdminError, type AdminWrite } from '../../features/admin';
 import { describeError, isTransportFailure, readableCache, useAppData, useMe } from '../../features/data';
 import { Dialog } from '../../ui';
@@ -53,9 +54,17 @@ export function AdminData<T>({ query, label, children }: { query: { data: T | un
  * one), then password + current verification code, then the request. A reply that never arrived keeps
  * the same request for an explicit retry; leaving re-reads the server state instead of guessing.
  */
-export function AdminActionDialog<B>({ open, onClose, title, description, write, prepare, prepareValid, build, confirmLabel = '下一步：验证身份', danger = false }: {
+export function AdminActionDialog<B>({ open, onClose, title, description, write, prepare, prepareValid, build, confirmLabel = '下一步：验证身份', danger = false, conflict, failedAction }: {
   open: boolean; onClose: () => void; title: string; description: string; write: AdminWrite<B>;
   prepare?: ReactNode; prepareValid: boolean; build: () => B; confirmLabel?: string; danger?: boolean;
+  /**
+   * CAS writes: after REVISION_CONFLICT the operator keeps the reason and edits, compares them with the
+   * re-read state (`detail`) and explicitly rebases onto it. The rebased request is a new intent (new key
+   * and proof); `ready` waits for the re-read.
+   */
+  conflict?: { ready: boolean; detail?: ReactNode; rebase: () => void };
+  /** An extra action offered next to “close” after a definitive failure. */
+  failedAction?: ReactNode;
 }) {
   const app = useAppData();
   const online = app.online;
@@ -117,11 +126,19 @@ export function AdminActionDialog<B>({ open, onClose, title, description, write,
       </>}
       {write.stage === 'failed' && <>
         <p role="alert" className={styles.error} data-testid="admin-failed">{message}</p>
-        <div className={styles.row}><button type="button" className={styles.buttonSecondary} onClick={close}>关闭</button></div>
+        {conflict && isRevisionConflict(write.error) && conflict.detail}
+        <div className={styles.row}>
+          {conflict && isRevisionConflict(write.error) && <button type="button" className={styles.button} data-testid="admin-rebase" disabled={!conflict.ready || !online}
+            onClick={() => { write.cancel(); conflict.rebase(); }}>{conflict.ready ? '按最新状态重新核对' : '正在读取最新状态…'}</button>}
+          {failedAction}
+          <button type="button" className={styles.buttonSecondary} onClick={close}>关闭</button>
+        </div>
       </>}
     </div>
   </Dialog>;
 }
+
+const isRevisionConflict = (error: unknown) => error instanceof ApiClientError && error.code === 'REVISION_CONFLICT';
 
 /** Reason textarea shared by every write that carries one (it is stored in the audit trail). */
 export function ReasonField({ id, value, onChange, error }: { id: string; value: string; onChange: (value: string) => void; error: string | null }) {

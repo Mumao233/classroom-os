@@ -103,8 +103,66 @@ describe('PR-11b reauthentication operation (HTTP 0.4.0)', () => {
 describe('PR-11b mock: exact integers in the raw admin JSON', () => {
   it('accepts exact integer spellings and rejects fractional ones before parsing rounds them', async () => {
     const { rawIntegersOk } = await import('../src/mock/admin-backend');
-    for (const ok of ['{"additional_units":1}', '{"additional_units":1.0}', '{"base_revision":1e0}', '{"base_revision":10e-1}', '{"reason":"1.5"}']) expect(rawIntegersOk(ok)).toBe(true);
-    for (const bad of ['{"additional_units":1.0000000000000001}', '{"base_revision":1.5}', '{"base_revision":1e-1}', '{"operation":{"candidate_parameters":{"body":{"additional_units":2.25}}}}']) expect(rawIntegersOk(bad)).toBe(false);
+    for (const ok of ['{"additional_units":1}', '{"additional_units":1.0}', '{"additional_units":1e0}', '{"additional_units":10e-1}', '{"reason":"1.5"}']) expect(rawIntegersOk(ok, 'adminAdjustQuota')).toBe(true);
+    for (const bad of ['{"additional_units":1.0000000000000001}', '{"additional_units":1.5}', '{"additional_units":1e-1}']) expect(rawIntegersOk(bad, 'adminAdjustQuota')).toBe(false);
+    expect(rawIntegersOk('{"base_revision":1.5}', 'adminUpdateUser')).toBe(false);
+    expect(rawIntegersOk('{"base_revision":1.5}', 'adminUpdateSwitches')).toBe(false);
+    // Only the operation's own exact field: other numbers keep their ordinary JSON reading, as in http.py.
+    expect(rawIntegersOk('{"base_revision":1.5}', 'adminAdjustQuota')).toBe(true);
+    // Reauthentication: the exact field of the planned body, chosen by the planned purpose.
+    const planned = (purpose: string, field: string, value: string) => `{"password":"p","mfa_code":"123456","operation":{"purpose":"${purpose}","target":{"kind":"account","id":"x"},"candidate_parameters":{"idempotency_key":"k","body":{"${field}":${value}}}}}`;
+    expect(rawIntegersOk(planned('adminAdjustQuota', 'additional_units', '2.25'), 'reauthenticate')).toBe(false);
+    expect(rawIntegersOk(planned('adminAdjustQuota', 'additional_units', '2.0'), 'reauthenticate')).toBe(true);
+    expect(rawIntegersOk(planned('adminUpdateUser', 'base_revision', '2.5'), 'reauthenticate')).toBe(false);
+  });
+
+  it('reads member names after decoding escapes and refuses repeated members, like strict_json', async () => {
+    const { rawIntegersOk } = await import('../src/mock/admin-backend');
+    // "additional_units" spelled with a Unicode escape still names the exact field.
+    expect(rawIntegersOk('{"additional\\u005funits":1.0000000000000001}', 'adminAdjustQuota')).toBe(false);
+    expect(rawIntegersOk('{"\\u0062ase_revision":2.5}', 'adminUpdateSwitches')).toBe(false);
+    expect(rawIntegersOk('{"password":"p","operation":{"purpose":"admin\\u0041djustQuota","candidate_parameters":{"body":{"additional\\u005funits":2.25}}}}', 'reauthenticate')).toBe(false);
+    // A repeated member (also when one spelling is escaped) is refused before JSON.parse keeps the last.
+    expect(rawIntegersOk('{"additional_units":5,"additional\\u005funits":1}', 'adminAdjustQuota')).toBe(false);
+    expect(rawIntegersOk('{"reason":"a","reason":"b"}', 'adminRevokeInvitation')).toBe(false);
+    expect(rawIntegersOk('{"reason":"a","nested":{"reason":"b"}}', 'adminRevokeInvitation')).toBe(true);
+    // Not JSON: left to the ordinary parse (which refuses it).
+    expect(rawIntegersOk('{"reason":', 'adminRevokeInvitation')).toBe(true);
+  });
+
+  it('maps Mock request paths to the admin operation they are', async () => {
+    const { adminRequestOperation } = await import('../src/mock/admin-backend');
+    expect(adminRequestOperation('POST', '/auth/reauth')).toBe('reauthenticate');
+    expect(adminRequestOperation('PATCH', '/admin/switches')).toBe('adminUpdateSwitches');
+    expect(adminRequestOperation('PATCH', '/admin/users/b0000000-0000-4000-8000-000000000001')).toBe('adminUpdateUser');
+    expect(adminRequestOperation('POST', '/admin/quota-adjustments')).toBe('adminAdjustQuota');
+    expect(adminRequestOperation('POST', '/admin/invitations/d0000000-0000-4000-8000-000000000101/reissue')).toBe('adminReissueInvitation');
+    expect(adminRequestOperation('GET', '/admin/users')).toBeNull();
+    expect(adminRequestOperation('POST', '/feedback')).toBeNull();
+  });
+});
+
+describe('PR-11b follow-ups: invitation references and emails', () => {
+  it('shows the full ID only for invitations whose short references collide', async () => {
+    const { invitationRef, invitationRefs } = await import('../src/domain/admin');
+    const a = 'd0000000-0000-4000-8000-000000000101';
+    const b = 'e0000000-0000-4000-8000-000000000101';
+    const c = 'd0000000-0000-4000-8000-000000000102';
+    const refs = invitationRefs([a, b, c, a]);
+    expect(refs.get(a)).toBe(a);
+    expect(refs.get(b)).toBe(b);
+    expect(refs.get(c)).toBe(invitationRef(c));
+  });
+
+  it('checks an invitation email like registration: local part 1–64 code points, 254 in total', async () => {
+    const { invitationEmailValid } = await import('../src/domain/admin');
+    expect(invitationEmailValid(`${'a'.repeat(64)}@example.invalid`)).toBe(true);
+    expect(invitationEmailValid(`${'a'.repeat(65)}@example.invalid`)).toBe(false);
+    // Code points, not UTF-16 units.
+    expect(invitationEmailValid(`${'𝒶'.repeat(64)}@example.invalid`)).toBe(true);
+    expect(invitationEmailValid(`${'𝒶'.repeat(65)}@example.invalid`)).toBe(false);
+    expect(invitationEmailValid(`a@${'b'.repeat(250)}.cn`)).toBe(false);
+    for (const bad of ['@example.invalid', 'a@b@example.invalid', 'a b@example.invalid', 'a@example', 'a@example..invalid', 'a@example.invalid.', 'a\u0001@example.invalid']) expect(invitationEmailValid(bad)).toBe(false);
   });
 });
 
@@ -115,7 +173,8 @@ describe('PR-11b lost invitation-create reply', () => {
     const body = (conflict_id: unknown) => ({ error: { code: 'SECRET_ALREADY_ISSUED', message: 'm', request_id: '00000000-0000-4000-8000-000000000001', retryable: false, retry_after_seconds: null, current_revision: null, conflict_id, task_id: null } });
     const fallback = () => 'fallback';
     const named = describeAdminError(new ApiClientError('http', 409, body('D0000000-0000-4000-8000-0000000AB123') as never), fallback);
-    expect(named).toContain('#0ab123');
+    // The full ID: two invitations can share the short list reference.
+    expect(named).toContain('d0000000-0000-4000-8000-0000000ab123');
     // Without (or with a malformed) reference the general guidance is kept.
     for (const missing of [null, 'not-a-uuid']) expect(describeAdminError(new ApiClientError('http', 409, body(missing) as never), fallback)).toContain('请刷新列表');
   });

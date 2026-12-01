@@ -2,7 +2,7 @@ import { delay, http, HttpResponse, passthrough } from 'msw';
 import { setupWorker } from 'msw/browser';
 import { meta, unauthenticated } from './fixtures';
 import { createMockBackend, type MockAccountKey, type MockDataset } from './backend';
-import { rawIntegersOk, type AdminHealthDev } from './admin-backend';
+import { adminRequestOperation, rawIntegersOk, type AdminHealthDev } from './admin-backend';
 
 const headers = { 'Cache-Control': 'no-store' };
 // Development-only in-memory session identity; never a new HTTP field or real credential.
@@ -141,9 +141,11 @@ const worker = setupWorker(
     } else if (request.method !== 'GET') {
       const text = await request.text();
       try { body = JSON.parse(text); } catch { body = undefined; }
-      // Admin integers are checked on the raw text, before JSON.parse rounds them.
-      if ((path.startsWith('/admin/') || path === '/auth/reauth') && !rawIntegersOk(text)) {
-        return HttpResponse.json({ error: { code: 'VALIDATION_FAILED', message: '整数字段必须是精确整数', request_id: crypto.randomUUID(), retryable: false, retry_after_seconds: null, current_revision: null, conflict_id: null, task_id: null } }, { status: 422, headers });
+      // Admin integers and member names are checked on the raw text, before JSON.parse rounds the numbers
+      // and merges repeated members.
+      const operation = adminRequestOperation(request.method, path);
+      if (operation && !rawIntegersOk(text, operation)) {
+        return HttpResponse.json({ error: { code: 'VALIDATION_FAILED', message: '请求体无效：成员重复，或整数字段不是精确整数', request_id: crypto.randomUUID(), retryable: false, retry_after_seconds: null, current_revision: null, conflict_id: null, task_id: null } }, { status: 422, headers });
       }
     }
     // Computed for the account that sent the request; a switch meanwhile is rejected by the client epoch.
