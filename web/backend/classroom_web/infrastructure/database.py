@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, make_url
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from ..domain.data import InactiveOwner, OwnerContext
 from ..domain.ports import CatalogRepository, TombstoneRepository
@@ -117,6 +117,22 @@ class Database:
             yield UnitOfWork(connection, catalog, PgTombstoneRepository(catalog),
                              PgTaskRepository(connection, context.owner_id, catalog, events, receipts),
                              events, receipts)
+
+    def require_billing_installation(self, gateway_installation):
+        """Verify the runtime used for the quota projection at admin route mount."""
+        try:
+            with self._runtime_connection() as connection:
+                installation, can_authorize = connection.execute(text("""
+                    SELECT billing_api.installation_id(), pg_catalog.has_function_privilege(
+                        current_user, pg_catalog.to_regprocedure('billing_api.authorize_quota(text,uuid)'), 'EXECUTE')
+                """)).one()
+        except (SQLAlchemyError, PermissionError):
+            raise ValueError('Billing admin could not verify the billing installation through the runtime connection. '
+                             'See docs/web-alpha/pr11a/README.md') from None
+        if installation != gateway_installation:
+            raise ValueError('Billing admin gateway and runtime must use the same billing installation.')
+        if can_authorize is not True:
+            raise ValueError('Billing admin runtime requires EXECUTE on billing_api.authorize_quota(text,uuid).')
 
     def admin_quota(self, session_hash, recipient_id):
         """Read only the quota projection while the verified session and both users are locked."""

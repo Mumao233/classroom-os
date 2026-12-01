@@ -76,7 +76,8 @@ class BillingAdmin:
         self.auth, self.database, self.repository = auth, database, repository
 
     def require_current_schema(self):
-        self.repository.require_current_schema()
+        installation = self.repository.require_current_schema()
+        self.database.require_billing_installation(installation)
 
     def _principal(self, ctx, *, write=False):
         if write:
