@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type UIEvent } from 'react';
-import { Link, useLocation, useNavigate, useParams } from 'react-router';
+import { useEffect, useMemo, useRef, useState, type RefObject, type UIEvent } from 'react';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { components } from '../../generated/openapi';
 import { ApiClientError } from '../../api/client';
@@ -12,6 +12,7 @@ import { personalEditorAccess } from '../../features/revocation';
 import { isDefinitiveRejection, useClassSession, useClassroomShell, useDraft, useMarks, useSlides } from '../../features/classroom';
 import { useClassSegments, useReadingMemory, useReviewDocument, useReviewRevisions, useSourceSnapshot } from '../../features/review';
 import { DataSourceNote, OfflineBanner } from '../common';
+import { FeedbackLink } from '../../features/feedback/FeedbackLink';
 import pages from '../pages.module.css';
 import styles from './review.module.css';
 
@@ -40,11 +41,27 @@ export function ReviewReader() {
   const session = useClassSession(doc?.class_session_id ?? '');
   const course = useCourse(session.data?.course_id ?? '', Boolean(session.data));
   const memory = useReadingMemory();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // PR-11c: a search hit opens the exact revision it matched (`?revision=`); an id that is not among the
+  // readable revisions simply falls back to the default revision, never to cached text.
+  const [searchParams] = useSearchParams();
+  const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get('revision'));
+  // A new navigation to a revision link (e.g. another hit while this reader stays mounted) selects it;
+  // navigating to the document without one (e.g. Back) returns to its default revision. A manual
+  // selection holds until the next navigation.
+  const linkedRevision = searchParams.get('revision');
+  const [appliedLink, setAppliedLink] = useState(location.key);
+  if (location.key !== appliedLink) {
+    setAppliedLink(location.key);
+    setSelectedId(linkedRevision);
+  }
   const [showSources, setShowSources] = useState(false);
   const [comparing, setComparing] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'success' | 'warning' | 'danger'; text: string } | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  // Feedback excerpts come only from the shown revision's own text (body and cards): text selected elsewhere
+  // (the comparison, which shows other revisions, or the source panel, whose items can be removed on their
+  // own) would be bound to a revision it does not depend on alone.
+  const reading = useRef<HTMLElement>(null);
   useEffect(() => { heading.current?.focus({ preventScroll: true }); }, [documentId]);
 
   const readableRevisions = readableCache(revisions);
@@ -99,6 +116,7 @@ export function ReviewReader() {
         <Link className={pages.buttonSecondary} to={`/classrooms/${doc.class_session_id}/review`}>本课复习</Link>
         <button type="button" className={pages.buttonSecondary} aria-pressed={doc.understood} disabled={!online || understood.isPending} onClick={() => understood.mutate(!doc.understood)} data-testid="toggle-understood">
           {doc.understood ? '改回尚未理解' : '标记为已理解'}</button>
+        <FeedbackLink within={reading} className={pages.buttonGhost} source={{ object_type: doc.kind === 'card' ? 'card' : 'review_document', object_id: doc.id, class_session_id: doc.class_session_id, locator: `review/${doc.id}`, revision_id: shown?.id ?? null }} />
       </div>
     </div>
     <DataSourceNote />
@@ -124,7 +142,7 @@ export function ReviewReader() {
       {comparing && <Compare revisions={list} doc={doc} />}
     </section>
 
-    <ReadOnlyWhile stale={stale}>{shown ? <ReadingArea key={shown.id} doc={doc} revision={shown} role={role!} showSources={showSources} setShowSources={setShowSources} memory={memory} session={session.data} />
+    <ReadOnlyWhile stale={stale}>{shown ? <ReadingArea key={shown.id} area={reading} doc={doc} revision={shown} role={role!} showSources={showSources} setShowSources={setShowSources} memory={memory} session={session.data} />
       : <div className={pages.empty}><h3>还没有可阅读的版本</h3><p>生成的候选或保存的个人稿会出现在这里。</p></div>}
 
     {editorAccess === 'checking' ? <div className={pages.empty} data-testid="editor-checking"><p role="status">正在读取版本，个人稿编辑稍后可用。</p></div> :
@@ -134,8 +152,8 @@ export function ReviewReader() {
   </main>;
 }
 
-function ReadingArea({ doc, revision, role, showSources, setShowSources, memory, session }: {
-  doc: Doc; revision: Revision; role: ReturnType<typeof revisionRole>; showSources: boolean; setShowSources: (value: boolean) => void;
+function ReadingArea({ area, doc, revision, role, showSources, setShowSources, memory, session }: {
+  area: RefObject<HTMLElement | null>; doc: Doc; revision: Revision; role: ReturnType<typeof revisionRole>; showSources: boolean; setShowSources: (value: boolean) => void;
   memory: ReturnType<typeof useReadingMemory>; session: S['ClassSession'] | undefined;
 }) {
   const app = useAppData();
@@ -171,7 +189,7 @@ function ReadingArea({ doc, revision, role, showSources, setShowSources, memory,
   const sections = structured?.notes ?? [];
   const cards = structured?.cards ?? [];
   return <div className={styles.readerLayout} data-sources={showSources ? 'open' : 'closed'}>
-    <section aria-labelledby="reading-heading" className={pages.stack} style={{ minWidth: 0 }}>
+    <section ref={area} aria-labelledby="reading-heading" className={pages.stack} style={{ minWidth: 0 }}>
       <div className={pages.spread}>
         <h2 id="reading-heading" style={{ margin: 0, fontSize: 17 }}>{roleLabel[role]}</h2>
         <div className={pages.row}>
