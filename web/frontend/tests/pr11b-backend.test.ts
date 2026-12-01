@@ -583,7 +583,7 @@ describe('PR-11b new capture admission', () => {
     const post = (id: string, action: string, body: unknown, key?: string) => call('A', 'POST', `/class-sessions/${id}/capture/${action}`, body, '', key);
     const toggle = (revision: number, enabled: boolean) => expect(write('adminUpdateSwitches', null, 'PATCH', '/admin/switches',
       { base_revision: revision, new_capture_enabled: enabled, billing_enabled: false, reason: '合成采集准入' }).reply.status).toBe(200);
-    return { backend, room, post, toggle, newKey, advance: (ms: number) => { now += ms; } };
+    return { backend, call, room, post, toggle, newKey, advance: (ms: number) => { now += ms; } };
   }
 
   it('continues a valid lease in its classroom after closure, including explicit takeover and resume', () => {
@@ -630,7 +630,129 @@ describe('PR-11b new capture admission', () => {
     expect(err(post(first, 'acquire', acquire, key))).toBe('STALE_FENCE');
     expect(err(post(first, 'acquire', { ...acquire, confirm_takeover: true, expected_lease_id: lease.id }))).toBe('SERVICE_DISABLED');
     toggle(4, true);
-    expect(post(first, 'acquire', acquire).status).toBe(201);
+    const conflict = { status: 409, body: { error: { code: 'LEASE_CONFLICT', conflict_id: lease.id } } };
+    expect(post(first, 'acquire', acquire)).toMatchObject(conflict);
+    expect(post(first, 'acquire', { ...acquire, confirm_takeover: true, expected_lease_id: newKey() })).toMatchObject(conflict);
+    const taken = post(first, 'acquire', { ...acquire, confirm_takeover: true, expected_lease_id: lease.id });
+    expect(taken).toMatchObject({ status: 201, body: { fence_token: lease.fence_token + 1 } });
+    expect((taken.body as S['CaptureLease']).capture_epoch_id).not.toBe(lease.capture_epoch_id);
+  });
+
+  it('rechecks the current lease and deadline when replaying successful receipts after reopening', () => {
+    const { room, post, toggle, newKey, advance } = captureHarness();
+    const id = room();
+    const acquireKey = newKey(), renewKey = newKey(), pauseKey = newKey(), resumeKey = newKey();
+    const first = post(id, 'acquire', acquire, acquireKey).body as S['CaptureLease'];
+    const body = command(first);
+    advance(10_000);
+    const renewed = post(id, 'renew', body, renewKey);
+    expect(renewed.status).toBe(200);
+    expect(post(id, 'acquire', acquire, acquireKey)).toEqual({ status: 201, body: renewed.body });
+    expect(post(id, 'pause', body, pauseKey).status).toBe(200);
+    toggle(1, false);
+    const resumed = post(id, 'resume', body, resumeKey);
+    expect(resumed.status).toBe(200);
+    toggle(2, true);
+    const stale = { status: 409, body: { error: { code: 'STALE_FENCE' } } };
+    expect(post(id, 'acquire', acquire, acquireKey)).toMatchObject(stale);
+    expect(post(id, 'renew', body, renewKey)).toMatchObject(stale);
+    expect(post(id, 'pause', body, pauseKey)).toMatchObject(stale);
+    expect(post(id, 'resume', body, resumeKey)).toEqual(resumed);
+    const nextBody = command(resumed.body as S['CaptureLease']), nextKey = newKey();
+    expect(post(id, 'renew', nextBody, nextKey).status).toBe(200);
+    toggle(3, false);
+    advance(30_000);
+    toggle(4, true);
+    expect(post(id, 'renew', nextBody, nextKey)).toMatchObject(stale);
+    expect(post(id, 'resume', body, resumeKey)).toMatchObject(stale);
+  });
+
+  it.each([true, false])('renews on pause while open and gives resume a fresh deadline (resume gate open: %s)', open => {
+    const { room, post, toggle, advance } = captureHarness();
+    const id = room();
+    const lease = post(id, 'acquire', acquire).body as S['CaptureLease'];
+    advance(20_000);
+    const paused = post(id, 'pause', command(lease));
+    expect(paused.status).toBe(200);
+    expect(Date.parse((paused.body as S['CaptureLease']).expires_at)).toBe(Date.parse(lease.expires_at) + 20_000);
+    toggle(1, false);
+    advance(15_000);
+    if (open) toggle(2, true);
+    const resumed = post(id, 'resume', command(lease));
+    expect(resumed.status).toBe(200);
+    expect(Date.parse((resumed.body as S['CaptureLease']).expires_at)).toBe(Date.parse(lease.expires_at) + 35_000);
+  });
+
+  it('rejects every expired command at the deadline even with admission open', () => {
+    const { room, post, advance } = captureHarness();
+    const id = room();
+    const lease = post(id, 'acquire', acquire).body as S['CaptureLease'];
+    const body = command(lease);
+    advance(30_000);
+    const stale = { status: 409, body: { error: { code: 'STALE_FENCE' } } };
+    for (const action of ['renew', 'pause', 'resume']) expect(post(id, action, body)).toMatchObject(stale);
+    expect(post(id, 'stop', { ...body, manifest_sha256: 'a'.repeat(64), known_gaps: [] })).toMatchObject(stale);
+  });
+
+  it('restarts a stopped classroom after reopening and keeps the sealed manifest beside the new epoch', () => {
+    const { room, post, toggle, call, newKey } = captureHarness();
+    const id = room();
+    const lease = post(id, 'acquire', acquire).body as S['CaptureLease'];
+    const stopped = post(id, 'stop', { ...command(lease), last_sample: 16_000, manifest_sha256: 'a'.repeat(64), known_gaps: [] });
+    expect(stopped).toMatchObject({ status: 200, body: { capture_epoch_id: lease.capture_epoch_id, sealed: true, expected_last_seq: 0 } });
+    toggle(1, false);
+    const key = newKey();
+    expect(post(id, 'acquire', acquire, key)).toMatchObject({ status: 503, body: { error: { code: 'SERVICE_DISABLED' } } });
+    toggle(2, true);
+    const started = post(id, 'acquire', acquire, key);
+    expect(started).toMatchObject({ status: 201, body: { fence_token: lease.fence_token + 1, timeline_offset_ms: 1000 } });
+    const nextEpoch = (started.body as S['CaptureLease']).capture_epoch_id;
+    expect(nextEpoch).not.toBe(lease.capture_epoch_id);
+    expect(call('A', 'GET', `/class-sessions/${id}`)).toMatchObject({ status: 200, body: { capture_ended_at: null, flows: { capture: 'recording' } } });
+    expect(call('A', 'GET', `/class-sessions/${id}/audio-manifests`).body).toMatchObject({
+      items: [stopped.body, { capture_epoch_id: nextEpoch, sealed: false }], next_cursor: null,
+    });
+  });
+
+  it('reopens a demo classroom with a new scope while keeping the stopped epoch readable', () => {
+    const { backend, room, post, toggle, call, newKey } = captureHarness();
+    const classId = room();
+    const first = { classId, title: '合成演示', captureEpochId: newKey(), fenceToken: 1 };
+    expect(backend.ensureDemoClassroom('A', first)).toBe(true);
+    const stopped = post(classId, 'stop', {
+      capture_epoch_id: first.captureEpochId, fence_token: first.fenceToken, last_local_seq: 0, last_sample: 16_000,
+      client_monotonic_ms: 1000, manifest_sha256: 'a'.repeat(64), known_gaps: [],
+    });
+    expect(stopped).toMatchObject({ status: 200, body: { capture_epoch_id: first.captureEpochId, sealed: true } });
+    const next = { ...first, captureEpochId: newKey(), fenceToken: first.fenceToken + 1 };
+    toggle(1, false);
+    expect(backend.ensureDemoClassroom('A', next)).toBe(false);
+    toggle(2, true);
+    expect(backend.ensureDemoClassroom('A', next)).toBe(true);
+    expect(call('A', 'GET', `/class-sessions/${classId}`)).toMatchObject({ status: 200, body: { capture_ended_at: null, flows: { capture: 'recording' } } });
+    const manifest = `/class-sessions/${classId}/audio-manifest`;
+    expect(call('A', 'GET', manifest, undefined, `capture_epoch_id=${first.captureEpochId}`)).toEqual(stopped);
+    expect(call('A', 'GET', manifest, undefined, `capture_epoch_id=${next.captureEpochId}`)).toMatchObject({ status: 200, body: { capture_epoch_id: next.captureEpochId, sealed: false } });
+  });
+
+  it('rejects a renewal that regresses any epoch progress field without extending the lease', () => {
+    const { room, post, newKey, advance } = captureHarness();
+    const id = room();
+    const lease = post(id, 'acquire', acquire).body as S['CaptureLease'];
+    const progress = { ...command(lease), last_sample: 48_000, last_local_seq: 2, client_monotonic_ms: 3000 };
+    const key = newKey();
+    const accepted = post(id, 'renew', progress, key);
+    expect(accepted.status).toBe(200);
+    advance(10_000);
+    for (const rollback of [{ last_sample: 0 }, { last_local_seq: 1 }, { client_monotonic_ms: 2999 }]) {
+      expect(post(id, 'renew', { ...progress, ...rollback })).toMatchObject({ status: 422, body: { error: { code: 'VALIDATION_FAILED' } } });
+    }
+    expect(post(id, 'renew', progress, key)).toEqual(accepted);
+    advance(20_000);
+    expect(post(id, 'renew', progress)).toMatchObject({ status: 409, body: { error: { code: 'STALE_FENCE' } } });
+    const successor = post(id, 'acquire', { ...acquire, confirm_takeover: true, expected_lease_id: lease.id });
+    expect(successor.status).toBe(201);
+    expect(post(id, 'renew', command(successor.body as S['CaptureLease'])).status).toBe(200);
   });
 
   it('a local demo can bind an admitted epoch while closed but cannot start its own', () => {

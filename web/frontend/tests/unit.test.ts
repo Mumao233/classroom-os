@@ -8,6 +8,29 @@ import { eventScripts } from '../src/mock/event-scripts';
 import { coursePages } from '../src/mock/fixtures';
 
 describe('runtime used by the preview shell', () => {
+  it('quick starts a fresh scope after temporary scenario admission refusal and registers its upload', () => {
+    const runtime = createMockRuntime();
+    let admissionOpen = false;
+    runtime.setCaptureAdmission(() => admissionOpen);
+    const before = runtime.getState().uploadHistory.length;
+    runtime.chooseScenario('03');
+    const refused = runtime.getState().captureScope!;
+    expect(runtime.start()).toBe(false);
+    expect(runtime.getState()).toMatchObject({ active: false, leaseValid: false, eventProjection: { uploadPending: false } });
+    expect(runtime.getState().uploadHistory).toHaveLength(before);
+
+    admissionOpen = true;
+    expect(runtime.start()).toBe(true);
+    const issued = runtime.getState().captureScope!;
+    expect(issued.classSessionId).toBe(refused.classSessionId);
+    expect(issued.captureEpochId).not.toBe(refused.captureEpochId);
+    expect(issued.fenceToken).toBeGreaterThan(refused.fenceToken);
+    expect(runtime.getState()).toMatchObject({ active: true, leaseValid: true, eventProjection: { uploadPending: true } });
+    expect(runtime.getState().uploadHistory).toHaveLength(before + 1);
+    runtime.runEventScript('upload');
+    expect(runtime.getState().durableUploads).toContainEqual(expect.objectContaining({ captureEpochId: issued.captureEpochId, chunkId: issued.chunkId }));
+  });
+
   it('keeps upload failure independent of other flows', () => {
     const runtime = createMockRuntime();
     runtime.chooseScenario('04');

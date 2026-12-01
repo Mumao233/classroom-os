@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from deletion_support import as_user, auth, classroom, d, deploy, pg, services
 from test_authentication import BASE
 from test_billing_integration import fee_control
-from test_capture_recovery import acquire, acquire_body, capture, command, headers, read_manifests
+from test_capture_recovery import acquire, acquire_body, capture, command, command_body, headers, read_manifests
 
 
 def write_switch(db, actor, enabled):
@@ -150,6 +150,45 @@ def test_admitted_epoch_holds_switch_lock_until_commit(recording, fee_control):
         waiting.result(timeout=10)
     assert command(m, lease, 'renew').status_code == 200
     assert_disabled(request_acquire(m, classroom(m).id, confirm_takeover=True, expected_lease_id=lease['id']))
+
+
+def test_session_expiring_while_takeover_waits_preserves_original_lease(recording, fee_control):
+    m = recording
+    original_context = m.ctx
+    lease = acquire(m)
+    old_device = m.session['device_id']
+    as_user(m, m.a.email)
+    assert m.session['device_id'] != old_device
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with m.pg.admin.begin() as holder:
+            write_switch(holder, fee_control.actor, False)
+            blocker_pid = holder.scalar(sa.text('SELECT pg_backend_pid()'))
+            with m.pg.admin.begin() as db:
+                expiry = db.execute(sa.text("""UPDATE auth_sessions
+                    SET absolute_deadline=statement_timestamp()+interval '3 seconds',
+                        idle_deadline=statement_timestamp()+interval '3 seconds'
+                    WHERE owner_id=:owner AND device_id=:device RETURNING absolute_deadline"""),
+                    dict(owner=m.uid, device=m.session['device_id'])).scalar_one()
+            waiting = pool.submit(request_acquire, m, confirm_takeover=True, expected_lease_id=lease['id'])
+            wait_for_blocked(m.pg, blocker_pid, waiting)
+            holder.execute(sa.text('SELECT pg_sleep_until(:expiry)'), dict(expiry=expiry))
+        rejected = waiting.result(timeout=10)
+    assert rejected.status_code == 401 and rejected.json()['error']['code'] == 'UNAUTHENTICATED', rejected.text
+    renewed = m.capture.command(original_context, str(m.classroom.id), str(uuid4()), command_body(lease), 'renewCapture')
+    assert renewed['id'] == lease['id'] and renewed['fence_token'] == lease['fence_token']
+
+
+def test_missing_api_schema_in_installed_ledger_blocks_new_admission(recording, fee_control):
+    m = recording
+    with m.pg.admin.begin() as db:
+        write_switch(db, fee_control.actor, False)
+        db.exec_driver_sql('ALTER SCHEMA billing_api RENAME TO synthetic_missing_billing_api')
+    try:
+        assert_disabled(request_acquire(m))
+        assert read_manifests(m).json()['items'] == []
+    finally:
+        with m.pg.admin.begin() as db:
+            db.exec_driver_sql('ALTER SCHEMA synthetic_missing_billing_api RENAME TO billing_api')
 
 
 def test_reader_has_no_switch_table_access_and_missing_function_blocks_new_admission(recording):

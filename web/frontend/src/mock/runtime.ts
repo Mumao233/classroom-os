@@ -227,12 +227,14 @@ export function createMockRuntime(options: { createVault?: () => MemoryVault } =
     getState: () => state,
     subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
     start: () => {
-      if (!state.account || state.active || !state.leaseValid || !state.captureScope || state.captureScope.classSessionId !== state.currentClassroomId || deletedClassrooms.has(state.captureScope.classSessionId)) return false;
-      const scope = capture.state === 'ended' ? freshScope(state.currentClassroomId) : state.captureScope;
+      if (!state.account || state.active || state.eventProjection.leaseLost || !state.captureScope || state.captureScope.classSessionId !== state.currentClassroomId || deletedClassrooms.has(state.currentClassroomId)) return false;
+      // A scenario refused at admission has no issued lease. Quick start may ask for a fresh one.
+      const needsNewScope = !state.leaseValid || capture.state === 'ended';
+      const scope = needsNewScope ? freshScope(state.currentClassroomId) : state.captureScope;
       if (!canBind(scope)) return false;
-      if (capture.state === 'ended') {
+      if (needsNewScope) {
         resetPorts(); registerUpload(scope);
-        update({ ...state, captureScope: scope, flows: { ...state.flows, upload: 'pending' }, eventProjection: { ...state.eventProjection, frameReceived: false, chunkDurable: false, uploadPending: true, audioDeleted: false, leaseLost: false, portCaptureState: 'idle' } });
+        update({ ...state, captureScope: scope, leaseValid: true, flows: { ...state.flows, upload: 'pending' }, eventProjection: { ...state.eventProjection, frameReceived: false, chunkDurable: false, uploadPending: true, audioDeleted: false, leaseLost: false, portCaptureState: 'idle' } });
       }
       if (!capture.command('recording')) return false;
       update({ ...state, active: true, flows: { ...state.flows, capture: 'recording', upload: 'pending', asr: 'idle' }, eventProjection: { ...state.eventProjection, portCaptureState: capture.state } });

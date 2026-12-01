@@ -111,6 +111,8 @@ class CaptureService:
         new_capture_enabled = repo.lock_new_capture_enabled()
         # A switch writer may have held the row while this transaction waited.
         now = repo.now()
+        if principal.expires_at <= now:
+            raise AuthRejected()
         continuing = (current is not None and current['released_at'] is None
                       and current['class_session_id'] == identifier(classroom) and current['expires_at'] > now)
         if resuming and not continuing:

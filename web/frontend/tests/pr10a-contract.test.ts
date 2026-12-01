@@ -26,7 +26,11 @@ describe('PR-10a classroom mock responses conform to contract 0.2.1', () => {
 
     const created = ok('ClassSession', call('POST', '/class-sessions', { course_id: mockIds.la, title: '契约检查', language: 'auto' }));
     const id = created.id as string;
-    const lease = ok('CaptureLease', call('POST', `/class-sessions/${id}/capture/acquire`, { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'm', recovery_consent_version: 'r', asr_consent_version: 'a', confirm_takeover: false, expected_lease_id: null }));
+    const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'm', recovery_consent_version: 'r', asr_consent_version: 'a', confirm_takeover: false, expected_lease_id: null };
+    const lease = ok('CaptureLease', call('POST', `/class-sessions/${id}/capture/acquire`, acquire));
+    const conflict = call('POST', `/class-sessions/${id}/capture/acquire`, acquire);
+    expect(conflict).toMatchObject({ status: 409, body: { error: { code: 'LEASE_CONFLICT', conflict_id: lease.id } } });
+    check('Error', conflict.body);
     const command = { capture_epoch_id: lease.capture_epoch_id, fence_token: lease.fence_token, last_local_seq: 1, last_sample: 16000, client_monotonic_ms: 5 };
     ok('CaptureLease', call('POST', `/class-sessions/${id}/capture/pause`, command));
     // Resuming retires the paused epoch: later commands use the new epoch and fence.
@@ -76,7 +80,6 @@ describe('PR-10a classroom mock responses conform to contract 0.2.1', () => {
     for (const reply of [
       call('POST', '/class-sessions', { course_id: mockIds.la, title: 'x', extra: 1 }),
       call('GET', '/class-sessions/ffffffff-ffff-4fff-8fff-ffffffffffff'),
-      call('POST', `/class-sessions/${id}/capture/acquire`, { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'm', recovery_consent_version: 'r', asr_consent_version: 'a', confirm_takeover: false }),
       call('POST', `/class-sessions/${id}/capture/pause`, command),
       call('POST', `/class-sessions/${id}/generation-plans`, { kind: 'asr_retranscribe', scope: 'all', seen_sources: [], include_images: false, accept_partial_scope: false }),
       call('POST', `/class-sessions/${id}/generation-plans`, { kind: 'review_summary', scope: 'all', seen_sources: [], include_images: false, accept_partial_scope: false }),
