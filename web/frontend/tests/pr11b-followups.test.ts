@@ -160,8 +160,11 @@ it('[P2] audit pages kept from before a refusal stay hidden when only the first 
   await waitFor(() => expect(audit().queryByText('合成：第二页')).toBeNull());
   expect(audit().queryByText('合成：第一页')).toBeNull();
   // Once the whole list is read again it is shown again.
+  // The failed re-read settles as an error with an explicit retry (nothing of the old pages shown).
+  const retry = await audit().findByRole('button', { name: '重新读取' });
+  expect(audit().queryByText('合成：第二页')).toBeNull();
   olderPages = 'ok';
-  await h.user.click(audit().getByRole('button', { name: '重新读取' }));
+  await h.user.click(retry);
   await audit().findByText('合成：第二页');
   expect(audit().getByText('合成：第一页')).toBeTruthy();
 });
