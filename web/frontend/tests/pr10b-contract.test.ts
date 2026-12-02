@@ -95,6 +95,7 @@ describe('PR-10b review mock responses conform to the frozen contract', () => {
     expect(schema('ReviewRevision')({ ...revision, auto_adopted: true })).toBe(false);
     expect(schema('ReviewRevision')({ ...revision, kind: 'adopted' })).toBe(false);
     const snapshot = backend.reviewStore('A').snapshots[0]!;
-    expect(schema('SourceSnapshot')({ ...snapshot, items: [] })).toBe(false);
+    expect(schema('SourceSnapshot')({ ...snapshot, excerpts: [] })).toBe(false);
+    expect(schema('SourceSnapshot')({ ...snapshot, items: undefined })).toBe(false);
   });
 });

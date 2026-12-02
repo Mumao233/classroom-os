@@ -5212,7 +5212,7 @@
         "revision_id": "00000000-0000-4000-8000-000000000015",
         "class_session_id": "00000000-0000-4000-8000-000000000002",
         "content_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "excerpt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "excerpt_sha256": "6bcab17221b816c20eea395be60f8eb60d07c56a5400ced4e4a51d3474b75ce5",
         "excerpt": "课堂证据",
         "excerpt_start": 0,
         "excerpt_end": 4,
@@ -6887,7 +6887,7 @@
         "revision_id": "00000000-0000-4000-8000-000000000015",
         "class_session_id": "00000000-0000-4000-8000-000000000002",
         "content_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "excerpt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "excerpt_sha256": "6bcab17221b816c20eea395be60f8eb60d07c56a5400ced4e4a51d3474b75ce5",
         "excerpt": "课堂证据",
         "excerpt_start": 0,
         "excerpt_end": 4,
@@ -6957,6 +6957,25 @@
         "capture_consents": null
       },
       "reason": "存在的租约时长必须为正数。"
+    },
+    {
+      "name": "int1_source_limit",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/Error",
+      "expected_valid": true,
+      "value": {
+        "error": {
+          "code": "SOURCE_LIMIT",
+          "message": "可引用来源过多。",
+          "request_id": "11111111-1111-4111-8111-111111111111",
+          "retryable": false,
+          "retry_after_seconds": null,
+          "current_revision": null,
+          "conflict_id": null,
+          "task_id": null
+        }
+      },
+      "reason": "可引用来源超过 512 项。"
     }
   ],
   "audio_manifest_request_cases": [
