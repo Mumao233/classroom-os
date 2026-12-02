@@ -511,9 +511,15 @@ class PgQaRepository:
 
     def question(self, question_id):
         row = self._one('questions', question_id)
-        self._snapshot_row(row['snapshot_id'])
         task = self.tx.tasks.get(row['task_id'])
         published = task.state == 'succeeded'
+        if published:
+            # An answer is readable only together with the complete frozen sources it cites.
+            aliases = {entry.alias for entry in self._selection(row['snapshot_id']).entries}
+            if not set(row['cited_source_ids'] or ()) <= aliases:
+                raise QaRejected('SOURCE_UNAVAILABLE', 409)
+        else:
+            self._snapshot_row(row['snapshot_id'])
         return dict(id=str(row['id']), revision=row['revision'], created_at=_stamp(row['created_at']),
             updated_at=_stamp(row['updated_at']), class_session_id=str(row['class_session_id']),
             task_id=str(row['task_id']), source_snapshot_id=str(row['snapshot_id']), question=row['prompt'],

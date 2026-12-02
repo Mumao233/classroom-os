@@ -405,6 +405,8 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
       newCaptureEnabled: () => admin.switches().new_capture_enabled,
       service: switch_ => admin.serviceEnabled(switch_),
       addQuestion: question => { store.questions = [...store.questions, question]; },
+      questionOf: taskId => store.questions.find(item => item.task_id === taskId),
+      freezeSnapshot: snapshot => { if (!reviews[account].snapshots.some(item => item.id === snapshot.id)) reviews[account].snapshots.push(snapshot); },
       updateQuestion: (taskId, change) => { store.questions = store.questions.map(item => item.task_id === taskId ? { ...item, ...change, revision: item.revision + 1, updated_at: now() } : item); },
       addDocument: document => { store.documents = [...store.documents, document]; },
       document: id => store.documents.find(item => item.id === id),
