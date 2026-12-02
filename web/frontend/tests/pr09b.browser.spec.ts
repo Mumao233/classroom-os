@@ -379,7 +379,7 @@ test.describe('PR-09b Settings', () => {
     await expect(form.getByRole('textbox')).toHaveCount(0);
     await expect(page.getByLabel(/key|密钥|url|地址|模型/i)).toHaveCount(0);
     await expect(form).toContainText('不支持自带 API Key');
-    await expect(form.getByRole('checkbox', { name: /自动解释/ })).not.toBeChecked();
+    await expect(form.getByRole('checkbox')).toHaveCount(0); // automatic explanation is not part of the Alpha (D4)
     await page.getByRole('navigation', { name: '设置分区' }).getByRole('link', { name: '个人配额' }).click();
     await expect(page.getByTestId('quota')).toContainText('本月问答与解释次数');
     await expect(page.getByTestId('quota')).toContainText('结果未知，待核对');
