@@ -1,5 +1,5 @@
 import { Component, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { BrowserRouter, Route, useLocation } from 'react-router';
+import { BrowserRouter, Link, Route, useLocation } from 'react-router';
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import type { components } from '../generated/openapi';
 import type { AuthClient } from '../api/auth-client';
@@ -81,6 +81,12 @@ function Content(host: WorkspaceHost) {
     setNoticeToken(value => value + 1);
     void queryClient.invalidateQueries({ queryKey: ['account', accountKey] });
   }, [verified, queryClient, accountKey]);
+  // Reads that failed while the service was away are not repeated by themselves. The session is checked first.
+  const wasOnline = useRef(online);
+  useEffect(() => {
+    if (online && !wasOnline.current) hostRef.current.onVerify();
+    wasOnline.current = online;
+  }, [online]);
   const adminReauth = useMemo(() => createHttpAdminReauth(api, () => session.user.role === 'admin' ? session.user.id : null), [api, session.user.role, session.user.id]);
 
   const appData: AppData = {
@@ -129,5 +135,6 @@ function SecurityPage({ children, onLeave }: { children: ReactNode; onLeave: () 
   const leave = useRef(onLeave);
   leave.current = onLeave;
   useEffect(() => () => leave.current(), []);
-  return <>{children}</>;
+  // On a phone the navigation has no place for the settings.
+  return <><nav className={styles.accountNav} aria-label="账号"><Link to="/settings/profile">个人设置</Link></nav>{children}</>;
 }

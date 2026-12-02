@@ -30,6 +30,11 @@ export async function person(label) {
     if (response.status() < 400 || opened.expected?.(url.pathname, response.status())) return;
     report('response', { method: response.request().method(), path: url.pathname.replace(id, '{id}'), status: response.status() });
   });
+  // A page leaves its own unfinished reads behind when it is left. Anything else that got no answer is a failure.
+  opened.on('requestfailed', request => {
+    const url = new URL(request.url()), reason = request.failure()?.errorText ?? 'unknown';
+    if (reason !== 'net::ERR_ABORTED') report('no-answer', { method: request.method(), path: url.origin === origin ? url.pathname.replace(id, '{id}') : 'another origin', reason });
+  });
   opened.setDefaultTimeout(15_000);
   return opened;
 }
@@ -104,16 +109,32 @@ export async function visit(target, address, title) {
   if (alerts.length) problems.push({ stage, kind: 'alert', path: address.replace(id, '{id}'), texts: alerts.map(text => text.slice(0, 120)) });
 }
 
-/** None of `secrets` may appear at these addresses for another account, whatever the server answers. */
+/**
+ * At these addresses another account is denied every object they name, and neither an answer nor the page holds
+ * one of their IDs or `secrets`. A page that hides what it was sent would not be enough.
+ */
 export async function refused(target, addresses, secrets) {
   const ids = addresses.flatMap(address => address.match(id) ?? []);
   target.expected = (url, status) => [403, 404].includes(status) && ids.some(value => url.includes(value));
+  const denied = new Set();
+  let answers = [];
+  const watch = response => {
+    const { pathname } = new URL(response.url());
+    if (!pathname.startsWith('/api/')) return;
+    if (response.status() >= 400) ids.filter(value => pathname.includes(value)).forEach(value => denied.add(value));
+    else if (response.status() !== 204) answers.push(response.json());
+  };
+  target.on('response', watch);
   for (const address of addresses) {
     await target.goto(origin + address);
     await target.waitForLoadState('networkidle');
-    const shown = await target.content();
+    const shown = await target.content(), received = JSON.stringify(await Promise.all(answers));
+    answers = [];
     check(!secrets.some(text => shown.includes(text)), 'another account read private course data');
+    check(![...secrets, ...ids].some(text => received.includes(text)), 'another account was sent private course data');
   }
+  target.off('response', watch);
+  check(ids.every(value => denied.has(value)), 'a private object was not refused to another account');
   target.expected = undefined;
 }
 
