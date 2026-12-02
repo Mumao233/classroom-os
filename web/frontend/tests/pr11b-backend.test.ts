@@ -841,6 +841,15 @@ describe('PR-11b follow-ups (mock fidelity)', () => {
     expect(err(write('adminAdjustQuota', A_ID, 'POST', '/admin/quota-adjustments', at(lastSecond.replace('.000Z', '.9999994Z'))).reply)).toBe('NOT_FOUND');
   });
 
+  it('the budget month of an instant is floored on both sides of 1970', async () => {
+    const { budgetMonthOf, timestampMicros } = await import('../src/mock/admin-backend');
+    const month = (iso: string) => budgetMonthOf(timestampMicros(iso)!);
+    expect(month('1969-12-31T15:59:59.999999Z')).toBe('1969-11-30T16:00:00Z');
+    expect(month('1969-12-31T16:00:00Z')).toBe('1969-12-31T16:00:00Z');
+    expect(month('2026-10-31T15:59:59.999999Z')).toBe('2026-09-30T16:00:00Z');
+    expect(month('2026-10-31T16:00:00Z')).toBe('2026-10-31T16:00:00Z');
+  });
+
   it('an email-bound invitation needs a local part of at most 64 characters', () => {
     const { write } = harness();
     const create = (email: string) => write('adminCreateInvitation', null, 'POST', '/admin/invitations', { kind: 'email_bound', email, reason: '合成：邮箱' });

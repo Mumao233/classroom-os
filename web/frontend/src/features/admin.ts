@@ -4,7 +4,7 @@ import { ApiClientError, type ApiClient } from '../api/client';
 import { canonicalJson } from '../domain/admin';
 import type { components } from '../generated/openapi';
 import { isDefinitiveRejection } from './classroom';
-import { isAuthoritativeDenial, isUnauthenticated } from './revocation';
+import { isAuthoritativeDenial, isUnauthenticated, type RevocationLedger } from './revocation';
 import { useAppData } from './data';
 
 type S = components['schemas'];
@@ -123,10 +123,13 @@ const recordedRefusals = new WeakSet<object>();
  * Records a refused admin read at once, where the request rejects: before any observer is notified, so a
  * write reply settling in the same tick (and writing its receipt over the failed query) already sees the
  * new access generation.
+ * An ended session reaches the account ledger first: hiding the projections may unmount the refused query's
+ * last observer, and TanStack then reverts the query without ever publishing the 401 the ledger listens for.
  */
-function recordRefusal(client: QueryClient, api: ApiClient, accountKey: string, hash: string, error: unknown) {
+function recordRefusal(client: QueryClient, api: ApiClient, accountKey: string, revocation: RevocationLedger | undefined, hash: string, error: unknown) {
   if (!isAdminDenial(error) || typeof error !== 'object' || error === null || recordedRefusals.has(error)) return;
   recordedRefusals.add(error);
+  revocation?.observeError(error);
   const access = accessOf(client);
   if (isAccessDenial(error)) {
     access.refusals.set(hash, (access.refusals.get(hash) ?? 0) + 1);
@@ -138,13 +141,13 @@ function recordRefusal(client: QueryClient, api: ApiClient, accountKey: string, 
   notify(access);
 }
 /** Wraps a GET so its start (not its arrival, and never a cache write) is what may authorise the projection. */
-function authorizing<A extends unknown[], T>(client: QueryClient, api: ApiClient, accountKey: string, hash: string, fn: (...args: A) => Promise<T>) {
+function authorizing<A extends unknown[], T>(client: QueryClient, api: ApiClient, accountKey: string, revocation: RevocationLedger | undefined, hash: string, fn: (...args: A) => Promise<T>) {
   return async (...args: A) => {
     const access = accessOf(client);
     access.seq += 1;
     const started = access.seq;
     let data: T;
-    try { data = await fn(...args); } catch (failure) { recordRefusal(client, api, accountKey, hash, failure); throw failure; }
+    try { data = await fn(...args); } catch (failure) { recordRefusal(client, api, accountKey, revocation, hash, failure); throw failure; }
     if ((access.authorized.get(hash) ?? 0) < started) access.authorized.set(hash, started);
     access.refusals.delete(hash);
     readSucceeded(access, started);
@@ -159,22 +162,22 @@ function readSucceeded(access: Access, started: number) {
  * `authorizedAt` overrides the per-query authorisation (paged reads: the oldest start among the pages
  * actually shown).
  */
-function useAuthorized<Q extends { data: unknown; isError: boolean; error: unknown; errorUpdatedAt: number }>(client: QueryClient, api: ApiClient, accountKey: string, hash: string, query: Q, authorizedAt?: number): Q {
+function useAuthorized<Q extends { data: unknown; isError: boolean; error: unknown; errorUpdatedAt: number }>(client: QueryClient, api: ApiClient, accountKey: string, revocation: RevocationLedger | undefined, hash: string, query: Q, authorizedAt?: number): Q {
   const access = useAccess(client);
   const { isError, error } = query;
   // Fallback for a refusal that did not pass through the request wrapper; one already recorded is skipped.
-  useEffect(() => { if (isError) recordRefusal(client, api, accountKey, hash, error); }, [client, api, accountKey, hash, isError, error]);
+  useEffect(() => { if (isError) recordRefusal(client, api, accountKey, revocation, hash, error); }, [client, api, accountKey, revocation, hash, isError, error]);
   const refusedAt = Math.max(access.gate, access.denied.get(hash) ?? 0);
   const masked = refusedAt > 0 && (authorizedAt ?? access.authorized.get(hash) ?? 0) < refusedAt;
   return masked ? { ...query, data: undefined } : query;
 }
 function useAdminQuery<T>(parts: unknown[], fn: (api: ApiClient, signal: AbortSignal) => Promise<T>, enabled = true) {
-  const { api, accountKey } = useAppData();
+  const { api, accountKey, revocation } = useAppData();
   const client = useQueryClient();
   const key = ['account', accountKey, ...adminKey(...parts)];
   const hash = JSON.stringify(key);
-  const query = useQuery({ queryKey: key, queryFn: authorizing(client, api, accountKey, hash, ({ signal }: { signal: AbortSignal }) => fn(api, signal)), enabled });
-  return useAuthorized(client, api, accountKey, hash, query);
+  const query = useQuery({ queryKey: key, queryFn: authorizing(client, api, accountKey, revocation, hash, ({ signal }: { signal: AbortSignal }) => fn(api, signal)), enabled });
+  return useAuthorized(client, api, accountKey, revocation, hash, query);
 }
 export const useAdminUsers = (enabled = true) => useAdminQuery(['users'], (api, signal) => api.adminUsers(signal), enabled);
 export const useAdminUserQuota = (userId: string | null) => useAdminQuery(['user-quota', userId], (api, signal) => api.adminUserQuota(userId ?? '', signal), userId !== null);
@@ -183,7 +186,7 @@ export const useAdminUsage = (periodStart: string | null) => useAdminQuery(['usa
 export const useAdminHealth = () => useAdminQuery(['health'], (api, signal) => api.adminHealth(signal));
 export const useAdminSwitches = () => useAdminQuery(['switches'], (api, signal) => api.adminSwitches(signal));
 export function useAdminAudit() {
-  const { api, accountKey } = useAppData();
+  const { api, accountKey, revocation } = useAppData();
   const client = useQueryClient();
   const key = ['account', accountKey, 'admin', 'audit'];
   const hash = JSON.stringify(key);
@@ -197,7 +200,7 @@ export function useAdminAudit() {
       access.seq += 1;
       const started = access.seq;
       let page: S['AuditRecordPage'];
-      try { page = await api.adminAudit(pageParam, signal); } catch (failure) { recordRefusal(client, api, accountKey, hash, failure); throw failure; }
+      try { page = await api.adminAudit(pageParam, signal); } catch (failure) { recordRefusal(client, api, accountKey, revocation, hash, failure); throw failure; }
       pageStarted.set(page, started);
       // The refusal count is reset only once the whole (re-)read has succeeded (effect below): one good
       // page of a refetch whose next page is refused again must not restart the automatic re-read.
@@ -212,7 +215,7 @@ export function useAdminAudit() {
   useEffect(() => { if (isSuccess) accessOf(client).refusals.delete(hash); }, [client, hash, isSuccess, dataUpdatedAt]);
   const pages = query.data?.pages ?? [];
   const authorizedAt = pages.length === 0 ? 0 : Math.min(...pages.map(page => pageStarted.get(page) ?? 0));
-  return useAuthorized(client, api, accountKey, hash, query, authorizedAt);
+  return useAuthorized(client, api, accountKey, revocation, hash, query, authorizedAt);
 }
 
 /** The server refused an admin read itself (role, MFA, session): nothing of it, nor a secret shown beside it, may stay. */

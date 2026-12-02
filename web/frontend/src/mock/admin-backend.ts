@@ -185,6 +185,11 @@ export function timestampMicros(value: string): bigint | null {
   const micros = Math.abs(scaled % 1) === 0.5 && nearest % 2 !== 0 ? nearest - 1 : nearest;
   return BigInt(millis) * 1000n + BigInt(micros);
 }
+/** Start of the Beijing month an instant (signed microseconds) falls in; floored, so instants before 1970 stay in their month. */
+export function budgetMonthOf(micros: bigint): string {
+  const remainder = ((micros % 1000n) + 1000n) % 1000n;
+  return beijingMonthStart(new Date(Number((micros - remainder) / 1000n)).toISOString());
+}
 const samePeriod = (a: string, b: string) => { const left = timestampMicros(a); return left !== null && left === timestampMicros(b); };
 const only = (body: Record<string, unknown>, keys: string[]) => Object.keys(body).every(key => keys.includes(key));
 /** identity_api.verify_auth: the verified factor is good for 120 s, and an admin proof never outlives it. */
@@ -508,7 +513,7 @@ export function createAdminBackend(host: AdminHost, accountUsers: S['User'][]) {
           // storage (lock_budget's SELECT STRICT, 503). Then it compares timestamptz at microsecond precision;
           // no period is NOT_FOUND.
           const instant = timestampMicros(body.period_start as string);
-          if (instant === null || !usage.has(beijingMonthStart(new Date(Number(instant / 1000n)).toISOString()))) return fail(503, 'STORAGE_UNAVAILABLE', '该月份的平台预算尚未开启');
+          if (instant === null || !usage.has(budgetMonthOf(instant))) return fail(503, 'STORAGE_UNAVAILABLE', '该月份的平台预算尚未开启');
           const bucket = quota.buckets.find(item => item.kind === body.bucket_kind && samePeriod(item.period_start, body.period_start as string));
           if (!bucket) return fail(404, 'NOT_FOUND', '该周期没有对应的额度桶');
           const units = body.additional_units as number;

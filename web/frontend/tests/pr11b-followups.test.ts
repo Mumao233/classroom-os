@@ -15,12 +15,14 @@ import { AdminReauthError, type AdminReauthPort } from '../src/features/admin';
 import { AdminInvites } from '../src/pages/admin/AdminInvites';
 import { AdminRuntime } from '../src/pages/admin/AdminRuntime';
 import { AdminUsers } from '../src/pages/admin/AdminUsers';
+import { createRevocationLedger } from '../src/features/revocation';
 import { createMockBackend } from '../src/mock/backend';
 import type { components } from '../src/generated/openapi';
 
 type S = components['schemas'];
 type Method = (...args: never[]) => Promise<unknown>;
-afterEach(cleanup);
+const teardown: (() => void)[] = [];
+afterEach(() => { cleanup(); for (const stop of teardown.splice(0)) stop(); });
 
 const B_ID = 'b0000000-0000-4000-8000-000000000001';
 const ISSUED = 'd0000000-0000-4000-8000-000000000101';
@@ -28,7 +30,7 @@ const errorBody = (code: string, extra: Record<string, unknown> = {}) => ({ erro
 const httpError = (status: number, code: string, extra: Record<string, unknown> = {}) => new ApiClientError('http', status, errorBody(code, extra) as never);
 const networkError = () => new ApiClientError('network');
 
-function harness(Page: () => ReturnType<typeof createElement>) {
+function harness(Page: () => ReturnType<typeof createElement>, onUnauthenticated?: () => void) {
   const backend = createMockBackend();
   let keys = 0;
   const newKey = () => `0f000000-0000-4000-8000-${String(++keys).padStart(12, '0')}`;
@@ -68,7 +70,10 @@ function harness(Page: () => ReturnType<typeof createElement>) {
     return reply(method, path, {}, body, key, proof.token);
   };
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  const value = { api, accountKey: 'acct', online: true, now: () => Date.now(), capture: {}, localRisk: {}, dataSourceLabel: null, adminReauth } as unknown as AppData;
+  // The account ledger as the shell installs it, where a test needs to see the session end.
+  const revocation = onUnauthenticated && createRevocationLedger({ client, accountKey: 'acct', hooks: { onUnauthenticated } });
+  if (revocation) teardown.push(revocation.install());
+  const value = { api, accountKey: 'acct', online: true, now: () => Date.now(), capture: {}, localRisk: {}, dataSourceLabel: null, adminReauth, revocation } as unknown as AppData;
   const view = render(createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null, createElement(AppDataProvider, { value }, createElement(Page)))));
   const invalidate = (...parts: string[]) => act(() => client.invalidateQueries({ queryKey: ['account', 'acct', 'admin', ...parts] }));
   return { backend, base, api, client, view, invalidate, elsewhere, user: userEvent.setup() };
@@ -367,6 +372,47 @@ it('[r1] a lost create naming an invitation that can no longer be reissued says 
   expect(button.textContent).toContain('不能重新签发');
 });
 
+/** Whether the one-time token panel was ever inserted into the document, even if it was removed again at once. */
+function watchToken() {
+  let seen = false;
+  const note = (records: MutationRecord[]) => {
+    for (const record of records) for (const node of record.addedNodes)
+      if (node instanceof Element && (node.matches('[data-testid="invite-token"]') || node.querySelector('[data-testid="invite-token"]'))) seen = true;
+  };
+  const observer = new MutationObserver(note);
+  observer.observe(document.body, { childList: true, subtree: true });
+  teardown.push(() => observer.disconnect());
+  return () => { note(observer.takeRecords()); return seen; };
+}
+
+it('[r3] the token watch sees the panel of an ordinary create', async () => {
+  const h = harness(AdminInvites);
+  await screen.findByTestId('admin-invitations');
+  const tokenSeen = watchToken();
+  await h.user.click(screen.getByRole('button', { name: '创建邀请' }));
+  await h.user.click(screen.getByLabelText('单次邀请'));
+  await prepare(h, '合成：正常创建');
+  expect(tokenSeen()).toBe(false);
+  await verify(h);
+  await screen.findByTestId('invite-token');
+  expect(tokenSeen()).toBe(true);
+});
+
+it('[r3] a 401 on the quota read ends the account session even when its panel unmounts and /me is unreachable', async () => {
+  const ended = vi.fn();
+  const h = harness(AdminUsers, ended);
+  const row = await screen.findByTestId(`admin-user-${B_ID}`);
+  let refuse: (() => void) | null = null;
+  h.api.adminUserQuota = () => new Promise((_resolve, reject) => { refuse = () => reject(httpError(401, 'UNAUTHENTICATED')); });
+  h.api.me = async () => { throw networkError(); };
+  await h.user.click(within(row).getByRole('button', { name: /的额度$/ }));
+  await waitFor(() => expect(refuse).not.toBeNull());
+  // Outside act, as in the browser: React may unmount the panel before the rejection reaches the query.
+  setTimeout(() => refuse!(), 0);
+  await waitFor(() => expect(screen.queryByTestId('admin-quota')).toBeNull());
+  await waitFor(() => expect(ended).toHaveBeenCalledTimes(1));
+});
+
 it('[r2] a refused list read and a create reply settling in the same tick never show the token', async () => {
   const h = harness(AdminInvites);
   await screen.findByTestId('admin-invitations');
@@ -383,6 +429,7 @@ it('[r2] a refused list read and a create reply settling in the same tick never 
   h.api.me = () => new Promise(() => {});
   void h.client.invalidateQueries({ queryKey: ['account', 'acct', 'admin', 'invitations'] });
   await waitFor(() => expect(refuseList).not.toBeNull());
+  const tokenSeen = watchToken();
   // Both settle before React renders again.
   await act(async () => { refuseList!(); releaseCreate!(); });
   await waitFor(() => expect(screen.queryByTestId('admin-action')).toBeNull());
@@ -390,4 +437,5 @@ it('[r2] a refused list read and a create reply settling in the same tick never 
   await h.invalidate('invitations');
   await waitFor(() => expect(within(screen.getByTestId('admin-invitations')).getAllByRole('row')).toHaveLength(6));
   expect(screen.queryByTestId('invite-token')).toBeNull();
+  expect(tokenSeen()).toBe(false);
 });
