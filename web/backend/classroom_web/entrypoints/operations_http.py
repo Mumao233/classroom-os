@@ -34,7 +34,7 @@ class SearchQueryRedaction:
 
 
 class OperationsRoutes:
-    def __init__(self, service, auth, contract, deletion, business, asr, filetrans, review):
+    def __init__(self, service, auth, contract, deletion, business, asr, filetrans, review, catalog=None):
         self.service = service
         self.contract = contract
         self.paths = ROUTES if service is not None else {}
@@ -45,10 +45,11 @@ class OperationsRoutes:
             raise ValueError('PR-11c requires the shared authentication and deletion gate')
         if service.database.cursor_secret is None:
             raise ValueError('PR-11c requires the shared stable owner cursor secret')
-        for reader in (business, asr, filetrans, review):
+        for reader in (business, asr, filetrans, review, catalog):
             if reader is not None and (reader.auth is not auth or reader.database is not service.database):
                 raise ValueError('PR-11c readers must share authentication and database')
         self.business = business
+        self.catalog = catalog
         self.asr = asr
         self.filetrans = filetrans
         self.review = review
@@ -65,8 +66,8 @@ class OperationsRoutes:
         file_reads = self.filetrans is not None and getattr(
             self.filetrans.capture.store, 'synthetic_loopback', False)
         readers = {
-            'courses': self.business is not None,
-            'classrooms': file_reads,
+            'courses': self.catalog is not None or self.business is not None,
+            'classrooms': self.catalog is not None,
             'transcripts': file_reads if self.filetrans is not None else self.asr is not None,
             'reviews': self.review is not None and self.review.config.get('enabled', False),
         }
@@ -78,7 +79,7 @@ class OperationsRoutes:
             return {}
         if len(request.scope['query_string']) > 4096:
             raise AuthRejected('VALIDATION_FAILED', 422)
-        fields = {p['name']: p for p in operation['parameters'] if p.get('in') == 'query'}
+        fields = {p['name']: p for p in operation.get('parameters', []) if p.get('in') == 'query'}
         values = {}
         for name, value in request.query_params.multi_items():
             if name in values or name not in fields:

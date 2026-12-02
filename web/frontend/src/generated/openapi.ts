@@ -2829,7 +2829,7 @@ export interface components {
              * @default auto
              * @enum {string}
              */
-            language: "auto" | "zh" | "en" | "mixed";
+            language?: "auto" | "zh" | "en" | "mixed";
             teacher?: string;
             room?: string;
             color_token?: string;
@@ -2839,6 +2839,7 @@ export interface components {
             base_revision: number;
             /** Format: uuid */
             semester_id?: string;
+            /** @description 至少含一个非空白字符，由服务端逐项判定。updateCourse 返回 422；同步批次只拒绝该条操作，其余操作照常处理。 */
             name?: string;
             english_name?: string;
             /** @enum {string} */

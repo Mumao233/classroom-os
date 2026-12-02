@@ -655,11 +655,6 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
         store.sessions = store.sessions.map(item => item.id === id ? next : item);
         return ok(next);
       }
-      case 'GET /questions': {
-        const sessionId = query.get('class_session_id');
-        const sessions = new Set(liveSessions(store).filter(item => findCourse(store, item.course_id)).map(item => item.id));
-        return page(store.questions.filter(item => sessions.has(item.class_session_id) && (!sessionId || item.class_session_id === sessionId)));
-      }
       default: return handleReview(reviews[account], reviewHost(account), reviewHelpers(account), method, route, id, query, body, key)
         ?? handleClassroom(classrooms[account], classroomHost(account), classroomHelpers(account), method, route, id, query, body, key);
     }

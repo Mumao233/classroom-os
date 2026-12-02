@@ -13,6 +13,7 @@ from ..domain.data import Gone, InactiveOwner, NotFound, OwnerContext, RevisionC
 from ..domain.qa import ProviderReply, ProviderRequest, QaRejected
 from ..domain.tasks import ResultConflict, StaleFence, UnsafeRetry
 from ..infrastructure.qa_repository import PgQaRepository
+from ..infrastructure.explanation_repository import PgExplanationRepository
 from .task_worker import TaskWorker
 
 
@@ -49,7 +50,8 @@ class QaWorker(TaskWorker):
     def _send_intent(self, tx, task, attempt, claim):
         # This rechecks and locks all frozen sources before the send boundary.
         try:
-            values = self.repository_type(tx).worker_input(task.id)
+            repository = PgExplanationRepository(tx) if task.kind == 'ai_explanation' else self.repository_type(tx)
+            values = repository.worker_input(task.id)
         except QaRejected:
             tx.tasks.fail_unsent(task.id, claim.lease_token, self.worker_id, 'SOURCE_UNAVAILABLE')
             return None
@@ -73,7 +75,8 @@ class QaWorker(TaskWorker):
             self.billing.before_submit(tx, task, attempt, claim, self.worker_id)
         return ProviderRequest(task_id=task.id, attempt_id=attempt.id,
             owner_id=task.owner_id, question=values['question'], selection=values['selection'],
-            max_output_tokens=values['config']['max_output_tokens'], purpose=self.purpose)
+            max_output_tokens=values['config']['max_output_tokens'],
+            purpose='ai_explanation' if task.kind == 'ai_explanation' else self.purpose)
 
     def _unknown(self, owner, claim, attempt):
         with self.database.transaction(owner) as tx:

@@ -18,6 +18,8 @@ import sqlalchemy as sa
 # explicitly; everywhere else, including CI, the module is not collected at all, so it
 # counts neither as passed nor as skipped.
 collect_ignore = [] if os.environ.get("PR03B_REAL_BROWSER") == "1" else ["test_auth_browser.py"]
+if not os.environ.get("INT3_RUNTIME_CONFIG"):
+    collect_ignore.append("test_int3_composition.py")
 # PR-04a's owned object-service runner explicitly enables its additional service suite.
 if os.environ.get("PR04A_OBJECT_INTEGRATION") != "1":
     collect_ignore.append("test_private_media.py")
@@ -26,9 +28,12 @@ if os.environ.get("PR04A_OBJECT_INTEGRATION") != "1":
 if os.environ.get("PR04B_DELETION_INTEGRATION") != "1":
     collect_ignore.append("test_deletion_lifecycle.py")
     collect_ignore.append("test_deletion_restore.py")
+    collect_ignore.append("test_int3_deletion_admission.py")
     collect_ignore.append("test_pr08c_v21.py")
     collect_ignore.append("test_pr08c_jobs.py")
     collect_ignore.append("test_pr08c_pool.py")
+    collect_ignore.append("test_int5_slides.py")
+    collect_ignore.append("test_int5_task_http.py")
 if os.environ.get("PR05B_CAPTURE_INTEGRATION") != "1":
     collect_ignore.append("test_capture_recovery.py")
     collect_ignore.append("test_capture_admission_switch.py")
@@ -37,6 +42,9 @@ if os.environ.get("PR05B_CAPTURE_INTEGRATION") != "1":
 if (os.environ.get("PR04B_DELETION_INTEGRATION") != "1"
         or os.environ.get("PR05B_CAPTURE_INTEGRATION") != "1"):
     collect_ignore.append("test_filetrans.py")
+    collect_ignore.append("test_int3_asr_worker.py")
+    collect_ignore.append("test_int5_classroom.py")
+    collect_ignore.append("test_int2_catalog.py")
 # PR-08b's VMware runner supplies the native browser and two owned object services.
 if os.environ.get("PR08B_SYNC_INTEGRATION") != "1":
     collect_ignore.append("test_pr08b_browser.py")

@@ -58,7 +58,8 @@ def select_context(sources: Iterable[Source], *, question: str, owner_id: UUID,
                    class_session_id: UUID, asked_at: datetime, anchor_ms: int,
                    scope: str = 'all', start_ms: int | None = None,
                    end_ms: int | None = None, input_token_budget: int = 8192,
-                   max_output_tokens: int = 1024, max_entries: int = 12) -> ContextSelection:
+                   max_output_tokens: int = 1024, max_entries: int = 12,
+                   purpose: str = 'ai_question') -> ContextSelection:
     if (not isinstance(question, str) or not question.strip() or len(question) > 12_000
             or not isinstance(owner_id, UUID) or not isinstance(class_session_id, UUID)
             or not isinstance(asked_at, datetime)
@@ -106,7 +107,7 @@ def select_context(sources: Iterable[Source], *, question: str, owner_id: UUID,
         raise QaRejected('CONTEXT_EMPTY')
     if not visible:
         raise QaRejected('CONTEXT_INSUFFICIENT')
-    base_tokens = input_token_bound(question, ())
+    base_tokens = input_token_bound(question, (), purpose=purpose)
     # Leave room for per-excerpt JSON framing. Token counts use UTF-8 bytes,
     # including both system/user messages, rather than a language-specific ratio.
     available = input_token_budget - base_tokens - 200
@@ -139,7 +140,7 @@ def select_context(sources: Iterable[Source], *, question: str, owner_id: UUID,
                              excerpt_start=start, excerpt_end=end,
                              token_bound=len(excerpt.encode('utf-8')))
         proposed = (*entries, entry)
-        if input_token_bound(question, proposed) > input_token_budget:
+        if input_token_bound(question, proposed, purpose=purpose) > input_token_budget:
             reasons.add('input_budget')
             continue
         if len(entries) >= max_entries:
@@ -155,5 +156,5 @@ def select_context(sources: Iterable[Source], *, question: str, owner_id: UUID,
         reasons.add('partial_source_coverage')
     if not candidates[0][0]:
         reasons.add('no_lexical_match')
-    return ContextSelection(entries=entries, token_bound=input_token_bound(question, entries),
+    return ContextSelection(entries=entries, token_bound=input_token_bound(question, entries, purpose=purpose),
                             scope_complete=complete, reasons=tuple(sorted(reasons)))

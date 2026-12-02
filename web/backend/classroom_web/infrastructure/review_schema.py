@@ -12,13 +12,19 @@ review_batches = _table('review_batches', [
     sa.Column('snapshot_id', UUID(as_uuid=True), nullable=False),
     sa.Column('source_keys', JSONB, nullable=False),
     sa.Column('task_id', UUID(as_uuid=True)), sa.Column('child_plan_id', UUID(as_uuid=True)),
+    sa.Column('frozen_batch_index', sa.Integer), sa.Column('reused_batch_id', UUID(as_uuid=True)),
 ], unique=[('review_batches_owner_id_id_key', ['owner_id', 'id']),
            ('review_batches_owner_id_plan_id_batch_index_key', ['owner_id', 'plan_id', 'batch_index']),
            ('review_batches_owner_id_task_id_key', ['owner_id', 'task_id'])],
 foreign=[(['owner_id', 'plan_id', 'class_session_id'], ['generation_plans.owner_id', 'generation_plans.id', 'generation_plans.class_session_id'], {}),
          (['owner_id', 'snapshot_id', 'class_session_id'], ['source_snapshots.owner_id', 'source_snapshots.id', 'source_snapshots.class_session_id'], {}),
          (['owner_id', 'task_id'], ['tasks.owner_id', 'tasks.id'], {}),
-         (['owner_id', 'child_plan_id', 'class_session_id'], ['generation_plans.owner_id', 'generation_plans.id', 'generation_plans.class_session_id'], {})])
+         (['owner_id', 'child_plan_id', 'class_session_id'], ['generation_plans.owner_id', 'generation_plans.id', 'generation_plans.class_session_id'], {}),
+         (['owner_id', 'reused_batch_id'], ['review_batches.owner_id', 'review_batches.id'],
+          dict(name='review_batches_owner_id_reused_batch_id_fkey'))])
+sa.Index('uq_review_retry_index', review_batches.c.owner_id, review_batches.c.plan_id,
+         review_batches.c.frozen_batch_index, unique=True,
+         postgresql_where=review_batches.c.frozen_batch_index.is_not(None))
 
 
 review_documents = _table('review_documents', [

@@ -100,6 +100,7 @@ course_material_versions = sa.Table("course_material_versions", metadata, *_base
 class_sessions = sa.Table("class_sessions", metadata, *_base(owner=True, mutable=True),
     sa.Column("course_id", UUID(as_uuid=True), nullable=False),
     sa.Column("title", sa.Text, nullable=False),
+    sa.Column("language", sa.Text, nullable=False),
     sa.Column("scheduled_class_ref", UUID(as_uuid=True)),
     sa.Column("course_material_version_id", UUID(as_uuid=True), nullable=False),
     sa.Column("capture_status", sa.Text, nullable=False),
@@ -114,6 +115,7 @@ class_sessions = sa.Table("class_sessions", metadata, *_base(owner=True, mutable
               server_default='{"schema_version":1,"enabled":false}'),
     _parent("class_sessions", "course_id", "courses"),
     _parent("class_sessions", "course_material_version_id", "course_material_versions"),
+    sa.CheckConstraint("language IN ('auto','en','zh','mixed')", name="language"),
     sa.CheckConstraint("scheduled_class_ref IS NULL", name="no_schedule"),
     # Removed only when the transcript-owning migration supplies its composite FK.
 )

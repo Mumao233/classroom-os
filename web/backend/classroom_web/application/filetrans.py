@@ -20,11 +20,10 @@ PATHS = frozenset((
     '/tasks/{task_id}', '/tasks/{task_id}/cancel', '/tasks/{task_id}/retry',
     '/tasks/{task_id}/reconcile', '/class-sessions/{class_session_id}/transcript-versions',
     '/transcript-versions/{version_id}/segments', '/class-sessions/{class_session_id}/adopt-transcript',
-    '/class-sessions/{class_session_id}',
 ))
 OPERATIONS = frozenset(('prepareGeneration', 'getGenerationPlan', 'executeGeneration',
     'getTask', 'cancelTask', 'retryTask', 'reconcileTask', 'listTranscriptVersions',
-    'listTranscriptSegments', 'adoptTranscriptVersion', 'getClassSession'))
+    'listTranscriptSegments', 'adoptTranscriptVersion'))
 WRITES = frozenset(('prepareGeneration', 'executeGeneration', 'retryTask', 'cancelTask',
                     'reconcileTask', 'adoptTranscriptVersion'))
 
@@ -86,13 +85,7 @@ class FiletransService:
                     else:
                         transcripts = PgTranscriptRepository(tx)
                         class_id = identifier(params['class_session_id'])
-                        if operation == 'adoptTranscriptVersion':
-                            value = transcripts.adopt(class_id, body, op_id)
-                        else:
-                            classroom = transcripts.classroom(class_id)
-                            if 'revision' in params and params['revision'] != classroom.revision:
-                                raise RevisionConflict(classroom.revision)
-                            value = transcripts.class_view(classroom)
+                        value = transcripts.adopt(class_id, body, op_id)
             if task_for_accounting is not None:
                 self.lifecycle.synchronize(principal.user_id, task_for_accounting)
             return AuthReply(value)

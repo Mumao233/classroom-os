@@ -38,6 +38,8 @@ class FiletransWorker:
             with self.service.database.transaction(owner) as tx:
                 repo, plan = self._input(tx, claim.id)
                 sources = repo.verify(plan)
+                # Even a legacy frozen plan locks its classroom language.
+                language = tx.catalog.get_class_session(plan['class_session_id']).language
                 tx.billing._switches(KIND)
             parts = []
             for chunk, obj in sources:
@@ -49,12 +51,12 @@ class FiletransWorker:
                     repo.recheck_part(run['class_session_id'], chunk, obj)
                 # Each new private read needs its own authorization, without
                 # holding classroom or billing locks over object-store I/O.
-                parts.append(self._part(chunk, obj))
+                parts.append(self._part(chunk, obj, language))
             return tuple(parts)
         finally:
             DEADLINE.reset(token)
 
-    def _part(self, chunk, obj):
+    def _part(self, chunk, obj, language):
         # Validate the complete immutable object but expose only the selected
         # PCM slice to the synthetic adapter via its digest and exact byte count.
         self.service.require_ready(new=True)
@@ -68,7 +70,7 @@ class FiletransWorker:
         start = 2 * (chunk['first'] - chunk['source_first'])
         end = 2 * (chunk['last'] - chunk['source_first'])
         selected = block[start:end]
-        return FilePart(chunk, sha256(selected).hexdigest(), len(selected))
+        return FilePart(chunk, sha256(selected).hexdigest(), len(selected), language)
 
     def _authorize(self, owner, claim, parts):
         with self.service.database.transaction(owner) as tx:
