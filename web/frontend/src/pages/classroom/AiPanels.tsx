@@ -1,9 +1,9 @@
 import { useRef, useState } from 'react';
 import type { components } from '../../generated/openapi';
-import type { ApiClient } from '../../api/client';
+import { ApiClientError, type ApiClient } from '../../api/client';
 import { describeError, useAppData, useInvalidateAccount } from '../../features/data';
-import { isDefinitiveRejection, useClassQuestions, useDraft, useQuestion, useTasks } from '../../features/classroom';
-import { TASK_LABEL, TASK_STATE_LABEL, formatYuan } from '../../domain/classroom';
+import { isDefinitiveRejection, textDigest, useClassQuestions, useDraft, useQuestion, useTasks } from '../../features/classroom';
+import { TASK_LABEL, TASK_STATE_LABEL, formatYuan, type TimedFinal } from '../../domain/classroom';
 import { Citations } from '../Citations';
 import { PlanDialog } from './PlanDialog';
 import styles from './classroom.module.css';
@@ -11,7 +11,11 @@ import styles from './classroom.module.css';
 type S = components['schemas'];
 type Scope = S['GenerationPlanRequest']['scope'];
 
-/** Prepare a frozen plan (no dispatch, no charge) and open the confirmation dialog. */
+/**
+ * Prepare a frozen plan (no dispatch, no charge) and open the confirmation dialog. When the chosen range does
+ * not fit one request, the plan of the part that fits is prepared; the dialog then says what is left out and
+ * sends it only after its own confirmation.
+ */
 function usePlanFlow(classId: string) {
   const { api } = useAppData();
   const invalidate = useInvalidateAccount();
@@ -19,10 +23,18 @@ function usePlanFlow(classId: string) {
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [submitted, setSubmitted] = useState<S['Task'] | null>(null);
-  const prepare = async (request: S['GenerationPlanRequest']) => {
+  const prepare = async (build: () => S['GenerationPlanRequest'] | Promise<S['GenerationPlanRequest']>) => {
     setBusy(true); setError(null); setSubmitted(null);
-    try { setPlan({ value: await api.createPlan(classId, request, crypto.randomUUID()), scope: request.scope }); }
-    catch (caught) { setError(caught); } finally { setBusy(false); }
+    try {
+      const request = await build();
+      let value: S['GenerationPlan'];
+      try { value = await api.createPlan(classId, request, crypto.randomUUID()); }
+      catch (caught) {
+        if (!(caught instanceof ApiClientError) || caught.status !== 409 || caught.code !== 'CONTEXT_INSUFFICIENT' || request.accept_partial_scope) throw caught;
+        value = await api.createPlan(classId, { ...request, accept_partial_scope: true }, crypto.randomUUID());
+      }
+      setPlan({ value, scope: request.scope });
+    } catch (caught) { setError(caught); } finally { setBusy(false); }
   };
   const dialog = <PlanDialog key={plan?.value.id ?? 'none'} plan={plan?.value ?? null} scope={plan?.scope ?? 'all'} onClose={() => setPlan(null)}
     onExecuted={task => { setPlan(null); setSubmitted(task); void invalidate(); }} />;
@@ -114,17 +126,20 @@ function Explanation({ questionId }: { questionId: string }) {
 }
 
 /** UI-CLASS-09 on-demand explanation: a request is prepared only when the user picks a scope. */
-export function ExplanationPanel({ classId, blockedReason, transcriptReason, slidesAvailable }: { classId: string; blockedReason: string | null; transcriptReason: string | null; slidesAvailable: boolean }) {
+export function ExplanationPanel({ classId, blockedReason, transcriptReason, slidesAvailable, thoughtGroup }: { classId: string; blockedReason: string | null; transcriptReason: string | null; slidesAvailable: boolean; thoughtGroup: readonly TimedFinal[] }) {
   const flow = usePlanFlow(classId);
   const tasks = useTasks(classId);
   const answers = (tasks.data?.items ?? []).filter(task => task.kind === 'ai_explanation' && task.state === 'succeeded' && task.result_id !== null)
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
-  const scopeReason = (scope: Scope) => blockedReason ?? (scope === 'slides' ? (slidesAvailable ? null : '还没有可解释的课件图片。') : transcriptReason);
+  const scopeReason = (scope: Scope) => blockedReason ?? (scope === 'slides' ? (slidesAvailable ? null : '还没有可解释的课件图片。') : transcriptReason ?? (scope === 'thought_group' && !thoughtGroup.length ? '最新的字幕没有时间位置，不能按意群解释。' : null));
+  // A thought group is exactly the segments named here; the server never guesses its boundary.
+  const explain = (scope: Scope) => flow.prepare(async () => ({ kind: 'ai_explanation', scope, include_images: scope === 'slides', accept_partial_scope: false,
+    seen_sources: scope !== 'thought_group' ? [] : await Promise.all(thoughtGroup.map(async item => ({ kind: 'transcript_segment' as const, id: item.segmentId, revision_id: item.segmentRevisionId, content_sha256: await textDigest(item.text) }))) }));
   const notes = [...new Set(EXPLAIN_SCOPES.map(item => scopeReason(item.scope)).filter((reason): reason is string => reason !== null))];
   return <div className={styles.stack}>
     <p className={`${styles.small} ${styles.muted}`}>按需解释：选择范围后先显示将发送的内容与费用，确认后才请求。自动解释默认关闭。</p>
     <div className={styles.row} role="group" aria-label="解释范围">{EXPLAIN_SCOPES.map(item => <button key={item.scope} type="button" className={styles.buttonSecondary} disabled={scopeReason(item.scope) !== null || flow.busy}
-      onClick={() => void flow.prepare({ kind: 'ai_explanation', scope: item.scope, seen_sources: [], include_images: item.scope === 'slides', accept_partial_scope: false })}>解释{item.label}</button>)}</div>
+      onClick={() => void explain(item.scope)}>解释{item.label}</button>)}</div>
     {notes.map(note => <p key={note} className={`${styles.small} ${styles.muted}`}>{note}</p>)}
     {flow.error !== null && <p className={styles.error} role="alert">{describeError(flow.error)}</p>}
     {flow.submitted && <p className={styles.small} role="status">已提交解释请求，完成后显示在下方。</p>}
@@ -143,7 +158,7 @@ export function QaPanel({ classId, disabled, disabledReason }: { classId: string
   const tasks = useTasks(classId);
   const explanations = new Set((tasks.data?.items ?? []).filter(task => task.kind === 'ai_explanation').map(task => task.id));
   const items = (questions.data?.items ?? []).filter(item => !explanations.has(item.task_id)).sort((a, b) => b.created_at.localeCompare(a.created_at));
-  const submit = () => void flow.prepare({ kind: 'ai_question', scope: 'recent120', question: draft.trim(), seen_sources: [], include_images: false, accept_partial_scope: false });
+  const submit = () => void flow.prepare(() => ({ kind: 'ai_question', scope: 'recent120', question: draft.trim(), seen_sources: [], include_images: false, accept_partial_scope: false }));
   return <div className={styles.stack}>
     <div className={styles.field}>
       <label htmlFor={`question-${classId}`}>向 AI 提问（基于最近 2 分钟的正式字幕）</label>

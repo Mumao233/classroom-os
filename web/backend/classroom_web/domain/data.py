@@ -91,6 +91,7 @@ class MaterialVersion:
 class ClassSession(MutableRecord):
     course_id: UUID
     title: str
+    language: str
     scheduled_class_ref: UUID | None
     course_material_version_id: UUID
     capture_status: str

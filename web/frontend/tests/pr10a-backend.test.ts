@@ -340,7 +340,7 @@ describe('PR-10a review round 2 regressions', () => {
 
   it('time scopes only freeze wholly contained finals; marked uses marked sources; whole class includes untimed finals', () => {
     const { backend, call } = harness();
-    const request = (scope: string) => ({ kind: 'ai_explanation', scope, seen_sources: [], include_images: false, accept_partial_scope: false });
+    const request = (scope: string) => ({ kind: 'ai_question', question: '为什么？', scope, seen_sources: [], include_images: false, accept_partial_scope: false });
     const recent = call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, request('recent30')).body as S['GenerationPlan'];
     const segments = backend.classroomStore('A').segments;
     for (const ref of recent.source_snapshot!.source_refs) {
@@ -380,7 +380,7 @@ describe('PR-10a review round 2 regressions', () => {
 
   it('a newer transcript revision keeps the frozen one resolvable for an explicit original-snapshot send', () => {
     const { backend, call } = harness();
-    const plan = call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, { kind: 'ai_explanation', scope: 'all', seen_sources: [], include_images: false, accept_partial_scope: false }).body as S['GenerationPlan'];
+    const plan = call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, { kind: 'ai_explanation', scope: 'recent120', seen_sources: [], include_images: false, accept_partial_scope: false }).body as S['GenerationPlan'];
     const ref = plan.source_snapshot!.source_refs.find(item => item.kind === 'transcript_segment')!;
     const segment = backend.classroomStore('A').segments.find(item => item.id === ref.id)!;
     backend.persistFinal('A', { classId: ENDED, streamId: '5e000000-0000-4000-8000-000000000031', segmentId: segment.id, segmentRevisionId: '5e000000-0000-4000-8000-000000000033', versionId: segment.transcript_version_id, text: '修订', startMs: segment.start_ms, endMs: segment.end_ms, revision: segment.revision + 1 });
@@ -518,7 +518,7 @@ describe('PR-10a review round 3 regressions', () => {
     const { backend, call } = harness();
     const bucket = () => ({ ...(call('A', 'GET', '/me/quota').body as S['QuotaView']).buckets.find(item => item.kind === 'interactive_month_count')! });
     const execute = () => {
-      const plan = call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, { kind: 'ai_explanation', scope: 'all', seen_sources: [], include_images: false, accept_partial_scope: false }).body as S['GenerationPlan'];
+      const plan = call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, { kind: 'ai_explanation', scope: 'recent120', seen_sources: [], include_images: false, accept_partial_scope: false }).body as S['GenerationPlan'];
       return call('A', 'POST', `/generation-plans/${plan.id}/execute`, { plan_sha256: plan.plan_sha256, confirmed_destination_revision: plan.destination.configuration_revision, confirm_send: true, confirm_images: false, confirm_original_snapshot: false, confirm_partial_scope: false }).body as S['Task'];
     };
     const start = bucket();
@@ -537,7 +537,7 @@ describe('PR-10a review round 3 regressions', () => {
 
   it('source references carry the digest of the immutable revision they name (P2)', () => {
     const { backend, call } = harness();
-    const plan = () => call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, { kind: 'ai_explanation', scope: 'all', seen_sources: [], include_images: false, accept_partial_scope: false }).body as S['GenerationPlan'];
+    const plan = () => call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, { kind: 'ai_explanation', scope: 'recent120', seen_sources: [], include_images: false, accept_partial_scope: false }).body as S['GenerationPlan'];
     const first = plan().source_snapshot!.source_refs.find(item => item.kind === 'transcript_segment')!;
     const segment = backend.classroomStore('A').segments.find(item => item.id === first.id)!;
     expect(first.content_sha256).toBe(sha256Hex(segment.text));

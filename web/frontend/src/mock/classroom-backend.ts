@@ -119,6 +119,7 @@ const only = (body: Record<string, unknown>, keys: string[]) => Object.keys(body
 const iso = (ms: number) => new Date(ms).toISOString().replace('.000Z', 'Z');
 
 export const MOCK_DESTINATION: S['Destination'] = { provider: 'mock', model: 'synthetic-model', region: 'local', configuration_revision: 'mock-destination-1' };
+const mockAnswer = (kind: S['Task']['kind']) => `合成${kind === 'ai_question' ? '回答' : '解释'}：这是开发预览中的示例回答，没有调用任何模型。`;
 const CAPTURE_KEYS = ['capture_epoch_id', 'fence_token', 'last_local_seq', 'last_sample', 'client_monotonic_ms'];
 
 /** Synthetic records for seeded, already ended classes (record page and processing page demos). */
@@ -586,7 +587,14 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
       return ok(next);
     });
 
-    case 'POST /class-sessions/:id/generation-plans': return h.idempotent(key, `plan:${id}`, body, () => planFor(store, host, h, id, body));
+    case 'POST /class-sessions/:id/generation-plans': {
+      const reply = h.idempotent(key, `plan:${id}`, body, () => planFor(store, host, h, id, body));
+      const record = reply.status === 201 ? store.plans.get((reply.body as S['GenerationPlan']).id) : undefined;
+      if (!record) return reply;
+      // A replayed receipt embeds the frozen text too, so it is authorised like a read.
+      const status = sourceStatus(store, record.plan, h.now(), findSession(record.plan.class_session_id));
+      return status === 'unavailable' ? h.error(404, 'SOURCE_UNAVAILABLE', '来源已不可用') : ok({ ...record.plan, source_status: status }, 201);
+    }
     case 'GET /generation-plans/:id': {
       const record = store.plans.get(id);
       if (!record || !findSession(record.plan.class_session_id)) return h.error(404, 'NOT_FOUND', '计划不存在');
@@ -637,7 +645,6 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
       store.tasks.push(next);
       record.taskId = next.id;
       if (bucket) store.reservations.set(next.id, { bucket: bucket.kind, units: plan.quota_units, phase: 'reserved' });
-      if (plan.source_snapshot) host.freezeSnapshot(plan.source_snapshot);
       if (plan.kind === 'ai_question' || plan.kind === 'ai_explanation') host.addQuestion({ id: h.newId(), revision: 1, created_at: created, updated_at: created, class_session_id: plan.class_session_id, task_id: next.id,
         source_snapshot_id: plan.source_snapshot!.id, question: plan.kind === 'ai_question' ? record.request.question ?? '' : `解释${EXPLAINED[record.request.scope] ?? '所选内容'}`, answer_markdown: null, state: 'queued', understood: false, cited_source_ids: [] });
       syncAi(store, host, h, plan.class_session_id);
@@ -939,6 +946,10 @@ function planFor(store: ClassroomStore, host: ClassroomHost, h: ClassroomHelpers
   const kind = body.kind as S['GenerationPlan']['kind'];
   if (kind === 'asr_retranscribe') return retranscribePlan(store, h, session, body);
   if (kind === 'ai_question' && (typeof body.question !== 'string' || body.question.trim().length === 0 || body.question.length > 2000)) return h.error(400, 'VALIDATION_FAILED', '请输入问题');
+  // An explanation covers one of four selections; only the slides one sends images, and the server words the prompt.
+  if (kind === 'ai_explanation' && (!['recent30', 'recent120', 'thought_group', 'slides'].includes(String(body.scope)) || 'question' in body || (body.include_images === true && body.scope !== 'slides'))) return h.error(400, 'VALIDATION_FAILED', '解释范围无效');
+  // A thought group is the named segments. Nothing in the transcript tells the server where one begins.
+  if (body.scope === 'thought_group' && !body.seen_sources.length) return h.error(409, 'SOURCE_UNAVAILABLE', '请先选定意群的字幕');
   if (body.scope === 'range' && !(nonNegative(body.start_ms) && nonNegative(body.end_ms) && (body.end_ms as number) > (body.start_ms as number))) return h.error(400, 'VALIDATION_FAILED', '范围需要起止时间');
   const quota = host.quota();
   const bucketKind = kind === 'review_summary' ? 'summary_month_count' : 'interactive_month_count';
@@ -952,22 +963,32 @@ function planFor(store: ClassroomStore, host: ClassroomHost, h: ClassroomHelpers
   const allFinals = store.segments.filter(item => item.class_session_id === classId && item.kind === 'machine' && item.status === 'final' && active.has(item.transcript_version_id));
   const finals = allFinals.filter(item => item.start_ms !== null);
   const latestEnd = Math.max(0, ...finals.map(item => item.end_ms ?? item.start_ms ?? 0));
-  const window = body.scope === 'recent30' ? 30_000 : body.scope === 'recent120' ? 120_000 : body.scope === 'thought_group' ? 45_000 : null;
+  const window = body.scope === 'recent30' ? 30_000 : body.scope === 'recent120' ? 120_000 : null;
   const anchor = nonNegative(body.anchor_ms) ? body.anchor_ms as number : latestEnd;
-  const slides = store.slides.filter(item => item.class_session_id === classId && !item.removed);
+  let slides = store.slides.filter(item => item.class_session_id === classId && !item.removed);
   if (body.scope === 'slides') {
     if (!slides.length) return h.error(409, 'SOURCE_UNAVAILABLE', '还没有可用的课件图片，暂不能解释课件');
     if (body.include_images !== true) return h.error(400, 'VALIDATION_FAILED', '解释课件需要确认发送图片');
   }
   const within = (from: number, to: number) => finals.filter(item => item.start_ms !== null && item.end_ms !== null && item.start_ms >= from && item.end_ms <= to);
   const markedIds = new Set(store.marks.filter(item => item.class_session_id === classId && item.anchor.kind === 'source' && item.anchor.source_ref.kind === 'transcript_segment').map(item => (item.anchor as { source_ref: S['SourceRef'] }).source_ref.id));
-  const selected = body.scope === 'slides' ? []
+  let selected = body.scope === 'slides' ? []
     : body.scope === 'range' ? within(body.start_ms as number, body.end_ms as number)
       : window !== null ? within(anchor - window, anchor)
         : body.scope === 'marked' ? allFinals.filter(item => markedIds.has(item.id))
           : allFinals;
   if (selected.length === 0 && body.scope !== 'slides') return h.error(409, 'SOURCE_UNAVAILABLE', '所选范围还没有正式转写，暂不能生成');
 
+  const segmentRef = (item: S['TranscriptSegment']): S['SourceRef'] => ({ kind: 'transcript_segment', id: item.id, revision_id: item.segment_revision_id, content_sha256: segmentDigest(item) });
+  const slideRef = (item: S['Slide']): S['SourceRef'] => ({ kind: 'slide_version', id: item.id, revision_id: item.version_id, content_sha256: slideDigest(store, item) });
+  const seen = body.seen_sources as S['SourceRef'][];
+  if (seen.length) {
+    // Named sources narrow the selection to exactly those versions; an empty list leaves the choice to the server.
+    const names = (ref: S['SourceRef']) => seen.some(item => item.kind === ref.kind && item.id === ref.id && item.revision_id === ref.revision_id && item.content_sha256 === ref.content_sha256);
+    selected = selected.filter(item => names(segmentRef(item)));
+    slides = slides.filter(item => names(slideRef(item)));
+    if (selected.length + slides.length !== seen.length) return h.error(409, 'SOURCE_CHANGED', '所选来源已更新，请重新选择');
+  }
   // Missing material is explicit: the class is still recording, audio is missing, or ASR has not finished.
   const manifest = store.manifests.get(classId);
   const missing: string[] = [];
@@ -977,11 +998,19 @@ function planFor(store: ClassroomStore, host: ClassroomHost, h: ClassroomHelpers
     if (outstanding) missing.push(`原音有 ${outstanding} 个分片尚未持久确认`);
     if (session.flows.asr !== 'succeeded') missing.push('转写尚未全部完成');
   }
+  const images = body.include_images ? slides.length : 0;
+  if (kind === 'review_summary') {
+    if (selected.length + images > 512) return h.error(429, 'SOURCE_LIMIT', '一次最多引用 512 段来源');
+  } else if (selected.length + images > 12) {
+    // Interactive requests cite at most twelve sources. Images are never dropped silently.
+    if (images > 12 || !body.accept_partial_scope) return h.error(409, 'CONTEXT_INSUFFICIENT', '所选范围超过 12 段来源，可以缩小范围，或明确选择只用最近的部分');
+    selected = images === 12 ? [] : selected.slice(images - 12);
+    missing.push('entry_limit', 'partial_source_coverage');
+  }
   if (missing.length && !body.accept_partial_scope) return h.error(409, 'SOURCE_UNAVAILABLE', `材料尚未齐全：${missing.join('；')}。可以等待，或明确选择按部分范围生成。`);
 
   const created = h.now();
-  const refs: S['SourceRef'][] = selected.map(item => ({ kind: 'transcript_segment', id: item.id, revision_id: item.segment_revision_id, content_sha256: segmentDigest(item) }));
-  if (body.include_images) for (const slide of slides) refs.push({ kind: 'slide_version', id: slide.id, revision_id: slide.version_id, content_sha256: slideDigest(store, slide) });
+  const refs = [...selected.map(segmentRef), ...(body.include_images ? slides.map(slideRef) : [])];
   const items = numbered(refs.map(ref => {
     const segment = selected.find(item => ref.kind === 'transcript_segment' && item.id === ref.id);
     if (segment) return textSource(classId, ref, segment.text, segment.start_ms, segment.end_ms, segment.created_at);
@@ -997,6 +1026,8 @@ function planFor(store: ClassroomStore, host: ClassroomHost, h: ClassroomHelpers
     estimated_batches: kind === 'review_summary' ? Math.max(1, Math.ceil(selected.length / 40)) : 1, maximum_cost_microyuan: kind === 'review_summary' ? '120000' : '20000', quota_units: 1,
     expires_at: iso(Date.parse(created) + 10 * 60_000), source_status: 'unchanged', contains_images: Boolean(body.include_images) && slides.length > 0 };
   store.plans.set(plan.id, { plan, request: body as unknown as S['GenerationPlanRequest'], taskId: null });
+  // The preview can be opened before anything is sent.
+  host.freezeSnapshot(snapshot);
   return { status: 201, body: plan };
 }
 
@@ -1039,7 +1070,7 @@ export function advanceTask(store: ClassroomStore, host: ClassroomHost, h: Class
   moveReservation(store, host, taskId, outcome === 'running' ? 'submitted' : outcome === 'succeeded' ? 'settled' : outcome === 'unknown' ? 'unknown' : found.state === 'running' ? 'settled' : 'released');
   if (next.kind === 'ai_question' || next.kind === 'ai_explanation') {
     const frozen = originPlan(store, next)?.plan.source_snapshot;
-    host.updateQuestion(taskId, { state: outcome, answer_markdown: outcome === 'succeeded' ? `合成${next.kind === 'ai_question' ? '回答' : '解释'}：这是开发预览中的示例回答，没有调用任何模型。` : null,
+    host.updateQuestion(taskId, { state: outcome, answer_markdown: outcome === 'succeeded' ? mockAnswer(next.kind) : null,
       cited_source_ids: outcome === 'succeeded' && frozen?.items.length ? [frozen.items[0].alias] : [] });
   }
   if (next.kind === 'review_summary' && outcome === 'succeeded' && next.class_session_id) {
@@ -1160,9 +1191,19 @@ export function projectTask(store: ClassroomStore, host: ClassroomHost, h: Class
   const existing = store.tasks.find(item => item.id === input.id);
   if (existing && (existing.revision >= input.revision || existing.class_session_id !== input.classId)) return false;
   const now = h.now();
+  let snapshotId = existing?.source_snapshot_id ?? null;
+  if (!existing) {
+    // An event names only the task. Its snapshot froze nothing of this classroom, but it and the question can be opened.
+    snapshotId = h.newId();
+    host.freezeSnapshot({ id: snapshotId, class_session_id: input.classId, snapshot_sha256: hex(4094), source_refs: [], items: [], start_ms: null, end_ms: null, scope_complete: true, missing_reasons: [], created_at: now });
+    host.addQuestion({ id: h.newId(), revision: 1, created_at: now, updated_at: now, class_session_id: input.classId, task_id: input.id, source_snapshot_id: snapshotId,
+      question: '解释所选内容', answer_markdown: null, state: 'queued', understood: false, cited_source_ids: [] });
+  }
+  const result = input.state === 'succeeded' ? host.questionOf(input.id)?.id ?? existing?.result_id ?? null : null;
   const next: S['Task'] = existing
-    ? { ...existing, revision: input.revision, updated_at: now, state: input.state, may_have_charged: input.mayHaveCharged, provider_outcome: input.state === 'unknown' ? 'unknown' : existing.provider_outcome }
-    : { ...task({ id: input.id, classId: input.classId, kind: 'ai_explanation', state: input.state, created: now, mayHaveCharged: input.mayHaveCharged, providerOutcome: input.state === 'unknown' ? 'unknown' : 'not_submitted', snapshotId: null }), revision: input.revision };
+    ? { ...existing, revision: input.revision, updated_at: now, state: input.state, may_have_charged: input.mayHaveCharged, provider_outcome: input.state === 'unknown' ? 'unknown' : existing.provider_outcome, result_id: result }
+    : { ...task({ id: input.id, classId: input.classId, kind: 'ai_explanation', state: input.state, created: now, mayHaveCharged: input.mayHaveCharged, providerOutcome: input.state === 'unknown' ? 'unknown' : 'not_submitted', snapshotId }), revision: input.revision, result_id: result };
+  if (next.kind === 'ai_question' || next.kind === 'ai_explanation') host.updateQuestion(input.id, { state: input.state, answer_markdown: input.state === 'succeeded' ? mockAnswer(next.kind) : null });
   store.tasks = existing ? store.tasks.map(item => item.id === input.id ? next : item) : [...store.tasks, next];
   syncAi(store, host, h, input.classId);
   return true;

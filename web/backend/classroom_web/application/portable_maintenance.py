@@ -29,6 +29,9 @@ class PortableMaintenance:
         if initial['incidents']:
             self.logger.critical('Portable object erasure incident. count=%d', initial['incidents'])
         self.transfers.deletion.expire_due(batch=50, rounds=2)
+        _, waiting = self.transfers.deletion.accept_pending()
+        if waiting:
+            self.logger.warning('Deletion requests still waiting for the ledger. count=%d', waiting)
         self.worker.drain(limit=100)
         failed = 0
         settle = self.transfers.deletion.settle_seconds

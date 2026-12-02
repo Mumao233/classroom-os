@@ -5,8 +5,8 @@ import type { components } from '../../generated/openapi';
 import { ApiClientError } from '../../api/client';
 import { Dialog } from '../../ui';
 import { describeError, useAppData, useCourse, useInvalidateAccount, useMeta, usePreferences, useQuota } from '../../features/data';
-import { CONSENT_TEXT, commandCapture, reconcileCommand, startCapture, stopCapture, useClassSession, useClassroomShell, useMarks, useSlides, useTranscript, type BoundCapture, type CaptureConsent } from '../../features/classroom';
-import { buildTimeline, formatClock, preparationQuotaLines } from '../../domain/classroom';
+import { CONSENT_TEXT, commandCapture, reconcileCommand, startCapture, stopCapture, textDigest, useClassSession, useClassroomShell, useMarks, useSlides, useTranscript, type BoundCapture, type CaptureConsent } from '../../features/classroom';
+import { buildTimeline, currentThoughtGroup, formatClock, preparationQuotaLines } from '../../domain/classroom';
 import { flowItems } from '../../domain/flows';
 import { DataSourceNote } from '../common';
 import { TranscriptTimeline } from './TranscriptTimeline';
@@ -35,11 +35,6 @@ function effectiveFlows(session: S['ClassSession'], bound: BoundCapture | null, 
 export function FlowStrip({ flows }: { flows: S['FlowStates'] }) {
   return <ul className={styles.flows} aria-label="五项独立状态" data-testid="classroom-flows">{flowItems(flows).map(item =>
     <li key={item.key}><span className={`${styles.badge} ${toneClass[item.tone] ?? ''}`} data-flow={item.key} data-state={flows[item.key]}>{item.abnormal ? '! ' : ''}{item.name}：{item.label}</span></li>)}</ul>;
-}
-
-async function textDigest(text: string) {
-  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-  return [...new Uint8Array(hash)].map(value => value.toString(16).padStart(2, '0')).join('');
 }
 
 export function ClassroomLive() {
@@ -141,7 +136,7 @@ export function ClassroomLive() {
 
   const panels = {
     transcript: <TranscriptTimeline entries={entries} label="课堂字幕" emptyText={phase === 'live' ? '正在等待转写结果。字幕会在服务器确认后出现。' : '还没有正式字幕。'} />,
-    explanation: <ExplanationPanel classId={classId} blockedReason={aiBlocked} transcriptReason={noFinal} slidesAvailable={slidesAvailable} />,
+    explanation: <ExplanationPanel classId={classId} blockedReason={aiBlocked} transcriptReason={noFinal} slidesAvailable={slidesAvailable} thoughtGroup={currentThoughtGroup(entries)} />,
     qa: <QaPanel classId={classId} disabled={(aiBlocked ?? noFinal) !== null} disabledReason={aiBlocked ?? noFinal} />,
   };
 

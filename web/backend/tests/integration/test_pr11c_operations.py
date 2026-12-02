@@ -64,7 +64,7 @@ def browser(m, *, actor=None, deletion=None, db=None, live_readers=False, sync_r
     db.cursor_secret = b'pr11c-test-only-stable-cursor-secret'
     service = OperationsService(auth=actor.service, database=db)
     review = ReviewBrowser(auth=actor.service, database=db, config={'enabled': True})
-    readers = dict(capture=m.capture, asr=m.asr, filetrans=m.ftrans) if live_readers else {}
+    readers = dict(capture=m.capture, asr=m.asr, filetrans=m.ftrans, catalog=m.catalog) if live_readers else {}
     sync = SyncBrowser(auth=actor.service, database=db, enabled=True) if sync_reads else None
     app = create_app(auth=actor.service, contract=contract(), origin='https://testserver',
                      business=CourseReader(auth=actor.service, database=db), review=review,
@@ -104,7 +104,7 @@ def note(tx, classroom, content, title='Synthetic note'):
 
 
 @pytest.mark.parametrize('mount', ['', '/pilot'])
-def test_search_redacts_success_and_failure_in_access_logs(d, caplog, monkeypatch, mount):
+def test_search_redacts_success_and_failure_in_access_logs(d, caplog, mount):
     marker = 'PR11C_PRIVATE_SEARCH_SENTINEL'
     logger = logging.getLogger('uvicorn.access')
     caplog.set_level(logging.INFO, logger=logger.name)
@@ -131,9 +131,8 @@ def test_search_redacts_success_and_failure_in_access_logs(d, caplog, monkeypatc
     with browser(d, app_wrapper=lambda app: mounted(capture_access(app))) as member:
         assert result(search(member, marker + mount.strip('/')))['items'][0]['title'] == marker + mount.strip('/')
         assert result(search(member, marker, limit=101), 422)['error']['code'] == 'VALIDATION_FAILED'
-        with monkeypatch.context() as changes:
-            changes.setattr(d.deletion, 'ready', False)
-            assert result(search(member, marker), 503)['error']['code'] == 'SERVICE_DISABLED'
+        d.deletion.reconcile(admit=False)
+        assert result(search(member, marker), 503)['error']['code'] == 'SERVICE_DISABLED'
     access_lines = [record.getMessage() for record in caplog.records if record.name == logger.name]
     assert [line for line in access_lines if line.startswith(f'GET {mount}{BASE}/search')] == [
         f'GET {mount}{BASE}/search {status}' for status in (200, 422, 503)]

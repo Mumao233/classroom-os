@@ -212,4 +212,5 @@ def register_media(app, *, media, contract, secure, request_context, check, body
         if path.startswith('/media/'):
             for method, operation in operations.items():
                 if method in ('get','post','put'):
-                    app.add_api_route(prefix+path, endpoint(path, method, operation), methods=[method.upper()])
+                    app.add_api_route(prefix+path, endpoint(path, method, operation), methods=[method.upper()],
+                                      operation_id=operation['operationId'])

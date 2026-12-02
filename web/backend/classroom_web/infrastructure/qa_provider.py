@@ -11,14 +11,16 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..domain.billing import Usage
-from ..domain.qa import (ProviderFailure, ProviderReply, ProviderRequest,
+from ..domain.qa import (ProviderFailure, ProviderReply, ProviderRequest, SlideEntry,
                         input_token_bound, messages_for)
 from ..domain.tasks import validate_json_output
 
 
-def _check_request(request: ProviderRequest, *, context_limit: int, output_limit: int):
+def _check_request(request: ProviderRequest, *, context_limit: int, output_limit: int, simulation=False):
     entries = request.selection.entries
-    if (request.purpose not in ('ai_question', 'review_summary', 'review_cards')
+    simulated_explanation = simulation and request.purpose == 'ai_explanation'
+    if ((request.purpose not in ('ai_question', 'review_summary', 'review_cards') and not simulated_explanation)
+            or (any(isinstance(entry, SlideEntry) for entry in entries) and not simulated_explanation)
             or not isinstance(request.question, str) or not request.question.strip()
             or len(request.question) > 12_000 or not 1 <= len(entries) <= 64
             or type(request.max_output_tokens) is not int
@@ -27,19 +29,24 @@ def _check_request(request: ProviderRequest, *, context_limit: int, output_limit
                 request.question, entries, purpose=request.purpose)
             or request.selection.token_bound + request.max_output_tokens > context_limit):
         raise ProviderFailure('INVALID_REQUEST', retryable=False, may_have_charged=False)
-    classrooms = {entry.source.class_session_id for entry in entries}
+    classrooms = {entry.class_session_id if isinstance(entry, SlideEntry)
+                  else entry.source.class_session_id for entry in entries}
     if (len(classrooms) != 1 or any(not isinstance(entry.alias, str) for entry in entries)
             or len({entry.alias for entry in entries}) != len(entries)):
         raise ProviderFailure('INVALID_REQUEST', retryable=False, may_have_charged=False)
     for index, entry in enumerate(entries, 1):
-        valid_alias = entry.alias == f'S{index}' if request.purpose == 'ai_question' else (
+        valid_alias = entry.alias == f'S{index}' if request.purpose in ('ai_question','ai_explanation') else (
             isinstance(entry.alias, str) and re.fullmatch(r'S[1-9][0-9]{0,2}', entry.alias)
             and int(entry.alias[1:]) <= 512)
+        if isinstance(entry, SlideEntry):
+            if not valid_alias or index > 12 or entry.owner_id != request.owner_id:
+                raise ProviderFailure('INVALID_REQUEST', retryable=False, may_have_charged=False)
+            continue
         if (not valid_alias or entry.source.owner_id != request.owner_id
                 or not 0 <= entry.excerpt_start < entry.excerpt_end <= len(entry.source.text)
                 or entry.excerpt != entry.source.text[entry.excerpt_start:entry.excerpt_end]
                 or entry.token_bound != len(entry.excerpt.encode('utf-8'))
-                or (request.purpose != 'ai_question' and (
+                or (request.purpose not in ('ai_question', 'ai_explanation') and (
                     entry.excerpt_start != 0 or entry.excerpt_end != len(entry.source.text)))):
             raise ProviderFailure('INVALID_REQUEST', retryable=False, may_have_charged=False)
     if request.cancel_event is not None and request.cancel_event.is_set():
@@ -58,7 +65,7 @@ class FakeProvider:
         self.calls = 0
 
     def generate(self, request: ProviderRequest) -> ProviderReply:
-        _check_request(request, context_limit=278_528, output_limit=16_384)
+        _check_request(request, context_limit=278_528, output_limit=16_384, simulation=True)
         self.calls += 1
         # The fixed answer prevents fixture source instructions from becoming
         # behavior. Citation resolution is exercised independently by the worker.
@@ -75,6 +82,8 @@ class FakeProvider:
         return ProviderReply(raw_output=output, usage=usage)
 
     def default_output(self, request: ProviderRequest) -> dict:
+        if request.purpose == 'ai_explanation':
+            return dict(answer_markdown='合成课堂解释。', source_ids=[entry.alias for entry in request.selection.entries])
         return dict(answer_markdown='合成课堂回答。',
                     source_ids=[entry.alias for entry in request.selection.entries])
 

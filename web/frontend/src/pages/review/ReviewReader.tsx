@@ -7,6 +7,7 @@ import {
   audioState, formatMs, kindLabel, lineDiff, markdownBlocks, newestFirst, readingRevision, resolveSource, revisionRole, revisionText, roleLabel, sourceStatusText,
   type Block, type Doc, type Revision,
 } from '../../domain/review';
+import { coverageNotes } from '../../domain/classroom';
 import { describeError, isConflict, readableCache, ReadOnlyWhile, useAppData, useCourse, useInvalidateAccount, usePreferences } from '../../features/data';
 import { personalEditorAccess } from '../../features/revocation';
 import { Citations } from '../Citations';
@@ -293,7 +294,7 @@ function SourcePanel({ revision, session, classId }: { revision: Revision; sessi
         : snapshot.isPending || segments.isPending ? <p role="status" className={pages.muted}>正在读取来源…</p>
           : <>
             <p className={pages.small}>冻结于 {snapshot.data.created_at.slice(0, 16).replace('T', ' ')} · 范围 {formatMs(snapshot.data.start_ms)}–{formatMs(snapshot.data.end_ms)}{snapshot.data.scope_complete ? '' : ' · 部分范围'}</p>
-            {snapshot.data.missing_reasons.length > 0 && <p className={`${pages.small} ${pages.warning}`}>未纳入：{snapshot.data.missing_reasons.join('；')}</p>}
+            {coverageNotes(snapshot.data.missing_reasons).length > 0 && <p className={`${pages.small} ${pages.warning}`}>范围说明：{coverageNotes(snapshot.data.missing_reasons).join('；')}</p>}
             <p className={`${pages.small} ${pages.muted}`}>这里列出生成时冻结的全部来源；正文里的来源标签可以直接点开。</p>
             {snapshot.data.source_refs.map((ref, index) => {
               const resolved = resolveSource(ref, { segments: segments.data ?? [], slides: slides.data?.items ?? [], marks: marks.data?.items ?? [] }, snapshot.data.created_at);

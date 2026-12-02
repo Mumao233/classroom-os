@@ -49,6 +49,33 @@ test.describe('INT-6 classroom results', () => {
     await expect(answer.getByTestId('citation-source')).toHaveCount(0);
   });
 
+  test('the current thought group names its segments, and a range that does not fit is sent only as an accepted part', async ({ page }) => {
+    await page.addInitScript(() => {
+      const state = window as unknown as { refusePlans: number };
+      const original = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (!state.refusePlans || !url.endsWith('/generation-plans')) return original(input, init);
+        state.refusePlans -= 1;
+        return new Response(JSON.stringify({ error: { code: 'CONTEXT_INSUFFICIENT', message: '', request_id: crypto.randomUUID(), retryable: false, retry_after_seconds: null, current_revision: null, conflict_id: null, task_id: null } }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+      };
+    });
+    await liveClass(page);
+    const plans: Array<Record<string, unknown>> = [];
+    page.on('request', request => { if (request.method() === 'POST' && request.url().endsWith('/generation-plans')) plans.push(request.postDataJSON() as Record<string, unknown>); });
+    await page.getByRole('button', { name: '解释当前意群' }).click();
+    const dialog = page.getByTestId('plan-dialog');
+    await expect(dialog).toContainText('当前意群');
+    expect(plans[0]).toMatchObject({ scope: 'thought_group', accept_partial_scope: false });
+    expect((plans[0]!.seen_sources as unknown[]).length).toBeGreaterThan(0);
+    await dialog.getByRole('button', { name: '取消' }).click();
+    // The whole range is refused once; the second preparation carries the explicit partial choice.
+    await page.evaluate(() => { (window as unknown as { refusePlans: number }).refusePlans = 1; });
+    await page.getByRole('button', { name: '解释最近 2 分钟' }).click();
+    await expect(dialog).toContainText('最近 2 分钟');
+    expect(plans.at(-1)).toMatchObject({ scope: 'recent120', accept_partial_scope: true });
+  });
+
   test('an unknown question is retried only after accepting that it may be billed twice', async ({ page }) => {
     await liveClass(page);
     await page.getByLabel(/向 AI 提问/).fill('为什么特征向量不唯一？');

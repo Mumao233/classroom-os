@@ -56,6 +56,42 @@ function compareEntries(a: TimelineEntry, b: TimelineEntry): number {
   return (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) || a.segmentId.localeCompare(b.segmentId);
 }
 
+/**
+ * The thought group being spoken: the newest final segment and those before it, back to the first pause.
+ * Nothing in the transcript marks one, so the pause is a product rule. One request cites at most twelve sources.
+ */
+export const THOUGHT_GROUP_PAUSE_MS = 1500;
+export const MAX_CITED_SOURCES = 12;
+export type TimedFinal = TimelineEntry & { startMs: number; endMs: number; segmentRevisionId: string };
+export function currentThoughtGroup(entries: readonly TimelineEntry[]): TimedFinal[] {
+  const finals = entries.filter((entry): entry is TimedFinal => entry.status === 'final' && entry.startMs !== null && entry.endMs !== null && entry.segmentRevisionId !== null && entry.text.trim() !== '');
+  const group: TimedFinal[] = [];
+  for (const entry of [...finals].reverse()) {
+    if (group.length === MAX_CITED_SOURCES || (group[0] && group[0].startMs - entry.endMs >= THOUGHT_GROUP_PAUSE_MS)) break;
+    group.unshift(entry);
+  }
+  return group;
+}
+
+const COVERAGE_NOTE: Record<string, string | null> = {
+  unaligned_boundary_segment: '范围边界上有一段话没有说完，未纳入',
+  source_has_no_classroom_time: '没有时间位置的内容未纳入',
+  not_visible_at_question: '提交时还看不到的内容未纳入',
+  empty_source: '没有文字的片段未纳入',
+  duplicate_excerpt: '重复的内容只保留一次',
+  input_budget: '内容超过一次请求的长度上限',
+  entry_limit: `内容超过一次请求的 ${MAX_CITED_SOURCES} 处来源上限`,
+  partial_source_coverage: '所选范围只纳入了一部分',
+  no_lexical_match: '没有找到与问题用词直接对应的内容',
+  // Leaving out what the chosen window does not cover is the request itself.
+  outside_time_window: null,
+};
+/** Server coverage codes in words. Text that is not a code is shown as it is; an unknown code is not. */
+export function coverageNotes(reasons: readonly string[]): string[] {
+  const notes = reasons.map(reason => Object.hasOwn(COVERAGE_NOTE, reason) ? COVERAGE_NOTE[reason]! : /^[a-z0-9_]+$/.test(reason) ? '部分来源未纳入' : reason);
+  return [...new Set(notes.filter((note): note is string => note !== null))];
+}
+
 export function formatClock(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms) || ms < 0) return '--:--';
   const total = Math.floor(ms / 1000);

@@ -93,6 +93,12 @@ export function useDraft(classId: string, field: string): [string, (value: strin
   return [drafts.get(classId, field), (value: string) => drafts.set(classId, field, value)];
 }
 
+/** The server's digest of a formal segment: its exact text. */
+export async function textDigest(text: string): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(hash)].map(value => value.toString(16).padStart(2, '0')).join('');
+}
+
 // --------------------------------------------------------------------------- data hooks
 
 export const useClassSession = (id: string) => useAccountQuery(['class-session', id], (api, signal) => api.classSession(id, signal));

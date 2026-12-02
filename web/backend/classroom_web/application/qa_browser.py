@@ -11,6 +11,7 @@ from ..domain.identity import AuthorizationDenied
 from ..domain.qa import QaRejected
 from ..domain.tasks import IdempotencyMismatch, ResultConflict, StaleFence, UnsafeRetry
 from ..infrastructure.qa_repository import PgQaRepository
+from ..infrastructure.explanation_repository import PgExplanationRepository
 
 
 class QaBrowser:
@@ -21,7 +22,16 @@ class QaBrowser:
         self.billing = billing
 
     def repository(self, tx, operation, body, params):
-        return PgQaRepository(tx), self.config
+        shared = PgQaRepository(tx)
+        if operation == 'prepareGeneration':
+            kind = body.get('kind')
+        elif 'plan_id' in params:
+            kind = shared._one('generation_plans', UUID(params['plan_id']))['kind']
+        elif 'task_id' in params:
+            kind = tx.tasks.get(UUID(params['task_id'])).kind
+        else:
+            kind = None
+        return (PgExplanationRepository(tx) if kind == 'ai_explanation' else shared), self.config
 
     def billing_for(self, repository):
         return self.billing
@@ -32,7 +42,7 @@ class QaBrowser:
             if (not self.config.get('enabled', False)
                     and not (operation == 'cancelTask' and billing_fallback is not None)):
                 raise AuthRejected('SERVICE_DISABLED', 503)
-            writes = {'prepareGeneration', 'executeGeneration', 'cancelTask', 'reconcileTask'}
+            writes = {'prepareGeneration', 'executeGeneration', 'cancelTask', 'reconcileTask', 'retryTask'}
             if operation in writes:
                 self.auth.require_csrf(ctx, 'session')
             principal = self.auth.principal(ctx)
@@ -62,6 +72,10 @@ class QaBrowser:
                                                  params.get('limit', 50), params.get('cursor'))
                 elif operation == 'getTask':
                     value = repository.task_view(UUID(params['task_id']))
+                elif operation == 'retryTask':
+                    from ..infrastructure.generation_retry import retry_generation
+                    task = retry_generation(repository, UUID(params['task_id']), body, operation_key, config)
+                    value = repository.task_view(task.id)
                 elif operation == 'cancelTask':
                     task_id = UUID(params['task_id'])
                     task = tx.tasks.get(task_id)

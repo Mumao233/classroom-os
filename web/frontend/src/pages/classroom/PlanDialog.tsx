@@ -4,7 +4,7 @@ import { Dialog } from '../../ui';
 import { describeError, useAppData } from '../../features/data';
 import { ApiClientError } from '../../api/client';
 import { useSlides } from '../../features/classroom';
-import { formatClock, formatYuan, TASK_LABEL } from '../../domain/classroom';
+import { coverageNotes, formatClock, formatYuan, TASK_LABEL } from '../../domain/classroom';
 import styles from './classroom.module.css';
 
 type S = components['schemas'];
@@ -55,7 +55,7 @@ export function PlanDialog({ plan, scope, onClose, onExecuted }: { plan: S['Gene
   };
   return <Dialog open onOpenChange={open => { if (!open) onClose(); }} title={`确认发送：${TASK_LABEL[plan.kind]}`} description="确认前不会发送任何内容，也不会产生费用。">
     <div className={styles.stack} data-testid="plan-dialog">
-      {partial && <div className={`${styles.banner} ${styles.bannerWarning}`} role="note"><div><strong>材料不完整，将按部分范围生成</strong><ul>{snapshot.missing_reasons.map(reason => <li key={reason}>{reason}</li>)}</ul>生成结果会标注为部分范围，不会作为整节课的完整总结。</div></div>}
+      {partial && <div className={`${styles.banner} ${styles.bannerWarning}`} role="note"><div><strong>材料不完整，将按部分范围生成</strong><ul>{coverageNotes(snapshot.missing_reasons).map(reason => <li key={reason}>{reason}</li>)}</ul>生成结果会标注为部分范围，不会作为整节课的完整总结。</div></div>}
       <dl className={styles.dl}>
         <dt>范围</dt><dd>{SCOPE_LABEL[scope]}{snapshot ? `（${formatClock(snapshot.start_ms)}–${formatClock(snapshot.end_ms)}）` : ''}</dd>
         <dt>来源</dt><dd>{snapshot ? [transcriptCount ? `${transcriptCount} 段正式字幕` : null, imageRefs.length ? `${imageRefs.length} 张课件图片` : null].filter(Boolean).join('、') + '（固定版本）' : '无来源'}{plan.source_status === 'changed' ? '；来源在准备后有更新' : plan.source_status === 'unavailable' ? '；部分来源已不可用' : ''}</dd>

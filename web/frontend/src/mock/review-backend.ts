@@ -66,6 +66,10 @@ export function seedReview(seeded: boolean): ReviewStore {
     { id: uuid('e2000000', 4), class_session_id: uuid('c0000000', 4), snapshot_sha256: sha256Hex('snapshot-4'), source_refs: [partialRef],
       items: numbered([textSource(uuid('c0000000', 4), partialRef, partialLine, 0, 15_000, '2026-10-25T02:00:00Z')]), start_ms: 0, end_ms: 15_000, scope_complete: false, missing_reasons: ['原音有 59 个分片尚未持久确认'], created_at: '2026-10-25T05:00:00Z' },
   );
+  // What the three default questions were asked about. The third class keeps no transcript in the synthetic data.
+  store.snapshots.push(...[1, 2].map(n => ({ id: uuid('f2000000', n), class_session_id: ended, snapshot_sha256: sha256Hex(`question-${n}`), source_refs: [segRef(n, lines[n - 1])],
+    items: numbered([classText(n, lines[n - 1])]), start_ms: spans[n - 1][0], end_ms: spans[n - 1][1], scope_complete: true, missing_reasons: [], created_at: '2026-10-27T06:40:00Z' })),
+    { id: uuid('f2000000', 3), class_session_id: uuid('c0000000', 7), snapshot_sha256: sha256Hex('question-3'), source_refs: [], items: [], start_ms: null, end_ms: null, scope_complete: true, missing_reasons: [], created_at: '2026-10-10T02:10:00Z' });
   const rev = (n: number, document: number, kind: S['ReviewRevision']['kind'], created: string, over: Partial<S['ReviewRevision']>): S['ReviewRevision'] => ({
     id: uuid('e1000000', n), revision: 1, created_at: created, updated_at: created, document_id: uuid('e0000000', document), kind, parent_revision_id: null,
     source_snapshot_id: null, raw_output_ref: null, body_markdown: '', structured_content: null, personal_note: '', ...over });
@@ -123,6 +127,12 @@ export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelp
   const visible = () => new Map(host.visibleSessions().map(item => [item.session.id, item]));
   /** Frozen text is served while every source is still there; a newer revision of a source does not matter. */
   const readable = (snapshot: S['SourceSnapshot']) => !host.sourceState || snapshot.source_refs.every(ref => host.sourceState!(ref) !== 'missing');
+  /** One rule for every route that returns a question: its classroom, then its frozen record, then its sources. */
+  const questionRefusal = (question: S['Question'] | undefined) => {
+    if (!question || !visible().has(question.class_session_id)) return h.error(404, 'NOT_FOUND', '疑问不存在');
+    const snapshot = store.snapshots.find(item => item.id === question.source_snapshot_id);
+    return !snapshot ? h.error(409, 'SOURCE_UNAVAILABLE', '来源记录不完整') : readable(snapshot) ? null : h.error(404, 'SOURCE_UNAVAILABLE', '来源已不可用');
+  };
   const findDocument = (documentId: string) => { const doc = host.documents().find(item => item.id === documentId); return doc && visible().has(doc.class_session_id) ? doc : undefined; };
   const notFound = () => h.error(404, 'NOT_FOUND', '复习资料不存在');
   const conflict = (current: { revision: number }) => h.error(409, 'REVISION_CONFLICT', '内容已在其他地方更新', current.revision);
@@ -140,11 +150,16 @@ export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelp
   };
   // Access is rechecked before any idempotent replay: a revoked classroom never returns an earlier receipt.
   const writeTarget = route === 'POST /review-documents' ? (isUuid(body.class_session_id) && visible().has(body.class_session_id) ? 'ok' : 'denied')
-    : route.startsWith('POST /review-documents/:id') || route === 'PATCH /review-documents/:id' ? (findDocument(id) ? 'ok' : 'denied')
-      : route === 'PATCH /questions/:id' ? (host.questions().some(item => item.id === id && visible().has(item.class_session_id)) ? 'ok' : 'denied') : 'ok';
-  if (writeTarget === 'denied') return route === 'PATCH /questions/:id' ? h.error(404, 'NOT_FOUND', '疑问不存在') : route === 'POST /review-documents' ? h.error(404, 'NOT_FOUND', '课堂不存在') : notFound();
+    : route.startsWith('POST /review-documents/:id') || route === 'PATCH /review-documents/:id' ? (findDocument(id) ? 'ok' : 'denied') : 'ok';
+  const refusedQuestion = route === 'PATCH /questions/:id' ? questionRefusal(host.questions().find(item => item.id === id)) : null;
+  if (refusedQuestion) return refusedQuestion;
+  if (writeTarget === 'denied') return route === 'POST /review-documents' ? h.error(404, 'NOT_FOUND', '课堂不存在') : notFound();
 
   switch (route) {
+    case 'GET /questions': {
+      const sessionId = query.get('class_session_id');
+      return page(host.questions().filter(item => !questionRefusal(item) && (!sessionId || item.class_session_id === sessionId)));
+    }
     case 'GET /review-documents': {
       const sessions = visible();
       const kind = query.get('kind'); const understood = query.get('understood');
@@ -224,9 +239,7 @@ export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelp
     });
     case 'GET /questions/:id': {
       const question = host.questions().find(item => item.id === id);
-      if (!question || !visible().has(question.class_session_id)) return h.error(404, 'NOT_FOUND', '疑问不存在');
-      const snapshot = store.snapshots.find(item => item.id === question.source_snapshot_id);
-      return snapshot && readable(snapshot) ? ok(question) : h.error(409, 'SOURCE_UNAVAILABLE', '来源已不可用');
+      return questionRefusal(question) ?? ok(question);
     }
     case 'PATCH /questions/:id': return h.idempotent(key, `question-patch:${id}`, body, () => {
       const question = host.questions().find(item => item.id === id)!;

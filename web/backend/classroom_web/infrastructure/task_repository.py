@@ -90,6 +90,15 @@ class PgTaskRepository:
             or attempt.provider_outcome in ('succeeded', 'failed', 'unknown')
             or attempt.state not in ('planned', 'cancelled'))
 
+    @classmethod
+    def provider_outcome(cls, task, attempt):
+        """Project old nullable outcomes without discarding submission evidence."""
+        if attempt is not None and attempt.provider_outcome is not None:
+            return attempt.provider_outcome
+        if task.may_have_charged or task.state == 'unknown' or (attempt and cls._submitted(attempt)):
+            return 'unknown'
+        return 'not_submitted'
+
     def _cancel_unsent(self, history):
         for attempt in history:
             if not self._submitted(attempt) and attempt.state != 'cancelled':
@@ -135,7 +144,7 @@ class PgTaskRepository:
             raise ValueError('invalid task kind or priority')
         if schema_version not in ('1', 'pr07a-1', 'pr07b-1', 'pr07b-batch-1', 'pr08c-1', 'pr06b-1', 'pr06c-1'):
             raise ValueError('unsupported task schema version')
-        if schema_version == 'pr07a-1' and (kind != 'ai_question' or plan_id is None or class_session_id is None):
+        if schema_version == 'pr07a-1' and (kind not in ('ai_question', 'ai_explanation') or plan_id is None or class_session_id is None):
             raise ValueError('question tasks require their generation plan')
         if schema_version == '1' and plan_id is not None:
             raise ValueError('legacy tasks cannot reference question plans')
@@ -295,13 +304,15 @@ class PgTaskRepository:
         question = None
         if task.schema_version in ('pr07a-1', 'pr07b-1', 'pr07b-batch-1'):
             from .qa_repository import PgQaRepository
+            from .explanation_repository import PgExplanationRepository
             from .review_generation import PgReviewGenerationRepository, PgReviewBatchRepository
 
             transaction = SimpleNamespace(connection=self.connection, catalog=self.catalog,
                 tasks=self, events=self.events, receipts=self.receipts)
             repository_type = {'pr07a-1': PgQaRepository, 'pr07b-1': PgReviewGenerationRepository,
                                'pr07b-batch-1': PgReviewBatchRepository}[task.schema_version]
-            question = repository_type(transaction)
+            question = (PgExplanationRepository(transaction) if task.kind == 'ai_explanation'
+                        else repository_type(transaction))
             validator = question.validator(task.id)
         attempt_id = attempt.id
         t = tables['provider_results']
