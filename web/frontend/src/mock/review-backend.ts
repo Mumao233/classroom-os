@@ -219,6 +219,10 @@ export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelp
       const candidates = store.revisions.filter(item => item.document_id === id && item.kind === 'ai_candidate' && item.id !== target.id && item.created_at > target.created_at).map(item => item.id);
       return ok(project(save(doc, { adopted_revision_id: target.id, candidate_revision_ids: candidates })));
     });
+    case 'GET /questions/:id': {
+      const question = host.questions().find(item => item.id === id);
+      return question && visible().has(question.class_session_id) ? ok(question) : h.error(404, 'NOT_FOUND', '疑问不存在');
+    }
     case 'PATCH /questions/:id': return h.idempotent(key, `question-patch:${id}`, body, () => {
       const question = host.questions().find(item => item.id === id)!;
       if (!only(body, ['base_revision', 'understood']) || !positive(body.base_revision) || typeof body.understood !== 'boolean') return h.error(400, 'VALIDATION_FAILED', '修改内容无效');

@@ -219,6 +219,10 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     classSession: (id: string, signal?: AbortSignal) => get<S['ClassSession']>(`/class-sessions/${segment(id)}`, undefined, signal),
     createClassSession: (body: S['ClassSessionCreate'], key?: string) => post<S['ClassSession']>('/class-sessions', body, key),
     acquireCapture: (id: string, body: S['CaptureAcquire'], key?: string) => post<S['CaptureLease']>(`/class-sessions/${segment(id)}/capture/acquire`, body, key),
+    createAsrStream: (id: string, body: S['AsrStreamCreate'], key: string) => post<S['AsrStream']>(`/class-sessions/${segment(id)}/asr-streams`, body, key),
+    asrStream: (streamId: string, signal?: AbortSignal) => get<S['AsrStream']>(`/asr-streams/${segment(streamId)}`, undefined, signal),
+    /** Single use: every connection of the account's event stream asks for a new one. */
+    eventsTicket: () => post<S['WsTicket']>('/ws-tickets', { channel: 'events', class_session_id: null, capture_epoch_id: null, fence_token: null } satisfies S['WsTicketRequest']),
     captureCommand: (id: string, action: 'pause' | 'resume', body: S['CaptureCommand'], key?: string) => post<S['CaptureLease']>(`/class-sessions/${segment(id)}/capture/${action}`, body, key),
     stopCapture: (id: string, body: S['CaptureStop'], key?: string) => post<S['AudioManifest']>(`/class-sessions/${segment(id)}/capture/stop`, body, key),
     /** One capture epoch's manifest (0.3.0: the epoch is required). Without a known epoch, use audioManifests. */
@@ -275,6 +279,7 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     writePersonalRevision: (id: string, body: S['PersonalRevisionWrite'], key: string) => post<S['ReviewRevision']>(`/review-documents/${segment(id)}/personal-revisions`, body, key),
     adoptReviewRevision: (id: string, body: S['AdoptRequest'], key: string) => post<S['ReviewDocument']>(`/review-documents/${segment(id)}/adopt`, body, key),
     createPersonalNote: (body: S['ReviewDocumentCreate'], key: string) => post<S['ReviewDocument']>('/review-documents', body, key),
+    question: (questionId: string, signal?: AbortSignal) => get<S['Question']>(`/questions/${segment(questionId)}`, undefined, signal),
     updateQuestion: (questionId: string, body: S['QuestionPatch'], key?: string) => patch<S['Question']>(`/questions/${segment(questionId)}`, body, key),
     sourceSnapshot: (snapshotId: string, signal?: AbortSignal) => get<S['SourceSnapshot']>(`/source-snapshots/${segment(snapshotId)}`, undefined, signal),
     retryTask: (taskId: string, body: S['RetryTask'], key: string) => post<S['Task']>(`/tasks/${segment(taskId)}/retry`, body, key),

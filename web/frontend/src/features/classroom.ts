@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import type { components } from '../generated/openapi';
 import { ApiClientError, type ApiClient } from '../api/client';
 import type { DraftStore, LiveSegmentInput } from '../domain/classroom';
+import { manifestSha256 } from '../capture/ports';
 import { useAccountQuery, useAppData } from './data';
 
 type S = components['schemas'];
@@ -20,18 +21,18 @@ export type BoundCapture = {
 };
 
 /**
- * Port to the account-level capture runtime. The Mock adapter drives the PR-09a in-page runtime;
- * a later integration PR supplies the PR-05b CaptureRuntime. Pages never touch either directly.
+ * Port to the account-level capture runtime. The Mock adapter drives the PR-09a in-page runtime, the
+ * signed-in application the capture session (src/capture/session.ts). Pages never touch either directly.
  */
 export interface ClassroomCapturePort {
   bound(): BoundCapture | null;
   /** Bind a server-issued lease and start capturing. Never called without an explicit user action. */
-  start(classId: string, lease: CaptureBinding): boolean;
+  start(classId: string, lease: S['CaptureLease'], consent: CaptureConsent): boolean;
   pause(): boolean;
-  /** Bind the new epoch and fence the server issued while staying paused. */
-  rebind(lease: CaptureBinding): boolean;
+  /** After a local pause or stop: the input is closed and the range reported by `bound` is final. */
+  settled?(): Promise<void>;
   /** Resume with the new epoch and fence the server issued (resuming retires the paused epoch). */
-  resume(lease: CaptureBinding): boolean;
+  resume(lease: S['CaptureLease']): boolean;
   /** Current capture position of the bound classroom on its capture timeline (ms), or null. */
   positionMs(classId: string): number | null;
   /** Stop new capture immediately in this device; the server range is confirmed separately. */
@@ -45,12 +46,14 @@ export interface ClassroomCapturePort {
  * A stop the server has not confirmed. `afterCommand` marks a stop issued while a pause/resume was
  * still unconfirmed: its body is final only once that command is settled (a confirmed resume moves
  * the server to a new epoch and fence, which the stop must name). The key has not been sent yet
- * while `afterCommand` is set.
+ * while `afterCommand` is set. While `ready` is set the input is still closing and the range in `body`
+ * is provisional: nobody sends it before that promise settles.
  */
-export type PendingStop = { body: S['CaptureStop']; key: string; afterCommand?: boolean };
+export type PendingStop = { body: S['CaptureStop']; key: string; afterCommand?: boolean; ready?: Promise<void> };
 /** A pause or resume the server has not confirmed: replayed with the same body and key. */
 export type PendingCommand = { action: 'pause' | 'resume'; body: S['CaptureCommand']; key: string };
-export type CaptureBinding = { captureEpochId: string; fenceToken: number; timelineOffsetMs: number };
+/** The consent versions whose texts the user saw and accepted before starting. */
+export type CaptureConsent = { microphone: string; recovery: string; asr: string };
 
 export type ClassroomShell = {
   capture: ClassroomCapturePort;
@@ -59,8 +62,8 @@ export type ClassroomShell = {
   deviceId: string;
   /** Why this page cannot capture; while set, starting is disabled and no lease is ever requested. */
   captureUnavailable?: string;
-  /** Consent texts the user sees before starting; versions are echoed to the server. */
-  consent: { microphone: string; recovery: string; asr: string };
+  /** What is recorded instead of the microphone in a synthetic build. */
+  captureNotice?: string;
   pendingStops: { get(classId: string): PendingStop | null; set(classId: string, value: PendingStop | null): void };
   pendingCommands: { get(classId: string): PendingCommand | null; set(classId: string, value: PendingCommand | null): void };
   /** True while leaving would lose local work: an unconfirmed stop or stopped capture with local audio. */
@@ -98,6 +101,7 @@ export const useAudioManifests = (id: string, enabled = true) => useAccountQuery
 export const useMarks = (id: string) => useAccountQuery(['marks', id], (api, signal) => api.marks(id, signal));
 export const useSlides = (id: string, enabled = true) => useAccountQuery(['slides', id], (api, signal) => api.slides(id, signal), enabled);
 export const useTasks = (id: string) => useAccountQuery(['tasks', id], (api, signal) => api.tasks(id, signal));
+export const useQuestion = (id: string) => useAccountQuery(['question', id], (api, signal) => api.question(id, signal));
 export const useClassQuestions = (id: string) => useAccountQuery(['questions', id], (api, signal) => api.questions(id, signal));
 /**
  * Durable machine segments of the classroom's displayed transcript: the adopted version, or the
@@ -127,32 +131,30 @@ export function isDefinitiveRejection(error: unknown): boolean {
   return error instanceof ApiClientError && error.kind === 'http' && error.status !== undefined && error.status >= 400 && error.status < 500 && ![408, 425, 429].includes(error.status);
 }
 
-// Operation keys of start intents, per shell (account epoch) and classroom: kept until the lease is
+type StartIntent = { key: string; body: S['CaptureAcquire']; consent: CaptureConsent };
+// Start intents, per shell (account epoch) and classroom: key and body are kept until the lease is
 // bound or definitively rejected, so a lost acquire response is recovered by replay, not competed with.
-const startKeys = new WeakMap<ClassroomShell, Map<string, string>>();
+const startIntents = new WeakMap<ClassroomShell, Map<string, StartIntent>>();
 
 /** Explicit start: acquire a server lease first, then bind it to the local runtime. */
-export async function startCapture(api: ApiClient, shell: ClassroomShell, classId: string, newKey: () => string): Promise<S['CaptureLease']> {
-  const keys = startKeys.get(shell) ?? new Map<string, string>();
-  startKeys.set(shell, keys);
-  const key = keys.get(classId) ?? newKey();
-  keys.set(classId, key);
+export async function startCapture(api: ApiClient, shell: ClassroomShell, classId: string, consent: CaptureConsent, newKey: () => string): Promise<S['CaptureLease']> {
+  const intents = startIntents.get(shell) ?? new Map<string, StartIntent>();
+  startIntents.set(shell, intents);
+  const intent = intents.get(classId) ?? { key: newKey(), consent, body: {
+    device_id: shell.deviceId, microphone_consent_version: consent.microphone, recovery_consent_version: consent.recovery,
+    asr_consent_version: consent.asr, confirm_takeover: false, expected_lease_id: null,
+  } };
+  intents.set(classId, intent);
   let lease: S['CaptureLease'];
-  try {
-    lease = await api.acquireCapture(classId, {
-      device_id: shell.deviceId, microphone_consent_version: shell.consent.microphone, recovery_consent_version: shell.consent.recovery,
-      asr_consent_version: shell.consent.asr, confirm_takeover: false, expected_lease_id: null,
-    }, key);
-  } catch (error) {
-    if (isDefinitiveRejection(error)) keys.delete(classId);
+  try { lease = await api.acquireCapture(classId, intent.body, intent.key); }
+  catch (error) {
+    if (isDefinitiveRejection(error)) intents.delete(classId);
     throw error;
   }
-  if (!shell.capture.start(classId, binding(lease))) throw new CaptureCommandError('LOCAL_START_FAILED');
-  keys.delete(classId);
+  if (!shell.capture.start(classId, lease, intent.consent)) throw new CaptureCommandError('LOCAL_START_FAILED');
+  intents.delete(classId);
   return lease;
 }
-
-const binding = (lease: S['CaptureLease']): CaptureBinding => ({ captureEpochId: lease.capture_epoch_id, fenceToken: lease.fence_token, timelineOffsetMs: lease.timeline_offset_ms });
 
 type CaptureRange = Pick<BoundCapture, 'captureEpochId' | 'fenceToken' | 'lastSeq' | 'lastSample'>;
 
@@ -160,9 +162,8 @@ function commandBody(bound: CaptureRange, now: number): S['CaptureCommand'] {
   return { capture_epoch_id: bound.captureEpochId, fence_token: bound.fenceToken, last_local_seq: bound.lastSeq, last_sample: bound.lastSample, client_monotonic_ms: Math.max(0, Math.floor(now)) };
 }
 
-async function stopBody(classId: string, bound: CaptureRange, now: number): Promise<S['CaptureStop']> {
-  const manifest = await digest(JSON.stringify({ class_session_id: classId, capture_epoch_id: bound.captureEpochId, last_local_seq: bound.lastSeq, last_sample: bound.lastSample }));
-  return { ...commandBody(bound, now), manifest_sha256: manifest, known_gaps: [] };
+async function stopBody(bound: CaptureRange, now: number): Promise<S['CaptureStop']> {
+  return { ...commandBody(bound, now), manifest_sha256: await manifestSha256(bound.captureEpochId, bound.lastSeq, bound.lastSample), known_gaps: [] };
 }
 
 /**
@@ -183,7 +184,11 @@ export async function commandCapture(api: ApiClient, shell: ClassroomShell, clas
   if ((action === 'resume' && current.flows.capture !== 'paused') || (action === 'pause' && current.flows.capture === 'paused')) return { serverConfirmed: true };
   if (action === 'pause') {
     if (!shell.capture.pause()) throw new CaptureCommandError('LOCAL_COMMAND_FAILED');
-    shell.pendingCommands.set(classId, { action: 'pause', body: commandBody(current, shell.now()), key });
+    await shell.capture.settled?.();
+    // Closing the input may have added its last partial second, or the capture ended meanwhile.
+    const closed = shell.capture.bound();
+    if (!closed?.active || closed.captureEpochId !== current.captureEpochId) throw new CaptureCommandError('NOT_BOUND');
+    shell.pendingCommands.set(classId, { action: 'pause', body: commandBody(closed, shell.now()), key });
   } else {
     shell.pendingCommands.set(classId, { action: 'resume', body: commandBody(current, shell.now()), key });
   }
@@ -221,7 +226,7 @@ export function reconcileCommand(api: ApiClient, shell: ClassroomShell, classId:
     if (pending.action === 'resume') {
       const current = shell.capture.bound();
       if (current?.classId === classId && current.active) {
-        if (!shell.capture.resume(binding(lease))) throw new CaptureCommandError('LOCAL_COMMAND_FAILED');
+        if (!shell.capture.resume(lease)) throw new CaptureCommandError('LOCAL_COMMAND_FAILED');
         return { settled: true };
       }
       await settleStopAfterCommand(shell, classId, lease);
@@ -239,14 +244,8 @@ async function settleStopAfterCommand(shell: ClassroomShell, classId: string, re
   const stop = shell.pendingStops.get(classId);
   if (!stop?.afterCommand) return;
   // No audio was captured in the resumed epoch here: capture had already stopped locally.
-  const body = resumed ? await stopBody(classId, { captureEpochId: resumed.capture_epoch_id, fenceToken: resumed.fence_token, lastSeq: 0, lastSample: 0 }, shell.now()) : stop.body;
+  const body = resumed ? await stopBody({ captureEpochId: resumed.capture_epoch_id, fenceToken: resumed.fence_token, lastSeq: 0, lastSample: 0 }, shell.now()) : stop.body;
   shell.pendingStops.set(classId, { key: stop.key, body });
-}
-
-async function digest(text: string): Promise<string> {
-  const bytes = new TextEncoder().encode(text);
-  const hash = await crypto.subtle.digest('SHA-256', bytes);
-  return [...new Uint8Array(hash)].map(value => value.toString(16).padStart(2, '0')).join('');
 }
 
 /**
@@ -260,13 +259,27 @@ export async function stopCapture(api: ApiClient, shell: ClassroomShell, classId
   if (!bound || bound.classId !== classId) throw new CaptureCommandError('NOT_BOUND');
   shell.capture.stopLocal();
   if (!shell.pendingStops.get(classId)) {
-    const afterCommand = shell.pendingCommands.get(classId) !== null;
-    shell.pendingStops.set(classId, { key: newKey(), body: await stopBody(classId, bound, shell.now()), ...(afterCommand ? { afterCommand } : {}) });
+    const key = newKey();
+    let finish = () => {};
+    const ready = new Promise<void>(resolve => { finish = resolve; });
+    // Recorded at once, so no page shows this capture as running elsewhere while its input closes.
+    shell.pendingStops.set(classId, { key, ready, body: { ...commandBody(bound, shell.now()), manifest_sha256: '0'.repeat(64), known_gaps: [] } });
+    try {
+      await shell.capture.settled?.();
+      const closed = shell.capture.bound();
+      const body = await stopBody(closed?.captureEpochId === bound.captureEpochId ? closed : bound, shell.now());
+      // Revoked while closing: nothing of it can be confirmed any more.
+      if (shell.pendingStops.get(classId)?.key === key) {
+        const afterCommand = shell.pendingCommands.get(classId) !== null;
+        shell.pendingStops.set(classId, { key, body, ...(afterCommand ? { afterCommand } : {}) });
+      }
+    } finally { finish(); }
   }
   return confirmStop(api, shell, classId);
 }
 
 export async function confirmStop(api: ApiClient, shell: ClassroomShell, classId: string): Promise<{ confirmed: boolean; manifest?: S['AudioManifest']; error?: unknown }> {
+  await shell.pendingStops.get(classId)?.ready;
   if (shell.pendingStops.get(classId)?.afterCommand) {
     if (shell.pendingCommands.get(classId)) {
       const settled = await reconcileCommand(api, shell, classId);

@@ -13,11 +13,10 @@ export function createViewerClassroomShell(deviceId: string): ClassroomShell {
   return {
     deviceId,
     captureUnavailable: '此版本还不能在网页中采集录音。课堂信息已保存，课堂记录和复习资料可以照常查看。',
-    consent: { microphone: '', recovery: '', asr: '' },
     drafts: createDraftStore(),
     now: () => Date.now(),
     capture: {
-      bound: () => null, start: () => false, pause: () => false, rebind: () => false, resume: () => false,
+      bound: () => null, start: () => false, pause: () => false, resume: () => false,
       positionMs: () => null, stopLocal: () => undefined, durableSeqs: () => [], pendingChunks: () => 0, liveSegments: () => [],
     },
     pendingStops: empty,

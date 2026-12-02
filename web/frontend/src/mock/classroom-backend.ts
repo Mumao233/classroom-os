@@ -25,6 +25,9 @@ export type ClassroomHost = {
   service?: (switch_: 'asr_streaming_enabled' | 'asr_filetrans_enabled' | 'ai_interaction_enabled' | 'ai_summary_enabled') => boolean;
   addQuestion: (question: S['Question']) => void;
   updateQuestion: (taskId: string, change: Partial<S['Question']>) => void;
+  questionOf: (taskId: string) => S['Question'] | undefined;
+  /** The sources an answer cites stay readable through GET /source-snapshots. */
+  freezeSnapshot: (snapshot: S['SourceSnapshot']) => void;
   addDocument: (document: S['ReviewDocument']) => void;
   document: (id: string) => S['ReviewDocument'] | undefined;
   /** Stores a summary result as a candidate revision with its frozen snapshot (PR-10b review store). */
@@ -38,6 +41,7 @@ export type ClassroomHelpers = {
   idempotent: (key: string | null, scope: string, body: unknown, run: () => ClassroomReply) => ClassroomReply;
 };
 
+const EXPLAINED: Partial<Record<S['GenerationPlanRequest']['scope'], string>> = { recent30: '最近 30 秒', recent120: '最近 2 分钟', thought_group: '当前意群', slides: '课件' };
 type PlanRecord = { plan: S['GenerationPlan']; request: S['GenerationPlanRequest']; taskId: string | null; audio?: AudioSlice[] };
 type UploadRecord = { upload: S['MediaUpload']; create: S['MediaUploadCreate']; received: boolean };
 export type ClassroomStore = {
@@ -623,8 +627,9 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
       store.tasks.push(next);
       record.taskId = next.id;
       if (bucket) store.reservations.set(next.id, { bucket: bucket.kind, units: plan.quota_units, phase: 'reserved' });
-      if (plan.kind === 'ai_question') host.addQuestion({ id: h.newId(), revision: 1, created_at: created, updated_at: created, class_session_id: plan.class_session_id, task_id: next.id,
-        source_snapshot_id: plan.source_snapshot!.id, question: record.request.question ?? '', answer_markdown: null, state: 'queued', understood: false, cited_source_ids: [] });
+      if (plan.source_snapshot) host.freezeSnapshot(plan.source_snapshot);
+      if (plan.kind === 'ai_question' || plan.kind === 'ai_explanation') host.addQuestion({ id: h.newId(), revision: 1, created_at: created, updated_at: created, class_session_id: plan.class_session_id, task_id: next.id,
+        source_snapshot_id: plan.source_snapshot!.id, question: plan.kind === 'ai_question' ? record.request.question ?? '' : `解释${EXPLAINED[record.request.scope] ?? '所选内容'}`, answer_markdown: null, state: 'queued', understood: false, cited_source_ids: [] });
       syncAi(store, host, h, plan.class_session_id);
       return ok(next, 202);
     });
@@ -634,6 +639,23 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
       if (!found) return h.error(404, 'NOT_FOUND', '任务不存在');
       if (!only(body, ['reason', 'confirm_duplicate_billing', 'original_attempt_id']) || typeof body.reason !== 'string' || body.reason.trim().length === 0 || body.reason.length > 500
         || typeof body.confirm_duplicate_billing !== 'boolean' || !isUuid(body.original_attempt_id)) return h.error(400, 'VALIDATION_FAILED', '重试请求无效');
+      if (found.kind === 'ai_question' || found.kind === 'ai_explanation' || found.kind === 'review_summary') {
+        // Failed or unknown, once per attempt, and only with the billing risk accepted when there is one.
+        if ((found.state !== 'failed' && found.state !== 'unknown') || found.attempt_id !== body.original_attempt_id || store.tasks.some(item => item.parent_task_id === found.id))
+          return h.error(409, 'REVISION_CONFLICT', '这次尝试不能再重试', found.revision);
+        if ((found.may_have_charged || found.state === 'unknown') && body.confirm_duplicate_billing !== true) return h.error(422, 'VALIDATION_FAILED', '原请求可能已收费，重试需要确认可能重复计费');
+        const bucket = found.kind === 'review_summary' ? undefined : host.quota().buckets.find(item => item.kind === 'interactive_month_count');
+        const units = originPlan(store, found)?.plan.quota_units ?? 1;
+        if (bucket && bucket.remaining < units) return h.error(409, 'QUOTA_EXCEEDED', '本月额度已用完');
+        const created = h.now();
+        const next: S['Task'] = { ...task({ id: h.newId(), classId: found.class_session_id!, kind: found.kind, state: 'queued', created, snapshotId: found.source_snapshot_id, attemptId: h.newId(), maximum: found.maximum_cost_microyuan }), parent_task_id: found.id };
+        store.tasks.push(next);
+        if (bucket) { bucket.remaining -= units; bucket.reserved += units; store.reservations.set(next.id, { bucket: bucket.kind, units, phase: 'reserved' }); }
+        const asked = host.questionOf(found.id);
+        if (asked) host.addQuestion({ ...asked, id: h.newId(), revision: 1, created_at: created, updated_at: created, task_id: next.id, answer_markdown: null, state: 'queued', understood: false, cited_source_ids: [] });
+        syncAi(store, host, h, found.class_session_id!);
+        return ok(next, 202);
+      }
       if (found.kind !== 'asr_retranscribe' || found.state !== 'unknown' || found.provider_outcome !== 'unknown') return h.error(409, 'VALIDATION_FAILED', '只有结果未知的重新转写可以重试');
       if (store.tasks.some(item => item.parent_task_id === found.id)) return h.error(409, 'VALIDATION_FAILED', '这次尝试已经有重试任务');
       if (found.attempt_id !== body.original_attempt_id) return h.error(409, 'VALIDATION_FAILED', '重试必须指明原尝试');
@@ -985,7 +1007,7 @@ export function advanceTask(store: ClassroomStore, host: ClassroomHost, h: Class
     may_have_charged: outcome === 'unknown' || outcome === 'succeeded' || found.may_have_charged,
     // A retranscription settles within the maximum the user confirmed.
     settled_cost_microyuan: outcome === 'succeeded' ? (found.kind === 'asr_retranscribe' ? found.maximum_cost_microyuan : '9000') : found.settled_cost_microyuan,
-    error_code: outcome === 'failed' ? 'PROVIDER_FAILED' : null, result_id: outcome === 'succeeded' && found.kind !== 'asr_retranscribe' ? h.newId() : null };
+    error_code: outcome === 'failed' ? 'PROVIDER_FAILED' : null, result_id: outcome === 'succeeded' && found.kind !== 'asr_retranscribe' ? host.questionOf(taskId)?.id ?? h.newId() : null };
   if (found.kind === 'asr_retranscribe' && outcome === 'succeeded') {
     const versionId = retranscribed(store, host, h, found);
     // Audio revoked or expired before completion: the provider work and its charge stay recorded, no text is published.
@@ -995,14 +1017,14 @@ export function advanceTask(store: ClassroomStore, host: ClassroomHost, h: Class
   // Units move once: submitted when running, settled on success or a failure after submission,
   // kept as unknown (never refunded) on an unknown outcome, released when never submitted.
   moveReservation(store, host, taskId, outcome === 'running' ? 'submitted' : outcome === 'succeeded' ? 'settled' : outcome === 'unknown' ? 'unknown' : found.state === 'running' ? 'settled' : 'released');
-  if (next.kind === 'ai_question') {
-    const frozen = [...store.plans.values()].find(record => record.taskId === taskId)?.plan.source_snapshot;
-    host.updateQuestion(taskId, { state: outcome, answer_markdown: outcome === 'succeeded' ? '合成回答：这是开发预览中的示例回答，没有调用任何模型。' : null,
+  if (next.kind === 'ai_question' || next.kind === 'ai_explanation') {
+    const frozen = originPlan(store, next)?.plan.source_snapshot;
+    host.updateQuestion(taskId, { state: outcome, answer_markdown: outcome === 'succeeded' ? `合成${next.kind === 'ai_question' ? '回答' : '解释'}：这是开发预览中的示例回答，没有调用任何模型。` : null,
       cited_source_ids: outcome === 'succeeded' && frozen?.items.length ? [frozen.items[0].alias] : [] });
   }
   if (next.kind === 'review_summary' && outcome === 'succeeded' && next.class_session_id) {
     // A generated summary is only a candidate; nothing becomes the adopted version automatically.
-    const scope = [...store.plans.values()].find(record => record.taskId === taskId)?.plan.source_snapshot;
+    const scope = originPlan(store, next)?.plan.source_snapshot;
     const documentId = h.newId();
     host.addDocument({ id: documentId, revision: 1, created_at: h.now(), updated_at: h.now(), class_session_id: next.class_session_id, kind: 'summary',
       title: scope && !scope.scope_complete ? '课堂总结（部分范围候选）' : '课堂总结（候选）', adopted_revision_id: null, latest_personal_revision_id: null, candidate_revision_ids: [next.result_id!], understood: false, source_status: 'unchanged' });

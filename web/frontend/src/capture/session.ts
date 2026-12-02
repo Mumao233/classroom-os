@@ -1,0 +1,259 @@
+import type { components } from '../generated/openapi';
+import { createMemoryRecordings } from './memory-recordings';
+import { CaptureError, matchesReceipt } from './ports';
+import type { CaptureTransport, Lease } from './ports';
+import { CaptureRuntime } from './runtime';
+import { createTranscription, type Transcription, type TranscriptionPort } from './transcription';
+
+type S = components['schemas'];
+/** Opens an input and delivers 16 kHz mono PCM16 until stopped; stopping flushes the last partial second. */
+export type CaptureSource = (append: (bytes: Uint8Array<ArrayBuffer>) => Promise<void>) => Promise<{ stop(): Promise<void>; failed(): boolean }>;
+export type Binding = { captureEpochId: string; fenceToken: number; timelineOffsetMs: number };
+export type CaptureSnapshot = {
+  classId: string; captureEpochId: string; fenceToken: number; active: boolean;
+  capture: S['FlowStates']['capture']; upload: S['FlowStates']['upload']; asr: S['FlowStates']['asr'];
+  leaseLost: boolean; classroomRevoked: boolean; lastSeq: number; lastSample: number; transcriptionStopped: string | null;
+};
+export type CaptureSessionOptions = {
+  transport: CaptureTransport;
+  transcription: TranscriptionPort;
+  openSource: CaptureSource;
+  /** A pause or resume of this class is unconfirmed: a refused renewal then says nothing about the lease. */
+  commandPending?: (classId: string) => boolean;
+  now?: () => number;
+  /** Loop pause between steps (tests). */
+  stepMs?: number;
+  maxPendingBytes?: number;
+};
+
+/** One recorded epoch: its audio still being confirmed and transcribed. A resumed class has several. */
+type Epoch = {
+  classId: string; consent: string; binding: Binding; runtime: CaptureRuntime; transcription: Transcription; source: Awaited<ReturnType<CaptureSource>> | null;
+  lease: Lease; grantedAt: number; broken: boolean; retryAt: number; failures: number; phase: 'recording' | 'paused' | 'closed'; durable: number[]; abandoned: boolean; settled: Promise<void>;
+};
+/** The server no longer holds this epoch for this page. */
+const LOST = new Set(['STALE_FENCE', 'NOT_FOUND', 'GONE', 'FORBIDDEN', 'UNAUTHENTICATED']);
+const REVOKED = new Set(['NOT_FOUND', 'GONE']);
+
+/**
+ * The page's capture: input, confirmed upload, lease renewal and transcription windows of one classroom.
+ * Acquire, pause, resume and stop are sent by features/classroom.ts, which keeps their keys; everything here
+ * happens locally at once and the server range is taken from `snapshot()` after `settled()`.
+ */
+export function createCaptureSession(options: CaptureSessionOptions) {
+  const now = options.now ?? (() => Date.now());
+  const stepMs = options.stepMs ?? 500;
+  const listeners = new Set<() => void>();
+  let version = 0;
+  let classId: string | null = null;
+  let epochs: Epoch[] = [];
+  let leaseLost = false;
+  let revoked = false;
+  let inputFailed = false;
+  let generation = 0;
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const changed = () => { version++; listeners.forEach(listener => listener()); };
+  const current = () => epochs[epochs.length - 1] ?? null;
+  const pending = (epoch: Epoch) => epoch.abandoned ? 0 : epoch.runtime.snapshot()?.pending.length ?? 0;
+
+  function open(classroom: string, lease: Lease, consent: string): Epoch {
+    const durable: number[] = [];
+    const transcription = createTranscription(options.transcription, { classroom, epoch: lease.capture_epoch_id, fence: lease.fence_token, consent }, now);
+    // A chunk counts as confirmed, and may be transcribed, only from its own durable receipt.
+    const transport: CaptureTransport = { acquire: (...input) => options.transport.acquire(...input), command: (...input) => options.transport.command(...input),
+      stop: (...input) => options.transport.stop(...input), recover: (...input) => options.transport.recover(...input),
+      upload: async (chunk, bytes, held, token) => {
+        const receipt = await options.transport.upload(chunk, bytes, held, token);
+        if (matchesReceipt(chunk.descriptor, receipt) && !durable.includes(chunk.descriptor.seq)) {
+          durable.push(chunk.descriptor.seq);
+          transcription.durable({ id: receipt.id, startSample: chunk.descriptor.start_sample, endSample: chunk.descriptor.end_sample });
+        }
+        return receipt;
+      } };
+    const runtime = new CaptureRuntime(transport, createMemoryRecordings(), { semesterId: null, courseId: null, classSessionId: classroom }, options.maxPendingBytes ?? 64_000_000);
+    const epoch: Epoch = { classId: classroom, consent, grantedAt: now(), broken: false, retryAt: 0, failures: 0, binding: { captureEpochId: lease.capture_epoch_id, fenceToken: lease.fence_token, timelineOffsetMs: lease.timeline_offset_ms }, runtime, lease, source: null,
+      phase: 'recording', durable, abandoned: false, settled: Promise.resolve(), transcription };
+    epoch.settled = (async () => {
+      try {
+        // The runtime checks the lease end against this device's clock, which may be wrong: count from now instead.
+        await runtime.prepare({ ...lease, expires_at: new Date(Date.now() + lease.renew_after_seconds * 2000).toISOString() });
+        await runtime.start();
+        // Delivery never waits for storage: the runtime queues in order and bounds what is queued.
+        const source = await options.openSource(async bytes => { runtime.append(bytes).then(changed, () => { epoch.broken = true; }); });
+        epoch.source = source;
+        // Paused, stopped or replaced while the input was opening: it must not keep recording.
+        if (epoch.phase !== 'recording') await halt(epoch);
+      } catch { inputFailed = true; epoch.phase = epoch.phase === 'recording' ? 'paused' : epoch.phase; await runtime.suspend('paused').catch(() => undefined); }
+      changed();
+    })();
+    return epoch;
+  }
+  /** Closes the input, keeps its last partial second, and freezes the local range. */
+  async function halt(epoch: Epoch) {
+    const source = epoch.source;
+    epoch.source = null;
+    if (source) await source.stop().catch(() => { inputFailed = true; });
+    await epoch.runtime.suspend('paused').catch(() => undefined);
+  }
+  function pauseInput(epoch: Epoch, phase: 'paused' | 'closed') {
+    if (epoch.phase === 'closed') return;
+    epoch.phase = phase;
+    const before = epoch.settled;
+    epoch.settled = before.then(() => halt(epoch)).then(changed);
+  }
+
+  async function renew(epoch: Epoch) {
+    if (now() < epoch.grantedAt + epoch.lease.renew_after_seconds * 1000) return;
+    const state = epoch.runtime.snapshot();
+    if (!state) return;
+    // The time of the previous grant, not of this request: a pause or stop sent meanwhile is always later, so it is
+    // never refused as going back in time when this renewal overtakes it.
+    const body: S['CaptureCommand'] = { capture_epoch_id: epoch.binding.captureEpochId, fence_token: epoch.binding.fenceToken,
+      last_local_seq: Math.max(0, state.nextSeq - 1), last_sample: state.nextSample, client_monotonic_ms: Math.floor(epoch.grantedAt) };
+    try { epoch.lease = await options.transport.command(epoch.classId, 'renew', body, crypto.randomUUID()); epoch.grantedAt = now(); }
+    catch (error) {
+      const code = error instanceof CaptureError ? error.code : 'RESULT_UNKNOWN';
+      // A renewal that raced the resume or stop of the same epoch is refused; that command already decided.
+      if (epoch !== current() || epoch.phase === 'closed' || options.commandPending?.(epoch.classId)) return;
+      // Only the server's answer ends the lease. Offline, capture goes on and its audio is recovered afterwards.
+      if (LOST.has(code)) lose(REVOKED.has(code));
+    }
+  }
+  function lose(gone: boolean) {
+    leaseLost = true;
+    revoked ||= gone;
+    const epoch = current();
+    if (epoch) { pauseInput(epoch, 'closed'); if (gone) for (const item of epochs) if (item.classId === epoch.classId) item.abandoned = true; }
+    changed();
+  }
+
+  async function upload(epoch: Epoch) {
+    if (pending(epoch) === 0 || now() < epoch.retryAt) return;
+    try {
+      await epoch.runtime.uploadPending(1);
+      epoch.failures = 0;
+    } catch (error) {
+      const code = error instanceof CaptureError ? error.code : 'RESULT_UNKNOWN';
+      epoch.retryAt = now() + Math.min(5000, 500 * 2 ** epoch.failures++);
+      if (REVOKED.has(code)) { epoch.abandoned = true; if (epoch === current()) lose(true); return; }
+      if (code === 'STALE_FENCE' || code === 'LEASE_CONFLICT' || code === 'FORBIDDEN' || code === 'RECOVERY_AUTHORIZATION_REQUIRED') {
+        // The server closed this epoch (paused, stopped or taken over) with audio still here. It only accepts the
+        // rest through a recovery authorization for exactly the recorded range, refused while the epoch is live.
+        if (epoch.phase === 'recording') { if (code !== 'LEASE_CONFLICT') lose(false); return; }
+        await epoch.settled;
+        await epoch.runtime.suspend('stopped');
+        await epoch.runtime.authorizeRecovery().then(() => { epoch.retryAt = 0; }, () => undefined);
+      }
+      return;
+    }
+    changed();
+  }
+
+  async function renewCurrent() {
+    const epoch = current();
+    if (!epoch || leaseLost || epoch.phase === 'closed') return;
+    if (epoch.phase === 'recording' && (epoch.broken || epoch.source?.failed())) { inputFailed = true; pauseInput(epoch, 'paused'); changed(); }
+    await renew(epoch);
+  }
+  async function uploadAll() {
+    for (const epoch of epochs) for (let left = pending(epoch); left > 0; left = pending(epoch)) {
+      await upload(epoch);
+      if (pending(epoch) >= left) break;
+    }
+    // A finished earlier epoch has nothing left to send.
+    epochs = epochs.filter(epoch => epoch === current() || (!epoch.abandoned && (pending(epoch) > 0 || !epoch.transcription.done())));
+  }
+  async function transcribe() {
+    for (const epoch of epochs) {
+      if (epoch.abandoned) continue;
+      const was = JSON.stringify(epoch.transcription.state());
+      await epoch.transcription.step(epoch === current() && epoch.phase === 'recording').catch(() => undefined);
+      if (JSON.stringify(epoch.transcription.state()) !== was) changed();
+    }
+  }
+  /** Three independent loops: a slow upload or transcription request must not let the lease expire. */
+  function schedule() {
+    if (timers.length) return;
+    const mine = generation;
+    [renewCurrent, uploadAll, transcribe].forEach((task, index) => {
+      const next = () => { if (mine === generation) timers[index] = setTimeout(() => { void task().catch(() => undefined).finally(next); }, stepMs); };
+      next();
+    });
+  }
+
+  return {
+    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    version: () => version,
+    /** Binds a lease the user's explicit start obtained, and opens the input. */
+    start(classroom: string, lease: Lease, asrConsent: string): boolean {
+      const held = current();
+      if (held && held.phase !== 'closed') return false;
+      classId = classroom; leaseLost = false; revoked = false; inputFailed = false;
+      epochs = [...epochs, open(classroom, lease, asrConsent)];
+      changed(); schedule();
+      return true;
+    },
+    pause(): boolean {
+      const epoch = current();
+      // An input that failed is already closed here; pausing tells the server and allows an explicit resume.
+      if (epoch?.phase === 'paused' && inputFailed) { inputFailed = false; changed(); return true; }
+      if (!epoch || epoch.phase !== 'recording') return false;
+      pauseInput(epoch, 'paused'); changed(); schedule();
+      return true;
+    },
+    /** The server retired the paused epoch and issued a new one; the earlier epoch finishes in the background. */
+    resume(lease: Lease): boolean {
+      const epoch = current();
+      if (!epoch || epoch.phase !== 'paused' || !classId || leaseLost) return false;
+      epoch.phase = 'closed'; inputFailed = false;
+      epochs = [...epochs, open(classId, lease, epoch.consent)];
+      changed(); schedule();
+      return true;
+    },
+    stop() { const epoch = current(); if (epoch) { pauseInput(epoch, 'closed'); changed(); schedule(); } },
+    /** The classroom was deleted or access to it revoked: nothing of it is sent any more. */
+    revoke(classroom: string) {
+      for (const epoch of epochs) if (epoch.classId === classroom) epoch.abandoned = true;
+      if (current()?.classId === classroom) lose(true);
+    },
+    /**
+     * The input is closed and its range final. Waits a little for the remaining audio to be confirmed, because
+     * after the server command it can only be sent through a recovery authorization.
+     */
+    async settled(drainMs = 8000): Promise<void> {
+      const epoch = current();
+      if (!epoch) return;
+      await epoch.settled;
+      const deadline = now() + drainMs;
+      while (pending(epoch) > 0 && epoch.failures === 0 && !leaseLost && now() < deadline) await new Promise(resolve => { setTimeout(resolve, Math.min(100, stepMs)); });
+    },
+    snapshot(): CaptureSnapshot | null {
+      const epoch = current();
+      if (!epoch || !classId) return null;
+      const state = epoch.runtime.snapshot();
+      const own = epochs.filter(item => item.classId === classId);
+      const left = own.reduce((sum, item) => sum + pending(item), 0);
+      const asr = epoch.transcription.state();
+      return { classId, captureEpochId: epoch.binding.captureEpochId, fenceToken: epoch.binding.fenceToken, active: epoch.phase !== 'closed' && !leaseLost,
+        capture: inputFailed ? 'failed' : leaseLost ? 'failed' : epoch.phase === 'recording' ? 'recording' : epoch.phase === 'paused' ? 'paused' : 'ended',
+        upload: left > 0 ? 'uploading' : own.some(item => item.durable.length) ? 'durable' : 'pending',
+        asr: asr.asr, transcriptionStopped: asr.stopped, leaseLost, classroomRevoked: revoked,
+        lastSeq: Math.max(0, (state?.nextSeq ?? 0) - 1), lastSample: state?.nextSample ?? 0 };
+    },
+    timelineOffsetMs: () => current()?.binding.timelineOffsetMs ?? 0,
+    /** Audio of one class, or of all, that only this page holds. */
+    pendingChunks: (classroom?: string) => epochs.reduce((sum, item) => sum + (classroom === undefined || item.classId === classroom ? pending(item) : 0), 0),
+    durableSeqs: (epochId: string) => [...epochs.find(item => item.binding.captureEpochId === epochId)?.durable ?? []],
+    /** Signing out or closing the page: the input closes now; unconfirmed audio of this page is lost. */
+    close() {
+      generation++;
+      timers.splice(0).forEach(clearTimeout);
+      const epoch = current();
+      if (epoch) pauseInput(epoch, 'closed');
+      epochs.forEach(item => { item.abandoned = true; });
+      epochs = [];
+      changed();
+    },
+  };
+}
+export type CaptureSession = ReturnType<typeof createCaptureSession>;

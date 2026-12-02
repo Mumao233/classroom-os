@@ -1,4 +1,4 @@
-import { Component, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { Component, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { BrowserRouter, Route, useLocation } from 'react-router';
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import type { components } from '../generated/openapi';
@@ -10,11 +10,18 @@ import { createRevocationLedger } from '../features/revocation';
 import { forgetFeedbackContexts } from '../features/feedback/context';
 import { ShellSearchPalette } from '../pages/search/ShellSearchPalette';
 import { createConnectivity } from './connectivity';
+import { stopCapture, useClassroomShell } from '../features/classroom';
+import { CaptureBar } from './CaptureBar';
+import { captureInput } from './capture-source';
+import { createEventStream } from './event-stream';
+import { createLiveClassroom } from './live-classroom';
 import { createViewerClassroomShell } from './viewer-classroom';
 import { ShellHeader, ShellMobileNav, ShellRoutes, SkipLink, navigation, useAppearance, useSearchPalette } from './shell';
 import styles from './Shell.module.css';
 
 type Session = components['schemas']['SessionContext'];
+const UNFINISHED = new Set<components['schemas']['Task']['state']>(['queued', 'running', 'cancel_requested']);
+const TASK_POLL_MS = 3000;
 export type WorkspaceHost = {
   client: AuthClient;
   session: Session;
@@ -66,8 +73,24 @@ function Content(host: WorkspaceHost) {
     },
   }), [client, connectivity]);
   const accountKey = `${session.user.id}:${session.session_id}`;
-  const [classroom] = useState(() => createViewerClassroomShell(session.device_id));
-  const [revocation] = useState(() => createRevocationLedger({ client: queryClient, accountKey, api, hooks: { onUnauthenticated: () => hostRef.current.onSessionEnded() } }));
+  const apiRef = useRef(api);
+  apiRef.current = api;
+  const [recorder] = useState(() => captureInput && createLiveClassroom({ deviceId: session.device_id, identity: client, api: () => apiRef.current, transport: connectivity.transport, openSource: captureInput.open, notice: captureInput.notice }));
+  const [classroom] = useState(() => recorder ?? createViewerClassroomShell(session.device_id));
+  useEffect(() => () => recorder?.close(), [recorder]);
+  useSyncExternalStore(classroom.subscribe, classroom.version, classroom.version);
+  const [revocation] = useState(() => createRevocationLedger({ client: queryClient, accountKey, api, hooks: {
+    boundClassId: () => classroom.capture.bound()?.classId ?? null,
+    onClassRevoked: classId => recorder?.revoke(classId),
+    // The class may have been deleted, but that is not confirmed: end the capture the normal way.
+    onCaptureSuspended: classId => {
+      const bound = classroom.capture.bound();
+      if (!bound?.active || bound.classId !== classId) return;
+      void stopCapture(apiRef.current, classroom, classId, () => crypto.randomUUID()).catch(() => undefined)
+        .then(() => queryClient.invalidateQueries({ queryKey: ['account', accountKey] }));
+    },
+    onUnauthenticated: () => hostRef.current.onSessionEnded(),
+  } }));
   useEffect(() => revocation.install(), [revocation]);
   // A confirmed revocation also drops the dashboard's notification snapshot, which may name revoked content.
   useEffect(() => revocation.subscribe(() => queueMicrotask(() => { void queryClient.resetQueries({ queryKey: ['account', accountKey, 'notifications'] }); })), [revocation, queryClient, accountKey]);
@@ -81,15 +104,59 @@ function Content(host: WorkspaceHost) {
     setNoticeToken(value => value + 1);
     void queryClient.invalidateQueries({ queryKey: ['account', accountKey] });
   }, [verified, queryClient, accountKey]);
+  // Several changes usually arrive together; what is on screen is read again once.
+  const refreshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const refreshSoon = useCallback(() => {
+    clearTimeout(refreshTimer.current);
+    refreshTimer.current = setTimeout(() => { void queryClient.invalidateQueries({ queryKey: ['account', accountKey] }); }, 300);
+  }, [queryClient, accountKey]);
+  useEffect(() => () => clearTimeout(refreshTimer.current), []);
+  const [events] = useState(() => createEventStream({
+    ticket: () => apiRef.current.eventsTicket().catch(error => { revocation.observeError(error); throw error; }),
+    onGap: refreshSoon,
+    onEvent: event => {
+      if (event.type === 'task.changed') refreshSoon();
+      else if (event.type === 'notification.created') { setNoticeToken(value => value + 1); void queryClient.invalidateQueries({ queryKey: ['account', accountKey, 'notifications'] }); }
+      else if (!revocation.isClassRevoked(event.data.class_session_id)) recorder?.applyTranscript(event);
+    },
+  }));
+  useEffect(() => online ? events.start() : undefined, [events, online]);
+  // The event stream only announces transcription tasks. Others are read again while a page shows one that is unfinished.
+  useEffect(() => {
+    if (!online) return;
+    let working = new Set<string>();
+    const timer = setInterval(() => {
+      const shown = queryClient.getQueryCache().findAll({ queryKey: ['account', accountKey, 'tasks'], type: 'active' })
+        .flatMap(query => (query.state.data as components['schemas']['TaskPage'] | undefined)?.items ?? []);
+      const next = new Set(shown.filter(task => UNFINISHED.has(task.state)).map(task => task.id));
+      if (shown.some(task => working.has(task.id) && !next.has(task.id))) refreshSoon();
+      else if (next.size) void queryClient.invalidateQueries({ queryKey: ['account', accountKey, 'tasks'] });
+      working = next;
+    }, TASK_POLL_MS);
+    return () => clearInterval(timer);
+  }, [online, queryClient, accountKey, refreshSoon]);
+
+  const bound = classroom.capture.bound();
+  const localAudio = bound !== null && !bound.active && classroom.capture.pendingChunks(bound.classId) > 0;
+  const hadLocalAudio = useRef(false);
+  useEffect(() => { if (hadLocalAudio.current && !localAudio) refreshSoon(); hadLocalAudio.current = localAudio; }, [localAudio, refreshSoon]);
+  const unsafe = classroom.unsafeToLeave();
+  // Closing the page ends capture and loses audio the server has not confirmed.
+  useEffect(() => {
+    if (!unsafe) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [unsafe]);
   const adminReauth = useMemo(() => createHttpAdminReauth(api, () => session.user.role === 'admin' ? session.user.id : null), [api, session.user.role, session.user.id]);
 
   const appData: AppData = {
     api, accountKey, online, now: () => Date.now(),
-    capture: { active: false, classSessionId: null, title: null },
+    capture: { active: bound?.active === true, classSessionId: bound?.active ? bound.classId : null, title: null },
     localRisk: null, dataSourceLabel: null, accountPath: ACCOUNT_PATH,
     classroom, revocation, adminReauth,
   };
-  return <AppDataProvider value={appData}><Frame session={session} security={<SecurityPage onLeave={() => hostRef.current.onLeaveSecurity()}>{security}</SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} /></AppDataProvider>;
+  return <AppDataProvider value={appData}><Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>{security}</SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} /></AppDataProvider>;
 }
 
 function Frame({ session, security, noticeToken, onVerify }: { session: Session; security: ReactNode; noticeToken: number; onVerify: () => void }) {
@@ -101,14 +168,17 @@ function Frame({ session, security, noticeToken, onVerify }: { session: Session;
   useEffect(() => { if (foreign) onVerify(); }, [foreign, onVerify]);
   const { pathname } = useLocation();
   const nav = navigation(me.data ? me.data.role === 'admin' && !me.isError : session.user.role === 'admin');
+  const bound = useClassroomShell().capture.bound();
+  const liveTarget = bound?.active ? `/classrooms/${bound.classId}/live` : '/classrooms';
   const name = (me.data?.nickname ?? session.user.nickname) || session.user.email;
   return <div className={styles.app}>
     <SkipLink/>
-    <ShellHeader nav={nav} liveTarget="/classrooms" account={{ to: ACCOUNT_PATH, label: '账号与安全', initial: [...name][0]?.toUpperCase() ?? '·' }}/>
+    <ShellHeader nav={nav} liveTarget={liveTarget} account={{ to: ACCOUNT_PATH, label: '账号与安全', initial: [...name][0]?.toUpperCase() ?? '·' }}/>
     {foreign ? <main id="main-content" className={styles.page}><p role="status">正在核对当前账号…</p></main>
       : <PageBoundary path={pathname}><ShellRoutes appearance={appearance} noticeToken={noticeToken} extra={<Route path={ACCOUNT_PATH} element={security}/>}/></PageBoundary>}
+    {bound?.active && !foreign && <CaptureBar bound={bound}/>}
     <ShellSearchPalette open={palette.open} onClose={palette.close}/>
-    <ShellMobileNav nav={nav} liveTarget="/classrooms"/>
+    <ShellMobileNav nav={nav} liveTarget={liveTarget}/>
   </div>;
 }
 
@@ -125,9 +195,9 @@ class PageBoundary extends Component<{ path: string; children: ReactNode }, { fa
   }
 }
 
-function SecurityPage({ children, onLeave }: { children: ReactNode; onLeave: () => void }) {
+function SecurityPage({ children, unsafe, onLeave }: { children: ReactNode; unsafe: boolean; onLeave: () => void }) {
   const leave = useRef(onLeave);
   leave.current = onLeave;
   useEffect(() => () => leave.current(), []);
-  return <>{children}</>;
+  return <>{unsafe && <p className={styles.panel} role="alert">课堂仍在采集，或还有录音没有上传完。现在退出登录会丢失尚未上传的录音，请先结束课堂并等待上传完成。</p>}{children}</>;
 }

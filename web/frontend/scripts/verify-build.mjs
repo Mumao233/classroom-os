@@ -18,6 +18,7 @@ for (const path of output) {
   if (/\.(?:js|html|css|json)$/.test(path.pathname)) {
     const contents = await readFile(path, 'utf8');
     if (contents.includes('web-alpha-0.1.0-pr09a')) buildIdFound = true;
+    if (process.env.VITE_CAPTURE_SOURCE !== 'synthetic' && contents.includes('此构建使用合成音频')) violations.push(`Synthetic capture source in ${path.pathname}`);
     for (const marker of ['mockServiceWorker.js', 'MOCK-01', '开发模拟数据', 'MOCKING_ENABLED']) {
       if (contents.includes(marker)) violations.push(`${marker} in ${path.pathname}`);
     }

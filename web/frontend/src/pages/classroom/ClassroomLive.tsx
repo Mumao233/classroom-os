@@ -4,8 +4,8 @@ import { IconFlag, IconHelpCircle, IconPhoto, IconPlayerPause, IconPlayerPlay, I
 import type { components } from '../../generated/openapi';
 import { ApiClientError } from '../../api/client';
 import { Dialog } from '../../ui';
-import { describeError, useAppData, useCourse, useInvalidateAccount, usePreferences, useQuota } from '../../features/data';
-import { CONSENT_TEXT, commandCapture, reconcileCommand, startCapture, stopCapture, useClassSession, useClassroomShell, useMarks, useSlides, useTranscript, type BoundCapture } from '../../features/classroom';
+import { describeError, useAppData, useCourse, useInvalidateAccount, useMeta, usePreferences, useQuota } from '../../features/data';
+import { CONSENT_TEXT, commandCapture, reconcileCommand, startCapture, stopCapture, useClassSession, useClassroomShell, useMarks, useSlides, useTranscript, type BoundCapture, type CaptureConsent } from '../../features/classroom';
 import { buildTimeline, formatClock, preparationQuotaLines } from '../../domain/classroom';
 import { flowItems } from '../../domain/flows';
 import { DataSourceNote } from '../common';
@@ -166,7 +166,7 @@ export function ClassroomLive() {
     {notice && <div className={`${styles.banner} ${notice.tone === 'danger' ? styles.bannerDanger : notice.tone === 'warning' ? styles.bannerWarning : ''}`} role={notice.tone === 'danger' ? 'alert' : 'status'}><div>{notice.text}</div></div>}
 
     {revoked ? null : phase === 'prep'
-      ? <Preparation session={data} courseName={course.data?.name ?? null} blocked={otherActive !== null} busy={busy} onStart={() => run(async () => { await startCapture(app.api, shell, classId, () => crypto.randomUUID()); void invalidate(); })} />
+      ? <Preparation session={data} courseName={course.data?.name ?? null} blocked={otherActive !== null} busy={busy} onStart={consent => run(async () => { try { await startCapture(app.api, shell, classId, consent, () => crypto.randomUUID()); } finally { void invalidate(); } })} />
       : <>
         <Workspace panels={panels} focus={focus} />
         <div className={styles.toolbar} role="toolbar" aria-label="课堂工具栏" data-testid="classroom-toolbar">
@@ -200,12 +200,17 @@ export function ClassroomLive() {
   </main>;
 }
 
-function Preparation({ session, courseName, blocked, busy, onStart }: { session: S['ClassSession']; courseName: string | null; blocked: boolean; busy: boolean; onStart: () => void }) {
+function Preparation({ session, courseName, blocked, busy, onStart }: { session: S['ClassSession']; courseName: string | null; blocked: boolean; busy: boolean; onStart: (consent: CaptureConsent) => void }) {
   const { online, dataSourceLabel } = useAppData();
-  const { captureUnavailable } = useClassroomShell();
+  const { captureUnavailable, captureNotice } = useClassroomShell();
   const preview = dataSourceLabel !== null;
   const quota = useQuota();
-  const [consent, setConsent] = useState(false);
+  const meta = useMeta();
+  const texts = meta.data?.capture_consents ?? null;
+  const offered: CaptureConsent | null = texts && { microphone: texts.microphone.version, recovery: texts.recovery.version, asr: texts.asr.version };
+  // The agreement belongs to exactly these versions: when the server publishes others, they are read again first.
+  const [agreed, setAgreed] = useState<string | null>(null);
+  const consent = offered !== null && agreed === JSON.stringify(offered);
   const [testing, setTesting] = useState(false);
   const [level, setLevel] = useState(0);
   // Sound check is local and independent: it never creates a recording, uploads or charges.
@@ -247,11 +252,14 @@ function Preparation({ session, courseName, blocked, busy, onStart }: { session:
     <div className={styles.panel}>
       <h3>采集与处理说明</h3>
       <ul>{Object.values(CONSENT_TEXT).map(text => <li key={text}>{text}</li>)}</ul>
-      <label className={styles.checkbox}><input type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} /><span>我已了解以上用途和原音 7 天保存期限，同意开始采集</span></label>
+      {texts ? <dl className={styles.dl} data-testid="capture-consents"><dt>麦克风</dt><dd>{texts.microphone.text}</dd><dt>录音保存与恢复</dt><dd>{texts.recovery.text}</dd><dt>语音识别</dt><dd>{texts.asr.text}</dd></dl>
+        : <p className={styles.toneWarning} role="status">{meta.isPending ? '正在读取采集授权说明…' : meta.isError ? describeError(meta.error) : '采集授权说明尚未发布，暂时不能开始采集。'}</p>}
+      <label className={styles.checkbox}><input type="checkbox" checked={consent} disabled={offered === null} onChange={event => setAgreed(event.target.checked ? JSON.stringify(offered) : null)} /><span>我已了解以上用途和原音 7 天保存期限，同意开始采集</span></label>
     </div>
     {blocked && <p className={styles.toneWarning}>另一节课堂正在采集，请先结束那节课堂。</p>}
+    {captureNotice && <p className={styles.small} role="note">{captureNotice}</p>}
     {captureUnavailable && <p className={styles.toneWarning} role="status">{captureUnavailable}</p>}
-    <div className={styles.row}><button type="button" className={styles.button} disabled={!canStart} onClick={onStart}><IconPlayerPlay size={17} aria-hidden="true" /> {busy ? '正在开始…' : '开始采集'}</button>
+    <div className={styles.row}><button type="button" className={styles.button} disabled={!canStart} onClick={() => { if (offered) onStart(offered); }}><IconPlayerPlay size={17} aria-hidden="true" /> {busy ? '正在开始…' : '开始采集'}</button>
       <Link className={styles.buttonGhost} to="/classrooms">返回课堂入口</Link></div>
   </section>;
 }

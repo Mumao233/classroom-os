@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiClientError, createApiClient, type ApiClient } from '../src/api/client';
-import { commandCapture, confirmStop, reconcileCommand, startCapture, stopCapture, type CaptureBinding, type ClassroomShell, type PendingCommand, type PendingStop } from '../src/features/classroom';
+import { commandCapture, confirmStop, reconcileCommand, startCapture, stopCapture, type ClassroomShell, type PendingCommand, type PendingStop } from '../src/features/classroom';
 import { sha256Hex } from '../src/mock/sha256';
 import { createMockRuntime } from '../src/mock/runtime';
 import type { components } from '../src/generated/openapi';
@@ -407,6 +407,7 @@ describe('PR-10a review round 2 regressions', () => {
 });
 
 describe('PR-10a review round 3 regressions', () => {
+  const CONSENT = { microphone: 'm', recovery: 'r', asr: 'a' };
   // A capture port and shell double over the real Mock server; `lose` makes the next response vanish
   // after the server processed the request (a lost response, not a rejected one).
   function rig() {
@@ -431,15 +432,14 @@ describe('PR-10a review round 3 regressions', () => {
     const stops = new Map<string, PendingStop>();
     const commands = new Map<string, PendingCommand>();
     let resumes = 0;
-    const bindLease = (lease: CaptureBinding) => { state.captureEpochId = lease.captureEpochId; state.fenceToken = lease.fenceToken; state.lastSeq = 0; state.lastSample = 0; return true; };
+    const bindLease = (lease: S['CaptureLease']) => { state.captureEpochId = lease.capture_epoch_id; state.fenceToken = lease.fence_token; state.lastSeq = 0; state.lastSample = 0; return true; };
     const shell = {
-      deviceId: h.acquire.device_id, consent: { microphone: 'm', recovery: 'r', asr: 'a' }, now: () => 1,
+      deviceId: h.acquire.device_id, now: () => 1,
       capture: {
         bound: () => state.captureEpochId ? { classId: state.classId, captureEpochId: state.captureEpochId, fenceToken: state.fenceToken, active: state.active, flows: { ...created.flows, capture: state.active ? (state.paused ? 'paused' : 'recording') : 'ended' }, leaseLost: false, classroomRevoked: false, lastSeq: state.lastSeq, lastSample: state.lastSample } : null,
-        start: (_classId: string, lease: CaptureBinding) => { bindLease(lease); state.active = true; state.paused = false; return true; },
+        start: (_classId: string, lease: S['CaptureLease']) => { bindLease(lease); state.active = true; state.paused = false; return true; },
         pause: () => { if (!state.active || state.paused) return false; state.paused = true; return true; },
-        rebind: (lease: CaptureBinding) => bindLease(lease),
-        resume: (lease: CaptureBinding) => { if (!state.active || !state.paused) return false; resumes++; bindLease(lease); state.paused = false; return true; },
+        resume: (lease: S['CaptureLease']) => { if (!state.active || !state.paused) return false; resumes++; bindLease(lease); state.paused = false; return true; },
         positionMs: () => null, stopLocal: () => { state.active = false; }, durableSeqs: () => [], pendingChunks: () => 0, liveSegments: () => [],
       },
       pendingStops: { get: (id: string) => stops.get(id) ?? null, set: (id: string, value: PendingStop | null) => { if (value) stops.set(id, value); else stops.delete(id); } },
@@ -453,7 +453,7 @@ describe('PR-10a review round 3 regressions', () => {
 
   it('an offline 继续 confirmed on reconnect resumes capture locally (P1)', async () => {
     const r = rig();
-    await startCapture(r.api, r.shell, r.created.id, r.key);
+    await startCapture(r.api, r.shell, r.created.id, CONSENT, r.key);
     expect((await commandCapture(r.api, r.shell, r.created.id, 'pause', r.key())).serverConfirmed).toBe(true);
     r.setOffline(true);
     expect((await commandCapture(r.api, r.shell, r.created.id, 'resume', r.key())).serverConfirmed).toBe(false);
@@ -467,7 +467,7 @@ describe('PR-10a review round 3 regressions', () => {
 
   it('a stop after a resume whose response was lost names the epoch the server resumed (P1)', async () => {
     const r = rig();
-    await startCapture(r.api, r.shell, r.created.id, r.key);
+    await startCapture(r.api, r.shell, r.created.id, CONSENT, r.key);
     const paused = r.shell.capture.bound()!;
     await commandCapture(r.api, r.shell, r.created.id, 'pause', r.key());
     r.lose();
@@ -485,7 +485,7 @@ describe('PR-10a review round 3 regressions', () => {
 
   it('concurrent reconciliations of one command share a single request and apply the receipt once (P2)', async () => {
     const r = rig();
-    await startCapture(r.api, r.shell, r.created.id, r.key);
+    await startCapture(r.api, r.shell, r.created.id, CONSENT, r.key);
     await commandCapture(r.api, r.shell, r.created.id, 'pause', r.key());
     r.setOffline(true);
     await commandCapture(r.api, r.shell, r.created.id, 'resume', r.key());
@@ -499,8 +499,8 @@ describe('PR-10a review round 3 regressions', () => {
   it('a start whose response was lost is recovered by replaying its key, not competed with (P2)', async () => {
     const r = rig();
     r.lose();
-    await expect(startCapture(r.api, r.shell, r.created.id, r.key)).rejects.toBeInstanceOf(ApiClientError);
-    const lease = await startCapture(r.api, r.shell, r.created.id, r.key);
+    await expect(startCapture(r.api, r.shell, r.created.id, CONSENT, r.key)).rejects.toBeInstanceOf(ApiClientError);
+    const lease = await startCapture(r.api, r.shell, r.created.id, CONSENT, r.key);
     expect(lease.fence_token).toBe(1);
     expect(r.state.active).toBe(true);
   });
