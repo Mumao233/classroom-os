@@ -104,9 +104,8 @@ def failure(error,request_id):
 def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admission=None,cache=None,media=None,media_spool_directory=None,billing=None,billing_admin=None,qa=None,review=None,deletion=None,capture=None,sync=None,portable=None,portable_transfers=None,portable_jobs=None,asr=None,asr_worker=None,filetrans=None,filetrans_worker=None,operations=None):
     parsed=urlsplit(origin)
     if parsed.scheme!='https' or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:raise ValueError('one exact HTTPS origin is required')
-    contract_version = contract.get('info', {}).get('version')
-    if contract_version not in ('0.2.0', '0.2.1', '0.3.0', '0.4.0'):
-        raise ValueError('approved contract 0.2.0, 0.2.1, 0.3.0 or 0.4.0 required')
+    if contract.get('info', {}).get('version') != '0.5.0':
+        raise ValueError('approved HTTP contract 0.5.0 required')
     from .operations_http import OperationsRoutes, SearchQueryRedaction
     from .asgi_paths import route_path
     operation_routes = OperationsRoutes(operations, auth, contract, deletion, business, asr, filetrans, review)
@@ -122,14 +121,6 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         raise ValueError('Filetrans requires the shared capture, authentication and deletion gate')
     if filetrans_worker is not None and (filetrans is None or filetrans_worker.service is not filetrans):
         raise ValueError('Filetrans worker requires its explicit synthetic service')
-    if billing_admin is not None and contract_version != '0.4.0' and not contract.get('x-pr11a-candidate'):
-        raise ValueError('billing administration requires contract 0.4.0 or its explicit contract candidate')
-    if qa is not None and contract.get('x-pr07a-candidate') != 'pr07a-1':
-        raise ValueError('QA requires its explicit PR-07a contract candidate')
-    if review is not None and contract.get('x-pr07b-candidate') != 'pr07b-1':
-        raise ValueError('Review requires its explicit PR-07b contract candidate')
-    if sync is not None and contract.get('x-pr07b-candidate') != 'pr07b-1':
-        raise ValueError('Sync requires the existing PR-07b contract candidate for exact Review conflicts')
     if sync is not None and sync.enabled and (review is None or not review.config.get('enabled', False)):
         raise ValueError('Enabled Sync requires an enabled ReviewBrowser for exact source authorization')
     if portable is not None and (media is None or portable.media is not media or deletion is None):
@@ -337,9 +328,8 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
     admin_paths = set()
     if billing_admin is not None:
         admin_paths.update(('/admin/switches', '/admin/usage', '/admin/quota-adjustments', '/admin/users/{user_id}/quota'))
-        if contract_version == '0.4.0':
-            admin_paths.update(('/admin/users', '/admin/users/{user_id}', '/admin/invitations', '/admin/invitations/{invitation_id}/revoke',
-                                '/admin/invitations/{invitation_id}/reissue'))
+        admin_paths.update(('/admin/users', '/admin/users/{user_id}', '/admin/invitations', '/admin/invitations/{invitation_id}/revoke',
+                            '/admin/invitations/{invitation_id}/reissue'))
     selected.update(admin_paths)
     selected.update(deletion_routes)
     if cache is not None:

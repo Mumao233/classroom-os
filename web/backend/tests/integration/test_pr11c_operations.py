@@ -3,7 +3,6 @@ import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-import importlib.util
 import json
 import logging
 import os
@@ -18,9 +17,11 @@ import sqlalchemy as sa
 from starlette.responses import PlainTextResponse
 from uvicorn.protocols.utils import get_path_with_query_string
 
+from classroom_web.application.billing_browser import BillingAdmin
 from classroom_web.application.course_read import CourseReader
 from classroom_web.application.deletion import DeletionWorker, RestoreCoordinator
 from classroom_web.application.operations import OperationsService
+from classroom_web.application.qa_browser import QaBrowser
 from classroom_web.application.review_browser import ReviewBrowser
 from classroom_web.application.review_worker import ReviewWorker
 from classroom_web.application.sync_browser import SyncBrowser
@@ -28,7 +29,7 @@ from classroom_web.domain.data import OwnerContext
 from classroom_web.entrypoints.http import create_app
 from classroom_web.entrypoints.deletion_http import DeletionGate
 from classroom_web.entrypoints.media_http import MediaRequestLifecycle
-from classroom_web.entrypoints.operations_http import ROUTES, OperationsRoutes, SearchQueryRedaction
+from classroom_web.entrypoints.operations_http import ROUTES, SearchQueryRedaction
 from classroom_web.infrastructure.qa_repository import PgQaRepository
 from classroom_web.infrastructure.review_provider import FakeReviewProvider
 from classroom_web.infrastructure.review_repository import PgReviewRepository
@@ -43,7 +44,7 @@ from test_deletion_restore import Restored, backup
 from test_filetrans import filetrans, source, versions_for
 from test_persistent_tasks import scheduler
 from classroom_web.infrastructure.review_generation import PgReviewGenerationRepository
-from test_pr07a_sources import CONFIG, confirmation
+from test_pr07a_sources import CONFIG, REQUEST as QUESTION_REQUEST, confirmation
 from test_pr07b_versions import REQUEST, output, prepare_review, seeded
 from test_realtime_asr import create, finish, live, run
 
@@ -56,19 +57,6 @@ def pg():
         yield database
 
 
-def review_contract():
-    path = ROOT / 'tools/pr07b/contract_candidate.py'
-    spec = importlib.util.spec_from_file_location('pr11c_review_contract', path)
-    overlay = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(overlay)
-    base = contract()
-    frozen = {route: base['paths'][route] for route in ('/search', '/feedback', '/notifications',
-                                                        '/notifications/{notification_id}/read')}
-    result = overlay.build(base)
-    assert {route: result['paths'][route] for route in frozen} == frozen
-    return result
-
-
 @contextmanager
 def browser(m, *, actor=None, deletion=None, db=None, live_readers=False, sync_reads=False,
             sign_in=True, app_wrapper=None):
@@ -78,7 +66,7 @@ def browser(m, *, actor=None, deletion=None, db=None, live_readers=False, sync_r
     review = ReviewBrowser(auth=actor.service, database=db, config={'enabled': True})
     readers = dict(capture=m.capture, asr=m.asr, filetrans=m.ftrans) if live_readers else {}
     sync = SyncBrowser(auth=actor.service, database=db, enabled=True) if sync_reads else None
-    app = create_app(auth=actor.service, contract=review_contract(), origin='https://testserver',
+    app = create_app(auth=actor.service, contract=contract(), origin='https://testserver',
                      business=CourseReader(auth=actor.service, database=db), review=review,
                      deletion=deletion or m.deletion, operations=service, sync=sync,
                      websocket_admission=getattr(actor, 'ws_admission', None), **readers)
@@ -263,32 +251,57 @@ def test_feedback_body_limit_follows_the_route_under_a_mount_prefix(d, mount):
         assert result(post(member, '/feedback', body, member.csrf), 202)['accepted'] is True
 
 
-@pytest.mark.parametrize('version,accepted', [('0.3.0', True), ('0.4.0', True), ('0.2.1', False), ('0.5.0', False)])
-def test_operations_accept_only_contract_versions_with_identical_operations(version, accepted):
+@pytest.mark.parametrize('version', ['0.2.0', '0.2.1', '0.3.0', '0.4.0', '0.5.0', '0.6.0'])
+def test_operations_use_the_application_contract_gate(version):
     auth = object()
     database = SimpleNamespace(cursor_secret=b'synthetic-cursor-secret')
-    service = SimpleNamespace(auth=auth, database=database)
+    service = OperationsService(auth=auth, database=database)
     deletion = SimpleNamespace(auth=auth, database=database)
     frozen = contract()
     candidate = {**frozen, 'info': {**frozen['info'], 'version': version}}
 
     def build():
-        return OperationsRoutes(service, auth, candidate, deletion, None, None, None, None)
+        return create_app(auth=auth, contract=candidate, origin='https://testserver',
+                          operations=service, deletion=deletion)
 
-    if not accepted:
-        with pytest.raises(ValueError):
+    if version != '0.5.0':
+        with pytest.raises(ValueError, match='approved HTTP contract'):
             build()
         return
-    routes = build()
-    registered = []
-
-    class App:
-        def add_api_route(self, path, endpoint, methods, operation_id):
-            registered.append((path, methods[0], operation_id))
-
-    routes.register(App(), BASE, lambda path, method, operation: None)
+    assert frozen['info']['version'] == version
+    paths = {BASE + path for path in ROUTES}
+    registered = [(route.path, method, route.operation_id) for route in build().routes
+                  if route.path in paths for method in route.methods]
     assert sorted(registered) == sorted((BASE + path, method.upper(), operation_id)
                                         for path, (method, operation_id) in ROUTES.items())
+
+
+def test_formal_contract_composes_learning_sync_billing_admin_and_operations(d, fee_control, monkeypatch):
+    frozen = contract()
+    assert frozen['info']['version'] == '0.5.0'
+    auth, database = d.a.service, d.pg.db
+    monkeypatch.setattr(database, 'cursor_secret', b'pr11c-test-only-stable-cursor-secret')
+    qa = QaBrowser(auth=auth, database=database, config=CONFIG)
+    review = ReviewBrowser(auth=auth, database=database, config=CONFIG, qa=qa)
+    app = create_app(auth=auth, contract=frozen, origin='https://testserver', qa=qa, review=review,
+                     sync=SyncBrowser(auth=auth, database=database, enabled=True),
+                     billing_admin=BillingAdmin(auth, database, fee_control.gateway),
+                     operations=OperationsService(auth=auth, database=database), deletion=d.deletion)
+    seeded(d.pg, OwnerContext(d.uid), d)
+    with TestClient(app, base_url='https://testserver') as client:
+        member = SimpleNamespace(client=client, email=d.a.email)
+        csrf = login(member)['csrf_token']
+        classroom = '/class-sessions/' + str(d.classroom.id)
+        for body in (QUESTION_REQUEST, REQUEST):
+            plan = result(post(member, classroom + '/generation-plans', body, csrf), 201)
+            assert plan['kind'] == body['kind'] and plan['class_session_id'] == str(d.classroom.id)
+            assert result(client.get(BASE + '/generation-plans/' + plan['id'])) == plan
+            snapshot = plan['source_snapshot']
+            assert [item['alias'] for item in snapshot['items']] == ['S1']
+            assert result(client.get(BASE + '/source-snapshots/' + snapshot['id'])) == snapshot
+        for path in ('/questions', '/review-documents', classroom + '/marks', '/notifications'):
+            assert result(client.get(BASE + path)) == {'items': [], 'next_cursor': None}
+        assert result(client.get(BASE + '/admin/users'), 403)['error']['code'] == 'FORBIDDEN'
 
 
 def test_search_isolated_readable_literal_paged_and_deleted(d):

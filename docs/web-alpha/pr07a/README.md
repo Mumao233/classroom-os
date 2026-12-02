@@ -6,7 +6,7 @@
 
 ## 组合与执行
 
-`QaBrowser` 接入既有 `create_app(qa=...)`。应用 composition 使用 `tools/pr07a/contract_candidate.py` 的 `build` 生成对应契约，向 `QaBrowser` 显式注入 AuthService、Database 和配置。数据库继续使用受限 runtime 身份，分页复用 Database 的稳定 cursor_secret。
+`QaBrowser` 接入既有 `create_app(qa=...)`。自 INT-1 起，装配使用正式 HTTP 0.5.0 契约，向 `QaBrowser` 显式注入 AuthService、Database 和配置。数据库继续使用受限 runtime 身份，分页复用 Database 的稳定 cursor_secret。
 
 `QaWorker(database, scheduler, provider, worker_id=..., enabled=True, billing=...)` 使用独立受限 scheduler 身份领取 `schema_version=pr07a-1` 的任务。既有 Worker 继续领取 schema_version=1。默认 disabled，当前 Worker 接受 simulation_only=True 的 Provider。
 

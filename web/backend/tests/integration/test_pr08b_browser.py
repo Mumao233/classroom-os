@@ -1,5 +1,4 @@
 """Actual PR-08b HTTP, sessions, PostgreSQL, encryption and browser recovery."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -66,10 +65,6 @@ def test_actual_browser_offline_recovery_conflict_and_deletion(cache, deploy, tm
         assert partial['frozen_cloud_revision_id']
 
     contract = json.loads((ROOT / 'docs/web-alpha/architecture/contracts/openapi.json').read_text(encoding='utf-8'))
-    spec = importlib.util.spec_from_file_location('pr08b_review_contract', ROOT / 'tools/pr07b/contract_candidate.py')
-    candidate = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(candidate)
-    contract = candidate.build(contract)
     review = ReviewBrowser(auth=cache.a.service, database=database, config={'enabled': True})
     sync = SyncBrowser(auth=cache.a.service, database=database, enabled=True)
     deletion = DeletionService(auth=cache.a.service, database=database, queue=deploy.queue,

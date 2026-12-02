@@ -479,11 +479,12 @@ class PgQaRepository:
         row = self._one('questions', question_id)
         self._snapshot_row(row['snapshot_id'])
         task = self.tx.tasks.get(row['task_id'])
+        published = task.state == 'succeeded'
         return dict(id=str(row['id']), revision=row['revision'], created_at=_stamp(row['created_at']),
             updated_at=_stamp(row['updated_at']), class_session_id=str(row['class_session_id']),
             task_id=str(row['task_id']), source_snapshot_id=str(row['snapshot_id']), question=row['prompt'],
-            answer_markdown=row['answer_markdown'], state=task.state, understood=row['understood'],
-            cited_source_ids=row['cited_source_ids'])
+            answer_markdown=row['answer_markdown'] if published else None, state=task.state,
+            understood=row['understood'], cited_source_ids=row['cited_source_ids'] if published else [])
 
     def questions(self, class_id, limit=50, cursor=None):
         if type(limit) is not int or not 1 <= limit <= 100:

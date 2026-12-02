@@ -60,5 +60,5 @@ if __name__ == '__main__':
         status='unapproved integration candidate',operations=['getQuota','cancelTask','adminGetSwitches','adminUpdateSwitches',
             'adminGetUserQuota','adminAdjustQuota','adminGetUsage','reauthenticate'],
         schema_extensions=extensions,
-        compatibility='HTTP 0.4.0 owns the billing proof shapes, six independent switch fields, group summaries and PATCH rules. The 11a composition retains its integration marker.')
+        compatibility='Since HTTP 0.4.0 the formal contract owns the billing proof shapes, six independent switch fields, group summaries and PATCH rules. The 11a composition retains its integration marker.')
     (root/'docs/web-alpha/pr11a/CONTRACT-CANDIDATE.json').write_bytes((json.dumps(delta,indent=2,ensure_ascii=False)+'\n').encode('utf-8'))

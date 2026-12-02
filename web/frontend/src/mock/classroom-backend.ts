@@ -1,5 +1,6 @@
 import type { components } from '../generated/openapi';
 import { sha256Hex } from './sha256';
+import { numbered, slideSource, textSource } from './source-items';
 
 /**
  * PR-10a classroom routes for the development-only Mock backend. Same rules as backend.ts:
@@ -133,7 +134,7 @@ export function seedClassroom(sessionIds: { ended: string; uploadFailed: string;
   store.tasks.push(task({ id: uuid('78000000', 1), classId: sessionIds.unknownAi, kind: 'review_summary', state: 'unknown', created: '2026-10-24T03:00:00Z', mayHaveCharged: true, providerOutcome: 'unknown', snapshotId: uuid('79000000', 1) }));
   // Its frozen plan, so the snapshot resolves (a completion notice stays visible while its sources do). It froze
   // no segment or slide of the synthetic classroom; its task link stays unset so retries and results are unchanged.
-  const frozen: S['SourceSnapshot'] = { id: uuid('79000000', 1), class_session_id: sessionIds.unknownAi, snapshot_sha256: hex(4095), source_refs: [], start_ms: 0, end_ms: 0, scope_complete: true, missing_reasons: [], created_at: '2026-10-24T03:00:00Z' };
+  const frozen: S['SourceSnapshot'] = { id: uuid('79000000', 1), class_session_id: sessionIds.unknownAi, snapshot_sha256: hex(4095), source_refs: [], items: [], start_ms: 0, end_ms: 0, scope_complete: true, missing_reasons: [], created_at: '2026-10-24T03:00:00Z' };
   const seededPlan: S['GenerationPlan'] = { id: uuid('79100000', 1), class_session_id: sessionIds.unknownAi, kind: 'review_summary', plan_sha256: hex(8191), source_snapshot: frozen, audio_manifest_sha256: null, audio_chunk_ids: [],
     destination: MOCK_DESTINATION, prompt_version: 'mock-prompt-1', output_schema_version: 'mock-output-1', price_version: 'mock-price-1', estimated_batches: 1, maximum_cost_microyuan: '120000', quota_units: 1,
     expires_at: '2026-10-24T03:10:00Z', source_status: 'unchanged', contains_images: false };
@@ -623,7 +624,7 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
       record.taskId = next.id;
       if (bucket) store.reservations.set(next.id, { bucket: bucket.kind, units: plan.quota_units, phase: 'reserved' });
       if (plan.kind === 'ai_question') host.addQuestion({ id: h.newId(), revision: 1, created_at: created, updated_at: created, class_session_id: plan.class_session_id, task_id: next.id,
-        source_snapshot_id: plan.source_snapshot!.id, question: record.request.question ?? '', answer_markdown: null, state: 'queued', understood: false });
+        source_snapshot_id: plan.source_snapshot!.id, question: record.request.question ?? '', answer_markdown: null, state: 'queued', understood: false, cited_source_ids: [] });
       syncAi(store, host, h, plan.class_session_id);
       return ok(next, 202);
     });
@@ -939,9 +940,15 @@ function planFor(store: ClassroomStore, host: ClassroomHost, h: ClassroomHelpers
   const created = h.now();
   const refs: S['SourceRef'][] = selected.map(item => ({ kind: 'transcript_segment', id: item.id, revision_id: item.segment_revision_id, content_sha256: segmentDigest(item) }));
   if (body.include_images) for (const slide of slides) refs.push({ kind: 'slide_version', id: slide.id, revision_id: slide.version_id, content_sha256: slideDigest(store, slide) });
+  const items = numbered(refs.map(ref => {
+    const segment = selected.find(item => ref.kind === 'transcript_segment' && item.id === ref.id);
+    if (segment) return textSource(classId, ref, segment.text, segment.start_ms, segment.end_ms, segment.created_at);
+    const slide = slides.find(item => item.id === ref.id)!;
+    return slideSource(classId, ref, slide, store.assets.find(item => item.id === slide.asset_id)?.sha256 ?? ref.content_sha256);
+  }));
   const timed = selected.filter(item => item.start_ms !== null);
   const starts = timed.map(item => item.start_ms as number);
-  const snapshot: S['SourceSnapshot'] = { id: h.newId(), class_session_id: classId, snapshot_sha256: hex(store.plans.size + 4096), source_refs: refs,
+  const snapshot: S['SourceSnapshot'] = { id: h.newId(), class_session_id: classId, snapshot_sha256: hex(store.plans.size + 4096), source_refs: refs, items,
     start_ms: starts.length ? Math.min(...starts) : 0, end_ms: timed.length ? Math.max(...timed.map(item => item.end_ms ?? item.start_ms ?? 0)) : 0, scope_complete: missing.length === 0, missing_reasons: missing, created_at: created };
   const plan: S['GenerationPlan'] = { id: h.newId(), class_session_id: classId, kind, plan_sha256: hex(store.plans.size + 8192), source_snapshot: snapshot, audio_manifest_sha256: null, audio_chunk_ids: [],
     destination: MOCK_DESTINATION, prompt_version: 'mock-prompt-1', output_schema_version: 'mock-output-1', price_version: 'mock-price-1',
@@ -988,7 +995,11 @@ export function advanceTask(store: ClassroomStore, host: ClassroomHost, h: Class
   // Units move once: submitted when running, settled on success or a failure after submission,
   // kept as unknown (never refunded) on an unknown outcome, released when never submitted.
   moveReservation(store, host, taskId, outcome === 'running' ? 'submitted' : outcome === 'succeeded' ? 'settled' : outcome === 'unknown' ? 'unknown' : found.state === 'running' ? 'settled' : 'released');
-  if (next.kind === 'ai_question') host.updateQuestion(taskId, { state: outcome, answer_markdown: outcome === 'succeeded' ? '合成回答：这是开发预览中的示例回答，没有调用任何模型。' : null });
+  if (next.kind === 'ai_question') {
+    const frozen = [...store.plans.values()].find(record => record.taskId === taskId)?.plan.source_snapshot;
+    host.updateQuestion(taskId, { state: outcome, answer_markdown: outcome === 'succeeded' ? '合成回答：这是开发预览中的示例回答，没有调用任何模型。' : null,
+      cited_source_ids: outcome === 'succeeded' && frozen?.items.length ? [frozen.items[0].alias] : [] });
+  }
   if (next.kind === 'review_summary' && outcome === 'succeeded' && next.class_session_id) {
     // A generated summary is only a candidate; nothing becomes the adopted version automatically.
     const scope = [...store.plans.values()].find(record => record.taskId === taskId)?.plan.source_snapshot;
