@@ -1,5 +1,6 @@
 import { createDraftStore } from '../domain/classroom';
 import type { BoundCapture, ClassroomShell, PendingCommand, PendingStop } from '../features/classroom';
+import { meta } from './fixtures';
 import type { createMockRuntime } from './runtime';
 import { ensureMockDemoClassroom, mockCaptureAdmits, setMockDurable } from './start';
 
@@ -44,7 +45,7 @@ export function createMockClassroomShell(runtime: MockRuntime, now: () => number
   const epochsOf = (classId: string) => [...new Set(runtime.getState().durableUploads.filter(item => item.classSessionId === classId).map(item => item.captureEpochId))];
   return {
     deviceId: DEVICE[runtime.getState().account ?? 'A'],
-    consent: { microphone: 'mock-microphone-2026-11', recovery: 'mock-recovery-2026-11', asr: 'mock-asr-2026-11' },
+    consent: { microphone: meta.capture_consents.microphone.version, recovery: meta.capture_consents.recovery.version, asr: meta.capture_consents.asr.version },
     drafts,
     now,
     capture: {
