@@ -1,7 +1,6 @@
 """PR-08b real PostgreSQL state, sessions and frozen HTTP contracts."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 from threading import Event
@@ -37,11 +36,7 @@ def sync_api(auth,monkeypatch):
         note = PgReviewRepository(tx).create_note(dict(class_session_id=str(classroom.id),
             title='Sync note',body_markdown='original',draft_id=str(uuid4())),uuid4())
     root=Path(__file__).resolve().parents[4]
-    base_contract=json.loads((root/'docs/web-alpha/architecture/contracts/openapi.json').read_text(encoding='utf8'))
-    spec=importlib.util.spec_from_file_location('pr08b_sync_review_contract',root/'tools/pr07b/contract_candidate.py')
-    candidate=importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(candidate)
-    contract=candidate.build(base_contract)
+    contract=json.loads((root/'docs/web-alpha/architecture/contracts/openapi.json').read_text(encoding='utf8'))
     sync = SyncBrowser(auth=auth.service,database=auth.pg.db,enabled=True)
     review = ReviewBrowser(auth=auth.service,database=auth.pg.db,config=dict(enabled=True))
     app = create_app(auth=auth.service,contract=contract,origin='https://testserver',sync=sync,review=review)
@@ -50,7 +45,7 @@ def sync_api(auth,monkeypatch):
         session = login(browser)
         yield SimpleNamespace(auth=auth,owner=owner,semester=semester,course=course,classroom=classroom,
             note=note,client=client,browser=browser,csrf=session['csrf_token'],sync=sync,app=app,
-            base_contract=base_contract,contract=contract)
+            contract=contract)
     with auth.pg.admin.begin() as connection:
         connection.execute(sa.text("UPDATE tasks SET not_before=clock_timestamp()+interval '365 days' WHERE owner_id=:owner"),
                            dict(owner=auth.uid))
@@ -366,10 +361,11 @@ def test_default_off_routes_and_invalid_query(sync_api):
     assert a.client.get(BASE+'/sync/bootstrap?owner_id='+str(uuid4())).status_code==422
 
 
-def test_sync_requires_existing_review_contract_composition(sync_api):
+def test_sync_rejects_outdated_http_contract(sync_api):
     a=sync_api
-    with pytest.raises(ValueError,match='Sync requires the existing PR-07b contract candidate'):
-        create_app(auth=a.auth.service,contract=a.base_contract,origin='https://testserver',sync=a.sync)
+    old = dict(a.contract, info=dict(a.contract['info'], version='0.4.0'))
+    with pytest.raises(ValueError,match='approved HTTP contract'):
+        create_app(auth=a.auth.service,contract=old,origin='https://testserver',sync=a.sync)
 
 
 def test_enabled_sync_requires_review_authorization_endpoints(sync_api):

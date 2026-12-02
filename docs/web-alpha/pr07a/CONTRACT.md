@@ -1,6 +1,6 @@
-# PR-07a 候选 HTTP 契约与下游接入
+# PR-07a 问答 HTTP 契约与下游接入
 
-基于正式 OpenAPI 0.2.0，候选标识为 `pr07a-1`。生成器为 `tools/pr07a/contract_candidate.py` 的 `build(base)`。HTTP composition 必须显式注入 `qa=QaBrowser(...)` 并提供对应候选契约。服务配置和 Worker 的 enabled 默认关闭。正式契约文件及现有生成前端类型保留原版本。
+本文记录 PR-07a 在 HTTP 0.2.0 上提出的候选规则。自 INT-1 起，问答装配直接注入 `qa=QaBrowser(...)` 与正式 HTTP 0.5.0；持久任务协议继续使用 `pr07a-1`。服务配置和 Worker 默认关闭。[正式契约](../architecture/contracts/openapi.json) · [INT-1 裁决](../coordination/INT1-CONTRACT-DECISION-20261202.md)
 
 ## 路由
 
@@ -24,14 +24,14 @@
 
 取消沿用 PR-02b 语义。未派发任务进入 cancelled，已派发任务保留 cancel_requested 或 unknown，已保存输出仍可本地完成。reconcile 同键第一次无输出、迟到输出保存后再次调用可以完成，后续重放不会再次发布终态或调用模型。
 
-## 候选增量及兼容性
+## 正式契约中的问答字段
 
 - SourceRef.kind 增加 course_material_version。已有穷举来源类型的消费者需要先升级。
 - SourceSnapshot 增加必填 items，start_ms/end_ms 可为 null，表示资料缺少课堂时间。
 - 每个 item 包含 alias、kind、source_id、fragment_id、object_id、revision_id、class_session_id、content_sha256、excerpt_sha256、excerpt、excerpt_start、excerpt_end、start_ms、end_ms、visible_at 和 origin。
 - Question 增加必填 cited_source_ids，对应本快照的 S1 等别名。新增单问题 GET。
 
-这些增量需要消费者采用候选 schema。旧 0.2.0 客户端的严格对象校验无法直接接受新增必填字段和可空时间，正式合并契约须更新版本、fixtures、生成类型和最低客户端要求。候选注入是当前集成边界。
+严格校验旧契约的客户端需成对升级到 HTTP 0.5.0，读取必填的来源条目、引用数组及可空时间。前端类型以正式 OpenAPI 为准。[INT-1 裁决](../coordination/INT1-CONTRACT-DECISION-20261202.md)
 
 excerpt_start/end 为原始 Unicode 文本的字符位置，end 为开区间。content_sha256 对应原始版本，excerpt_sha256 对应送入模型的 UTF-8 摘录。fragment_id 标识稳定来源片段，revision_id 标识本次实际采用的不可变内容。origin 保留 manual/material/live_asr/import，合成测试使用 manual。
 
@@ -45,4 +45,4 @@ excerpt_start/end 为原始 Unicode 文本的字符位置，end 为开区间。c
 
 06b 在授权事务中调用 add_source/revise_source，仅持久 final 内容成为来源。07b 可复用冻结快照，另定义其输出 schema 和任务类型。08a 缓存保留快照版本，同时执行撤权和删除失效。10a 按准备、确认、执行、轮询、回答、来源的顺序接入。回答 Markdown 必须按不可信内容安全渲染，引用导航使用服务器返回的 cited_source_ids/items 映射。
 
-实时流式前端、图片理解、跨课堂范围、主动新收费 Attempt、Provider 查询、课后总结和理解状态编辑仍需各自后续实现。未公开的内部来源写入方法不能直接作为无鉴权上传端点。
+PR-07a 当时交付了单课堂文本问答。总结历史见 PR-07b，按需解释、显式重试和理解状态写入的实施范围见 INT-1 裁决。未公开的内部来源写入方法不能直接作为无鉴权上传端点。

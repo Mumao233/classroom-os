@@ -1,5 +1,4 @@
 """PR-07b through real sessions, contract validation and PostgreSQL transactions."""
-import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,9 +25,6 @@ from test_persistent_tasks import scheduler
 
 
 ROOT = Path(__file__).resolve().parents[4]
-spec = importlib.util.spec_from_file_location('pr07b_http_contract', ROOT / 'tools/pr07b/contract_candidate.py')
-candidate = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(candidate)
 
 
 @pytest.fixture(scope='module')
@@ -59,8 +55,7 @@ def review_api(auth, scheduler):
         region='synthetic', configuration_revision='pr07b-http-qa-1'))
     qa = QaBrowser(auth=auth.service, database=auth.pg.db, config=qa_config)
     review = ReviewBrowser(auth=auth.service, database=auth.pg.db, config=config, qa=qa)
-    base = json.loads((ROOT / 'docs/web-alpha/architecture/contracts/openapi.json').read_text(encoding='utf8'))
-    contract = candidate.build(base)
+    contract = json.loads((ROOT / 'docs/web-alpha/architecture/contracts/openapi.json').read_text(encoding='utf8'))
     app = create_app(auth=auth.service, contract=contract, origin='https://testserver', qa=qa, review=review)
     with TestClient(app, base_url='https://testserver') as client:
         browser = SimpleNamespace(client=client, email=auth.email, pg=auth.pg, uid=auth.uid)
@@ -605,10 +600,9 @@ def test_qa_and_review_composition_keep_distinct_providers_and_disabled_gates(re
     review_provider = FakeReviewProvider()
     disabled = ReviewWorker(api.a.pg.db, api.scheduler, review_provider, worker_id='pr07b-http-default-disabled')
     assert not disabled.run_once() and review_provider.calls == 0
-    unmarked = dict(api.contract)
-    unmarked.pop('x-pr07b-candidate')
-    with pytest.raises(ValueError, match='candidate'):
-        create_app(auth=api.a.service, contract=unmarked, origin='https://testserver', qa=api.qa, review=api.review)
+    old = dict(api.contract, info=dict(api.contract['info'], version='0.4.0'))
+    with pytest.raises(ValueError, match='approved HTTP contract'):
+        create_app(auth=api.a.service, contract=old, origin='https://testserver', qa=api.qa, review=api.review)
 
 
 @pytest.mark.parametrize('qa_present', [False, True])
@@ -618,8 +612,7 @@ def test_enabled_review_preserves_legacy_billing_cancel_with_missing_or_disabled
                    config={'enabled': False}) if qa_present else None
     review = ReviewBrowser(auth=api.a.service, database=api.c.pg.db,
                            config={'enabled': True}, qa=qa)
-    contract = candidate.build(api.contract)
-    app = create_app(auth=api.a.service, contract=contract, origin='https://testserver',
+    app = create_app(auth=api.a.service, contract=api.contract, origin='https://testserver',
                      qa=qa, review=review, billing=api.browser)
     with TestClient(app, base_url='https://testserver') as client:
         combined = SimpleNamespace(client=client, a=api.a, c=api.c)

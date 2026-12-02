@@ -115,8 +115,12 @@ def test_lists_match_contract_and_no_capture_or_trust_is_enabled(auth):
     for path in ('/me/sessions','/me/devices'):
         r=a.client.get(BASE+path);assert r.status_code==200,r.text
         assert len(r.json()['items'])==1 and r.json()['next_cursor'] is None
-    r=post(a,'/ws-tickets',dict(channel='capture',class_session_id=None,capture_epoch_id=None,fence_token=None),l['csrf_token'])
-    assert r.status_code==503,r.text
+    missing_scope = dict(channel='capture', class_session_id=None, capture_epoch_id=None, fence_token=None)
+    r = post(a, '/ws-tickets', missing_scope, l['csrf_token'])
+    assert r.status_code == 422 and r.json()['error']['code'] == 'VALIDATION_FAILED'
+    scoped = dict(channel='capture', class_session_id=str(uuid4()), capture_epoch_id=str(uuid4()), fence_token=1)
+    r = post(a, '/ws-tickets', scoped, l['csrf_token'])
+    assert r.status_code == 503 and r.json()['error']['code'] == 'SERVICE_DISABLED'
 
 
 def reauth(a,session,purpose,body,target=None,code=None):

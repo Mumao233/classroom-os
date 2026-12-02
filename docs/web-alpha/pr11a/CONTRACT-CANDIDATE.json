@@ -1,6 +1,6 @@
 {
-  "base_version": "0.4.0",
-  "base_sha256": "c1bc584a98a579089d1d4b9e0fe629ad841a30d46a98835217f11190a610cfbb",
+  "base_version": "0.5.0",
+  "base_sha256": "53e9c9ecf49778fac2afd1f6347bd488cc9e324ae07c0f1edfeac0bb89a9afd5",
   "status": "unapproved integration candidate",
   "operations": [
     "getQuota",
@@ -13,5 +13,5 @@
     "reauthenticate"
   ],
   "schema_extensions": {},
-  "compatibility": "HTTP 0.4.0 owns the billing proof shapes, six independent switch fields, group summaries and PATCH rules. The 11a composition retains its integration marker."
+  "compatibility": "Since HTTP 0.4.0 the formal contract owns the billing proof shapes, six independent switch fields, group summaries and PATCH rules. The 11a composition retains its integration marker."
 }

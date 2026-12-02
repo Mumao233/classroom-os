@@ -34,23 +34,19 @@ export interface Hello {
   };
   connection_seq: number;
 }
+/**
+ * 客户端首帧使用新签发的同会话单次票据。
+ */
 export interface Authenticate {
-  protocol_version: 1;
   type: "authenticate";
-  sent_at: string;
-  data: {
-    ticket: string;
-  };
-  connection_seq: number;
+  ticket: string;
 }
+/**
+ * events 认证后从本账号最后已应用的持久游标继续，初连无游标时省略此帧。
+ */
 export interface Resume {
-  protocol_version: 1;
-  type: "resume";
-  sent_at: string;
-  data: {
-    after: string | null;
-  };
-  connection_seq: number;
+  type: "resume.after";
+  cursor: string;
 }
 export interface ReplayComplete {
   protocol_version: 1;
@@ -211,6 +207,9 @@ export interface TaskChanged {
   event_id: string;
   cursor: string;
 }
+/**
+ * 协议 v1 保留的临时消息。Alpha 不发送 ai.delta，客户端按任务读取整段结果。
+ */
 export interface AIDelta {
   protocol_version: 1;
   type: "ai.delta";

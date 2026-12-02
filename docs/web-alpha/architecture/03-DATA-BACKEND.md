@@ -46,7 +46,7 @@ erDiagram
   deletion_requests ||--o{ deletion_assets : erases
 ```
 
-图中关系均隐含owner复合键，不把图省略owner误解为只有单列FK。来源项引用固定segment_revision或slide_version，二选一；current/adopted指针属于同一对象/课堂，除owner FK外还需同血缘约束。
+图中关系均隐含owner复合键，不把图省略owner误解为只有单列FK。来源项引用固定转写修订、课件版本或课堂绑定的课程材料版本，三者取一；current/adopted指针属于同一对象/课堂，除owner FK外还需同血缘约束。
 
 ## 3. 领域表组与字段语义
 
