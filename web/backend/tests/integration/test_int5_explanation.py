@@ -1,5 +1,6 @@
 """Authenticated explanation plans, simulated dispatch and real fee reservations."""
 import hashlib
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -56,8 +57,12 @@ def test_recent_and_explicit_thought_group_use_current_formal_segments(explanati
     assert bad.status_code == 409 and bad.json()['error']['code'] == 'SOURCE_CHANGED'
 
 
-def test_explanation_limits_the_chosen_segments_and_not_the_whole_class(explanation):
+def test_explanation_limits_the_chosen_segments_and_not_the_whole_class(explanation, monkeypatch):
     api = explanation
+    stored = PgQaRepository._rows
+    # Only a retranscription may hold more than 512 formal segments. What is selected does not depend on their origin.
+    monkeypatch.setattr(PgQaRepository, '_rows', lambda self, query, **values: SimpleNamespace(one=lambda: {'n': 0})
+                        if query.startswith('SELECT count(*) AS n FROM qa_sources') else stored(self, query, **values))
     ref = dict(kind=api.first.kind, id=str(api.first.source_id), revision_id=str(api.first.revision_id),
                content_sha256=api.first.content_sha256)
     with api.a.pg.db.transaction(api.owner) as tx:
