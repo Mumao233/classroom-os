@@ -1,6 +1,7 @@
 """INT-2 contract over real PostgreSQL sessions, capture leases and the deletion ledger."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -188,7 +189,66 @@ def test_profile_functions_require_the_matching_live_session(catalog):
             tx.connection.execute(write, {'session': proof})
         assert refused.value.orig.sqlstate == '42501'
     with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
-        assert tx.connection.scalar(read, {'session': session}) == get(m, '/me')
+        shown = tx.connection.scalar(read, {'session': session})
+    # The function locks the session row, so the request must wait for this transaction to end.
+    assert shown == get(m, '/me')
+
+
+def test_write_whose_commit_acknowledgement_is_lost_is_unknown_and_replays(catalog, monkeypatch):
+    m = catalog
+    body, key = dict(name='提交确认丢失'), str(uuid4())
+    original = m.pg.db.authorized_transaction
+
+    @contextmanager
+    def lost(*args, **kwargs):
+        with original(*args, **kwargs) as tx:
+            yield tx
+        raise sa.exc.OperationalError('COMMIT', {}, Exception('connection lost'), connection_invalidated=True)
+
+    with monkeypatch.context() as outage:
+        outage.setattr(m.pg.db, 'authorized_transaction', lost)
+        shown = m.client.post(BASE + '/semesters', json=body, headers={**headers(m), 'Idempotency-Key': key})
+        assert error(shown, 503, 'RESULT_UNKNOWN')['retryable'] is False
+        # A read changes nothing, so an ordinary storage failure stays retryable.
+        assert error(m.client.get(BASE + '/semesters'), 503, 'STORAGE_UNAVAILABLE')['retryable'] is True
+    replayed = m.client.post(BASE + '/semesters', json=body, headers={**headers(m), 'Idempotency-Key': key})
+    assert replayed.status_code == 201
+    assert [item['id'] for item in get(m, '/semesters')['items'] if item['name'] == body['name']] == [replayed.json()['id']]
+
+
+def test_material_upload_may_take_longer_than_an_ordinary_request(catalog):
+    m = catalog
+    path = BASE + f'/courses/{m.course.id}/materials'
+    content = json.dumps(dict(base_revision=1, syllabus='慢速上传', glossary=[], language='auto')).encode()
+    request = m.client.build_request('POST', path, content=content,
+                                     headers={**headers(m), 'Content-Type': 'application/json'})
+    scope = dict(type='http', asgi={'version': '3.0'}, http_version='1.1', method='POST', scheme='https',
+                 path=path, raw_path=path.encode(), query_string=b'', root_path='', client=('127.0.0.1', 1),
+                 server=('testserver', 443), headers=[(name.lower(), value) for name, value in request.headers.raw])
+    parts, sent = [content[:20], content[20:40], content[40:]], []
+
+    async def receive():
+        if not parts:
+            await asyncio.Event().wait()
+        await asyncio.sleep(2)  # 6 seconds in all: past the old limit and past the 5 second request budget.
+        part = parts.pop(0)
+        return dict(type='http.request', body=part, more_body=bool(parts))
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(m.client.app(scope, receive, send))
+    body = b''.join(message.get('body', b'') for message in sent)
+    assert sent[0]['status'] == 201, body
+    assert json.loads(body)['syllabus'] == '慢速上传'
+
+
+def test_resource_ids_are_compared_as_uuids(catalog):
+    m = catalog
+    course = str(m.course.id)
+    assert get(m, '/courses/' + course.upper()) == get(m, '/courses/' + course)
+    listed = get(m, '/class-sessions?course_id=' + course)
+    assert listed['items'] and get(m, '/class-sessions?course_id=' + course.upper())['items'] == listed['items']
 
 
 def test_material_upload_admits_the_caller_before_reading_the_body(catalog):

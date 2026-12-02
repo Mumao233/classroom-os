@@ -43,7 +43,7 @@ def _semester_fields(body):
 def _course_fields(body):
     fields = dict(body)
     if "semester_id" in fields:
-        fields["semester_id"] = identifier(fields["semester_id"])
+        fields["semester_id"] = resource_id(fields["semester_id"])
     if "icon_token" in fields:
         fields["icon_key"] = fields.pop("icon_token")
     return fields
@@ -72,28 +72,28 @@ def _apply(tx, operation, body, params, session_hash):
         return "semester", catalog.create_semester(**_semester_fields(fields)).id
     if operation == "updateSemester":
         return "semester", catalog.update_semester(
-            identifier(params["semester_id"]), **_semester_fields(fields)).id
+            resource_id(params["semester_id"]), **_semester_fields(fields)).id
     if operation == "createCourse":
         return "course", catalog.create_course(**_course_fields(fields)).id
     if operation == "updateCourse":
         return "course", catalog.update_course(
-            identifier(params["course_id"]), fields.pop("base_revision"), **_course_fields(fields)).id
+            resource_id(params["course_id"]), fields.pop("base_revision"), **_course_fields(fields)).id
     if operation == "writeCourseMaterial":
-        material = catalog.update_material(identifier(params["course_id"]), **fields)
+        material = catalog.update_material(resource_id(params["course_id"]), **fields)
         return "course_material_version", material.id
     if "course_id" in fields:
-        fields["course_id"] = identifier(fields["course_id"])
+        fields["course_id"] = resource_id(fields["course_id"])
     if operation == "createClassSession":
         return "class_session", catalog.create_class_session(**fields).id
     if operation == "updateClassSession":
         return "class_session", catalog.update_class_session(
-            identifier(params["class_session_id"]), fields.pop("base_revision"), **fields).id
+            resource_id(params["class_session_id"]), fields.pop("base_revision"), **fields).id
     raise ValueError("unknown catalog command")
 
 
 def _parents(tx, semester=None, course=None):
     if course is not None:
-        course = identifier(course)
+        course = resource_id(course)
         semester = tx.catalog._load(Resource.COURSE, course, share=True).semester_id
     return ({str(semester)} if semester else set(), {str(course)} if course else set())
 
@@ -115,12 +115,12 @@ def write_catalog(operation, tx, body, key, params, session_hash):
     # both ends of the successful move without saving private response data.
     old_semesters, old_courses = set(), set()
     if operation == "updateCourse" and "semester_id" in body:
-        tx.catalog._load(Resource.SEMESTER, identifier(body["semester_id"]), share=True)
-        current = tx.catalog._load(Resource.COURSE, identifier(params["course_id"]), write=True)
+        tx.catalog._load(Resource.SEMESTER, resource_id(body["semester_id"]), share=True)
+        current = tx.catalog._load(Resource.COURSE, resource_id(params["course_id"]), write=True)
         old_semesters.add(str(current.semester_id))
     elif operation == "updateClassSession" and "course_id" in body:
-        current = tx.catalog._lock_class_patch(identifier(params["class_session_id"]), body["base_revision"],
-                                               identifier(body["course_id"]))
+        current = tx.catalog._lock_class_patch(resource_id(params["class_session_id"]), body["base_revision"],
+                                               resource_id(body["course_id"]))
         old_semesters, old_courses = _parents(tx, course=current.course_id)
 
     kind, identity = _apply(tx, operation, body, params, session_hash)

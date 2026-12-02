@@ -56,6 +56,7 @@ class CatalogService:
     def dispatch(self, operation, ctx, body, key, params):
         if operation == 'getMeta':
             return self.meta()
+        committing = False
         try:
             principal = self.auth.principal(ctx)
             if operation in WRITES:
@@ -71,7 +72,14 @@ class CatalogService:
                     value = write_catalog(operation, tx, body, key, params, digest('session', ctx.session))
                 else:
                     value = read_catalog(operation, tx, params)
+                committing = operation in WRITES
             return AuthReply(value)
+        except sa.exc.DBAPIError as error:
+            state = getattr(error.orig, 'sqlstate', None)
+            if committing and (error.connection_invalidated or state is None or state.startswith('08')):
+                # The write and its receipt may exist. The same operation key settles which it was.
+                raise AuthRejected('RESULT_UNKNOWN', 503) from None
+            raise
         except (AuthorizationDenied, InactiveOwner):
             raise AuthRejected() from None
         except NotFound:

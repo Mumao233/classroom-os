@@ -200,7 +200,15 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         if write and (request.headers.get('origin')!=origin or request.headers.get('sec-fetch-site') not in sites):raise AuthRejected('FORBIDDEN',403)
         if request.headers.get('origin') not in (None,origin):raise AuthRejected('FORBIDDEN',403)
 
-    async def read_body(request,*,operation_id=None):
+    async def received(request,idle):
+        chunks=request.stream()
+        while True:
+            try:
+                async with asyncio.timeout(idle):chunk=await anext(chunks)
+            except StopAsyncIteration:return
+            yield chunk
+
+    async def read_body(request,*,operation_id=None,idle=None):
         if request.headers.get('content-type','').split(';')[0].strip().lower()!='application/json' or request.headers.get('content-encoding','identity')!='identity':raise AuthRejected('VALIDATION_FAILED',422)
         # Route-relative path: under an ASGI root_path, request.url.path carries the mount prefix.
         route=route_path(request.scope)
@@ -219,7 +227,7 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         if length is not None and int(length)>limit:
             raise AuthRejected('CAPACITY_EXCEEDED' if capacity_limited else 'VALIDATION_FAILED',413 if capacity_limited else 422)
         data=bytearray()
-        async for chunk in request.stream():
+        async for chunk in received(request,idle):
             data.extend(chunk)
             if len(data)>limit:
                 raise AuthRejected('CAPACITY_EXCEEDED' if capacity_limited else 'VALIDATION_FAILED',413 if capacity_limited else 422)
@@ -471,8 +479,10 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                         await offload(admit,deadline)
                         if not material_slots.acquire(False):raise AuthRejected('RATE_LIMITED',429)
                         try:
-                            async with asyncio.timeout(max(0,min(1,deadline-time.monotonic()))):
-                                raw=await read_body(request,operation_id='writeCourseMaterial')
+                            # A full glossary needs seconds on an ordinary uplink: only a stalled one is cut early.
+                            async with asyncio.timeout(30):
+                                raw=await read_body(request,operation_id='writeCourseMaterial',idle=5)
+                            deadline=time.monotonic()+5;DEADLINE.set(deadline)
                         except BaseException:material_slots.release();raise
                         finished=material_slots.release
                         parse=lambda:parse_body(raw,schema,operation_id='writeCourseMaterial')
@@ -494,13 +504,14 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                     remaining()
                     content=body if parse is None else parse()
                     if service is not None:
-                        return service.dispatch(operation['operationId'], ctx, content, key, params)
-                    return dispatch(path,ctx,content,key,params,method,operation['operationId'])
-                reply=await offload(work,deadline,finished)
-                value=reply.body
-                if response_schema.get('$ref','').endswith('/Acknowledged') and path != '/feedback':value=dict(accepted=True,request_id=request_id)
-                check(response_schema,value,response=True)
-                response=JSONResponse(value,status_code=int(success),headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
+                        reply=service.dispatch(operation['operationId'], ctx, content, key, params)
+                    else:reply=dispatch(path,ctx,content,key,params,method,operation['operationId'])
+                    value=reply.body
+                    if response_schema.get('$ref','').endswith('/Acknowledged') and path != '/feedback':value=dict(accepted=True,request_id=request_id)
+                    # A material page holds thousands of entries: checking and rendering them must not hold the event loop.
+                    check(response_schema,value,response=True)
+                    return reply,JSONResponse(value,status_code=int(success),headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
+                reply,response=await offload(work,deadline,finished)
                 for kind in COOKIES:
                     token=getattr(reply,kind)
                     if token:response.set_cookie(COOKIES[kind],token,secure=True,httponly=True,samesite='lax',path='/',max_age=reply.persistent_seconds if kind=='session' else None)
