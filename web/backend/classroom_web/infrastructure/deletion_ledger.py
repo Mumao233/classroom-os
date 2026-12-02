@@ -225,14 +225,19 @@ class S3DeletionLedger:
         chain = self.entries()
         return (len(chain), chain[-1].entry_hash) if chain else (0, GENESIS)
 
-    def verify_head(self, witness):
-        """Fail unless the chain still contains the witnessed head."""
+    @staticmethod
+    def checked_witness(witness):
         try:
             generation, entry_hash = witness
             if type(generation) is not int or generation < 0 or not re.fullmatch(r'[0-9a-f]{64}', entry_hash):
                 raise ValueError()
         except (TypeError, ValueError):
             raise ValueError('a ledger head witness is (generation, entry hash)') from None
+        return generation, entry_hash
+
+    def verify_head(self, witness):
+        """Fail unless the chain still contains the witnessed head."""
+        generation, entry_hash = self.checked_witness(witness)
         chain = self.entries()
         found = GENESIS if generation == 0 else chain[generation - 1].entry_hash if generation <= len(chain) else None
         if found != entry_hash:

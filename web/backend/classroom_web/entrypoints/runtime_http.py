@@ -5,6 +5,8 @@ from contextlib import ExitStack
 from datetime import timedelta
 import json
 from pathlib import Path
+from threading import Lock
+import time
 from urllib.parse import urlsplit
 
 from sqlalchemy import text
@@ -13,13 +15,15 @@ import uvicorn
 from ..application.auth import AuthService
 from ..application.billing_browser import BillingAdmin, BillingBrowser
 from ..application.cache_keys import CacheKeyService
-from ..application.course_read import CourseReader
+from ..application.catalog import CatalogService
 from ..application.identity import IdentityService
 from ..application.operations import OperationsService
 from ..application.portable import PortablePreview
 from ..application.qa_browser import QaBrowser
 from ..application.review_browser import ReviewBrowser
 from ..application.sync_browser import SyncBrowser
+from ..domain.capture import MAX_CHUNK_BYTES
+from ..domain.portable import PackageLimits
 from ..infrastructure.auth_admission import HashAdmission
 from ..infrastructure.auth_crypto import Credentials, ListApproval, LocalPasswordPolicy
 from ..infrastructure.auth_mail import AuthMailCipher
@@ -37,6 +41,39 @@ from .runtime_config import ConfigurationError, RuntimeConfig, checking
 from .runtime_services import build_shared, owned
 from .runtime_static import FrontendFiles, SameOriginHeaders
 from .runtime_worker import make_asr_worker
+
+
+PRODUCT_VERSION = 'web-alpha-0.1.0'
+
+
+def deployment_meta(config, shared):
+    """What this process serves: its configuration narrowed by the operator's current switches."""
+    with shared.database._runtime_connection() as connection:
+        schema = connection.scalar(text('SELECT public.classroom_web_schema_revision()'))
+    lock, cached = Lock(), dict(until=0.0, flags=None)
+
+    def flags():
+        # getMeta needs no session. Reading the switches locks their row, so a burst of calls shares one read.
+        with lock:
+            if time.monotonic() >= cached['until']:
+                with shared.database._runtime_connection() as connection:
+                    cached['flags'] = connection.scalar(text('SELECT billing_api.lock_switches()'))['flags']
+                cached['until'] = time.monotonic() + 5
+            return cached['flags']
+
+    def current():
+        switches, enabled = flags(), config.features
+        return dict(
+            product_version=PRODUCT_VERSION, schema_revision=schema,
+            minimum_client_build=config.minimum_client_build,
+            features=dict(
+                registration=switches['registration'],
+                asr=enabled.asr and switches['asr_streaming'],
+                ai=(enabled.qa and switches['ai_interaction']) or (enabled.review and switches['ai_summary']),
+                persistent_recovery=False, trusted_cache=False),
+            limits=dict(max_upload_bytes=shared.media.policy.max_bytes, max_archive_entries=PackageLimits().files,
+                        max_audio_chunk_bytes=MAX_CHUNK_BYTES))
+    return current
 
 
 def build_app(config: RuntimeConfig, stack: ExitStack):
@@ -93,12 +130,12 @@ def build_app(config: RuntimeConfig, stack: ExitStack):
     cache = CacheKeyService(auth=auth, repository=PgCacheKeyRepository(db),
                             crypto=CacheKeyCrypto({'int3-v1': config.keys['cache']}, active_version='int3-v1'),
                             enabled=False, allow_recovery=False)
-    # INT-2: construct the catalog with this auth/db, capture_consents and minimum_client_build.
-    # INT-5: construct the classroom routes with these same services at this call site.
+    with checking('database.runtime / deployment metadata'):
+        catalog = CatalogService(auth=auth, database=db, deployment_meta=deployment_meta(config, shared))
     with checking('HTTP assembly / database.billing_gateway / paths.contract'):
         app = create_app(
             auth=auth, contract=contract, origin=config.origin, identity=identity,
-            business=CourseReader(auth=auth, database=db), cache=cache,
+            catalog=catalog, classroom=True, cache=cache,
             websocket_admission=WebSocketAdmission(config.private_dir, credentials),
             media=shared.media, media_spool_directory=shared.spool,
             billing=BillingBrowser(auth, db, shared.lifecycle), billing_admin=admin,

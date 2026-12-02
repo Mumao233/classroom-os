@@ -263,9 +263,24 @@ class PgDeletionQueue(_SystemIdentity):
             return connection.scalar(text('SELECT public.classroom_web_open_deletion_gate(CAST(:id AS xid8))'),
                                      {'id': verification}) is True
 
-    def admitted(self):
+    def admission(self):
+        """The verification that is open now, or None; a reopened gate has another one."""
         with self._session() as connection:
-            return connection.scalar(text('SELECT public.classroom_web_deletion_admitted()')) is True
+            return connection.scalar(text('SELECT public.classroom_web_deletion_admission()'))
+
+    def witness(self, stated=None):
+        """Record the head an operator states, or return the last one they stated."""
+        if stated is not None:
+            self._call('SELECT public.classroom_web_state_ledger_witness(:generation,:hash)',
+                       generation=stated[0], hash=stated[1])
+            return stated
+        rows = self._call('SELECT * FROM public.classroom_web_ledger_witness()')
+        return (rows[0]['generation'], rows[0]['entry_hash']) if rows else None
+
+    def unaccepted(self, limit=50):
+        """Local revocations that the ledger has not recorded yet, oldest first."""
+        return self._call('SELECT * FROM classroom_web_deletion_ledger_state() WHERE ledger_generation IS NULL LIMIT :limit',
+                          limit=limit)
 
     def portable_maintenance(self):
         return dict(self._call('SELECT * FROM classroom_web_portable_gate()')[0])

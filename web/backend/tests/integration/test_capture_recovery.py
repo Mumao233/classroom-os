@@ -345,6 +345,26 @@ def test_pause_resume_stop_seal_and_monotonic_commands(capture):
     assert command(m,lease,'renew').status_code==409
 
 
+def test_int5_recent_explanation_uses_recording_clock_through_silence(capture):
+    from classroom_web.domain.data import OwnerContext
+    from classroom_web.domain.qa import QaRejected
+    from classroom_web.infrastructure.explanation_repository import PgExplanationRepository
+    from test_pr07a_sources import CONFIG
+
+    lease = acquire(capture)
+    assert command(capture, lease, 'renew', sample=90*16000).status_code == 200
+    with capture.pg.db.transaction(OwnerContext(capture.a.uid)) as tx:
+        repository = PgExplanationRepository(tx)
+        source = repository.add_source(capture.classroom.id, kind='transcript_segment', object_id=uuid4(),
+            start_ms=1000, end_ms=3000, text='Synthetic speech followed by silence.')
+        request = dict(question='Explain the recent transcript.', scope='recent30', seen_sources=[])
+        with pytest.raises(QaRejected, match='CONTEXT_INSUFFICIENT'):
+            repository.prepare_selection(capture.classroom, request, CONFIG, repository._now())
+        selected, anchor = repository.prepare_selection(capture.classroom, dict(request, scope='recent120'),
+                                                       CONFIG, repository._now())
+        assert anchor == 90000 and [entry.source.source_id for entry in selected.entries] == [source.source_id]
+
+
 def test_takeover_fences_old_device_but_explicit_recovery_upload_is_bounded(capture):
     m=capture;old=acquire(m);pending=prepare(m,old)
     new=acquire(m,confirm_takeover=True,expected_lease_id=old['id'])

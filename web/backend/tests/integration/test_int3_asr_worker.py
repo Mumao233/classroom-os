@@ -11,7 +11,7 @@ from test_capture_recovery import acquire, capture, prepare, put
 from test_realtime_asr import create, finish, get, live
 
 
-def test_runtime_asr_publishes_owned_final_and_settles_once_across_restart(live):
+def test_runtime_asr_publishes_owned_final_and_settles_once_across_restart(live, monkeypatch):
     lease = acquire(live)
     chunk = prepare(live, lease)
     assert put(live, chunk).status_code == 200
@@ -23,6 +23,25 @@ def test_runtime_asr_publishes_owned_final_and_settles_once_across_restart(live)
     live.deletion.reconcile(admit=False)
     assert not asyncio.run(make_asr_worker(live.asr, fees.scheduler, fees.lifecycle).run_once())
     live.deletion.reconcile()
+    # The gate closes after the claim and before the first submission.
+    worker = make_asr_worker(live.asr, fees.scheduler, fees.lifecycle)
+    claim = worker.queue.claim
+
+    def close_after_claim(*args, **kwargs):
+        claims = claim(*args, **kwargs)
+        live.deletion.reconcile(admit=False)
+        return claims
+
+    with monkeypatch.context() as race:
+        race.setattr(worker.queue, 'claim', close_after_claim)
+        assert asyncio.run(worker.run_once())
+    live.deletion.reconcile()
+    assert get(live, stream)['state'] == 'idle'
+    with live.pg.admin.begin() as connection:
+        assert connection.scalar(sa.text('SELECT state FROM quota_reservations WHERE task_id=:task'),
+                                 {'task': stream['task_id']}) == 'reserved'
+        connection.execute(sa.text("UPDATE tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=:task"),
+                           {'task': stream['task_id']})
     assert asyncio.run(make_asr_worker(live.asr, fees.scheduler, fees.lifecycle).run_once())
     assert get(live, stream)['state'] == 'succeeded'
     assert not asyncio.run(make_asr_worker(live.asr, fees.scheduler, fees.lifecycle).run_once())

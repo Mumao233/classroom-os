@@ -12,6 +12,10 @@ from ..domain.auth import AuthRejected
 from .asgi_paths import path_under
 
 
+class Withdrawn(Exception):
+    """Stops the application after its reply was replaced."""
+
+
 class DeletionGate:
     def __init__(self, app, *, deletion, failure, prefix):
         self.app, self.deletion, self.failure, self.prefix = app, deletion, failure, prefix + '/'
@@ -22,10 +26,14 @@ class DeletionGate:
             await self.app(scope, receive, send)
             return
 
-        async def admitted():
-            return await run_in_threadpool(lambda: self.deletion.ready)
+        admission = await run_in_threadpool(self.deletion.admission)
 
-        if not await admitted():
+        async def admitted():
+            # Closed and opened again is not the same: what this request read may have been
+            # revoked by the verification in between.
+            return await run_in_threadpool(self.deletion.admission) == admission
+
+        if admission is None:
             if scope['type'] == 'http':
                 response = self.failure(AuthRejected('SERVICE_DISABLED', 503), str(uuid4()))
                 await response(scope, receive, send)
@@ -41,13 +49,12 @@ class DeletionGate:
 
         async def checked_send(message):
             nonlocal denied, streaming
-            if denied:
-                return
             if message['type'] == 'http.response.start' and 200 <= message['status'] < 300 and not await admitted():
                 denied = True
-                response = self.failure(AuthRejected('SERVICE_DISABLED', 503), str(uuid4()))
-                await response(scope, receive, send)
-                return
+                # A write may have committed. Only a request that was never dispatched may be repeated.
+                code = 'SERVICE_DISABLED' if scope['method'] in ('GET', 'HEAD') else 'RESULT_UNKNOWN'
+                await self.failure(AuthRejected(code, 503), str(uuid4()))(scope, receive, send)
+                raise Withdrawn()
             if message['type'] == 'http.response.body':
                 if (streaming or message.get('more_body')) and message.get('body') and not await admitted():
                     # Headers were sent. Abort the transfer so truncated bytes cannot look complete.
@@ -57,4 +64,9 @@ class DeletionGate:
                 raise AuthRejected('SERVICE_DISABLED', 503)
             await send(message)
 
-        await self.app(scope, receive, checked_send)
+        try:
+            await self.app(scope, receive, checked_send)
+        except Exception:
+            # The browser already has a complete reply; the rest was only being cut short.
+            if not denied:
+                raise

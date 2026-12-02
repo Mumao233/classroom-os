@@ -9,11 +9,11 @@ from alembic import command
 import pytest
 import sqlalchemy as sa
 
-from classroom_web.infrastructure.repositories import PgCatalogRepository
 from classroom_web.infrastructure.schema import tables
 from classroom_web.test_support import synthetic_connect_args, validate_test_database_target
 
 from conftest import migration_config
+from historical_catalog import Pre0020Catalog, snapshot
 
 
 INITIAL_REVISION = "0001_data_foundation"
@@ -88,29 +88,22 @@ def seed_owner(connection):
     return owner_id
 
 
-def snapshot(database):
-    with database.engine.connect() as connection:
-        return {name: [dict(row) for row in connection.execute(sa.select(table).order_by(table.c.id))
-                       .mappings()]
-                for name, table in tables.items()}
-
-
 def test_applied_initial_schema_upgrades_to_review_with_data_intact(initial_schema_database):
     database = initial_schema_database
     with database.engine.begin() as connection:
         owner_id = seed_owner(connection)
-        repository = PgCatalogRepository(connection, owner_id)
+        repository = Pre0020Catalog(connection, owner_id)
         semester = repository.create_semester("名" * 100, academic_year="年" * 30)
         course = repository.create_course(semester.id, "Synthetic original-schema course")
         repository.create_class_session(course.id, "Synthetic original-schema classroom")
-    before = snapshot(database)
+    before = snapshot(database, tables)
     original_function = tombstone_function(database)
     original_tables = set(sa.inspect(database.engine).get_table_names())
 
     upgrade(database, REVIEW_REVISION)
 
     assert current_revision(database) == REVIEW_REVISION
-    assert snapshot(database) == before
+    assert snapshot(database, tables) == before
     assert set(sa.inspect(database.engine).get_table_names()) == original_tables
     assert LENGTH_CHECKS <= semester_checks(database)
     assert tombstone_function(database) != original_function
@@ -129,7 +122,7 @@ def test_invalid_original_semester_blocks_upgrade_without_truncation(
         connection.execute(tables["semesters"].insert().values(**(
             {"id": semester_id, "owner_id": owner_id, "name": "名" * 100,
              "academic_year": "年" * 30} | {field: value})))
-    before = snapshot(database)
+    before = snapshot(database, tables)
     original_function = tombstone_function(database)
     original_tables = set(sa.inspect(database.engine).get_table_names())
     assert before["semesters"][0][field] == value
@@ -140,7 +133,7 @@ def test_invalid_original_semester_blocks_upgrade_without_truncation(
     assert caught.value.orig.sqlstate == "23514"
     assert caught.value.orig.diag.constraint_name == constraint
     assert current_revision(database) == INITIAL_REVISION
-    assert snapshot(database) == before
+    assert snapshot(database, tables) == before
     assert semester_checks(database).isdisjoint(LENGTH_CHECKS)
     assert tombstone_function(database) == original_function
     assert set(sa.inspect(database.engine).get_table_names()) == original_tables

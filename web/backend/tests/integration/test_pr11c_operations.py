@@ -64,7 +64,7 @@ def browser(m, *, actor=None, deletion=None, db=None, live_readers=False, sync_r
     db.cursor_secret = b'pr11c-test-only-stable-cursor-secret'
     service = OperationsService(auth=actor.service, database=db)
     review = ReviewBrowser(auth=actor.service, database=db, config={'enabled': True})
-    readers = dict(capture=m.capture, asr=m.asr, filetrans=m.ftrans) if live_readers else {}
+    readers = dict(capture=m.capture, asr=m.asr, filetrans=m.ftrans, catalog=m.catalog) if live_readers else {}
     sync = SyncBrowser(auth=actor.service, database=db, enabled=True) if sync_reads else None
     app = create_app(auth=actor.service, contract=contract(), origin='https://testserver',
                      business=CourseReader(auth=actor.service, database=db), review=review,

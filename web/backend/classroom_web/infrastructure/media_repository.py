@@ -4,7 +4,6 @@ from uuid import uuid4
 from sqlalchemy import text
 
 from ..domain.auth import AuthRejected
-from ..domain.data import Resource
 from ..domain.media import media_state
 
 
@@ -21,7 +20,7 @@ class PgMediaRepository:
     def ancestors(self, asset):
         if asset['class_session_id']:
             # Reuse the catalog's ancestor-first lock order and tombstone checks.
-            self.tx.catalog._load(Resource.CLASS_SESSION, asset['class_session_id'], share=True)
+            self.tx.catalog.readable_class_session(asset['class_session_id'])
 
     def _require_portable_access(self, asset):
         if asset['kind'] != 'import_package' or not self.execute(
@@ -62,8 +61,8 @@ class PgMediaRepository:
             raise AuthRejected('GONE', 410)
         return upload, asset
 
-    def receipt(self, operation, key, fingerprint):
-        return self.tx.receipts.lock_and_get(operation, key, fingerprint)
+    def receipt(self, operation, key, fingerprint, *, require_v4=True):
+        return self.tx.receipts.lock_and_get(operation, key, fingerprint, require_v4=require_v4)
 
     def remember(self, operation, key, fingerprint, resource_type, resource_id, body, status):
         import json

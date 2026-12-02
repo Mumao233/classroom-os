@@ -1,5 +1,6 @@
 """Offline transports for the explicitly synthetic integration guest."""
 import json
+import logging
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -24,8 +25,12 @@ class SyntheticMailbox:
 
     def send_action(self, email, token, purpose, identifier):
         email = normalize_email(email)
-        if not email.endswith('.test') or purpose not in self.paths:
-            raise ValueError('synthetic mail requires a test recipient and known purpose')
+        if purpose not in self.paths:
+            raise ValueError('synthetic mail requires a known purpose')
+        if not email.endswith('.test'):
+            # Final, not a failure: a retry could never deliver it, and the queue must go on.
+            logging.getLogger(__name__).warning('Synthetic mail dropped. The recipient is outside .test')
+            return
         identifier = UUID(str(identifier))
         unb64(token, 32)
         body = dict(email=email, purpose=purpose, token=token,

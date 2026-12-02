@@ -79,7 +79,10 @@ if ($Action -in @('Start','Once')) {
     }
     if ($Wheelhouse) {
         $Deps = "$work\deps"
-        & $Python -I -B -m pip install --disable-pip-version-check --no-cache-dir --no-index --find-links $Wheelhouse --target $Deps -r "$root\automation\validation-requirements.txt" Pillow==13.0.0
+        # A clean interpreter also needs the backend itself. The prepared TEST environment has it.
+        & $Python -B -c "import sqlalchemy, alembic, boto3, psycopg, fastapi, uvicorn, pytest" 2>$null
+        $backend = if ($LASTEXITCODE) { @('-r', "$root\web\backend\requirements.lock") } else { @() }
+        & $Python -I -B -m pip install --disable-pip-version-check --no-cache-dir --no-index --find-links $Wheelhouse --target $Deps @backend -r "$root\automation\validation-requirements.txt" Pillow==13.0.0
         if ($LASTEXITCODE) { throw 'Offline validation dependencies failed' }
     }
 }

@@ -11759,7 +11759,7 @@
             "type": "string",
             "maxLength": 160,
             "minLength": 1,
-            "pattern": "\\S"
+            "description": "至少含一个非空白字符，由服务端逐项判定。updateCourse 返回 422；同步批次只拒绝该条操作，其余操作照常处理。"
           },
           "english_name": {
             "type": "string",

@@ -234,7 +234,7 @@ class RuntimeConfig:
             if item['version'] != hashlib.sha256(item['text'].encode('utf-8')).hexdigest():
                 raise ConfigurationError(f'capture_consents.{name}.version must identify the exact synthetic text')
         build = raw['minimum_client_build']
-        if not isinstance(build, str) or not re.fullmatch('[a-zA-Z0-9._-]{1,128}', build):
+        if not isinstance(build, str) or not re.fullmatch('[a-zA-Z0-9._-]{1,64}', build):
             raise ConfigurationError('minimum_client_build is invalid')
         return cls(origin, database, keys, media, ledger, private, frontend, contract, passwords,
                    policy['sha256'], expiry, features, prices, identifier(raw['billing_actor'], 'billing_actor'), consents, build)

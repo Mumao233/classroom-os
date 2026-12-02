@@ -19,6 +19,7 @@ from classroom_web.domain.filetrans import DESTINATION, SCHEMA, SyntheticFiletra
 from classroom_web.domain.qa import QaRejected
 from classroom_web.entrypoints.http import create_app
 from classroom_web.infrastructure.qa_repository import PgQaRepository
+from catalog_support import catalog_for
 from deletion_support import auth, pg, services, deploy, d, contract
 from test_authentication import BASE
 from test_billing_integration import fee_control
@@ -40,8 +41,10 @@ def filetrans(live):
                 'rates': json.dumps({'audio_duration_ms': {'microyuan': 1, 'units': 1}})})
     switches(m, True)
     m.ftrans = FiletransService(m.capture, price_id=price, lifecycle=m.fees.lifecycle, enabled=True)
+    m.catalog = catalog_for(m, asr=True)
     app = create_app(auth=m.a.service, contract=contract(), origin='https://testserver', capture=m.capture,
-                     deletion=m.deletion, asr=m.asr, filetrans=m.ftrans, websocket_admission=m.a.ws_admission)
+                     deletion=m.deletion, asr=m.asr, filetrans=m.ftrans, catalog=m.catalog,
+                     websocket_admission=m.a.ws_admission)
     with TestClient(app, base_url='https://testserver') as client:
         client.cookies.update(m.client.cookies)
         m.client = m.a.client = client
@@ -141,12 +144,17 @@ def assert_filetrans_error(response, status, code):
 
 def test_range_uses_durable_pcm_and_explicit_cas_adoption(filetrans, monkeypatch):
     m = filetrans
+    # Bound material and course are still auto. Both recognizers must see this classroom override.
+    class_url = BASE + f'/class-sessions/{m.classroom.id}'
+    changed = m.client.patch(class_url, headers=headers(m), json=dict(base_revision=m.classroom.revision, language='mixed'))
+    assert changed.status_code == 200, changed.text
     lease, chunk = source(m)
     stream_response = create(m, lease)
     assert stream_response.status_code == 201, stream_response.text
     stream = stream_response.json()
     assert finish(m, stream).status_code == 200
-    run(m)
+    peer, = run(m)
+    assert peer.sent_json[0]['payload']['parameters']['language_hints'] == ['zh', 'en']
     realtime, = versions_for(m)
     seal(m, lease)
     prepared = plan(m, scope='range', start_ms=8, end_ms=10)
@@ -165,6 +173,7 @@ def test_range_uses_durable_pcm_and_explicit_cas_adoption(filetrans, monkeypatch
     calls = []
     def track(attempt, parts):
         part, = parts
+        assert part.language == 'mixed'
         calls.append(attempt)
         assert part.selected_pcm_sha256 == sha256(CONTENT[256:320]).hexdigest()
         assert part.selected_byte_count == 64
@@ -186,7 +195,6 @@ def test_range_uses_durable_pcm_and_explicit_cas_adoption(filetrans, monkeypatch
     segment, = m.client.get(BASE + f'/transcript-versions/{candidate}/segments').json()['items']
     assert (segment['start_ms'], segment['end_ms'], segment['origin'], segment['stream_id']) == (8, 10, 'retranscription', None)
     assert segment['source_chunk_ids'] == [chunk['id']]
-    class_url = BASE + f'/class-sessions/{m.classroom.id}'
     before = m.client.get(class_url).json()
     principal = m.a.service.principal(m.ctx)
     qa_config = dict(enabled=True, billing_required=False, price_id=None, price_version='test',

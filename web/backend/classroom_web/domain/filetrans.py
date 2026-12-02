@@ -5,6 +5,7 @@ from uuid import UUID
 
 from .asr import SAMPLES_PER_MS, Samples
 from .billing import Usage
+from .policies import language_value
 
 
 KIND = 'asr_retranscribe'
@@ -41,6 +42,7 @@ class FilePart:
     chunk: dict
     selected_pcm_sha256: str
     selected_byte_count: int
+    language: str
 
 
 @dataclass(frozen=True)
@@ -61,8 +63,9 @@ class SyntheticFiletrans:
     def submit(self, attempt_id: UUID, parts: tuple[FilePart, ...]) -> FileReply:
         if not parts:
             raise ValueError('a file job requires durable PCM')
+        language = language_value(parts[0].language)
         for part in parts:
-            if (part.selected_byte_count != 2 * (part.chunk['last'] - part.chunk['first'])
+            if (part.language != language or part.selected_byte_count != 2 * (part.chunk['last'] - part.chunk['first'])
                     or len(part.selected_pcm_sha256) != 64):
                 raise ValueError('invalid selected PCM')
         if self.outcome == 'unknown':
@@ -75,7 +78,10 @@ class SyntheticFiletrans:
             quantities={'audio_duration_ms': duration_ms([part.chunk for part in parts])})
         if self.outcome == 'failure':
             return FileReply(receipt, None, usage)
-        digest = sha256(''.join(part.selected_pcm_sha256 for part in parts).encode('ascii')).hexdigest()
+        content = ''.join(part.selected_pcm_sha256 for part in parts)
+        if language != 'auto':
+            content = language + ':' + content
+        digest = sha256(content.encode('ascii')).hexdigest()
         return FileReply(receipt, '合成重转写 ' + digest[:16], usage)
 
 

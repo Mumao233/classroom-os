@@ -7,7 +7,6 @@ from uuid import UUID, uuid4
 
 from ..domain.auth import AuthRejected
 from ..domain.capture import DurableCaptureChunk
-from ..domain.data import Resource
 from .media_repository import PgMediaRepository
 
 
@@ -15,8 +14,15 @@ MANIFEST_CURSOR_LIFETIME = timedelta(minutes=15)
 
 
 class PgCaptureRepository(PgMediaRepository):
+    def timeline_end(self, classroom_id):
+        return self.execute("""SELECT coalesce(max(e.timeline_offset_ms+
+            (greatest(coalesce(e.end_sample,0),s.last_sample)+15)/16),0)
+            FROM capture_epochs e JOIN capture_epoch_state s ON s.epoch_id=e.id
+            WHERE e.owner_id=:owner AND e.class_session_id=:classroom""",
+            classroom=classroom_id).scalar_one()
+
     def scope(self, classroom, *, audio_deleted_code='GONE'):
-        self.tx.catalog._load(Resource.CLASS_SESSION, classroom, share=True)
+        self.tx.catalog.readable_class_session(classroom)
         if self.execute("""SELECT EXISTS(SELECT FROM deletion_requests WHERE owner_id=:owner
                 AND scope_type='audio' AND scope_id=:classroom)""", classroom=classroom).scalar_one():
             raise AuthRejected(audio_deleted_code, 410)

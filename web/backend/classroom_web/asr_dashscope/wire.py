@@ -46,7 +46,14 @@ class WireEvent:
     heartbeat_duration: int | None = None
 
 
-def run_task(provider_task_id: str) -> dict:
+def run_task(provider_task_id: str, *, language: str = 'auto') -> dict:
+    parameters = {"format": "pcm", "sample_rate": 16000}
+    if language in ('en', 'zh'):
+        parameters["language_hints"] = [language]
+    elif language == 'mixed':
+        parameters["language_hints"] = ['zh', 'en']
+    elif language != 'auto':
+        raise ProtocolError("unsupported recognition language")
     return {
         "header": {"action": "run-task", "task_id": uid(provider_task_id), "streaming": "duplex"},
         "payload": {
@@ -54,7 +61,7 @@ def run_task(provider_task_id: str) -> dict:
             "task": "asr",
             "function": "recognition",
             "model": MODEL,
-            "parameters": {"format": "pcm", "sample_rate": 16000},
+            "parameters": parameters,
             "input": {},
         },
     }

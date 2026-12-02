@@ -139,6 +139,9 @@ def run_guest(action, acceptance):
         raise StageError('invalid guest evidence ID')
     evidence = ROOT/'outputs/int3'/run_id
     evidence.mkdir(parents=True)
+    # Present only when submit.ps1 delivered this tree. A hand-copied one is reported as unidentified.
+    delivered = ROOT/'INT3-SOURCE.json'
+    source = json.loads(delivered.read_text(encoding='utf8')) if delivered.is_file() else None
     job = _WindowsJob()
     processes = {}
     readers = []
@@ -221,6 +224,8 @@ def run_guest(action, acceptance):
 
     def start_objects(name, info, settings):
         directory = STATE/name
+        # Written once the bucket exists. From then on a missing bucket means lost data, never a first start.
+        established = STATE/(name+'.established')
         master, volume, filer, s3 = info['objects'][name]
         spawn(name, [os.environ['INT3_WEED'],'server','-ip=127.0.0.1','-ip.bind=127.0.0.1','-dir='+str(directory/'data'),
             f'-master.port={master}',f'-volume.port={volume}','-filer',f'-filer.port={filer}','-s3',f'-s3.port={s3}',
@@ -236,6 +241,8 @@ def run_guest(action, acceptance):
             try:
                 buckets = {entry['Name'] for entry in s3client.list_buckets()['Buckets']}
                 if bucket not in buckets:
+                    if established.exists():
+                        raise StageError(name+' bucket is missing from an established instance')
                     s3client.create_bucket(Bucket=bucket)
                 if name=='media' and s3client.get_bucket_versioning(Bucket=bucket).get('Status')!='Enabled':
                     s3client.put_bucket_versioning(Bucket=bucket,VersioningConfiguration={'Status':'Enabled'})
@@ -245,6 +252,7 @@ def run_guest(action, acceptance):
                 if 'int3-readiness' not in buckets:
                     s3client.create_bucket(Bucket='int3-readiness')
                 s3client.put_object(Bucket='int3-readiness',Key='ready',Body=b'ready')
+                established.touch()
                 return True
             except (BotoCoreError, ClientError):
                 return False
@@ -339,18 +347,22 @@ def run_guest(action, acceptance):
     except Exception as exc:
         failure = {'stage':phase,'error':str(exc) if isinstance(exc,(StageError,SmokeFailure)) else type(exc).__name__}
     finally:
-        try:
-            stop_apps()
+        def stop_postgres():
             if pg_started and (STATE/'pg/postmaster.pid').exists():
                 call('postgres-stop',[pg/'pg_ctl.exe','-D',STATE/'pg','-m','fast','-w','-t','30','stop'], timeout=40)
-        except Exception as exc:
-            failure = failure or {'stage':'stop','error':type(exc).__name__}
+        try:
+            # An application that failed to stop must not cost the database its clean shutdown.
+            for stop in (stop_apps, stop_postgres):
+                try:
+                    stop()
+                except Exception as exc:
+                    failure = failure or {'stage':stop.__name__,'error':type(exc).__name__}
         finally:
             job.close()
             for reader in readers:
                 reader.join(timeout=2)
         save(evidence/'results.json', dict(synthetic=True,passed=failure is None,run=run_id,action=action,
-              error=failure,python=sys.version.split()[0],provided_acceptance=acceptance.name if acceptance else None))
+              source=source,error=failure,python=sys.version.split()[0],provided_acceptance=acceptance.name if acceptance else None))
         with ZipFile(evidence/'evidence.zip','x') as archive:
             for name in ('results.json','stages.jsonl','composition.json','browser.json'):
                 if (evidence/name).exists():
@@ -381,6 +393,7 @@ def main():
                            'DEBUG','NODE_DEBUG','PWDEBUG','PW_TEST_HTML_REPORT_OPEN',
                            'PYTEST_PLUGINS','PYTEST_ADDOPTS','INT3_ORIGIN'}):
             del os.environ[name]
+    os.environ['VITE_CAPTURE_SOURCE'] = 'synthetic'  # This guest has no microphone and must not open one.
     os.environ.update(AWS_EC2_METADATA_DISABLED='true', AWS_CONFIG_FILE=str(STATE/'no-aws-config'),
                       AWS_SHARED_CREDENTIALS_FILE=str(STATE/'no-aws-credentials'), BOTO_CONFIG=str(STATE/'no-boto-config'))
     sys.path[:0] = [str(ROOT),str(ROOT/'web/backend/tests/integration')]

@@ -4,7 +4,7 @@ from pathlib import Path
 from alembic import context, op
 
 revision = '0022_deletion_admission'
-down_revision = '0019_search_operations'
+down_revision = '0021_classroom'
 branch_labels = None
 depends_on = None
 

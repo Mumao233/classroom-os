@@ -153,6 +153,8 @@ class PgBillingRepository:
         request.validate()
         reference = input_reference(request.input_ref)
         canonical = asdict(request)
+        if request.original_attempt_id is None:
+            canonical.pop('original_attempt_id')
         if request.parent_task_id is None:
             canonical.pop('parent_task_id')
         if request.schema_version == '1':
@@ -176,6 +178,24 @@ class PgBillingRepository:
         if maximum > request.task_max_microyuan:
             raise BillingBlocked('task maximum is below the conservative price bound')
         quotas = self._quota_rows(request, now, budget['stage'])
+        if request.original_attempt_id is not None:
+            # Only a retry admitted for this frozen plan and this exact attempt
+            # can reuse a summary quota or attach a new interactive reservation.
+            intent = self._rows('''SELECT r.* FROM generation_retry_intents i
+                JOIN task_attempts a ON a.owner_id=i.owner_id AND a.id=i.original_attempt_id
+                JOIN quota_reservations r ON r.owner_id=a.owner_id AND r.task_id=a.task_id
+                WHERE i.owner_id=:owner AND i.successor_plan_id=:plan
+                AND i.original_attempt_id=:attempt AND i.parent_task_id=:parent''',
+                plan=request.plan_id, attempt=request.original_attempt_id,
+                parent=request.parent_task_id).one_or_none()
+            if (intent is None or intent['purpose'] != request.purpose or intent['price_id'] != request.price_id
+                    or (intent['attempt_id'] is not None and intent['attempt_id'] != request.original_attempt_id)):
+                raise BillingBlocked('retry requires an exact original reservation')
+            expected_root = None
+            if request.purpose == 'review_summary':
+                expected_root = intent['quota_root_id'] or (None if intent['state'] == 'released' else intent['id'])
+            if request.quota_root_id != expected_root:
+                raise BillingBlocked('summary retry must preserve its original operation quota')
         if request.schema_version == 'pr06c-1':
             end = min(end, period(now, 'day')[1])
         if request.quota_root_id is not None:
@@ -187,7 +207,7 @@ class PgBillingRepository:
                 raise BillingBlocked('summary child requires the existing submitted root operation')
         task = self.tx.tasks.enqueue(request.purpose, reference, op_id=request.op_id,
             operation='enqueueBudgetTask', class_session_id=request.class_session_id,
-            parent_task_id=root['task_id'] if request.quota_root_id is not None else request.parent_task_id,
+            parent_task_id=request.parent_task_id or (root['task_id'] if request.quota_root_id is not None else None),
             schema_version=request.schema_version, plan_id=request.plan_id)
         identity = uuid4()
         self._rows('''INSERT INTO public.quota_reservations(id,owner_id,task_id,quota_root_id,period_start,

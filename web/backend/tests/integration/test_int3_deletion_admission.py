@@ -1,5 +1,8 @@
 """Cross-process admission on a real migrated database and independent synthetic S3 ledger."""
+import asyncio
+import json
 from multiprocessing import get_context
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +10,9 @@ import sqlalchemy as sa
 
 from classroom_web.application.deletion import DeletionService
 from classroom_web.domain.data import OwnerContext
-from classroom_web.domain.deletion import LedgerCorrupt
+from classroom_web.domain.deletion import LedgerCorrupt, LedgerUnavailable
+from classroom_web.entrypoints.deletion_http import DeletionGate
+from classroom_web.entrypoints.http import failure
 from classroom_web.infrastructure.deletion_repository import PgDeletionQueue
 from deletion_support import SECRET_KEY, auth, d, deploy, ledger_store, pg, services
 from test_authentication import BASE, post
@@ -25,7 +30,7 @@ def _verify_in_separate_process(url, endpoint, bucket):
                                   confirmation_secret=SECRET_KEY)
         with pytest.raises(LedgerCorrupt):
             service.reconcile(witness=(ledger.head()[0] + 1, '0' * 64))
-        assert not service.ready and not queue.admitted()
+        assert not service.ready and queue.admission() is None
     finally:
         queue.dispose()
 
@@ -65,6 +70,14 @@ def test_second_process_withdraws_search_and_connected_event_feed(d):
         assert result(denied, 503)['error']['code'] == 'SERVICE_DISABLED' and marker not in denied.text
         assert result(d.client.get(download), 503)['error']['code'] == 'SERVICE_DISABLED'
         assert not d.deletion.ready
+        # A restarted process has no witness of its own and must not reopen over the same ledger.
+        for restarted in (d.deletion, DeletionService(auth=None, database=d.pg.db, queue=d.deploy.queue, store=None,
+                ledger=ledger_store(d.deploy.services, d.deploy.ledger_bucket), confirmation_secret=SECRET_KEY)):
+            with pytest.raises(LedgerCorrupt):
+                restarted.reconcile()
+            assert not restarted.ready
+        # The operator states the head that is really recorded elsewhere.
+        assert not d.deletion.reconcile(witness=d.deploy.ledger.head())['unresolved']
         assert not d.deletion.reconcile()['unresolved']
         assert result(search(member, marker))['items'][0]['title'] == marker
 
@@ -85,13 +98,13 @@ def test_missing_or_unreadable_proof_closes_previously_verified_service(d):
     d.deletion.reconcile()
     assert d.deletion.ready
     with d.pg.admin.begin() as connection:
-        connection.exec_driver_sql('REVOKE EXECUTE ON FUNCTION public.classroom_web_deletion_admitted() '
+        connection.exec_driver_sql('REVOKE EXECUTE ON FUNCTION public.classroom_web_deletion_admission() '
                                    'FROM classroom_web_deletion_worker')
     try:
         assert not d.deletion.ready
     finally:
         with d.pg.admin.begin() as connection:
-            connection.exec_driver_sql('GRANT EXECUTE ON FUNCTION public.classroom_web_deletion_admitted() '
+            connection.exec_driver_sql('GRANT EXECUTE ON FUNCTION public.classroom_web_deletion_admission() '
                                        'TO classroom_web_deletion_worker')
     assert d.deletion.ready
 
@@ -101,3 +114,50 @@ def test_owner_login_cannot_issue_admission_and_worker_cannot_bypass_fence(d):
         tx.connection.exec_driver_sql('SELECT public.classroom_web_close_deletion_gate()')
     with pytest.raises(sa.exc.DBAPIError), d.deploy.queue.engine.begin() as connection:
         connection.exec_driver_sql('SELECT public.classroom_web_feedback_admit(true)')
+
+
+@pytest.mark.parametrize('method,code,retryable', [('GET', 'SERVICE_DISABLED', True), ('POST', 'RESULT_UNKNOWN', False)])
+def test_reply_prepared_before_a_reverification_is_replaced_and_its_work_stops(d, method, code, retryable):
+    produced, sent = [], []
+
+    async def app(scope, receive, send):
+        # The verification that closed and reopened the gate may have revoked what this reply holds.
+        await asyncio.to_thread(d.deletion.reconcile)
+        assert d.deletion.ready
+        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+        for block in range(3):
+            produced.append(block)
+            await send({'type': 'http.response.body', 'body': b'private', 'more_body': block < 2})
+
+    async def send(message):
+        sent.append(message)
+
+    gate = DeletionGate(app, deletion=d.deletion, failure=failure, prefix=BASE)
+    asyncio.run(gate(dict(type='http', method=method, path=BASE + '/courses', root_path='', headers=[]), None, send))
+    assert [message['type'] for message in sent] == ['http.response.start', 'http.response.body']
+    error = json.loads(sent[1]['body'])['error']
+    assert (sent[0]['status'], error['code'], error['retryable']) == (503, code, retryable)
+    assert produced == []
+
+
+def test_expiry_journals_itself_once_the_ledger_returns_without_a_restart(d, monkeypatch):
+    _, asset = available(d)
+    with d.pg.admin.begin() as connection:
+        connection.execute(sa.text("UPDATE media_assets SET expires_at=clock_timestamp()+interval '1 second' WHERE id=:id"),
+                           dict(id=asset['id']))
+
+    time.sleep(1.3)
+
+    def away(*_, **__):
+        raise LedgerUnavailable('away')
+
+    with monkeypatch.context() as outage:
+        outage.setattr(d.deletion.ledger, 'append', away)
+        assert d.deletion.expire_due() == 1
+        assert d.deletion.accept_pending() == (0, 1)
+    assert d.deletion.ready
+    assert d.deletion.accept_pending() == (1, 0) and d.deletion.accept_pending() == (0, 0)
+    assert d.deletion.ready
+    with d.pg.admin.connect() as connection:
+        assert connection.scalar(sa.text("""SELECT x.ledger_generation FROM deletion_executions x
+            JOIN deletion_requests r ON r.owner_id=x.owner_id AND r.id=x.request_id WHERE r.scope_id=:id"""), dict(id=asset['id']))

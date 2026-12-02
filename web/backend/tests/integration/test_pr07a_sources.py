@@ -1,5 +1,6 @@
 """Real PostgreSQL source lineage, immutable plans, revocation and concurrency."""
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import hashlib
 import json
 import shutil
@@ -19,6 +20,7 @@ from classroom_web.infrastructure.schema import metadata, tables as catalog_tabl
 from classroom_web.infrastructure.task_schema import tables as task_tables
 
 from conftest import BACKEND, ROOT, migration_config
+from historical_catalog import Pre0020Catalog
 from test_task_migrations import previous_schema, snapshot as database_snapshot, upgrade, version
 
 
@@ -61,7 +63,8 @@ def prepared(pg, owner, tree, request=None):
 def test_qa_table_inventory_columns_and_force_rls(pg):
     inspector = sa.inspect(pg.admin)
     for name, columns in QA_COLUMNS.items():
-        extensions = {'audio_manifest', 'audio_manifest_sha256'} if name == 'generation_plans' else set()
+        extensions = {'generation_plans': {'audio_manifest', 'audio_manifest_sha256'},
+                      'source_snapshots': {'uses_slide_versions'}}.get(name, set())
         assert {item['name'] for item in inspector.get_columns(name)} == set(columns) | extensions
     with pg.admin.connect() as connection:
         rows = connection.execute(sa.text('''SELECT relname,relrowsecurity,relforcerowsecurity FROM pg_class
@@ -404,7 +407,8 @@ def test_upgrade_from_0009_preserves_catalog_and_existing_task_and_is_repeatable
         assert set(sa.inspect(database.engine).get_table_names()) == before_tables | QA_TABLES
         with runtime.transaction(OwnerContext(database.owner_id)) as tx:
             assert tx.tasks.get(old_task.id) == old_task
-            assert tx.catalog.get_class_session(database.classroom_id).course_id == database.course_id
+            catalog = Pre0020Catalog(tx.connection, database.owner_id)
+            assert catalog.get_class_session(database.classroom_id).course_id == database.course_id
     finally:
         runtime.dispose()
 
@@ -415,16 +419,15 @@ def test_failed_later_migration_and_refused_downgrade_preserve_qa_data(previous_
     runtime = Database(database.runtime_url.render_as_string(hide_password=False))
     try:
         with runtime.transaction(OwnerContext(database.owner_id)) as tx:
-            repo = PgQaRepository(tx)
+            repo = PgQaRepository(replace(tx, catalog=Pre0020Catalog(tx.connection, database.owner_id)))
             repo.add_source(database.classroom_id, kind='transcript_segment', object_id=uuid4(),
                             text='Durable synthetic source for migration rollback.', start_ms=0, end_ms=1000)
             plan = repo.prepare(database.classroom_id, REQUEST, uuid4(), CONFIG)
             task = repo.execute(UUID(plan['id']), confirmation(plan), uuid4(), CONFIG)
         selected = catalog_tables | task_tables | {name: metadata.tables[name] for name in QA_TABLES}
-        # The rollback test is pinned before 0018. Snapshot the actual
-        # historical plan row, including every column that revision defines.
-        selected['generation_plans'] = sa.Table('generation_plans', sa.MetaData(),
-                                                 autoload_with=database.engine)
+        # This rollback test is pinned before the 0018 plan and 0021 snapshot columns.
+        for name in ('generation_plans', 'source_snapshots'):
+            selected[name] = sa.Table(name, sa.MetaData(), autoload_with=database.engine)
         before = database_snapshot(database, selected)
         scratch = ROOT / 'work/pr07a/migration-failure' / uuid4().hex
         scratch.parent.mkdir(parents=True, exist_ok=True)

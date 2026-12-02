@@ -27,11 +27,6 @@ from classroom_web.infrastructure.qa_repository import PgQaRepository
 PENDING = {
     'D4': {'listSecurityEvents', 'correctTranscript', 'adoptTranscriptCorrection', 'setAutomaticExplanation'},
     'INT-7': {'trustDevice', 'previewAccountDeletion', 'deleteAccount'},
-    'INT-2': {'getMeta', 'getMe', 'updateProfile', 'listSemesters', 'createSemester', 'getSemester',
-              'updateSemester', 'listCourses', 'createCourse', 'updateCourse', 'listCourseMaterials',
-              'writeCourseMaterial', 'listClassSessions', 'createClassSession', 'updateClassSession'},
-    'INT-5': {'listSlides', 'createSlide', 'updateSlide', 'listTasks', 'updateQuestion',
-              'adminGetHealth', 'adminListAudit'},
 }
 
 
@@ -152,11 +147,47 @@ def generate(client, origin, csrf, classroom, **request):
     pytest.fail('synthetic generation worker did not publish before the deadline')
 
 
+def test_catalog_and_classroom_routes_serve_the_deployed_configuration(runtime):
+    accounts = json.loads(Path(os.environ['INT3_ACCOUNTS_FILE']).read_text(encoding='utf8'))
+    tls = ssl.create_default_context(cafile=os.environ['INT3_TEST_CA'])
+    marker = 'INT3 ' + uuid4().hex
+    with httpx.Client(base_url=runtime.origin, verify=tls, trust_env=False, timeout=15) as student, \
+            httpx.Client(base_url=runtime.origin, verify=tls, trust_env=False, timeout=15) as admin:
+        meta = student.get(PREFIX + '/meta').json()
+        assert meta['schema_revision'] == '0022_deletion_admission'
+        assert meta['minimum_client_build'] == runtime.minimum_client_build
+        assert meta['features'] == dict(registration=True, asr=True, ai=True, persistent_recovery=False, trusted_cache=False)
+        assert meta['limits'] == dict(max_upload_bytes=16_000_000, max_archive_entries=10_000, max_audio_chunk_bytes=32_000,
+                                      capture_lease_seconds=30, heartbeat_seconds=None)
+        assert meta['capture_consents'] == {kind: dict(version=value['version'], text=value['text'])
+                                            for kind, value in runtime.capture_consents.items()}
+        csrf = sign_in(student, runtime.origin, accounts['student'])
+
+        def create(path, **body):
+            reply = student.post(PREFIX + path, json=body, headers=headers(runtime.origin, csrf))
+            assert reply.status_code == 201, (path, reply.status_code)
+            return reply.json()
+
+        assert student.get(PREFIX + '/me').json()['email'] == accounts['student']['email']
+        semester = create('/semesters', name=marker)
+        course = create('/courses', semester_id=semester['id'], name=marker)
+        classroom = create('/class-sessions', course_id=course['id'], title=marker)
+        listed = student.get(PREFIX + '/class-sessions', params=dict(course_id=course['id'])).json()['items']
+        assert [item['id'] for item in listed] == [classroom['id']]
+        assert student.get(PREFIX + f"/class-sessions/{classroom['id']}/slides").json()['items'] == []
+        assert student.get(PREFIX + '/tasks', params=dict(class_session_id=classroom['id'])).json()['items'] == []
+        assert student.get(PREFIX + '/admin/health').status_code == 403
+        sign_in(admin, runtime.origin, accounts['admin'])
+        assert admin.get(PREFIX + '/admin/health').status_code == 200
+        assert admin.get(PREFIX + '/admin/audit').status_code == 200
+        assert admin.get(PREFIX + '/class-sessions/' + classroom['id']).status_code == 404
+
+
 def test_two_sessions_cas_replay_cursor_and_revoked_review_over_https(runtime):
     accounts = json.loads(Path(os.environ['INT3_ACCOUNTS_FILE']).read_text(encoding='utf8'))
     tls = ssl.create_default_context(cafile=os.environ['INT3_TEST_CA'])
     marker = 'INT3' + uuid4().hex
-    # Until INT-2 merges, use the existing owner-scoped catalog to arrange one fresh classroom.
+    # The transcript source has no public write, so the classroom is arranged with the owner-scoped repositories.
     with ExitStack() as stack:
         db = Database(runtime.database['runtime'])
         stack.callback(db.dispose)

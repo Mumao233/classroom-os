@@ -32,10 +32,10 @@ class ReviewBrowser(QaBrowser):
         if operation == 'prepareGeneration':
             kind = body.get('kind')
         elif 'plan_id' in params:
-            kind = shared._one('generation_plans', UUID(params['plan_id']))['kind']
-            batch = shared._rows('''SELECT batch_index FROM review_batches WHERE owner_id=:owner
-                AND child_plan_id=:plan''', plan=UUID(params['plan_id'])).one_or_none()
-            if batch and batch['batch_index'] > 0:
+            plan = shared._one('generation_plans', UUID(params['plan_id']))
+            kind = plan['kind']
+            if (kind == 'review_summary' and plan['consumed_task_id']
+                    and tx.tasks.get(plan['consumed_task_id']).schema_version == 'pr07b-batch-1'):
                 return PgReviewBatchRepository(tx), self.config
         elif 'task_id' in params:
             task = tx.tasks.get(UUID(params['task_id']))
@@ -54,7 +54,7 @@ class ReviewBrowser(QaBrowser):
             return PgReviewGenerationRepository(tx), self.config
         if self.qa is None or not self.qa.config.get('enabled', False):
             raise AuthRejected('SERVICE_DISABLED', 503)
-        return shared, self.qa.config
+        return self.qa.repository(tx, operation, body, params)
 
     def dispatch(self, operation, ctx, body, key, params, *, billing_fallback=None):
         if operation not in REVIEW_OPERATIONS:
@@ -96,6 +96,8 @@ class ReviewBrowser(QaBrowser):
                     value = repository.revision(UUID(params['revision_id']))
                 else:
                     generation, _ = self.repository(tx, operation, body, params)
+                    if generation.task_kind != 'review_summary':
+                        raise QaRejected('RESULT_UNAVAILABLE', 404)
                     value = generation.raw_output(UUID(params['task_id']))
             # A conflicting personal branch has committed before reporting 409.
             if operation == 'writePersonalRevision' and 'conflict_id' in value:

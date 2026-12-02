@@ -1,6 +1,6 @@
 # INT-3 合成来宾运行手册
 
-基点 `e37b41e`，HTTP 契约 0.5.0。负责人林珈诚。一个 Windows VMware TEST 来宾运行正式 Vite 构建、FastAPI、PostgreSQL 和两个独立的 SeaweedFS 实例。浏览器在来宾本机访问脚本打印的 HTTPS 地址。当前生产构建只接入账户页面，完整可点击的课堂和复习界面需合入 INT-2、INT-4、INT-5、INT-6。INT-3 的组合验收通过真实 HTTPS 操作学习数据。
+基点 `e37b41e`，HTTP 契约 0.5.0。负责人林珈诚。一个 Windows VMware TEST 来宾运行正式 Vite 构建、FastAPI、PostgreSQL 和两个独立的 SeaweedFS 实例。浏览器在来宾本机访问脚本打印的 HTTPS 地址。后端已接入 INT-2 的目录与账户、INT-5 的课堂处理与后台读取。当前生产构建只接入账户页面，完整可点击的课堂和复习界面需合入 INT-4、INT-6。INT-3 的组合验收通过真实 HTTPS 操作学习数据。
 
 ## 启动与验收
 
@@ -18,12 +18,12 @@
 .\tools\int3\guest.ps1 -Action Once -AcceptanceScript J:\tests\int3-acceptance.mjs
 
 # 宿主 PowerShell 7 通过现有 PR-03b VMware broker 发起任务并取回证据
-.\tools\int3\submit.ps1 -GuestRoot J:\class-assistant\worktrees\web-int3-runtime
+.\tools\int3\submit.ps1
 ```
 
-宿主入口接受 `-GuestAcceptanceScript`、`-GuestDeps`、`-GuestWheelhouse`。执行前须将待验源码与给定脚本放在来宾本地，broker 须已可用。任务中间文件位于 `work/int3/`；宿主 broker 只接受其既有 `work/pr03b/vmware-broker/scripts/` 下的作业，并使用自己的队列和传输目录。在历史单卷 TEST 镜像，来宾的 `J:` 可能映射到 `C:\j`。
+宿主入口只接受干净的工作树：它把当前提交打包传给来宾，来宾核对 SHA-256 后解压到本次运行的独立目录再执行。`results.json` 的 `source` 记录提交号和包摘要，取回时与宿主核对，不符即失败。`-AcceptanceScript` 取已跟踪文件的相对路径，另有 `-GuestDeps`、`-GuestWheelhouse`；运行后默认清掉来宾副本，`-KeepGuest` 保留。手工复制的源码在证据中 `source` 为 null。broker 须已可用。任务中间文件位于 `work/int3/`；宿主 broker 只接受其既有 `work/pr03b/vmware-broker/scripts/` 下的作业，并使用自己的队列和传输目录。在历史单卷 TEST 镜像，来宾的 `J:` 可能映射到 `C:\j`。
 
-浏览器使用 `work/int3/guest/test-ca.pem` 验证测试证书。浏览器配置的信任范围限于本次来宾测试。脚本生成的账户与邀请在来宾 `work/int3/guest/accounts.json`，仅运行账号可读。管理员登录需要其 TOTP。邮件 worker 将验证、重置和换邮动作写为 `runtime/mailbox/*.json`，内含收件人、用途、契约所用 token 以及带 fragment 的同源链接。自动验收从 `INT3_MAILBOX` 取验证凭据，测试邮箱使用 `.test` 域名。
+浏览器使用 `work/int3/guest/test-ca.pem` 验证测试证书。浏览器配置的信任范围限于本次来宾测试。脚本生成的账户与邀请在来宾 `work/int3/guest/accounts.json`，仅运行账号可读。管理员登录需要其 TOTP。邮件 worker 将验证、重置和换邮动作写为 `runtime/mailbox/*.json`，内含收件人、用途、契约所用 token 以及带 fragment 的同源链接。自动验收从 `INT3_MAILBOX` 取验证凭据，测试邮箱使用 `.test` 域名。其他域名的收件人直接丢弃并记一条日志，不重试，账号停在未验证状态。
 
 `Once` 为给定脚本设置 `INT3_ORIGIN`、`INT3_RUNTIME_CONFIG`、`INT3_ACCOUNTS_FILE`、`INT3_TEST_CA`、`INT3_MAILBOX`、`INT3_NODE_MODULES` 和 `INT3_EVIDENCE_DIR`。证据目录为 `outputs/int3/<运行号>/`。宿主只回收白名单 ZIP。其中 `stages.jsonl` 记录阶段、退出码与脱敏诊断，`browser.json` 记录 Chromium 登录和刷新结果，`composition.json` 记录组合测试逐例结果，`results.json` 记录整轮结果。启动早期失败时只有已产生的记录。每次验收使用原有业务限额，模拟生成会占用测试账户的合成额度。
 
@@ -53,7 +53,7 @@ flowchart LR
 
 实时 ASR 与事件 WebSocket 共用临时字幕缓冲区，终稿、租约、幂等回执及事件游标持久化在 PostgreSQL。独立 worker 分组轮询问答、总结、Filetrans、历史模拟任务、导入导出、删除、两种邮件和计费维护。搜索直接读取有权限的当前行，运营通知和 outbox 由现有事务触发器生成。平台告警保留其待处理状态。
 
-正常停止时停止领取任务，等待当前工作和 HTTP lifespan 结束，再停数据库及对象服务。进程意外退出时，控制器报出失败并回收整组，需要再次 `Start`。重启复用原始密钥、存储和数据库，过期租约交给各类 worker 的既有恢复逻辑。可能收费的 unknown 尝试保留原费用事实，禁止自动重发。WS 重连使用新票据和持久游标。
+正常停止时停止领取任务，等待当前工作和 HTTP lifespan 结束，再停数据库及对象服务。进程意外退出时，控制器报出失败并回收整组，需要再次 `Start`。重启复用原始密钥、存储和数据库。两个桶只在首次启动时创建，之后发现缺桶即停止启动，避免拿空桶顶替已丢失的录音或删除账本。过期租约交给各类 worker 的既有恢复逻辑。可能收费的 unknown 尝试保留原费用事实，禁止自动重发。WS 重连使用新票据和持久游标。
 
 ## 配置
 
@@ -76,14 +76,14 @@ Vite、TypeScript 和原 `verify-build.mjs` 在来宾的 `work/int3/` 临时源�
 
 ## 跨进程删除放行
 
-`0022_deletion_admission` 接在 `0019_search_operations` 后面，复用其 UNLOGGED 放行表。每次启动先关闭门，再核对独立账本、重放缺少的撤权。关闭返回事务标记，只有完成该轮核对的标记仍匹配时才可开门。数据库、表 OID、服务启动时刻与事务标识共同绑定凭据；历史备份、重启前记录和过期核对不能直接开门。
+`0022_deletion_admission` 接在 INT-5 的 `0021_classroom` 后面，复用其 UNLOGGED 放行表。每次启动先关闭门，再核对独立账本、重放缺少的撤权。关闭返回事务标记，只有完成该轮核对的标记仍匹配时才可开门。数据库、表 OID、服务启动时刻与事务标识共同绑定凭据；历史备份、重启前记录和过期核对不能直接开门。
 
-`deletion.ready` 要求本进程已核对，并以独立短事务读到共享放行。缺行、数据库错误或角色权限错误均关闭。API 入口和成功响应发送前检查；长媒体流和已建立的 WS 发送时再查。任一进程发现账本冲突并关门后，其他进程的搜索、采集、事件、Filetrans 和导入导出随之受阻。在途流会中断，已交付字节不能撤回。修正账本或权限并重新核对；恢复备份仍须在隔离状态用外部 witness 和撤权清单跑原恢复流程。依据见 [PR-11c 验证](../pr11c/PHASE1-VERIFICATION.md)。
+`deletion.ready` 要求本进程已核对，并以独立短事务读到共享放行。缺行、数据库错误或角色权限错误均关闭。请求进入时记下当次放行的标识，成功响应发送前、长媒体流和已建立的 WS 发送时都要求标识未变；中途关过再开的门算作另一次放行，旧响应一律不发。被换掉的读请求返回可重试的 `SERVICE_DISABLED`，写请求可能已提交，返回不可重试的 `RESULT_UNKNOWN`。任一进程发现账本冲突并关门后，其他进程的搜索、采集、事件、Filetrans 和导入导出随之受阻。在途流会中断，已交付字节不能撤回。修正账本或权限并重新核对；恢复备份仍须在隔离状态用外部 witness 和撤权清单跑原恢复流程。操作者给出的外部 witness 存入数据库，之后每次核对都带上它；账本落后于 witness 时，重启 HTTP 或 worker 也不会重新放行，需修复账本或由操作者给出新的 witness。账本短暂不可用期间完成的本地撤权，由 worker 每 30 秒补登记，随后进入物理删除，不必重启。实时 ASR 领取任务后、首次提交前遇到关门，任务保留预留并在租约到期后重新排队。依据见 [PR-11c 验证](../pr11c/PHASE1-VERIFICATION.md)。
 
 ## 验收和合并
 
 - `Once` 经真实 TLS 验证登录、会话、生产资源缓存、深链接、未知 API、WSS 单次票据与事件重放。重启 HTTP 和 worker 后，同一会话须能读取同一课程。Playwright 另起临时 Chromium，用本次证书公钥指纹打开正式页面，完成登录、深链接刷新、会话校验和退出。
-- 全量组合测试将正式 138 个操作与实际注册的方法、路径、operation ID 逐项比较。基点预期挂载 109 项。清单明确列出 D4 四项、INT-7 三项、INT-2 十五项、INT-5 七项；已提供的 `getCourse/getClassSession` 继续参与检查。冻结契约外已有的 08c 分片路由仅在合成环境供现有导入导出实现使用。见 [组合测试及逐项清单](../../../web/backend/tests/integration/test_int3_composition.py)。
+- 全量组合测试将正式 138 个操作与实际注册的方法、路径、operation ID 逐项比较。预期挂载 131 项，清单明确列出未挂载的 D4 四项和 INT-7 三项。Meta 的功能位取配置与当前运营开关的交集（开关最多缓存 5 秒），模式版本取自数据库。冻结契约外已有的 08c 分片路由仅在合成环境供现有导入导出实现使用。见 [组合测试及逐项清单](../../../web/backend/tests/integration/test_int3_composition.py)。
 - 组合测试用普通 RLS 仓储建新合成课堂，再经 HTTPS 完成问答、总结和显式采用。第二账号、并发 CAS、同键重放、错用游标、删除后重放均走实际入口。
 - 双进程门禁、ASR 及邮件专项使用既有 VMware **隔离 fixture 集群**。按 PR-11c runner 提供 `PR02A_TEST_ADMIN_URL` 和双对象服务，开启 `PR04B_DELETION_INTEGRATION=1`、`PR05B_CAPTURE_INTEGRATION=1`、`PR11C_OPERATIONS_INTEGRATION=1`。在来宾的 `web/backend` 执行下列命令。INT-3 应用库采用 SCRAM，独立 fixture 集群负责临时建库和角色生命周期。
 
@@ -92,7 +92,7 @@ python -m pytest -q tests/integration/test_int3_deletion_admission.py tests/inte
 python -m pytest -q tests/integration/test_deletion_restore.py tests/integration/test_pr11c_operations.py tests/integration/test_capture_recovery.py tests/integration/test_filetrans.py tests/integration/test_pr08c_jobs.py
 ```
 
-INT-2 和 INT-5 的装配位置在 [HTTP 入口](../../../web/backend/classroom_web/entrypoints/runtime_http.py)。接入时传同一 auth、数据库、删除门和能力配置，新增各自的路由模块，同时移除对应清单项。INT-2 接管课堂详情后须避免 Filetrans 重复挂载。负责人合并分支时将 0020、0021、0022 串为单一迁移链。
+INT-2 和 INT-5 在 [HTTP 入口](../../../web/backend/classroom_web/entrypoints/runtime_http.py)装配，共用同一 auth、数据库、删除门和能力配置。迁移链为 0020、0021、0022。
 
 ## 回退与待负责人确认
 

@@ -114,6 +114,7 @@ class AsrWorker:
                 claim.lease_token, self.worker_id)
             stream = repo.set_state(stream, 'streaming' if stream['mode'] == 'live' else 'catching_up',
                                     attempt=attempt.id)
+            stream = dict(stream, language=tx.catalog.get_class_session(stream['class_session_id']).language)
             identity = StreamIdentity(str(claim.id), str(attempt.id), str(stream['id']), str(stream['provider_task_id']))
             permit = SyntheticRequestPermit(reservation_id=str(reservation['id']),
                 permit_id=str(handshake['id']), identity=identity, maximum_units=units)
@@ -240,6 +241,7 @@ class AsrWorker:
         adapter = None
         sent_samples = 0
         product_ok, billing_ok = True, True
+        paused = False
 
         async def publish():
             nonlocal product_ok, billing_ok
@@ -272,7 +274,8 @@ class AsrWorker:
                         break
                     adapter = DashScopeAdapter(transport, permit=permit)
                     await adapter.start({**vars(identity), 'class_session_id': str(stream['class_session_id']),
-                                         'capture_epoch_id': str(stream['capture_epoch_id'])})
+                                         'capture_epoch_id': str(stream['capture_epoch_id']),
+                                         'language': stream['language']})
                     if adapter.state != 'streaming':
                         break
                 for frame in frames:
@@ -288,8 +291,10 @@ class AsrWorker:
                     await publish()
                 if datetime.now(timezone.utc) >= expires:
                     break
-        except (AuthRejected, BillingBlocked, DBAPIError, ObjectUnavailable, ProtocolError, ValueError, StaleFence):
-            pass
+        except (AuthRejected, BillingBlocked, DBAPIError, ObjectUnavailable, ProtocolError, ValueError, StaleFence) as error:
+            # Deletion admission closed between the claim and the first submission: nothing was
+            # sent. recover_expired() queues the task again once its lease has run out.
+            paused = adapter is None and isinstance(error, AuthRejected) and error.code == 'SERVICE_DISABLED'
         finally:
             if adapter is not None:
                 if adapter.state == 'streaming':
@@ -309,6 +314,7 @@ class AsrWorker:
                 finally:
                     await adapter.aclose()
             try:
-                await asyncio.to_thread(self._complete, claim, adapter, product_ok, billing_ok)
+                if not paused:
+                    await asyncio.to_thread(self._complete, claim, adapter, product_ok, billing_ok)
             except (AuthRejected, Gone, InactiveOwner, NotFound, StaleFence):
                 self.lifecycle.synchronize(claim.owner_id, claim.id)

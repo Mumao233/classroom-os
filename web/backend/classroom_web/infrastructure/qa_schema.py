@@ -72,6 +72,8 @@ source_snapshots = _table('source_snapshots', [
     sa.Column('class_session_id', UUID(as_uuid=True), nullable=False),
     sa.Column('course_material_version_id', UUID(as_uuid=True), nullable=False),
     sa.Column('scope', JSONB, nullable=False),
+    sa.Column('uses_slide_versions', sa.Boolean,
+              sa.Computed("coalesce(scope->>'scope'='slides', false)", persisted=True)),
     sa.Column('snapshot_hash', sa.CHAR(64), nullable=False),
     sa.Column('coverage', JSONB, nullable=False),
     sa.Column('source_ids', ARRAY(UUID(as_uuid=True)), nullable=False),

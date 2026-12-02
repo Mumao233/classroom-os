@@ -4,8 +4,9 @@ from __future__ import annotations
 from uuid import UUID, uuid4
 from typing import Any
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import func, insert, select, text, update
 
+from ..domain.auth import AuthRejected
 from ..domain.data import (ClassSession, Course, Gone, MaterialVersion, NotFound,
                            Resource, RevisionConflict, Semester, Tombstone)
 from ..domain.policies import (SEMESTER_ACADEMIC_YEAR_MAX_LENGTH,
@@ -32,8 +33,9 @@ class PgCatalogRepository:
 
     def _tombstone(self, resource, resource_id):
         table = tables["deletion_tombstones"]
+        kind = resource.value if isinstance(resource, Resource) else resource
         return self.connection.execute(select(table).where(
-            table.c.owner_id == self.owner_id, table.c.resource_type == resource.value,
+            table.c.owner_id == self.owner_id, table.c.resource_type == kind,
             table.c.resource_id == resource_id)).mappings().one_or_none()
 
     def _load(self, resource: Resource, resource_id: UUID, *, write=False, share=False):
@@ -71,15 +73,25 @@ class PgCatalogRepository:
             owner_id=self.owner_id, **values).returning(table)).mappings().one()
         return record_type(**row)
 
-    def _cas(self, resource, resource_id, expected, **values):
+    def _lock_revision(self, resource, resource_id, expected):
         base_revision(expected)
         current = self._load(resource, resource_id, write=True)
+        if resource == Resource.COURSE and self._tombstone(
+                "course_material_version", current.current_material_version_id):
+            raise Gone("current material has been revoked")
         if current.revision != expected:
             raise RevisionConflict(current.revision)
+        return current
+
+    def _cas(self, resource, resource_id, expected, **values):
+        current = self._lock_revision(resource, resource_id, expected)
+        return self._update_locked(resource, current, values)
+
+    def _update_locked(self, resource, current, values):
         table, record_type = RESOURCE_TABLES[resource]
         row = self.connection.execute(update(table).where(
-            table.c.owner_id == self.owner_id, table.c.id == resource_id,
-            table.c.revision == expected, table.c.deleted_at.is_(None),
+            table.c.owner_id == self.owner_id, table.c.id == current.id,
+            table.c.revision == current.revision, table.c.deleted_at.is_(None),
         ).values(**values, revision=table.c.revision + 1,
                  updated_at=func.transaction_timestamp()).returning(table)).mappings().one_or_none()
         if row is None:
@@ -99,7 +111,8 @@ class PgCatalogRepository:
         return self._load(Resource.SEMESTER, resource_id)
 
     def update_semester(self, resource_id, base_revision, *, name=_UNSET,
-                        academic_year=_UNSET, start_date=_UNSET, end_date=_UNSET):
+                        academic_year=_UNSET, start_date=_UNSET, end_date=_UNSET, archived=_UNSET):
+        current = self._lock_revision(Resource.SEMESTER, resource_id, base_revision)
         fields: dict[str, Any] = {}
         if name is not _UNSET:
             fields["name"] = bounded_text(name, SEMESTER_NAME_MAX_LENGTH, nonempty=True)
@@ -110,11 +123,12 @@ class PgCatalogRepository:
             fields["start_date"] = start_date
         if end_date is not _UNSET:
             fields["end_date"] = end_date
-        current = self._load(Resource.SEMESTER, resource_id, write=True)
+        if archived is not _UNSET:
+            fields["archived_at"] = func.transaction_timestamp() if archived else None
         start, end = fields.get("start_date", current.start_date), fields.get("end_date", current.end_date)
         if start and end and start > end:
             raise ValueError("start date must not follow end date")
-        return self._cas(Resource.SEMESTER, resource_id, base_revision, **fields)
+        return self._update_locked(Resource.SEMESTER, current, fields)
 
     def create_course(self, semester_id, name, *, language="auto", color_token="blue",
                       icon_key="book", english_name=None, teacher=None, room=None):
@@ -140,27 +154,46 @@ class PgCatalogRepository:
         return self._load(Resource.COURSE, resource_id)
 
     def rename_course(self, resource_id, base_revision, name):
-        return self._cas(Resource.COURSE, resource_id, base_revision,
-                         name=bounded_text(name, 160, nonempty=True))
+        return self.update_course(resource_id, base_revision, name=name)
 
     def move_course(self, resource_id, base_revision, semester_id):
-        self._load(Resource.SEMESTER, semester_id, share=True)
-        return self._cas(Resource.COURSE, resource_id, base_revision, semester_id=semester_id)
+        return self.update_course(resource_id, base_revision, semester_id=semester_id)
 
-    def get_material(self, resource_id):
+    def update_course(self, resource_id, expected, **fields):
+        if fields.keys() - {"semester_id", "name", "english_name", "teacher", "room", "language",
+                            "color_token", "icon_key", "archived"}:
+            raise ValueError("unknown course field")
+        if "semester_id" in fields:
+            self._load(Resource.SEMESTER, fields["semester_id"], share=True)
+        current = self._lock_revision(Resource.COURSE, resource_id, expected)
+        for field, limit in (("name", 160), ("english_name", 200), ("teacher", 100),
+                             ("room", 100), ("color_token", 64), ("icon_key", 64)):
+            if field in fields:
+                bounded_text(fields[field], limit, nonempty=field == "name")
+        if "language" in fields:
+            language_value(fields["language"])
+        if "archived" in fields:
+            fields["archived_at"] = func.transaction_timestamp() if fields.pop("archived") else None
+        return self._update_locked(Resource.COURSE, current, fields)
+
+    def _live_material(self, resource_id, *, lock_parent=False, metadata_only=False):
         table = tables["course_material_versions"]
-        tombstones = tables["deletion_tombstones"]
-        if self.connection.scalar(select(tombstones.c.id).where(
-            tombstones.c.owner_id == self.owner_id,
-            tombstones.c.resource_type == "course_material_version",
-            tombstones.c.resource_id == resource_id,
-        )):
+        query = self._query(table, resource_id)
+        if metadata_only:
+            query = query.with_only_columns(table.c.course_id)
+        row = self.connection.execute(query).mappings().one_or_none()
+        if row is not None:
+            self._load(Resource.COURSE, row["course_id"], share=lock_parent)
+        # A revoker takes FOR UPDATE on this course. Recheck the tombstone
+        # after waiting so a previously committed revocation always wins.
+        if self._tombstone("course_material_version", resource_id):
             raise Gone("material version has been revoked")
-        row = self.connection.execute(self._query(table, resource_id)).mappings().one_or_none()
         if row is None:
             raise NotFound("material version not found")
-        self._load(Resource.COURSE, row["course_id"])
-        return MaterialVersion(**row)
+        return row
+
+    def get_material(self, resource_id):
+        return MaterialVersion(**self._live_material(resource_id))
 
     def update_material(self, course_id, base_revision, *, syllabus, glossary, language):
         """CAS material revision; lock course before append/pointer/revocation checks.
@@ -183,11 +216,14 @@ class PgCatalogRepository:
                   current_material_version_id=material.id, language=language)
         return material
 
-    def create_class_session(self, course_id, title):
+    def create_class_session(self, course_id, title, *, language=None):
         bounded_text(title, 200, nonempty=True)
         course = self._load(Resource.COURSE, course_id, share=True)
+        if self._tombstone("course_material_version", course.current_material_version_id):
+            raise Gone("current material has been revoked")
         return self._insert(tables["class_sessions"], ClassSession, id=uuid4(),
                             course_id=course_id, title=title,
+                            language=course.language if language is None else language_value(language),
                             course_material_version_id=course.current_material_version_id,
                             capture_status="not_started",
                             automatic_explanation_policy={"schema_version": 1, "enabled": False})
@@ -195,9 +231,61 @@ class PgCatalogRepository:
     def get_class_session(self, resource_id):
         return self._load(Resource.CLASS_SESSION, resource_id)
 
+    def readable_class_session(self, resource_id, *, share=True):
+        """Require the current course and the course that owns the bound material.
+
+        A move keeps the material binding, so either course being revoked closes the
+        classroom's content. Plain ``_load`` stays for deleting such a classroom.
+        """
+        initial = self.get_class_session(resource_id)
+        self._live_material(initial.course_material_version_id, lock_parent=share, metadata_only=True)
+        return self._load(Resource.CLASS_SESSION, resource_id, share=share)
+
     def move_class_session(self, resource_id, base_revision, course_id):
-        self._load(Resource.COURSE, course_id, share=True)
-        return self._cas(Resource.CLASS_SESSION, resource_id, base_revision, course_id=course_id)
+        return self.update_class_session(resource_id, base_revision, course_id=course_id)
+
+    def _lock_class_patch(self, resource_id, expected, course_id):
+        initial = self.get_class_session(resource_id)
+        self._live_material(initial.course_material_version_id, lock_parent=True, metadata_only=True)
+        if course_id is not _UNSET:
+            self._load(Resource.COURSE, course_id, share=True)
+        # Acquire holds FOR SHARE on this same row until its first epoch commits.
+        return self._lock_revision(Resource.CLASS_SESSION, resource_id, expected)
+
+    def update_class_session(self, resource_id, expected, *, title=_UNSET, language=_UNSET, course_id=_UNSET):
+        current = self._lock_class_patch(resource_id, expected, course_id)
+        fields = {}
+        if course_id is not _UNSET:
+            fields["course_id"] = course_id
+        if title is not _UNSET:
+            fields["title"] = bounded_text(title, 200, nonempty=True)
+        if language is not _UNSET and language_value(language) != current.language:
+            if (current.started_at is not None or current.ended_at is not None
+                    or current.adopted_transcript_version_id is not None
+                    or current.capture_status not in ("not_started", "idle")
+                    or self.connection.scalar(text("SELECT classroom_web_catalog_has_history(:id)"),
+                                              {"id": resource_id})):
+                raise AuthRejected("CLASS_LANGUAGE_LOCKED", 409)
+            fields["language"] = language
+        return self._update_locked(Resource.CLASS_SESSION, current, fields)
+
+    def authorize_catalog_receipt(self, receipt):
+        """The result and the parent references recorded at commit must still be live."""
+        references = receipt["response_body"]
+        for identity in references.get("semesters", ()):
+            self._load(Resource.SEMESTER, UUID(identity), share=True)
+        for identity in references.get("courses", ()):
+            self._load(Resource.COURSE, UUID(identity), share=True)
+        kind, identity = receipt["resource_type"], receipt["resource_id"]
+        if kind == "user":
+            if identity != self.owner_id:
+                raise NotFound("profile unavailable")
+        elif kind == "course_material_version":
+            self._live_material(identity, lock_parent=True, metadata_only=True)
+        elif kind == "class_session":
+            self.readable_class_session(identity)
+        else:
+            self._load(Resource(kind), identity, share=True)
 
 
 class PgTombstoneRepository:
