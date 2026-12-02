@@ -133,6 +133,7 @@ class ReservationRequest:
     schema_version: str = '1'
     plan_id: UUID | None = None
     parent_task_id: UUID | None = None
+    original_attempt_id: UUID | None = None
 
     def validate(self):
         if self.purpose not in PURPOSES or not isinstance(self.op_id, UUID) or self.op_id.version != 4:
@@ -148,12 +149,18 @@ class ReservationRequest:
             raise ValueError('only summary children share the root operation quota')
         if self.schema_version not in ('1', 'pr07a-1', 'pr07b-1', 'pr07b-batch-1', 'pr06b-1', 'pr06c-1'):
             raise ValueError('unsupported task schema version')
-        if self.schema_version == 'pr07a-1' and (self.purpose != 'ai_question'
+        if self.schema_version == 'pr07a-1' and (self.purpose not in ('ai_question', 'ai_explanation')
                 or self.plan_id is None or self.class_session_id is None):
-            raise ValueError('question reservations require their generation plan')
-        if self.parent_task_id is not None and (self.schema_version not in ('pr06b-1', 'pr06c-1') or
+            raise ValueError('interactive reservations require their generation plan')
+        if self.parent_task_id is not None and (self.schema_version not in ('pr06b-1', 'pr06c-1', 'pr07a-1', 'pr07b-1') or
                 not isinstance(self.parent_task_id, UUID) or self.parent_task_id.version != 4):
-            raise ValueError('only an ASR retry may name a parent task')
+            raise ValueError('invalid explicit retry parent')
+        ai_retry = self.parent_task_id is not None and self.schema_version in ('pr07a-1', 'pr07b-1')
+        if self.schema_version == 'pr07b-1' and self.quota_root_id is not None and not ai_retry:
+            raise ValueError('only an admitted review retry root may share an earlier quota')
+        if ai_retry != (self.original_attempt_id is not None) or (ai_retry and
+                (not isinstance(self.original_attempt_id, UUID) or self.original_attempt_id.version != 4)):
+            raise ValueError('an AI retry must bind its original attempt')
         if self.schema_version == 'pr06b-1' and (self.purpose != 'asr_live' or self.plan_id or not self.class_session_id):
             raise ValueError('ASR reservations require a classroom and no generation plan')
         if self.schema_version == 'pr06c-1' and (self.purpose != 'asr_retranscribe'

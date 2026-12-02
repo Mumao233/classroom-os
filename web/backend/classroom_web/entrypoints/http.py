@@ -101,13 +101,15 @@ def failure(error,request_id):
         headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
 
 
-def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admission=None,cache=None,media=None,media_spool_directory=None,billing=None,billing_admin=None,qa=None,review=None,deletion=None,capture=None,sync=None,portable=None,portable_transfers=None,portable_jobs=None,asr=None,asr_worker=None,filetrans=None,filetrans_worker=None,operations=None):
+def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admission=None,cache=None,media=None,media_spool_directory=None,billing=None,billing_admin=None,qa=None,review=None,deletion=None,capture=None,sync=None,portable=None,portable_transfers=None,portable_jobs=None,asr=None,asr_worker=None,filetrans=None,filetrans_worker=None,operations=None,classroom=False):
     parsed=urlsplit(origin)
     if parsed.scheme!='https' or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:raise ValueError('one exact HTTPS origin is required')
     if contract.get('info', {}).get('version') != '0.5.0':
         raise ValueError('approved HTTP contract 0.5.0 required')
     from .operations_http import OperationsRoutes, SearchQueryRedaction
     from .asgi_paths import route_path
+    from .classroom_http import ClassroomRoutes, ROUTES as classroom_operations
+    classroom_routes = ClassroomRoutes(auth, deletion, qa, review, asr, filetrans, portable_jobs) if classroom else None
     operation_routes = OperationsRoutes(operations, auth, contract, deletion, business, asr, filetrans, review)
     if asr is not None and (asr.capture is not capture or asr.auth is not auth):
         raise ValueError('ASR requires the same capture and auth services')
@@ -223,6 +225,8 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
     } if asr is not None else set()
 
     def dispatch(path,ctx,body,key,params,method,operation_id):
+        if classroom_routes and operation_id in classroom_operations:
+            return classroom_routes.dispatch(operation_id,ctx,body,key,params)
         if path in operation_routes.paths:
             return operation_routes.dispatch(operation_id,ctx,body,key,params)
         if path in filetrans_paths:
@@ -356,7 +360,7 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                     for item in operation.get('parameters', []):
                         if item.get('in') == 'path':
                             check(item['schema'], params[item['name']])
-                if path in operation_routes.paths:
+                if path in operation_routes.paths or (classroom_routes and operation['operationId'] in classroom_operations):
                     params.update(operation_routes.query(request, operation, method, check))
                 if (path in review_paths or path in sync_paths or path in asr_paths or path in filetrans_paths
                         or operation['operationId'] in ('adminListUsers', 'adminListInvitations')) and method == 'get':
@@ -482,12 +486,16 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
     for path in selected:
         if path not in contract['paths']:raise ValueError('route absent from approved contract: '+path)
         for method,operation in contract['paths'][path].items():
+            if classroom_routes and operation.get('operationId') in classroom_operations:
+                continue
             if (method in ('get','post')
                     or (path in admin_paths and method=='patch')
                     or (path in review_paths and method=='patch')
                     or (path in sync_paths and method=='patch')):
                 app.add_api_route(PREFIX+path,endpoint(path,method,operation),methods=[method.upper()])
     operation_routes.register(app, PREFIX, endpoint)
+    if classroom_routes:
+        classroom_routes.register(app, contract, PREFIX, endpoint)
 
     if deletion is not None:
         # Covers every API route, including media and the event socket.

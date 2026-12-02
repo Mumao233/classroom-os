@@ -86,8 +86,29 @@ class ContextEntry:
 
 
 @dataclass(frozen=True, kw_only=True)
+class SlideEntry:
+    alias: str
+    owner_id: UUID
+    class_session_id: UUID
+    source_id: UUID
+    revision_id: UUID
+    asset_id: UUID
+    content_sha256: str
+    start_ms: int
+    end_ms: int | None
+    rotation: str
+
+    def item(self):
+        return dict(kind='slide_version', alias=self.alias,
+                    class_session_id=str(self.class_session_id), source_id=str(self.source_id),
+                    revision_id=str(self.revision_id), asset_id=str(self.asset_id),
+                    content_sha256=self.content_sha256, start_ms=self.start_ms,
+                    end_ms=self.end_ms, rotation=self.rotation)
+
+
+@dataclass(frozen=True, kw_only=True)
 class ContextSelection:
-    entries: tuple[ContextEntry, ...]
+    entries: tuple[ContextEntry | SlideEntry, ...]
     token_bound: int
     scope_complete: bool
     reasons: tuple[str, ...]
@@ -97,11 +118,14 @@ def messages_for(question: str, entries: tuple[ContextEntry, ...], *,
                  purpose: str = 'ai_question') -> list[dict]:
     """Only server aliases cross the model boundary, never ambient history/tools."""
     system_prompt = SYSTEM_PROMPT
-    if purpose != 'ai_question':
+    if purpose not in ('ai_question', 'ai_explanation'):
         from .review import system_prompt_for
 
         system_prompt = system_prompt_for(purpose)
-    sources = [dict(source_id=entry.alias, kind=entry.source.kind,
+    sources = [dict(source_id=entry.alias, kind='slide_version', rotation=entry.rotation,
+                    start_ms=entry.start_ms, end_ms=entry.end_ms, image_sha256=entry.content_sha256)
+               if isinstance(entry, SlideEntry) else
+               dict(source_id=entry.alias, kind=entry.source.kind,
                     start_ms=entry.source.start_ms, end_ms=entry.source.end_ms,
                     text=entry.excerpt) for entry in entries]
     content = json.dumps(dict(question=question, sources=sources),

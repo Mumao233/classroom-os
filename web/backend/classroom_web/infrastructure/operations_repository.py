@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import json
+import time
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -126,6 +127,15 @@ class PgOperationsRepository:
             return payload.decode('ascii').split('|')
         except (ValueError, UnicodeError):
             raise AuthRejected('VALIDATION_FAILED', 422) from None
+
+    def page_cursor(self, scope, *anchor):
+        return self._cursor(scope, int(time.time()) + 3600, *anchor)
+
+    def page_anchor(self, cursor, scope):
+        expires, *anchor = self._anchor(cursor, scope)
+        if int(expires) <= time.time():
+            raise AuthRejected('CURSOR_EXPIRED', 409)
+        return anchor
 
     def search(self, params, readers):
         query = params['q'].strip()

@@ -45,8 +45,21 @@ class PgReviewGenerationRepository(PgQaRepository):
         # changes the user's adopted or latest-personal pointer.
 
     def _batches(self, plan_id):
-        return self._rows('''SELECT * FROM review_batches WHERE owner_id=:owner
+        rows = self._rows('''SELECT * FROM review_batches WHERE owner_id=:owner
             AND plan_id=:plan ORDER BY batch_index''', plan=plan_id).all()
+        if not any(row.get('frozen_batch_index') is not None for row in rows):
+            return rows
+        batches = []
+        for row in rows:
+            batch = dict(row, batch_index=row['frozen_batch_index'])
+            if row['reused_batch_id']:
+                origin = self._one('review_batches', row['reused_batch_id'])
+                if (origin['snapshot_id'] != row['snapshot_id'] or origin['source_keys'] != row['source_keys']
+                        or origin['task_id'] is None):
+                    raise QaRejected('SOURCE_UNAVAILABLE', 409)
+                batch.update(task_id=origin['task_id'], child_plan_id=origin['child_plan_id'])
+            batches.append(batch)
+        return sorted(batches, key=lambda item: item['batch_index'])
 
     def _partition(self, plan):
         return partition_review_context(self._selection(plan['snapshot_id']),
@@ -82,10 +95,13 @@ class PgReviewGenerationRepository(PgQaRepository):
                            task=task_id).one()
         plan = self._plan_row(batch['plan_id'])
         parts = self._partition(plan)
-        selected = parts[batch['batch_index']]
+        index = batch.get('frozen_batch_index')
+        if index is None:
+            index = batch['batch_index']
+        selected = parts[index]
         if [entry.alias for entry in selected.entries] != batch['source_keys']:
             raise QaRejected('PLAN_CHANGED', 409)
-        return plan, selected, review_batch_question(self.prompt(plan['request']), batch['batch_index'], len(parts))
+        return plan, selected, review_batch_question(self.prompt(plan['request']), index, len(parts))
 
     def validator(self, task_id):
         task = self.tx.tasks.get(task_id)
@@ -131,16 +147,16 @@ class PgReviewGenerationRepository(PgQaRepository):
             ORDER BY a.attempt_number DESC LIMIT 1''', task=task_id).one_or_none()
 
     def _lock_batch_tasks(self, batches):
-        for batch in batches[1:]:
+        for batch in batches:
             if batch['task_id'] is not None:
                 self.tx.tasks._load(batch['task_id'], lock=True)
 
     def _has_conflict(self, plan_id):
         return self._rows('''SELECT 1 FROM provider_results r JOIN task_attempts a
-            ON a.owner_id=r.owner_id AND a.id=r.attempt_id JOIN review_batches b
-            ON b.owner_id=a.owner_id AND b.task_id=a.task_id
-            WHERE b.owner_id=:owner AND b.plan_id=:plan AND r.conflict_sha256 IS NOT NULL
-            LIMIT 1''', plan=plan_id).first() is not None
+            ON a.owner_id=r.owner_id AND a.id=r.attempt_id
+            WHERE a.owner_id=:owner AND a.task_id=ANY(:ids) AND r.conflict_sha256 IS NOT NULL
+            LIMIT 1''', ids=[row['task_id'] for row in self._batches(plan_id)
+                             if row['task_id']]).first() is not None
 
     def _create_batch(self, root, plan, batch):
         identity = uuid4()
@@ -188,8 +204,8 @@ class PgReviewGenerationRepository(PgQaRepository):
         batches = self._batches(task.plan_id)
         self._lock_batch_tasks(batches)
         if self._has_conflict(task.plan_id):
-            for batch in batches[1:]:
-                if batch['task_id'] is not None:
+            for batch in batches:
+                if batch['task_id'] and batch['task_id'] != task.id and not batch.get('reused_batch_id'):
                     child = self.tx.tasks.get(batch['task_id'])
                     if child.state in ('queued', 'running'):
                         self.tx.tasks.cancel(child.id, uuid4())
@@ -221,7 +237,7 @@ class PgReviewGenerationRepository(PgQaRepository):
             try:
                 with self.connection.begin_nested():
                     PgReviewRepository(self.tx).publish(task, payload, plan['snapshot_id'], plan['request'],
-                                                        raw_output_ref=results[0]['id'])
+                                                        raw_output_ref=self._completed_batch(task.id)['id'])
             except QaRejected as error:
                 if error.code not in ('NOT_FOUND', 'SOURCE_UNAVAILABLE', 'CAPACITY_EXCEEDED'):
                     raise
@@ -255,7 +271,17 @@ class PgReviewGenerationRepository(PgQaRepository):
                     leased_by=None, lease_expires_at=None, lease_token=task.lease_token+1)
                 return True
             return False
+        if current.get('frozen_batch_index') is not None:
+            # The retry confirmation authorized only the selected attempt. An
+            # unstarted slot cannot be silently added to this paid submission.
+            self._end_parent(task, 'failed', 'BATCHES_INCOMPLETE')
+            return True
         if not schedule:
+            return False
+        if 'frozen_batch_index' in current and self._rows('''SELECT 1 FROM generation_retry_intents
+                WHERE owner_id=:owner AND parent_task_id=:task LIMIT 1''', task=task_id).first():
+            # Late output remains reconcilable, but this superseded root must
+            # never schedule a new charge after its explicit successor exists.
             return False
         try:
             with self.connection.begin_nested():
@@ -296,7 +322,7 @@ class PgReviewGenerationRepository(PgQaRepository):
             digest = fingerprint(dict(task_id=str(task_id), new_submission=False))
             old = self.tx.receipts.lock_and_get('reconcileTask', op_id, digest)
             for batch in batches:
-                if batch['batch_index'] and batch['task_id']:
+                if batch['task_id'] and batch['task_id'] != task_id and not batch.get('reused_batch_id'):
                     child_key = UUID(bytes=hashlib.sha256(op_id.bytes+batch['task_id'].bytes).digest()[:16], version=4)
                     self.tx.tasks.reconcile_result(batch['task_id'], child_key)
             self.advance(task_id, schedule=False)
@@ -341,8 +367,12 @@ class PgReviewGenerationRepository(PgQaRepository):
                     task_id=str(row['task_id']) if row['task_id'] else None,
                     state=state, source_ids=row['source_keys']))
             value['completed_units'] = completed_units
-            value['maximum_cost_microyuan'] = str(int(value['maximum_cost_microyuan']) * len(batches))
             value['batch_tasks'] = batch_tasks
+            if batches[0].get('frozen_batch_index') is not None:
+                # Per-attempt charges of reused results remain on their original
+                # tasks. The successor confirms and incurs at most one call.
+                return value
+            value['maximum_cost_microyuan'] = str(int(value['maximum_cost_microyuan']) * len(batches))
             plan = self._plan_row(task.plan_id)
             if plan['config']['billing_required']:
                 reservations = [self.tx.billing.for_task(row['task_id']) for row in batches if row['task_id']]

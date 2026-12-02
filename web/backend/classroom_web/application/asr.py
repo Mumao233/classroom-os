@@ -143,7 +143,7 @@ class AsrService:
             kind=task.kind, state=task.state, attempt_id=str(attempt.id) if attempt else None,
             parent_task_id=str(task.parent_task_id) if task.parent_task_id else None,
             completed_units=0, total_units=None, error_code=task.error_code,
-            result_id=None, source_snapshot_id=None, provider_outcome=attempt.provider_outcome if attempt else 'not_submitted',
+            result_id=None, source_snapshot_id=None, provider_outcome=repo.tx.tasks.provider_outcome(task, attempt),
             maximum_cost_microyuan=str(reservation['reserved_microyuan']),
             settled_cost_microyuan=str(reservation['settled_microyuan']) if reservation['settled_microyuan'] is not None else None,
             may_have_charged=task.may_have_charged)

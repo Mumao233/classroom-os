@@ -74,7 +74,8 @@ class Database:
                       'sync_operations','sync_conflicts','sync_resolutions','sync_preferences','sync_marks',
                       'portable_transfers','portable_transfer_media','portable_export_sources','portable_slots',
                       'portable_imported_classrooms','portable_import_assets','portable_task_bindings','portable_export_dependencies',
-                      'notifications','feedback_reports')
+                      'notifications','feedback_reports','slides','slide_versions','generation_retry_intents',
+                      'classroom_backup_confirmations')
                     AND pg_has_role(current_user, c.relowner, 'USAGE')
                 ) FROM pg_roles r WHERE r.rolname=current_user
             """))
