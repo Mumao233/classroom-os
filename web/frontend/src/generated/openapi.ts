@@ -2829,7 +2829,7 @@ export interface components {
              * @default auto
              * @enum {string}
              */
-            language: "auto" | "zh" | "en" | "mixed";
+            language?: "auto" | "zh" | "en" | "mixed";
             teacher?: string;
             room?: string;
             color_token?: string;
