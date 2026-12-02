@@ -2,14 +2,19 @@
 SET LOCAL row_security = off;
 -- The catalog appends material at (current revision + 1). A live course pointing below
 -- its highest revision could never be edited again, and choosing which text is current
--- is the owner's decision. Report it before changing anything.
+-- is the owner's decision. Report it before changing anything. Nobody can edit a course
+-- below a deleted semester or account, so those do not stop the upgrade.
 DO $pointer$
 DECLARE broken uuid[];
 BEGIN
   SELECT array_agg(c.id ORDER BY c.id) INTO broken FROM public.courses c
     JOIN public.course_material_versions m ON (m.owner_id,m.id)=(c.owner_id,c.current_material_version_id)
-   WHERE c.deleted_at IS NULL AND m.revision<(SELECT max(v.revision) FROM public.course_material_versions v
-                                               WHERE (v.owner_id,v.course_id)=(c.owner_id,c.id));
+    JOIN public.semesters s ON (s.owner_id,s.id)=(c.owner_id,c.semester_id)
+    JOIN public.users u ON u.id=c.owner_id
+   WHERE c.deleted_at IS NULL AND s.deleted_at IS NULL
+     AND u.deleted_at IS NULL AND u.state NOT IN ('erasing','erased')
+     AND m.revision<(SELECT max(v.revision) FROM public.course_material_versions v
+                      WHERE (v.owner_id,v.course_id)=(c.owner_id,c.id));
   IF broken IS NOT NULL THEN
     RAISE EXCEPTION 'courses do not point at their highest material revision: %', broken
       USING ERRCODE='55000', HINT='Append the selected material as a new highest revision for each course, then rerun 0020.';
@@ -155,7 +160,8 @@ GRANT EXECUTE ON FUNCTION public.classroom_web_catalog_me(text),public.classroom
 DO $history$
 DECLARE relation text;
 BEGIN
-  FOREACH relation IN ARRAY ARRAY['capture_epochs','asr_streams','filetrans_versions','qa_sources','generation_plans'] LOOP
+  FOREACH relation IN ARRAY ARRAY['capture_epochs','asr_streams','filetrans_versions','qa_sources','generation_plans',
+                                  'portable_imported_classrooms'] LOOP
     EXECUTE format('GRANT SELECT(owner_id,class_session_id) ON public.%I TO classroom_web_catalog_history',relation);
     EXECUTE format('CREATE POLICY catalog_own_history ON public.%I FOR SELECT TO classroom_web_catalog_history
         USING (owner_id=nullif(current_setting(''app.owner_id'',true),'''')::uuid)',relation);
@@ -163,6 +169,7 @@ BEGIN
 END
 $history$;
 GRANT SELECT(kind) ON public.qa_sources,public.generation_plans TO classroom_web_catalog_history;
+GRANT SELECT(snapshot) ON public.portable_imported_classrooms TO classroom_web_catalog_history;
 GRANT EXECUTE ON FUNCTION public.classroom_web_owner_active() TO classroom_web_catalog_history;
 CREATE FUNCTION public.classroom_web_catalog_has_history(class_id uuid) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $history$
@@ -171,7 +178,10 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $hist
       OR EXISTS(SELECT FROM public.asr_streams WHERE class_session_id=class_id)
       OR EXISTS(SELECT FROM public.filetrans_versions WHERE class_session_id=class_id)
       OR EXISTS(SELECT FROM public.qa_sources WHERE class_session_id=class_id AND kind='transcript_segment')
-      OR EXISTS(SELECT FROM public.generation_plans WHERE class_session_id=class_id AND kind='asr_retranscribe'))
+      OR EXISTS(SELECT FROM public.generation_plans WHERE class_session_id=class_id AND kind='asr_retranscribe')
+      -- Archived revisions of an imported classroom keep their segments only in the import snapshot.
+      OR EXISTS(SELECT FROM public.portable_imported_classrooms WHERE class_session_id=class_id
+                AND jsonb_path_exists(snapshot,'$.session.revisions[*].segments[*]')))
 $history$;
 ALTER FUNCTION public.classroom_web_catalog_has_history(uuid) OWNER TO classroom_web_catalog_history;
 REVOKE ALL ON FUNCTION public.classroom_web_catalog_has_history(uuid) FROM PUBLIC;

@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import text
 
 from ..domain.auth import AuthRejected
-from ..domain.data import Gone, NotFound, Resource, RevisionConflict
+from ..domain.data import Gone, NotFound, RevisionConflict
 from ..domain.qa import QaRejected
 from .asr_repository import PgAsrRepository
 from .filetrans_repository import OtherGeneration, PgFiletransRepository
@@ -59,22 +59,31 @@ class ClassroomTaskReader:
         self.learning, self.asr = learning, asr
         self.filetrans, self.portable = filetrans, portable
 
+    def learning_repository(self, tx, operation, **params):
+        """The repository that serves this read, under the switches that govern it."""
+        if self.learning is None:
+            raise ReaderDisabled()
+        try:
+            repo, config = self.learning.repository(tx, operation, {}, {k: str(v) for k, v in params.items()})
+        except AuthRejected as error:
+            if error.code == 'SERVICE_DISABLED':
+                raise ReaderDisabled() from None
+            raise
+        if not config.get('enabled'):
+            raise ReaderDisabled()
+        return repo
+
     def detail(self, tx, task_id):
         task = tx.tasks.get(task_id)
         if task.schema_version in ('pr07a-1', 'pr07b-1', 'pr07b-batch-1') and self.learning:
-            try:
-                repo, config = self.learning.repository(tx, 'getTask', {}, {'task_id': str(task_id)})
-            except AuthRejected as error:
-                if error.code == 'SERVICE_DISABLED':
-                    raise ReaderDisabled() from None
-                raise
-            if not config.get('enabled'):
-                raise ReaderDisabled()
-            return repo.task_view(task_id)
+            return self.learning_repository(tx, 'getTask', task_id=task_id).task_view(task_id)
         if task.schema_version == 'pr06c-1' and self.filetrans:
             repo = PgFiletransRepository(tx)
             repo.run(task_id)
-            self.filetrans.require_ready()
+            try:
+                self.filetrans.require_ready()
+            except AuthRejected:
+                raise ReaderDisabled() from None
             return repo.task_view(task_id)
         if task.schema_version == 'pr06b-1' and self.asr:
             repo = PgAsrRepository(tx, tx.catalog.owner_id)
@@ -85,22 +94,7 @@ class ClassroomTaskReader:
             binding = self.portable._binding(life, task_id)
             if binding is None:
                 raise NotFound()
-            transfer_id = binding['transfer_id']
-            if task.kind == 'export':
-                media = PgMediaRepository(tx, tx.catalog.owner_id)
-                sources = life.sources(transfer_id)
-                if not sources:
-                    raise NotFound()
-                self.portable.transfers._authorize_sources(media, sources)
-                self.portable.transfers.authorize_dependencies(life, media, transfer_id)
-            else:
-                destination = life.rows('''SELECT destination_course_id FROM portable_transfers
-                    WHERE owner_id=:owner AND id=:id''', id=transfer_id).one()
-                tx.catalog._load(Resource.COURSE, destination['destination_course_id'], share=True)
-                # Row security hides a revoked classroom, so name the one the task would return.
-                if task.state == 'succeeded':
-                    tx.tasks.sources.authorize(binding['result_id'], {'schema_version': 1})
-            return self.portable._view(tx, task, binding)
+            return self.portable.authorized_view(life, PgMediaRepository(tx, tx.catalog.owner_id), task, binding)
         # Schema 1 tasks predate generation plans. An explanation needs a verifiable snapshot.
         if task.schema_version != '1' or task.kind == 'ai_explanation':
             raise NotFound()

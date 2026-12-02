@@ -2,7 +2,8 @@
 from decimal import Decimal
 
 
-REVISION_WRITES = {'updateProfile', 'updateSemester', 'updateCourse', 'writeCourseMaterial', 'updateClassSession'}
+REVISION_WRITES = {'updateProfile', 'updateSemester', 'updateCourse', 'writeCourseMaterial', 'updateClassSession',
+                   'updateSlide', 'updateQuestion'}
 
 
 def normalize_revision(body):
