@@ -18,7 +18,7 @@
 
 ## 检查节点 1
 
-[`tools/int4/acceptance.mjs`](../../../tools/int4/acceptance.mjs) 在 INT-3 启动的完整合成环境上运行：真实 HTTPS、生产构建、PostgreSQL、两套对象服务和 worker，浏览器只信任本次测试证书的公钥。
+[`tools/int4/acceptance.mjs`](../../../tools/int4/acceptance.mjs) 在 INT-3 启动的完整合成环境上运行：真实 HTTPS、生产构建、PostgreSQL、两套对象服务和 worker，浏览器只信任本次测试证书的公钥。浏览器、登录和判定逻辑在 [`stack.mjs`](../../../tools/int4/stack.mjs)，检查节点 2 也用它。
 
 1. 用邀请注册新账号，从合成邮箱取链接验证邮箱，登录。
 2. 建学期、建课程、写大纲和术语、建课堂，刷新课堂地址。
