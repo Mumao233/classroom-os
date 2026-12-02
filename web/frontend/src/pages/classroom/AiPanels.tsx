@@ -94,7 +94,7 @@ export function TaskList({ classId, kinds, emptyText }: { classId: string; kinds
         <p className={`${styles.small} ${styles.muted}`}>费用上限 {formatYuan(task.maximum_cost_microyuan)}{task.settled_cost_microyuan ? `，已结算 ${formatYuan(task.settled_cost_microyuan)}` : ''}{task.may_have_charged && !task.settled_cost_microyuan ? '，可能已产生费用' : ''}</p>
         {result && result !== 'error' && <p className={styles.small} role="status">已核对：{TASK_STATE_LABEL[result.state]}。{result.provider_query_supported ? '' : '服务暂不支持远端查询，'}没有重新发送请求。</p>}
         {result === 'error' && <p className={styles.error} role="alert">核对失败，请稍后再试。没有重新发送请求。</p>}
-        {RETRYABLE.has(task.kind) && (task.state === 'failed' || task.state === 'unknown') && (retried.has(task.id) ? <p className={`${styles.small} ${styles.muted}`}>已有新的重试任务。</p> : <RetryTask task={task} />)}
+        {RETRYABLE.has(task.kind) && (task.state === 'failed' || task.state === 'unknown') && (task.attempt_id !== null || task.batch_tasks) && (retried.has(task.id) ? <p className={`${styles.small} ${styles.muted}`}>已有新的重试任务。</p> : <RetryTask task={task} />)}
       </div>
       {task.state === 'unknown' && <button type="button" className={styles.buttonSecondary} onClick={() => void reconcile(task)}>核对结果</button>}
     </li>;

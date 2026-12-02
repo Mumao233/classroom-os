@@ -65,7 +65,7 @@ function server() {
 }
 function rig(pendingCommand = () => false) {
   const remote = server();
-  const input = { deliver: (_bytes: Uint8Array<ArrayBuffer>) => Promise.resolve(), tail: null as Uint8Array<ArrayBuffer> | null, opened: 0, closed: 0, broken: false };
+  const input = { deliver: (async () => undefined) as (bytes: Uint8Array<ArrayBuffer>) => Promise<void>, tail: null as Uint8Array<ArrayBuffer> | null, opened: 0, closed: 0, broken: false };
   const openSource: CaptureSource = async append => {
     input.opened++; input.broken = false;
     input.deliver = append;

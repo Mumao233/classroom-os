@@ -1,0 +1,77 @@
+import { useRef, useState } from 'react';
+import type { components } from '../../generated/openapi';
+import { describeError, useAccountQuery, useAppData, useClassSessions, useCourses, useInvalidateAccount, useMe } from '../../features/data';
+import { isDefinitiveRejection } from '../../features/classroom';
+import { TASK_STATE_LABEL } from '../../domain/classroom';
+import { formatDateTime } from '../../domain/dashboard';
+import { Loading, QueryError } from '../common';
+import styles from '../pages.module.css';
+
+type S = components['schemas'];
+type Scope = S['ExportRequest']['scope'];
+const FORMAT: Record<S['ExportRequest']['format'], string> = { zip: 'ZIP（包含图片）', markdown: 'Markdown 文本', json: 'JSON 数据' };
+
+/** Text, notes and pictures of one class, one course or everything, made by the server. Recordings are never included. */
+export function DataExport() {
+  const { api, online } = useAppData();
+  const invalidate = useInvalidateAccount();
+  const me = useMe();
+  const courses = useCourses();
+  const classes = useClassSessions();
+  const tasks = useAccountQuery(['tasks', 'exports'], (client, signal) => client.allTasks(signal));
+  const [scope, setScope] = useState<Scope>('class_session');
+  const [chosen, setChosen] = useState<Record<Scope, string>>({ account: '', course: '', class_session: '' });
+  const [format, setFormat] = useState<S['ExportRequest']['format']>('zip');
+  const [partial, setPartial] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  // The same request keeps its key until a definitive answer, so a lost reply never makes a second file.
+  const pending = useRef<{ key: string; body: string } | null>(null);
+
+  const options = scope === 'course' ? (courses.data?.items ?? []).map(item => ({ id: item.id, label: item.name }))
+    : scope === 'class_session' ? (classes.data?.items ?? []).filter(item => item.capture_ended_at !== null).map(item => ({ id: item.id, label: `${item.title || '未命名课堂'} · ${(item.started_at ?? item.created_at).slice(0, 10)}` })) : [];
+  const scopeId = scope === 'account' ? me.data?.id ?? '' : chosen[scope] || options[0]?.id || '';
+  const submit = async () => {
+    const body: S['ExportRequest'] = { scope, scope_id: scopeId, format, include_audio: false, allow_missing: partial, confirmed_audio_privacy: false };
+    const text = JSON.stringify(body);
+    if (pending.current?.body !== text) pending.current = { key: crypto.randomUUID(), body: text };
+    setBusy(true); setError(null); setNotice(null);
+    try { await api.createExport(body, pending.current.key); pending.current = null; setNotice('已开始生成，完成后可以在下方下载。'); void invalidate(); }
+    catch (caught) { if (isDefinitiveRejection(caught)) pending.current = null; setError(caught); }
+    finally { setBusy(false); }
+  };
+  const download = async (assetId: string) => {
+    setError(null);
+    try {
+      const access = await api.mediaAccess(assetId);
+      const link = document.createElement('a');
+      link.href = access.download_path;
+      link.download = '';
+      link.click();
+    } catch (caught) { setError(caught); }
+  };
+  const exports = (tasks.data?.items ?? []).filter(task => task.kind === 'export');
+  return <section className={styles.panel} aria-labelledby="export-title" data-testid="data-export">
+    <h2 id="export-title">导出学习资料</h2>
+    <p className={`${styles.small} ${styles.muted}`}>导出文件包含字幕、笔记、标记、问答和复习资料，不包含录音。文件由服务器生成，保留一段时间后自动删除。</p>
+    <div className={styles.form}>
+      <div className={styles.field}><label htmlFor="export-scope">范围</label><select id="export-scope" value={scope} onChange={event => setScope(event.target.value as Scope)}>
+        <option value="class_session">一节课堂</option><option value="course">一门课程</option><option value="account">全部资料</option></select></div>
+      {scope !== 'account' && <div className={styles.field}><label htmlFor="export-target">{scope === 'course' ? '课程' : '课堂'}</label>
+        <select id="export-target" value={scopeId} disabled={options.length === 0} onChange={event => setChosen({ ...chosen, [scope]: event.target.value })}>{options.length === 0 ? <option value="">没有可导出的内容</option> : options.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></div>}
+      <div className={styles.field}><label htmlFor="export-format">格式</label><select id="export-format" value={format} onChange={event => setFormat(event.target.value as S['ExportRequest']['format'])}>{Object.entries(FORMAT).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></div>
+      <label className={styles.row}><input type="checkbox" checked={partial} onChange={event => setPartial(event.target.checked)} /><span>部分内容已不可用时，仍导出其余内容</span></label>
+      <div className={styles.row}><button type="button" className={styles.button} disabled={!online || busy || !scopeId} onClick={() => void submit()}>{busy ? '正在提交…' : '生成导出文件'}</button></div>
+      {notice && <p role="status" className={styles.small}>{notice}</p>}
+      {error !== null && <p role="alert" className={styles.error}>{describeError(error)}</p>}
+    </div>
+    <h3>导出记录</h3>
+    {tasks.isPending ? <Loading label="正在读取导出记录…" /> : tasks.isError ? <QueryError error={tasks.error} retry={() => void tasks.refetch()} />
+      : exports.length === 0 ? <p className={styles.muted}>还没有导出。</p>
+        : <ul className={styles.list}>{exports.map(task => <li key={task.id} className={styles.listItem} data-state={task.state}>
+          <div><strong>{TASK_STATE_LABEL[task.state]}</strong><p>{formatDateTime(task.created_at)}</p></div>
+          {task.state === 'succeeded' && task.result_id && <button type="button" className={styles.buttonSecondary} disabled={!online} onClick={() => void download(task.result_id!)}>下载</button>}
+        </li>)}</ul>}
+  </section>;
+}

@@ -684,6 +684,16 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
       host.saveSession(next);
       return ok(next);
     });
+    case 'POST /exports': return h.idempotent(key, 'exports', body, () => {
+      if (!only(body, ['scope', 'scope_id', 'format', 'include_audio', 'allow_missing', 'confirmed_audio_privacy']) || !['account', 'course', 'class_session'].includes(String(body.scope)) || !isUuid(body.scope_id)
+        || !['json', 'markdown', 'zip'].includes(String(body.format)) || body.include_audio !== false || body.confirmed_audio_privacy !== false || typeof body.allow_missing !== 'boolean') return h.error(422, 'VALIDATION_FAILED', '导出请求无效');
+      if (body.scope === 'class_session' ? !findSession(body.scope_id) : body.scope === 'course' && !host.courseExists(body.scope_id)) return notFound();
+      const next: S['Task'] = { ...task({ id: h.newId(), classId: '', kind: 'export', state: 'succeeded', created: h.now(), snapshotId: null, maximum: '0' }), class_session_id: null, completed_units: 1, result_id: h.newId(), settled_cost_microyuan: '0' };
+      store.tasks.push(next);
+      return ok(next, 202);
+    });
+    // The preview makes no file.
+    case 'POST /media/:id/access': return store.tasks.some(item => item.kind === 'export' && item.result_id === id) ? h.error(503, 'SERVICE_DISABLED', '开发预览不生成导出文件') : h.error(404, 'NOT_FOUND', '文件不存在');
     case 'GET /tasks': {
       const classId = query.get('class_session_id');
       const state = query.get('state');

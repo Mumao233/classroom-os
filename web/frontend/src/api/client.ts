@@ -266,6 +266,14 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     plan: (planId: string, signal?: AbortSignal) => get<S['GenerationPlan']>(`/generation-plans/${segment(planId)}`, undefined, signal),
     executePlan: (planId: string, body: S['ExecutePlan'], key?: string) => post<S['Task']>(`/generation-plans/${segment(planId)}/execute`, body, key),
     tasks: (classSessionId: string, signal?: AbortSignal) => allPages<S['Task']>('/tasks', signal, { class_session_id: classSessionId }),
+    allTasks: (signal?: AbortSignal) => allPages<S['Task']>('/tasks', signal),
+    createExport: (body: S['ExportRequest'], key: string) => post<S['Task']>('/exports', body, key),
+    /** A short-lived download path on this site; the server checks the session again when it is opened. */
+    mediaAccess: async (assetId: string) => {
+      const access = await post<S['MediaAccess']>(`/media/${segment(assetId)}/access`, {});
+      if (!access.download_path.startsWith(`${PREFIX}/`)) throw new ApiClientError('invalid_response');
+      return access;
+    },
     task: (taskId: string, signal?: AbortSignal) => get<S['Task']>(`/tasks/${segment(taskId)}`, undefined, signal),
     reconcileTask: (taskId: string, key?: string) => post<S['TaskReconcile']>(`/tasks/${segment(taskId)}/reconcile`, {}, key),
     cancelTask: (taskId: string, key?: string) => post<S['Task']>(`/tasks/${segment(taskId)}/cancel`, {}, key),
