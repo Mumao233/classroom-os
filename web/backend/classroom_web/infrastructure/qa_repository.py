@@ -54,8 +54,7 @@ class PgQaRepository:
         self._rows("SELECT pg_advisory_xact_lock(hashtextextended(CAST(:owner AS text)||'-qa',0))")
 
     def _class(self, identity):
-        PgTaskSources(self.connection, self.owner_id).authorize(identity, {'schema_version': 1})
-        return self.tx.catalog.get_class_session(identity)
+        return PgTaskSources(self.connection, self.owner_id).classroom(identity, self.tx.catalog.get_class_session)
 
     def _one(self, table, identity, *, lock=False):
         # Names originate exclusively from this module, never from requests.
@@ -517,7 +516,11 @@ class PgQaRepository:
         row = self._one('questions', question_id)
         published = task.state == 'succeeded'
         snapshot = self._snapshot_row(row['snapshot_id'])
-        if published:
+        if published and snapshot['scope'].get('scope') == 'slides':
+            # A slide snapshot cites its verified slide versions and has no text items.
+            if not set(row['cited_source_ids'] or ()) <= {f'S{n}' for n in range(1, len(snapshot['source_ids']) + 1)}:
+                raise QaRejected('SOURCE_UNAVAILABLE', 409)
+        elif published:
             # The frozen text itself is verified when the snapshot is opened; here its record must be whole.
             frozen = self._rows('''SELECT source_key,source_id FROM source_items
                 WHERE owner_id=:owner AND snapshot_id=:id''', id=row['snapshot_id']).all()

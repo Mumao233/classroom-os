@@ -79,7 +79,7 @@ class PgSlideRepository:
         self._class(classroom_id)
         self._asset(classroom_id, UUID(body['asset_id']))
         digest = fingerprint({'class_session_id': str(classroom_id), 'body': body})
-        receipt = self.media.receipt('createSlide', key, digest)
+        receipt = self.media.receipt('createSlide', key, digest, require_v4=False)
         if receipt:
             return _view(self._row(receipt['resource_id'], UUID(receipt['response_body']['version_id'])))
         slide, version = uuid4(), uuid4()
@@ -95,7 +95,7 @@ class PgSlideRepository:
         self._class(first['class_session_id'])
         self._asset(first['class_session_id'], first['asset_id'])
         digest = fingerprint({'slide_id': str(slide_id), 'body': body})
-        receipt = self.media.receipt('updateSlide', key, digest)
+        receipt = self.media.receipt('updateSlide', key, digest, require_v4=False)
         if receipt:
             return _view(self._row(slide_id, UUID(receipt['response_body']['version_id'])))
         # Lock the pointer separately: if another writer advanced it while we

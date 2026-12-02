@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 from classroom_web.domain.billing import BillingBlocked, QuotaExceeded, Usage
 from classroom_web.domain.data import NotFound
-from classroom_web.domain.qa import QaRejected
+from classroom_web.domain.qa import ProviderFailure, QaRejected
 from classroom_web.domain.tasks import IdempotencyMismatch
 from classroom_web.infrastructure.generation_retry import retry_generation
 from classroom_web.infrastructure.qa_provider import FakeProvider
@@ -235,6 +235,44 @@ def test_retry_first_batch_cannot_submit_unstarted_slots(billed_batch_review):
         assert all(batch['state'] == 'planned' and batch['task_id'] is None
                    for batch in state['batch_tasks'][1:])
     assert not worker.run_once() and provider.calls == 2
+
+
+@pytest.mark.parametrize('recovery', ['worker', 'reconcile'])
+def test_superseded_root_closes_when_its_late_result_arrives(billed_batch_review, recovery):
+    context = billed_batch_review
+    plan = prepare_review(context)
+    assert plan['estimated_batches'] > 1
+    root = execute_review(context, plan)
+
+    class Delayed(RecordingProvider):
+        late = None
+
+        def generate(self, request):
+            reply = super().generate(request)
+            if self.late is None:
+                self.late = request, reply
+                raise ProviderFailure('TIMEOUT', retryable=True, may_have_charged=True)
+            return reply
+
+    provider = Delayed()
+    worker = review_worker(context, provider, billing=context.billing)
+    assert worker.run_once() and root_state(context, root)['state'] == 'unknown'
+    request, reply = provider.late
+    successor = retry(context, root, dict(reason='confirm the unknown batch once more',
+        original_attempt_id=str(request.attempt_id), confirm_duplicate_billing=True))
+    with context.database.transaction(context.owner) as tx:
+        tx.tasks.store_result(request.task_id, request.attempt_id, reply.raw_output)
+    if recovery == 'reconcile':
+        with context.database.transaction(context.owner) as tx:
+            PgReviewGenerationRepository(tx).reconcile(root.id, uuid4())
+    for _ in range(6):
+        worker.run_once()
+    closed = root_state(context, root)
+    assert (closed['state'], closed['error_code']) == ('failed', 'BATCHES_INCOMPLETE')
+    assert provider.calls == 2  # the unknown attempt and its one explicit successor
+    assert persisted(context.pg, 'provider_results', attempt_id=request.attempt_id)
+    assert root_state(context, successor)['error_code'] == 'BATCHES_INCOMPLETE'
+    assert persisted(context.pg, 'tasks', parent_task_id=root.id, state='queued') == []
 
 
 def test_single_summary_retry_chain_shares_one_quota(billed_review):

@@ -23,6 +23,11 @@ CREATE POLICY admin_health ON public.tasks FOR SELECT TO classroom_web_session_w
 CREATE POLICY admin_health ON public.deletion_requests FOR SELECT TO classroom_web_session_writer USING (true);
 CREATE POLICY admin_health ON public.asr_streams FOR SELECT TO classroom_web_session_writer USING (true);
 
+-- An erased account's identity must leave the audit projection with it.
+GRANT SELECT(resource_type,resource_id) ON public.deletion_tombstones TO classroom_web_session_writer;
+CREATE POLICY admin_audit_target ON public.deletion_tombstones FOR SELECT TO classroom_web_session_writer
+  USING (resource_type='account');
+
 -- The ledger is an independently installed extension. Support either installation order.
 DO $$
 BEGIN
@@ -91,8 +96,10 @@ BEGIN
         ORDER BY (r.context_hash=a.actor_id::text) DESC,r.created_at,r.context_hash LIMIT 1) receipt ON true
       WHERE a.action IN ('switches','quota_adjustment')
     ), page AS (
-      SELECT * FROM records WHERE anchor_time IS NULL OR created_at<anchor_time
-        OR (created_at=anchor_time AND id>anchor_id)
+      SELECT * FROM records WHERE (anchor_time IS NULL OR created_at<anchor_time
+        OR (created_at=anchor_time AND id>anchor_id))
+        AND NOT (target_type='user' AND EXISTS (SELECT FROM public.deletion_tombstones t
+          WHERE t.resource_type='account' AND t.resource_id=records.target_id))
       ORDER BY created_at DESC,id ASC LIMIT page_size+1
     )
     SELECT coalesce(jsonb_agg(to_jsonb(page) ORDER BY created_at DESC,id ASC),'[]'::jsonb)

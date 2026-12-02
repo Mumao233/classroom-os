@@ -25,7 +25,8 @@ from test_deletion_lifecycle import delete
 from test_filetrans import execute, filetrans, plan, seal, source
 from test_pr07a_sources import CONFIG, REQUEST, confirmation, seeded
 from test_pr07b_versions import prepare_review
-from test_pr08c_jobs import enabled, enqueue_import, pack, response, write_headers
+from test_persistent_tasks import scheduler
+from test_pr08c_jobs import PortableTaskWorker, enabled, enqueue_import, pack, response, write_headers
 from test_realtime_asr import create, finish, live, run
 
 
@@ -167,6 +168,50 @@ def test_portable_tasks_without_classroom(d, enabled):
         assert response(client.get(BASE+'/tasks', params={'class_session_id': str(d.classroom.id)}), 200)['items'] == []
 
 
+def test_import_task_disappears_with_its_result_classroom(d, enabled, scheduler):
+    jobs, old_client = enabled
+    data, _ = pack(d)
+    task, _, _ = enqueue_import(d, old_client, data)
+    assert PortableTaskWorker(jobs, scheduler, worker_id='int5-import').run_once()
+    with browser(d, media=d.service, media_spool_directory=d.spool, portable_jobs=jobs) as client:
+        item, = response(client.get(BASE+'/tasks'), 200)['items']
+        assert item == response(client.get(BASE+'/tasks/'+str(task)), 200) and item['state'] == 'succeeded'
+        delete(d, 'class_session', UUID(item['result_id']))
+        assert client.get(BASE+'/tasks/'+str(task)).status_code == 404
+        assert response(client.get(BASE+'/tasks'), 200)['items'] == []
+
+
+def test_a_disabled_reader_hides_only_its_own_tasks_and_a_page_authorizes_a_class_once(d, enabled, monkeypatch):
+    jobs, old_client = enabled
+    export = response(old_client.post(BASE+'/exports', headers=write_headers(d), json=dict(
+        scope='class_session', scope_id=str(d.classroom.id), format='zip', include_audio=False,
+        confirmed_audio_privacy=False, allow_missing=False)), 202)
+    components = dict(media=d.service, media_spool_directory=d.spool, portable_jobs=jobs)
+    with browser(d, **components) as client:
+        seeded(d.pg, OwnerContext(d.uid), d)
+        tasks = [question(d)[0] for _ in range(3)]
+        statements = []
+        def record(conn, cursor, statement, params, context, executemany):
+            statements.append(statement)
+        def reads():
+            statements.clear()
+            items = response(client.get(BASE+'/tasks'), 200)['items']
+            return len(statements), items
+        sa.event.listen(d.pg.db.engine, 'before_cursor_execute', record)
+        try:
+            count, items = reads()
+            locked = [s for s in statements if 'FROM class_sessions' in s and 'FOR SHARE' in s]
+        finally:
+            sa.event.remove(d.pg.db.engine, 'before_cursor_execute', record)
+        assert [item['id'] for item in items] == [str(t.id) for t in reversed(tasks)] + [export['id']]
+        # One shared authorization for three questions; the export checks its own source once more.
+        assert len(locked) <= 3 and count < 160
+    monkeypatch.setitem(CONFIG, 'enabled', False)
+    with browser(d, **components) as client:
+        assert response(client.get(BASE+'/tasks'), 200) == {'items': [export], 'next_cursor': None}
+        assert response(client.get(BASE+'/tasks/'+str(tasks[0].id)), 503)['error']['code'] == 'SERVICE_DISABLED'
+
+
 def test_export_task_disappears_with_source(d, enabled):
     jobs, old_client = enabled
     body = dict(scope='class_session', scope_id=str(d.classroom.id), format='zip',
@@ -275,6 +320,19 @@ def test_admin_real_invitation_audit_and_observations(pg, d, fee_control):
         assert len(pair)==2 and pair[0]['id']<pair[1]['id'] and str(tie) in [r['id'] for r in pair]
         invited, = [i for i in pair if i['operation']=='adminCreateInvitation']
         assert (invited['actor_id'], invited['reason'], invited['target_type']) == (str(d.uid),body['reason'],'invitation')
+        # Erasing an adjusted account removes its UUID and reason before paging; the rows stay.
+        with d.pg.admin.begin() as conn:
+            conn.execute(sa.text('SET LOCAL session_replication_role=replica'))
+            conn.execute(sa.text("""INSERT INTO deletion_tombstones(id,owner_id,request_id,resource_type,resource_id,
+                erasure_epoch,ledger_sequence) VALUES(:id,:target,:id,'account',:target,1,1)"""),
+                dict(id=uuid4(), target=different_actor))
+        left = response(client.get(audit_url, params={'limit': 100}), 200)['items']
+        assert [i['id'] for i in left] == [i['id'] for i in items if i['target_id'] != str(different_actor)]
+        assert len(left) < len(items) and str(different_actor) not in {i['target_id'] for i in left}
+        with d.pg.admin.begin() as conn:
+            conn.execute(sa.text('SET LOCAL session_replication_role=replica'))
+            conn.execute(sa.text('DELETE FROM deletion_tombstones WHERE resource_id=:target'), dict(target=different_actor))
+        assert response(client.get(health_url + '?detail=1'), 422)['error']['code'] == 'VALIDATION_FAILED'
         student = new_user(d)
         owner = OwnerContext(student.uid)
         worker = 'int5-health-synthetic'

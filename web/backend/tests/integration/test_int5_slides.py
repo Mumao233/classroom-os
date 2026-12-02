@@ -32,6 +32,17 @@ def pages(d, monkeypatch):
         yield client
 
 
+def test_slide_edits_accept_the_declared_uuidv7_operation_key(d, pages):
+    _, asset = available(d)
+    path = BASE + f'/class-sessions/{d.classroom.id}/slides'
+    keys = ['01980000-0000-7000-8000-%012x' % n for n in (1, 2)]
+    made = response(pages.post(path, headers=write_headers(d, keys[0]), json=slide_body(asset['id'])), 201)
+    assert response(pages.post(path, headers=write_headers(d, keys[0]), json=slide_body(asset['id'])), 201) == made
+    turned = response(pages.patch(BASE+'/slides/'+made['id'], headers=write_headers(d, keys[1]),
+                                  json={'base_revision': 1, 'rotate': 'right'}), 200)
+    assert turned['revision'] == 2 and turned['rotation'] == '90'
+
+
 def slide_body(asset_id, **values):
     return dict({'asset_id': asset_id, 'title': 'Synthetic page', 'start_ms': 0, 'end_ms': None}, **values)
 
@@ -95,14 +106,14 @@ def test_slides_page_cursor_authority_and_class_deletion(d, pages):
     other = new_user(d)
     with d.pg.db.transaction(OwnerContext(other.uid)) as tx:
         assert tx.connection.execute(text('SELECT * FROM slide_versions')).all() == []
-    with TestClient(pages.app, base_url='https://testserver') as foreign:
-        other.client = foreign
-        other.session = login(other)
-        assert foreign.get(path).status_code == 404
-        assert foreign.get(path, params={'cursor':cursor}).status_code == 422
-        assert foreign.post(path, headers=write_headers(other), json=slide_body(asset['id'])).status_code == 404
-        assert foreign.patch(BASE+'/slides/'+made[0]['id'], headers=write_headers(other),
-                             json={'base_revision':1, 'removed':True}).status_code == 404
+    # Leaving a TestClient context stops the app's workers; this app is used again below.
+    other.client = foreign = TestClient(pages.app, base_url='https://testserver')
+    other.session = login(other)
+    assert foreign.get(path).status_code == 404
+    assert foreign.get(path, params={'cursor':cursor}).status_code == 422
+    assert foreign.post(path, headers=write_headers(other), json=slide_body(asset['id'])).status_code == 404
+    assert foreign.patch(BASE+'/slides/'+made[0]['id'], headers=write_headers(other),
+                         json={'base_revision':1, 'removed':True}).status_code == 404
     delete(d, 'class_session', classroom_id)
     assert pages.get(path, params={'cursor':cursor}).status_code == 404
     d.worker.drain()
@@ -156,3 +167,13 @@ def test_native_slide_zip_has_one_asset_for_two_immutable_versions(d, enabled, s
         manifest = json.loads(archive.read(prefix+'manifest.json'))
         assert {entry['original_path'] for entry in manifest['media']} == {old['path'],page['path']}
         assert len({entry['archive_path'] for entry in manifest['media']}) == 1
+    # A slide-only archive depends on the course that owns the bound material, not only on its media.
+    result = response(client.get(BASE+'/tasks/'+task['id']), 200)['result_id']
+    with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
+        destination = tx.catalog.create_course(d.semester.id, 'Synthetic destination')
+        tx.catalog.move_class_session(d.classroom.id, 1, destination.id)
+    open_archive = lambda: client.post(f'{BASE}/media/{result}/access', json={}, headers=write_headers(d)).status_code
+    assert open_archive() == 200
+    delete(d, 'course', d.course.id)
+    assert open_archive() in (404, 410)
+    assert client.get(BASE+'/tasks/'+task['id']).status_code in (404, 410)

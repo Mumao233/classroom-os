@@ -107,9 +107,8 @@ class ClassroomRoutes:
                 if operation == 'listSlides':
                     return AuthReply(PgSlideRepository(tx).list(UUID(params['class_session_id']),
                         params.get('limit', 50), params.get('cursor')))
+                # The shared handler has checked the key against each operation's declared format.
                 op_id = UUID(key)
-                if op_id.version != 4:
-                    raise AuthRejected('VALIDATION_FAILED', 422)
                 if operation == 'createSlide':
                     return AuthReply(PgSlideRepository(tx).create(UUID(params['class_session_id']), body, op_id))
                 if operation == 'updateSlide':

@@ -276,12 +276,14 @@ class PgReviewGenerationRepository(PgQaRepository):
             # unstarted slot cannot be silently added to this paid submission.
             self._end_parent(task, 'failed', 'BATCHES_INCOMPLETE')
             return True
-        if not schedule:
-            return False
         if 'frozen_batch_index' in current and self._rows('''SELECT 1 FROM generation_retry_intents
                 WHERE owner_id=:owner AND parent_task_id=:task LIMIT 1''', task=task_id).first():
-            # Late output remains reconcilable, but this superseded root must
-            # never schedule a new charge after its explicit successor exists.
+            # Every sent batch has its result and only unsent ones remain. The explicit
+            # successor replaced this root, so it never schedules another charge: close it
+            # as incomplete, keeping its results and fees, instead of holding an active slot.
+            self._end_parent(task, 'failed', 'BATCHES_INCOMPLETE')
+            return True
+        if not schedule:
             return False
         try:
             with self.connection.begin_nested():

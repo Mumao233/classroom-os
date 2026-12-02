@@ -13,6 +13,7 @@ from .media_repository import PgMediaRepository
 from .operations_repository import PgOperationsRepository
 from .portable_lifecycle import PortableLifecycle
 from .qa_repository import PgQaRepository, _hash, _json
+from .task_sources import authorized_once
 
 
 def update_question(tx, question_id, body, key):
@@ -21,7 +22,7 @@ def update_question(tx, question_id, body, key):
     # Lock ancestors and authorize the exact snapshot before consulting the receipt.
     repo.question(question_id)
     digest = _hash([str(question_id), body])
-    receipt = tx.receipts.lock_and_get('updateQuestion', key, digest)
+    receipt = tx.receipts.lock_and_get('updateQuestion', key, digest, require_v4=False)
     row = repo._one('questions', question_id, lock=True)
     if receipt:
         value = repo.question(question_id)
@@ -46,6 +47,13 @@ def update_question(tx, question_id, body, key):
     return value
 
 
+class ReaderDisabled(AuthRejected):
+    """This deployment has the task's reader switched off; its other tasks stay readable."""
+
+    def __init__(self):
+        super().__init__('SERVICE_DISABLED', 503)
+
+
 class ClassroomTaskReader:
     def __init__(self, learning, asr, filetrans, portable):
         self.learning, self.asr = learning, asr
@@ -54,9 +62,14 @@ class ClassroomTaskReader:
     def detail(self, tx, task_id):
         task = tx.tasks.get(task_id)
         if task.schema_version in ('pr07a-1', 'pr07b-1', 'pr07b-batch-1') and self.learning:
-            repo, config = self.learning.repository(tx, 'getTask', {}, {'task_id': str(task_id)})
+            try:
+                repo, config = self.learning.repository(tx, 'getTask', {}, {'task_id': str(task_id)})
+            except AuthRejected as error:
+                if error.code == 'SERVICE_DISABLED':
+                    raise ReaderDisabled() from None
+                raise
             if not config.get('enabled'):
-                raise AuthRejected('SERVICE_DISABLED', 503)
+                raise ReaderDisabled()
             return repo.task_view(task_id)
         if task.schema_version == 'pr06c-1' and self.filetrans:
             repo = PgFiletransRepository(tx)
@@ -84,9 +97,9 @@ class ClassroomTaskReader:
                 destination = life.rows('''SELECT destination_course_id FROM portable_transfers
                     WHERE owner_id=:owner AND id=:id''', id=transfer_id).one()
                 tx.catalog._load(Resource.COURSE, destination['destination_course_id'], share=True)
-                for row in life.rows('''SELECT class_session_id FROM portable_imported_classrooms
-                    WHERE owner_id=:owner AND task_id=:id ORDER BY class_session_id''', id=task_id):
-                    tx.tasks.sources.authorize(row['class_session_id'], {'schema_version': 1})
+                # Row security hides a revoked classroom, so name the one the task would return.
+                if task.state == 'succeeded':
+                    tx.tasks.sources.authorize(binding['result_id'], {'schema_version': 1})
             return self.portable._view(tx, task, binding)
         # Schema 1 tasks predate generation plans. An explanation needs a verifiable snapshot.
         if task.schema_version != '1' or task.kind == 'ai_explanation':
@@ -119,6 +132,10 @@ class ClassroomTaskReader:
         if 'cursor' in params:
             stamp, last = pages.page_anchor(params['cursor'], scope)
             before, identity = datetime.fromisoformat(stamp), UUID(last)
+        with authorized_once(tx.connection):
+            return self._page(tx, pages, scope, classroom, state, limit, before, identity)
+
+    def _page(self, tx, pages, scope, classroom, state, limit, before, identity):
         items = []
         while True:
             rows = pages._execute('''SELECT id,created_at FROM tasks WHERE owner_id=:owner
@@ -131,7 +148,7 @@ class ClassroomTaskReader:
                 before, identity = row['created_at'], row['id']
                 try:
                     item = self.detail(tx, identity)
-                except (NotFound, Gone, OtherGeneration):
+                except (NotFound, Gone, OtherGeneration, ReaderDisabled):
                     continue
                 except (AuthRejected, QaRejected) as error:
                     if error.status in (404, 410):

@@ -79,7 +79,7 @@ class OperationsRoutes:
             return {}
         if len(request.scope['query_string']) > 4096:
             raise AuthRejected('VALIDATION_FAILED', 422)
-        fields = {p['name']: p for p in operation['parameters'] if p.get('in') == 'query'}
+        fields = {p['name']: p for p in operation.get('parameters', []) if p.get('in') == 'query'}
         values = {}
         for name, value in request.query_params.multi_items():
             if name in values or name not in fields:

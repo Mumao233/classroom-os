@@ -4,15 +4,49 @@ Classroom moves preserve its immutable material pointer. Current course and
 original material course can therefore differ, but both remain owner-scoped and
 must be live. Optional input IDs assert equality; they never select authorization.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import sqlalchemy as sa
 
 from ..domain.data import Gone, NotFound, RevisionConflict
 from .schema import tables
 
 
+_PAGE = ContextVar('task_source_page', default=None)
+
+
+@contextmanager
+def authorized_once(connection):
+    """Share positive classroom authorizations across one read-only page.
+
+    Each one holds its ancestor and classroom locks until the transaction ends, so the
+    answer cannot change while the page is built. Nothing inside may use a savepoint.
+    """
+    token = _PAGE.set((connection, {}, {}))
+    try:
+        yield
+    finally:
+        _PAGE.reset(token)
+
+
 class PgTaskSources:
     def __init__(self, connection, owner_id):
         self.connection, self.owner_id = connection, owner_id
+
+    def _page(self):
+        page = _PAGE.get()
+        return page if page is not None and page[0] is self.connection else None
+
+    def classroom(self, identity, load):
+        """Authorize, then return the classroom record that ``load`` reads."""
+        self.authorize(identity, {'schema_version': 1})
+        page = self._page()
+        if page is None:
+            return load(identity)
+        if identity not in page[2]:
+            page[2][identity] = load(identity)
+        return page[2][identity]
 
     def _rows(self, name, identities, *, lock=False, write=False):
         table = tables[name]
@@ -36,13 +70,20 @@ class PgTaskSources:
             if set(reference) - {'schema_version'}:
                 raise ValueError('source references require an explicit classroom')
             return
-        classroom = self._rows('class_sessions', [class_session_id])[class_session_id]
-        material_id = classroom['course_material_version_id']
-        material = self._rows('course_material_versions', [material_id])[material_id]
+        page = self._page() if not write else None
+        known = page[1].get(class_session_id) if page is not None else None
+        if known is not None:
+            material_id = known
+        else:
+            classroom = self._rows('class_sessions', [class_session_id])[class_session_id]
+            material_id = classroom['course_material_version_id']
         if (reference.get('class_session_id', str(class_session_id)) != str(class_session_id)
                 or reference.get('course_material_version_id', str(material_id)) != str(material_id)):
             raise ValueError('input references must match server-persisted classroom sources')
+        if known is not None:
+            return
 
+        material = self._rows('course_material_versions', [material_id])[material_id]
         course_ids = {classroom['course_id'], material['course_id']}
         initial_courses = self._rows('courses', course_ids)
         semester_ids = {row['semester_id'] for row in initial_courses.values()}
@@ -77,3 +118,5 @@ class PgTaskSources:
             )).limit(1))
         if revoked:
             raise Gone('task source or ancestor revoked')
+        if page is not None:
+            page[1][class_session_id] = material_id
