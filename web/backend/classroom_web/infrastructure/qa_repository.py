@@ -16,7 +16,7 @@ from sqlalchemy import text as sql
 
 from ..domain.billing import ReservationRequest
 from ..domain.qa import Source, ContextEntry, ContextSelection, QaRejected, SlideEntry, validate_reply
-from ..application.qa_context import select_context
+from ..application.qa_context import _scope_bounds, select_context
 from .task_sources import PgTaskSources
 
 
@@ -293,32 +293,48 @@ class PgQaRepository:
         return request
 
     def prepare_selection(self, classroom, request, config, asked_at, *, timeline_end=0):
-        transcript_filter = self.transcript_filter(classroom)
-        rows = self._rows(f'''SELECT s.id FROM qa_sources s WHERE s.owner_id=:owner
-            AND s.class_session_id=:classroom AND {transcript_filter}
-            ORDER BY s.id LIMIT 513 FOR SHARE''', classroom=classroom.id,
-            adopted=classroom.adopted_transcript_version_id).all()
-        if len(rows) > 512:
-            raise QaRejected('SOURCE_LIMIT', 429)
-        sources = [self._source(row['id']) for row in rows]
         seen = request.get('seen_sources', [])
         if not isinstance(seen, list) or len(seen) > 512:
             raise QaRejected('VALIDATION_FAILED', 422)
+        transcript_filter = self.transcript_filter(classroom)
+        authorized = f'''FROM qa_sources s WHERE s.owner_id=:owner
+            AND s.class_session_id=:classroom AND {transcript_filter}'''
+        bound = dict(classroom=classroom.id, adopted=classroom.adopted_transcript_version_id)
+        explaining, anchor = self.task_kind == 'ai_explanation', request.get('anchor_ms')
+        if explaining:
+            # An explanation reads a few segments of a class of any length: limit those, not the class.
+            # The whole class still supplies the newest classroom time.
+            known = self._rows(f'SELECT count(*) AS n,max(s.end_ms) AS newest {authorized}', **bound).one()
+            if anchor is None:
+                anchor = max(timeline_end, known['newest'] or 0)
+            if seen:
+                authorized += ' AND s.id=ANY(:chosen)'
+                bound['chosen'] = [UUID(str(reference.get('id'))) for reference in seen]
+            else:
+                # A segment across the boundary stays, so the selection can report it as left out.
+                lower, upper = _scope_bounds(request['scope'], anchor, request.get('start_ms'), request.get('end_ms'))
+                authorized += ' AND s.start_ms<:upper AND s.end_ms>:lower'
+                bound.update(lower=lower, upper=upper)
+        rows = self._rows(f'SELECT s.id {authorized} ORDER BY s.id LIMIT 513 FOR SHARE', **bound).all()
+        if len(rows) > 512:
+            raise QaRejected('SOURCE_LIMIT', 429)
+        if explaining and not seen and known['n'] and not rows:
+            raise QaRejected('CONTEXT_INSUFFICIENT')
+        sources = [self._source(row['id']) for row in rows]
         by_id = {str(source.source_id): source for source in sources}
         for reference in seen:
             source = by_id.get(reference.get('id'))
-            if source is None and self.task_kind == 'ai_explanation':
+            if source is None and explaining:
                 raise QaRejected('SOURCE_UNAVAILABLE', 404)
             if (source is None or reference.get('kind') != source.kind
                     or reference.get('revision_id') != str(source.revision_id)
                     or reference.get('content_sha256') != source.content_sha256):
                 raise QaRejected('SOURCE_CHANGED', 409)
-        classroom_sources = sources
         if seen:
             sources = [by_id[reference['id']] for reference in seen]
-        clock_sources = classroom_sources if self.task_kind == 'ai_explanation' else sources
-        transcript_end = max((source.end_ms for source in clock_sources if source.end_ms is not None), default=0)
-        anchor = request.get('anchor_ms', max(timeline_end, transcript_end))
+        if anchor is None:
+            newest = max((source.end_ms for source in sources if source.end_ms is not None), default=0)
+            anchor = max(timeline_end, newest)
         return self.select_context(sources, question=self.prompt(request), owner_id=self.owner_id,
             class_session_id=classroom.id, asked_at=asked_at, scope=request['scope'], anchor_ms=anchor,
             start_ms=request.get('start_ms'), end_ms=request.get('end_ms'),

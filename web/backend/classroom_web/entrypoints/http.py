@@ -383,11 +383,12 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
             try:
                 secure(request,write=method!='get');ctx=request_context(request);key=None;body={};params=dict(request.path_params)
                 parse=None;finished=lambda:None
-                if path in admin_paths or service is not None:
+                classroom_route=classroom_routes is not None and operation['operationId'] in classroom_operations
+                if path in admin_paths or service is not None or classroom_route:
                     for item in operation.get('parameters', []):
                         if item.get('in') == 'path':
                             check(item['schema'], params[item['name']])
-                if path in operation_routes.paths or (classroom_routes and operation['operationId'] in classroom_operations):
+                if path in operation_routes.paths or classroom_route:
                     params.update(operation_routes.query(request, operation, method, check))
                 if (service is not None or path in review_paths or path in sync_paths or path in asr_paths or path in filetrans_paths
                         or operation['operationId'] in ('adminListUsers', 'adminListInvitations')) and method == 'get':

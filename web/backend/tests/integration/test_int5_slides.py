@@ -101,7 +101,7 @@ def test_slides_page_cursor_authority_and_class_deletion(d, pages):
     for url in (path+'?limit=3&limit=1', path+'?bad=1', path+'?cursor=x', another+'?cursor='+cursor):
         assert response(pages.get(url), 422)['error']['code'] == 'VALIDATION_FAILED'
     with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
-        expired = PgOperationsRepository(tx)._cursor(['listSlides', str(classroom_id), 'start_ms,id'], 0, 5, made[0]['id'])
+        expired = PgOperationsRepository(tx).pages.encode(['listSlides', str(classroom_id), 'start_ms,id'], 0, 5, made[0]['id'])
     assert response(pages.get(path, params={'cursor': expired}), 409)['error']['code'] == 'CURSOR_EXPIRED'
     other = new_user(d)
     with d.pg.db.transaction(OwnerContext(other.uid)) as tx:

@@ -56,6 +56,33 @@ def test_recent_and_explicit_thought_group_use_current_formal_segments(explanati
     assert bad.status_code == 409 and bad.json()['error']['code'] == 'SOURCE_CHANGED'
 
 
+def test_explanation_limits_the_chosen_segments_and_not_the_whole_class(explanation):
+    api = explanation
+    ref = dict(kind=api.first.kind, id=str(api.first.source_id), revision_id=str(api.first.revision_id),
+               content_sha256=api.first.content_sha256)
+    with api.a.pg.db.transaction(api.owner) as tx:
+        repository = PgQaRepository(tx)
+        for index in range(513):
+            start = 200_000 + index*1_000
+            last = repository.add_source(api.classroom.id, kind='transcript_segment', object_id=uuid4(),
+                text=f'Synthetic segment number {index}.', start_ms=start, end_ms=start+1_000)
+    chosen = prepare(api, body=request('thought_group', seen_sources=[ref]))
+    assert chosen.status_code == 201 and chosen.json()['source_snapshot']['source_refs'] == [ref]
+    # Thirty one-second segments exceed the twelve excerpts of one answer, which is a partial scope.
+    recent = prepare(api, body=request(accept_partial_scope=True))
+    assert recent.status_code == 201, recent.text
+    snapshot = recent.json()['source_snapshot']
+    assert snapshot['end_ms'] == last.end_ms and snapshot['start_ms'] >= last.end_ms - 30_000
+    # A window boundary inside a segment is still reported instead of silently dropped.
+    with api.a.pg.db.transaction(api.owner) as tx:
+        PgQaRepository(tx).add_source(api.classroom.id, kind='transcript_segment', object_id=uuid4(),
+            text='Synthetic final words after a pause.', start_ms=last.end_ms+29_000, end_ms=last.end_ms+29_500)
+    straddled = prepare(api, body=request())
+    assert straddled.status_code == 409 and straddled.json()['error']['code'] == 'CONTEXT_INSUFFICIENT'
+    accepted = prepare(api, body=request(accept_partial_scope=True)).json()['source_snapshot']
+    assert 'unaligned_boundary_segment' in accepted['missing_reasons'] and accepted['start_ms'] == last.end_ms+29_000
+
+
 def test_timed_material_cannot_supply_or_move_the_recent_explanation_window(explanation):
     api = explanation
     source, version = uuid4(), uuid4()
