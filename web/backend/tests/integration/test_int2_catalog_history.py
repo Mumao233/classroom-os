@@ -1,5 +1,6 @@
 """Historical transcription evidence outlives its visibility as classroom content."""
 from datetime import datetime, timezone
+import json
 from uuid import uuid4
 
 import pytest
@@ -51,6 +52,28 @@ def test_prior_history_locks_language_without_a_capture_epoch(pg, owners, tree, 
         assert tx.connection.scalar(text('SELECT classroom_web_catalog_has_history(:id)'), dict(id=classroom)) is False
 
 
+def test_import_with_only_archived_segments_locks_the_language(pg, owners):
+    with pg.db.transaction(owners.a) as tx:
+        semester = tx.catalog.create_semester('Synthetic import semester')
+        course = tx.catalog.create_course(semester.id, 'Synthetic import course')
+        locked, free = (tx.catalog.create_class_session(course.id, title).id for title in ('archived', 'empty'))
+    with pg.admin.begin() as conn:
+        # Only the import columns matter here; the transfer that owns the task has its own tests.
+        conn.execute(text('SET LOCAL session_replication_role=replica'))
+        for classroom, revisions in ((locked, [dict(id='r', segments=[dict(text='合成')])]), (free, [dict(id='r', segments=[])])):
+            conn.execute(text("""INSERT INTO portable_imported_classrooms
+                (class_session_id,owner_id,task_id,original_id,original_sha256,snapshot,id_map)
+                VALUES(:id,:owner,:task,:alias,:sha,CAST(:snapshot AS jsonb),'{}')"""),
+                dict(id=classroom, owner=owners.a.owner_id, task=uuid4(), alias=uuid4().hex, sha='a'*64,
+                     snapshot=json.dumps(dict(session=dict(revisions=revisions)))))
+    with pg.db.transaction(owners.a) as tx:
+        check = text('SELECT classroom_web_catalog_has_history(:id)')
+        assert tx.connection.scalar(check, dict(id=locked)) is True
+        assert tx.connection.scalar(check, dict(id=free)) is False
+    with pg.admin.begin() as conn:  # Their task does not exist, so later restores must not meet these rows.
+        conn.execute(text('DELETE FROM portable_imported_classrooms WHERE class_session_id IN (:a,:b)'), dict(a=locked, b=free))
+
+
 def test_catalog_definers_hold_only_scoped_column_grants(pg):
     with pg.admin.connect() as conn:
         def allowed(role, table, column, privilege):
@@ -64,6 +87,8 @@ def test_catalog_definers_hold_only_scoped_column_grants(pg):
         assert allowed(reader, 'qa_sources', 'kind', 'SELECT')
         assert not allowed(reader, 'qa_source_versions', 'text', 'SELECT')
         assert not allowed(reader, 'generation_plans', 'request', 'SELECT')
+        assert allowed(reader, 'portable_imported_classrooms', 'snapshot', 'SELECT')
+        assert not allowed(reader, 'portable_imported_classrooms', 'id_map', 'SELECT')
         assert not allowed(writer, 'users', 'normalized_email', 'SELECT')
         assert not allowed(writer, 'mfa_credentials', 'state', 'SELECT')
         assert conn.scalar(text("""SELECT has_function_privilege('classroom_web_runtime',

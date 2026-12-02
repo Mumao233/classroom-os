@@ -64,11 +64,6 @@ class ClassroomRoutes:
             code = value['error']
             raise AuthRejected(code, {'UNAUTHENTICATED': 401, 'FORBIDDEN': 403}[code])
         if operation == 'adminGetHealth':
-            try:
-                self.deletion.store.validate_private()
-                value['objects'] = 'healthy'
-            except ObjectUnavailable:
-                value['objects'] = 'unavailable'
             return value
         cursor = None
         if len(value) > limit:
@@ -96,7 +91,15 @@ class ClassroomRoutes:
                 with self.database.transaction(OwnerContext(principal.user_id)) as tx:
                     if not self.deletion.ready:
                         raise AuthRejected('SERVICE_DISABLED', 503)
-                    return AuthReply(self._admin(tx, ctx, operation, params))
+                    value = self._admin(tx, ctx, operation, params)
+                if operation == 'adminGetHealth':
+                    # A slow object service must not hold the session row or a database connection.
+                    try:
+                        self.deletion.store.validate_private()
+                        value['objects'] = 'healthy'
+                    except ObjectUnavailable:
+                        value['objects'] = 'unavailable'
+                return AuthReply(value)
             with self.database.authorized_transaction(principal, activity=bool(key)) as tx:
                 if not self.deletion.ready:
                     raise AuthRejected('SERVICE_DISABLED', 503)
@@ -114,6 +117,8 @@ class ClassroomRoutes:
                 if operation == 'updateSlide':
                     return AuthReply(PgSlideRepository(tx).update(UUID(params['slide_id']), body, op_id))
                 if operation == 'updateQuestion':
+                    # The reply carries the answer, so it needs the same switches as getQuestion.
+                    self.reader.learning_repository(tx, 'getQuestion', question_id=params['question_id'])
                     return AuthReply(update_question(tx, UUID(params['question_id']), body, op_id))
                 # Resolve through owner RLS. Each retry handler reauthorizes in its own write UoW.
                 task = tx.tasks.get(UUID(params['task_id']))

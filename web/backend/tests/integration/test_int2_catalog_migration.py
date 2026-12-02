@@ -50,9 +50,16 @@ def test_upgrade_stops_before_changing_a_course_that_points_below_its_highest_ma
         course = catalog.create_course(database.semester_id, "Synthetic pointer", language="en")
         newest = catalog.update_material(course.id, 1, syllabus="Synthetic v2", glossary=[], language="en")
         connection.execute(point, {"material": course.current_material_version_id, "id": course.id})
+        # Deleting the semester leaves the course row alone, and nobody can repair that course any more.
+        semester = catalog.create_semester("Synthetic deleted semester")
+        hidden = catalog.create_course(semester.id, "Synthetic hidden pointer", language="en")
+        catalog.update_material(hidden.id, 1, syllabus="Synthetic v2", glossary=[], language="en")
+        connection.execute(point, {"material": hidden.current_material_version_id, "id": hidden.id})
+        PgTombstoneRepository(catalog).revoke(Resource.SEMESTER, semester.id, 1, 993)
     with pytest.raises(sa.exc.DBAPIError) as stopped:
         upgrade(database, "0020_catalog")
     assert stopped.value.orig.sqlstate == "55000" and str(course.id) in str(stopped.value.orig)
+    assert str(hidden.id) not in str(stopped.value.orig)
     assert version(database) == "0019_search_operations"
     with database.engine.begin() as connection:
         connection.execute(sa.text("SELECT set_config('app.owner_id', :owner, true)"), {"owner": str(database.owner_id)})

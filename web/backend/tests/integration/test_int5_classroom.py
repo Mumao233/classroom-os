@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
+import json
 from threading import Barrier
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -68,7 +69,7 @@ def test_task_and_question_authority_replay_pagination_and_cas(d):
         with d.pg.db.transaction(owner) as tx:
             from classroom_web.infrastructure.operations_repository import PgOperationsRepository
             scope = ['listTasks', str(d.classroom.id), 'queued', 'created_at DESC,id DESC']
-            expired = PgOperationsRepository(tx)._cursor(scope, 0, task.created_at.isoformat(), task.id)
+            expired = PgOperationsRepository(tx).pages.encode(scope, 0, task.created_at.isoformat(), task.id)
         expired_page = client.get(url, params=query | {'cursor':expired})
         assert response(expired_page, 409)['error']['code'] == 'CURSOR_EXPIRED'
         items, page = [], first
@@ -86,6 +87,12 @@ def test_task_and_question_authority_replay_pagination_and_cas(d):
         def patch(body, key=key, target=path):
             return client.patch(target, json=body, headers=write_headers(d, key))
         assert patch(body | {'answer_markdown': 'synthetic edit'}).status_code == 422
+        assert patch(body, target=BASE+'/questions/'+UUID(q['id']).hex).status_code == 422
+        # Ordinary floats would round this to the current revision.
+        inexact = json.dumps(body).replace(f'"base_revision": {q["revision"]}', f'"base_revision": {q["revision"]}.00000000000000001')
+        assert inexact != json.dumps(body)
+        assert client.patch(path, content=inexact, headers=write_headers(d, uuid4())
+                            | {'content-type': 'application/json'}).status_code == 422
         updated = response(patch(body), 200)
         assert updated == q | dict(understood=True, revision=q['revision']+1, updated_at=updated['updated_at'])
         assert response(patch(body | {'understood': False}), 409)['error']['code'] == 'IDEMPOTENCY_MISMATCH'
@@ -124,7 +131,7 @@ def test_task_and_question_authority_replay_pagination_and_cas(d):
         assert response(client.get(url, params=query), 200) == {'items': [], 'next_cursor': None}
 
 
-def test_list_projects_real_asr_filetrans_and_portable_across_pages(filetrans, enabled):
+def test_list_projects_real_asr_filetrans_and_portable_across_pages(filetrans, enabled, monkeypatch):
     m = filetrans
     jobs, portable_client = enabled
     lease, _ = source(m)
@@ -140,6 +147,11 @@ def test_list_projects_real_asr_filetrans_and_portable_across_pages(filetrans, e
     with browser(m, capture=m.capture, asr=m.asr, filetrans=m.ftrans, portable_jobs=jobs,
                  media=m.service, media_spool_directory=m.spool, websocket_admission=m.a.ws_admission) as client:
         url = BASE+'/tasks'
+        with monkeypatch.context() as unreadable:
+            unreadable.setattr(m.capture.store, 'synthetic_loopback', False)
+            kinds = [item['kind'] for item in response(client.get(url), 200)['items']]
+            assert kinds == ['export', 'asr_live']
+            assert response(client.get(url+'/'+admitted['id']), 503)['error']['code'] == 'SERVICE_DISABLED'
         params = {'limit':1}
         for position, (kind, identity) in enumerate((('export', export['id']),
                 ('asr_retranscribe', admitted['id']), ('asr_live', stream['task_id']))):
@@ -171,12 +183,20 @@ def test_portable_tasks_without_classroom(d, enabled):
 def test_import_task_disappears_with_its_result_classroom(d, enabled, scheduler):
     jobs, old_client = enabled
     data, _ = pack(d)
-    task, _, _ = enqueue_import(d, old_client, data)
+    task, body, key = enqueue_import(d, old_client, data)
     assert PortableTaskWorker(jobs, scheduler, worker_id='int5-import').run_once()
+    def every_reply():
+        url = BASE+'/tasks/'+str(task)
+        return [old_client.get(url), old_client.post(url+'/cancel', json={}, headers=write_headers(d)),
+                old_client.post(BASE+'/imports/commit', json=body, headers=write_headers(d, key))]
+    assert {reply.json()['result_id'] for reply in every_reply()} == {
+        response(old_client.get(BASE+'/tasks/'+str(task)), 200)['result_id']}
     with browser(d, media=d.service, media_spool_directory=d.spool, portable_jobs=jobs) as client:
         item, = response(client.get(BASE+'/tasks'), 200)['items']
         assert item == response(client.get(BASE+'/tasks/'+str(task)), 200) and item['state'] == 'succeeded'
         delete(d, 'class_session', UUID(item['result_id']))
+        # Read, cancel and the receipt replay in the composition without classroom routes agree.
+        assert all(reply.status_code in (404, 410) for reply in every_reply())
         assert client.get(BASE+'/tasks/'+str(task)).status_code == 404
         assert response(client.get(BASE+'/tasks'), 200)['items'] == []
 
@@ -210,17 +230,28 @@ def test_a_disabled_reader_hides_only_its_own_tasks_and_a_page_authorizes_a_clas
     with browser(d, **components) as client:
         assert response(client.get(BASE+'/tasks'), 200) == {'items': [export], 'next_cursor': None}
         assert response(client.get(BASE+'/tasks/'+str(tasks[0].id)), 503)['error']['code'] == 'SERVICE_DISABLED'
+        # The update returns the stored answer, so the question reader's switch governs it too.
+        with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
+            target = PgQaRepository(tx).result_id(tasks[0].id)
+        refused = client.patch(f'{BASE}/questions/{target}', json=dict(base_revision=1, understood=True), headers=write_headers(d))
+        assert response(refused, 503)['error']['code'] == 'SERVICE_DISABLED'
+        with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
+            assert PgQaRepository(tx).question(target)['understood'] is not True
 
 
 def test_export_task_disappears_with_source(d, enabled):
     jobs, old_client = enabled
-    body = dict(scope='class_session', scope_id=str(d.classroom.id), format='zip',
-                include_audio=False, confirmed_audio_privacy=False, allow_missing=False)
-    export = response(old_client.post(BASE+'/exports', headers=write_headers(d), json=body), 202)
+    body, key = dict(scope='class_session', scope_id=str(d.classroom.id), format='zip',
+                include_audio=False, confirmed_audio_privacy=False, allow_missing=False), uuid4()
+    export = response(old_client.post(BASE+'/exports', headers=write_headers(d, key), json=body), 202)
     with browser(d, media=d.service, media_spool_directory=d.spool, portable_jobs=jobs) as client:
         assert response(client.get(BASE+'/tasks'), 200)['items'] == [export]
         deletion = delete(d, 'class_session', d.classroom.id)
         assert deletion['state'] == 'pending_delete' and deletion['id']
+        url = BASE+'/tasks/'+export['id']
+        for reply in (old_client.get(url), old_client.post(url+'/cancel', json={}, headers=write_headers(d)),
+                      old_client.post(BASE+'/exports', headers=write_headers(d, key), json=body)):
+            assert reply.status_code in (404, 410)
         assert client.get(BASE+'/tasks/'+export['id']).status_code == 404
         assert response(client.get(BASE+'/tasks'), 200)['items'] == []
 
@@ -252,11 +283,17 @@ def ledger_audits(conn, actor, other):
 # A separate, freshly migrated fixture instance makes the NULL/zero assertions
 # independent of which other tests ran previously on this guest.
 @pytest.mark.parametrize('pg', ['int5-empty-admin-baseline'], indirect=True, scope='module')
-def test_admin_real_invitation_audit_and_observations(pg, d, fee_control):
+def test_admin_real_invitation_audit_and_observations(pg, d, fee_control, monkeypatch):
     assert pg is d.pg is fee_control.pg
     admin = BillingAdmin(d.a.service, d.pg.db, fee_control.gateway)
     with browser(d, billing_admin=admin) as client:
         audit_url, health_url = BASE+'/admin/audit', BASE+'/admin/health'
+        probes = []
+        def probe(original=d.deletion.store.validate_private):
+            # The observation has ended: no runtime connection waits for the object service.
+            probes.append(d.pg.db.engine.pool.checkedout())
+            return original()
+        monkeypatch.setattr(d.deletion.store, 'validate_private', probe)
         for path in (audit_url, health_url):
             assert response(client.get(path), 403)['error']['code'] == 'FORBIDDEN'
         client.cookies.clear()
@@ -272,6 +309,7 @@ def test_admin_real_invitation_audit_and_observations(pg, d, fee_control):
         session = response(post(api, '/auth/login/mfa', dict(factor_type='totp',
             challenge_id=challenge['challenge_id'], code=pyotp.TOTP(seed).now()), csrf), 200)
         baseline = response(client.get(health_url), 200)
+        assert probes == [0]
         assert baseline['last_backup_at'] is None and baseline['worker_heartbeat_at'] is None
         assert all(baseline[k] == 0 for k in ('oldest_queued_seconds','unknown_task_count',
             'pending_delete_count','failed_delete_count','active_asr_streams'))
