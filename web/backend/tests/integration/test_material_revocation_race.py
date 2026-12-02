@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 import sqlalchemy as sa
 
-from classroom_web.domain.data import Gone
+from classroom_web.domain.data import Gone, Resource
 from classroom_web.infrastructure.schema import tables
 
 
@@ -130,6 +130,24 @@ def test_switch_away_then_revoke_old_material_in_one_transaction(pg, owners, tre
         assert tx.catalog.get_material(current.id).syllabus == "Replacement before revocation"
         with pytest.raises(Gone):
             tx.catalog.get_material(tree.material.id)
+
+
+@pytest.mark.parametrize("withdrawn", ["original_material", "original_course"])
+def test_moved_class_patch_checks_original_authority_before_cas(pg, owners, tree, withdrawn):
+    with pg.db.transaction(owners.a) as tx:
+        destination = tx.catalog.create_course(tree.semester.id, "Synthetic destination")
+        moved = tx.catalog.move_class_session(tree.classroom.id, 1, destination.id)
+        if withdrawn == "original_material":
+            tx.catalog.update_material(tree.course.id, 1, syllabus="Replacement", glossary=[], language="auto")
+            _revoke_material(tx, owners.a, tree.material, request_id=uuid4())
+        else:
+            tx.tombstones.revoke(Resource.COURSE, tree.course.id, 1, ledger_sequence=202)
+    for expected in (1, moved.revision):
+        with pg.db.transaction(owners.a) as tx, pytest.raises(Gone):
+            tx.catalog.update_class_session(moved.id, expected, title="Unpublished")
+    with pg.admin.connect() as connection:
+        assert connection.execute(sa.text("SELECT title,revision FROM class_sessions WHERE id=:id"),
+                                  {"id": moved.id}).one() == (moved.title, moved.revision)
 
 
 def test_repository_append_and_historical_revocation_wait_without_deadlock(pg, owners, tree):

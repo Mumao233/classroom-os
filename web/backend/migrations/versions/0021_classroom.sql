@@ -93,4 +93,4 @@ ALTER TABLE operation_receipts DROP CONSTRAINT ck_operation_receipts_resource_ty
 ALTER TABLE operation_receipts ADD CONSTRAINT ck_operation_receipts_resource_type
  CHECK(resource_type IN ('task','semester','course','class_session','course_material_version',
   'media_asset','media_upload','generation_plan','question','review_document','review_revision',
-  'review_conflict','deletion_request','mark','sync_operation','sync_batch','notification','feedback_report','slide'));
+  'review_conflict','deletion_request','mark','sync_operation','sync_batch','notification','feedback_report','user','slide'));

@@ -77,7 +77,7 @@ review_worker = ReviewWorker(db, scheduler, FakeReviewProvider(), worker_id="int
 
 ## 迁移与回退
 
-1. 本分支 `0021_classroom` 的 `down_revision` 为 `0019_search_operations`。合流时串到 INT-2 的 0020，再由 INT-3 按需接 0022，并同步迁移测试中的 head 期望。
+1. `0021_classroom` 接在 INT-2 的 `0020_catalog` 之后，INT-3 的 0022 再接 0021。回执资源类型约束保留 INT-2 增加的 `user`。
 2. 在合成来宾由既有 Alembic 入口升级至 head。0021 依次加载课件、解释、重试、后台读取四份 SQL；角色增量包括 runtime 的课件指针写入、dispatcher 的可见性核对列、eraser 的课件清理及 session writer 的聚合读取。独立账本安装在 0021 前后均有相应的审计列授权路径，两种安装顺序均需在来宾核实。
 3. 旧问答和总结继续读取已有结果。无可验证执行同意的旧计划重试返回 `PLAN_CHANGED`；计划过期返回 `PLAN_EXPIRED`，均需重新预览并确认。
 4. 应用回退时停止领取生成任务、关闭相应生成入口并撤下 `classroom=True` 挂载；需要恢复上一版行为时回退应用版本。0021 拒绝原地 downgrade。保留不可变课件、快照、回执、墓碑、原 attempt 和费用事实，数据库采用前向修复。UNKNOWN 交原核对流程处理，恢复备份沿用先应用墓碑的流程。

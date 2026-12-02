@@ -1,8 +1,4 @@
 """Read live sources and write minimized operation receipts under owner RLS."""
-import base64
-import hashlib
-import hmac
-import json
 import time
 from datetime import datetime
 from uuid import UUID, uuid4
@@ -12,31 +8,28 @@ from sqlalchemy.exc import DBAPIError
 
 from ..domain.auth import AuthRejected
 from .auth_deadlines import remaining
+from .catalog_projection import LIVE_CLASSES, LIVE_COURSES
+from .page_cursor import PageCursor
 from .task_sources import PgTaskSources
 
 
-SEARCH = """
+SEARCH = f"""
 WITH live_classes AS (
-    SELECT s.* FROM class_sessions s
-    WHERE s.owner_id=:owner AND classroom_web_qa_class_live(s.id)
-      AND (CAST(:course AS uuid) IS NULL OR s.course_id=:course)
+    SELECT s.id,s.owner_id,s.title,s.course_id,s.adopted_transcript_version_id FROM ({LIVE_CLASSES}) s
+    WHERE (CAST(:course AS uuid) IS NULL OR s.course_id=:course)
       AND (CAST(:classroom AS uuid) IS NULL OR s.id=:classroom)
 ), matched AS (
     SELECT 'course' AS kind, c.id, NULL::uuid AS classroom, c.name AS title,
            c.name AS source, NULL::uuid AS revision, 'course/'||c.id AS locator
-    FROM courses c JOIN semesters s ON (s.owner_id,s.id)=(c.owner_id,c.semester_id)
-    WHERE :courses AND c.owner_id=:owner AND c.deleted_at IS NULL AND s.deleted_at IS NULL
+    FROM ({LIVE_COURSES}) c
+    WHERE :courses
       AND (CAST(:course AS uuid) IS NULL OR c.id=:course)
       AND (CAST(:classroom AS uuid) IS NULL OR EXISTS (SELECT FROM live_classes l WHERE l.course_id=c.id))
-      AND NOT EXISTS (SELECT FROM deletion_tombstones t WHERE t.owner_id=c.owner_id
-          AND ((t.resource_type='course' AND t.resource_id=c.id)
-            OR (t.resource_type='semester' AND t.resource_id=s.id)
-            OR (t.resource_type='account' AND t.resource_id=c.owner_id)))
       AND lower(c.name) LIKE lower(:pattern) ESCAPE '!'
     UNION ALL
     SELECT 'class_session', s.id, s.id, s.title, s.title, NULL, 'classroom/'||s.id
-    FROM live_classes s JOIN class_sessions c ON (c.owner_id,c.id)=(s.owner_id,s.id)
-    WHERE :classrooms AND c.deleted_at IS NULL AND lower(c.title) LIKE lower(:pattern) ESCAPE '!'
+    FROM live_classes s
+    WHERE :classrooms AND lower(s.title) LIKE lower(:pattern) ESCAPE '!'
     UNION ALL
     SELECT 'transcript_segment', f.segment_id, s.id, s.title, f.body, f.id,
            'transcript/'||s.id||'/'||a.version_id||'/'||f.segment_id
@@ -60,7 +53,7 @@ WITH live_classes AS (
         SELECT value FROM (
           VALUES (0,0,0,r.body_markdown), (0,0,1,r.personal_note), (0,0,2,d.title)
           UNION ALL
-          SELECT section.rank, entry.ordinal, field.rank, field.value #>> '{}'
+          SELECT section.rank, entry.ordinal, field.rank, field.value #>> '{{}}'
           FROM (VALUES (1,r.structured_content->'notes'), (2,r.structured_content->'cards')) section(rank,items)
             CROSS JOIN LATERAL jsonb_array_elements(
               CASE WHEN jsonb_typeof(section.items)='array' THEN section.items ELSE '[]'::jsonb END
@@ -100,39 +93,16 @@ class PgOperationsRepository:
     def __init__(self, tx):
         self.tx = tx
         self.owner = tx.catalog.owner_id
+        self.pages = PageCursor(tx)
 
     def _execute(self, sql, **params):
         return self.tx.connection.execute(text(sql), {'owner': self.owner, **params})
 
-    def _signature(self, scope, anchor):
-        secret = self.tx.events.secret
-        if secret is None:
-            raise AuthRejected('SERVICE_DISABLED', 503)
-        binding = json.dumps([str(self.owner), scope], ensure_ascii=True, separators=(',', ':')).encode()
-        return hmac.digest(secret, b'pr11c-page-v1\0' + binding + b'\0' + anchor, hashlib.sha256)
-
-    def _cursor(self, scope, *anchor):
-        payload = '|'.join(str(part) for part in anchor).encode('ascii')
-        return base64.urlsafe_b64encode(payload + self._signature(scope, payload)).decode('ascii').rstrip('=')
-
-    def _anchor(self, cursor, scope):
-        try:
-            if not cursor or len(cursor) > 512:
-                raise ValueError()
-            raw = base64.b64decode(cursor + '=' * (-len(cursor) % 4), altchars=b'-_', validate=True)
-            payload, signature = raw[:-32], raw[-32:]
-            canonical = base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
-            if cursor != canonical or not hmac.compare_digest(signature, self._signature(scope, payload)):
-                raise ValueError()
-            return payload.decode('ascii').split('|')
-        except (ValueError, UnicodeError):
-            raise AuthRejected('VALIDATION_FAILED', 422) from None
-
     def page_cursor(self, scope, *anchor):
-        return self._cursor(scope, int(time.time()) + 3600, *anchor)
+        return self.pages.encode(scope, int(time.time()) + 3600, *anchor)
 
     def page_anchor(self, cursor, scope):
-        expires, *anchor = self._anchor(cursor, scope)
+        expires, *anchor = self.pages.decode(cursor, scope)
         if int(expires) <= time.time():
             raise AuthRejected('CURSOR_EXPIRED', 409)
         return anchor
@@ -147,7 +117,7 @@ class PgOperationsRepository:
         scope = ['search', query, str(course), str(classroom), limit]
         kind, last, revision = '', ZERO, ZERO
         if 'cursor' in params:
-            kind, last, revision = self._anchor(params['cursor'], scope)
+            kind, last, revision = self.pages.decode(params['cursor'], scope)
             last, revision = UUID(last), UUID(revision)
         if course:
             self.tx.catalog.get_course(course)
@@ -173,7 +143,7 @@ class PgOperationsRepository:
         cursor = None
         if len(rows) > limit:
             row = rows[limit - 1]
-            cursor = self._cursor(scope, row['kind'], row['id'], row['revision'] or ZERO)
+            cursor = self.pages.encode(scope, row['kind'], row['id'], row['revision'] or ZERO)
         return {'items': items, 'next_cursor': cursor}
 
     @staticmethod
@@ -187,13 +157,13 @@ class PgOperationsRepository:
         scope = ['notifications', limit]
         after, identity = None, None
         if 'cursor' in params:
-            stamp, identity = self._anchor(params['cursor'], scope)
+            stamp, identity = self.pages.decode(params['cursor'], scope)
             after, identity = datetime.fromisoformat(stamp), UUID(identity)
         rows = self._execute(f"""SELECT {NOTIFICATION_FIELDS} FROM notifications
             WHERE owner_id=:owner AND (CAST(:after AS timestamptz) IS NULL OR (created_at,id)<(:after,:id))
             ORDER BY created_at DESC,id DESC LIMIT :limit""",
             after=after, id=identity, limit=limit + 1).mappings().all()
-        cursor = self._cursor(scope, rows[limit - 1]['created_at'].isoformat(), rows[limit - 1]['id']) \
+        cursor = self.pages.encode(scope, rows[limit - 1]['created_at'].isoformat(), rows[limit - 1]['id']) \
             if len(rows) > limit else None
         return {'items': [self._notification(row) for row in rows[:limit]], 'next_cursor': cursor}
 
