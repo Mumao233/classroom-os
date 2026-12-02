@@ -193,13 +193,13 @@ def test_deletion_gate_closes_api_routes_under_either_mount_convention(root, sen
     def failure(error, request_id):
         return PlainTextResponse(error.code, status_code=error.status)
 
-    closed = DeletionGate(app, deletion=SimpleNamespace(ready=False), failure=failure, prefix=BASE)
+    closed = DeletionGate(app, deletion=SimpleNamespace(admission=lambda: None), failure=failure, prefix=BASE)
     for route in ('/search', '/notifications', '/media/assets/x', '/sync/bootstrap'):
         scope = {'type': 'http', 'method': 'GET', 'path': sent_prefix + BASE + route, 'root_path': root,
                  'query_string': b'', 'headers': []}
         assert drive(closed, scope) == [(503, b'')]
     assert reached == []
-    opened = DeletionGate(app, deletion=SimpleNamespace(ready=True), failure=failure, prefix=BASE)
+    opened = DeletionGate(app, deletion=SimpleNamespace(admission=lambda: '1'), failure=failure, prefix=BASE)
     assert drive(opened, {'type': 'http', 'method': 'GET', 'path': sent_prefix + BASE + '/search',
                           'root_path': root, 'query_string': b'', 'headers': []}) == [(200, b'')]
 

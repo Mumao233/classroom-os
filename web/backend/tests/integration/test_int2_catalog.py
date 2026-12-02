@@ -452,11 +452,11 @@ def test_anonymous_meta_publishes_one_immutable_policy_and_old_consent_is_reject
             conn.exec_driver_sql(statement)
 
 
-def test_catalog_read_and_write_obey_restore_gate_and_strict_queries(catalog, monkeypatch):
+def test_catalog_read_and_write_obey_restore_gate_and_strict_queries(catalog):
     m = catalog
     error(m.client.get(BASE + '/courses', params=[('limit', '1'), ('limit', '2')]), 422, 'VALIDATION_FAILED')
     error(m.client.get(BASE + '/courses', params={'limit': 101}), 422, 'VALIDATION_FAILED')
     error(m.client.get(BASE + '/me', params={'owner_id': str(m.uid)}), 422, 'VALIDATION_FAILED')
-    monkeypatch.setattr(m.deletion, 'ready', False)
+    m.deletion.reconcile(admit=False)
     error(m.client.get(BASE + '/courses'), 503, 'SERVICE_DISABLED')
     error(patch(m, '/me', dict(base_revision=1, nickname='Synthetic')), 503, 'SERVICE_DISABLED')
