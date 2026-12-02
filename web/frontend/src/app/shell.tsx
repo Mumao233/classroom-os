@@ -40,15 +40,18 @@ export type NavItem = (typeof baseNav)[number];
 export const navigation = (admin: boolean): NavItem[] => admin ? [...baseNav, adminNav] : baseNav;
 
 export type Appearance = { theme: Theme; setTheme: (value: Theme) => void; effects: Effects; setEffects: (value: Effects) => void; resolved: 'day' | 'night' };
+/** A browser may refuse storage, or have none left: the choice then lasts as long as the page. */
+const remembered = (key: string) => { try { return localStorage.getItem(key); } catch { return null; } };
+const remember = (key: string, value: string) => { try { localStorage.setItem(key, value); } catch { /* optional */ } };
 /** Theme and effects are device settings without private content, applied to the document at once. */
 export function useAppearance(): Appearance {
-  const [theme, setTheme] = useState<Theme>(() => { const stored = localStorage.getItem('aurora-theme'); return stored === 'day' || stored === 'night' ? stored : 'system'; });
-  const [effects, setEffects] = useState<Effects>(() => localStorage.getItem('aurora-effects') === 'reduced' ? 'reduced' : 'normal');
+  const [theme, setTheme] = useState<Theme>(() => { const stored = remembered('aurora-theme'); return stored === 'day' || stored === 'night' ? stored : 'system'; });
+  const [effects, setEffects] = useState<Effects>(() => remembered('aurora-effects') === 'reduced' ? 'reduced' : 'normal');
   const [systemNight, setSystemNight] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches);
   useEffect(() => { const media = matchMedia('(prefers-color-scheme: dark)'); const update = () => setSystemNight(media.matches); media.addEventListener('change', update); return () => media.removeEventListener('change', update); }, []);
   const resolved = theme === 'system' ? (systemNight ? 'night' : 'day') : theme;
-  useEffect(() => { document.documentElement.dataset.theme = resolved; localStorage.setItem('aurora-theme', theme); }, [theme, resolved]);
-  useEffect(() => { document.documentElement.dataset.effects = effects; localStorage.setItem('aurora-effects', effects); }, [effects]);
+  useEffect(() => { document.documentElement.dataset.theme = resolved; remember('aurora-theme', theme); }, [theme, resolved]);
+  useEffect(() => { document.documentElement.dataset.effects = effects; remember('aurora-effects', effects); }, [effects]);
   return { theme, setTheme, effects, setEffects, resolved };
 }
 

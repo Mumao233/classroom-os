@@ -1,5 +1,5 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { BrowserRouter, Route, useLocation } from 'react-router';
+import { BrowserRouter, Link, Route, useLocation } from 'react-router';
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import type { components } from '../generated/openapi';
 import type { AuthClient } from '../api/auth-client';
@@ -148,6 +148,12 @@ function Content(host: WorkspaceHost) {
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, [unsafe]);
+  // Reads that failed while the service was away are not repeated by themselves. The session is checked first.
+  const wasOnline = useRef(online);
+  useEffect(() => {
+    if (online && !wasOnline.current) hostRef.current.onVerify();
+    wasOnline.current = online;
+  }, [online]);
   const adminReauth = useMemo(() => createHttpAdminReauth(api, () => session.user.role === 'admin' ? session.user.id : null), [api, session.user.role, session.user.id]);
 
   const appData: AppData = {
@@ -199,5 +205,6 @@ function SecurityPage({ children, unsafe, onLeave }: { children: ReactNode; unsa
   const leave = useRef(onLeave);
   leave.current = onLeave;
   useEffect(() => () => leave.current(), []);
-  return <>{unsafe && <p className={styles.panel} role="alert">课堂仍在采集，或还有录音没有上传完。现在退出登录会丢失尚未上传的录音，请先结束课堂并等待上传完成。</p>}{children}</>;
+  // On a phone the navigation has no place for the settings.
+  return <><nav className={styles.accountNav} aria-label="账号"><Link to="/settings/profile">个人设置</Link></nav>{unsafe && <p className={styles.panel} role="alert">课堂仍在采集，或还有录音没有上传完。现在退出登录会丢失尚未上传的录音，请先结束课堂并等待上传完成。</p>}{children}</>;
 }

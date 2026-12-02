@@ -19,9 +19,10 @@ const messages: Record<string,string> = {
   AUTH_CONTEXT_EXPIRED:'登录或验证流程已过期，请重新登录。',
 };
 
-/** Signed-in tabs of this browser share one cookie: a new sign-in anywhere is announced to all of them. */
+/** Signed-in tabs of this browser share one cookie: a sign-in or the end of a session is announced to all of them. */
 const SIGN_IN_CHANNEL='classroom-os-sign-in';
 const VERIFY_INTERVAL_MS=5000;
+const MAIL_PATHS={'/reset-password':'reset','/verify-email':'verify','/confirm-email':'confirm_email'} as const;
 
 /**
  * Sign-in, recovery and account security. With `workspace`, a signed-in account sees the application and
@@ -40,14 +41,23 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   const [more,setMore]=useState<{sessions:string|null;devices:string|null}>({sessions:null,devices:null});
   const [mode,setMode]=useState<'login'|'register'|'forgot'|'reset'|'verify'|'confirm_email'>('login'),[linkToken,setLinkToken]=useState('');
   const [mailIntent,setMailIntent]=useState<{mode:'reset'|'verify'|'confirm_email';token:string}|null>(null);
-  const lastUser=useRef<string|null>(null);
+  const last=useRef<{user:string;session:string}|null>(null);
   const adopt=useCallback((value:S['SessionContext'])=>{
-    // Another account never starts on a page address of the previous one. This happens before its router mounts.
-    if(lastUser.current&&lastUser.current!==value.user.id)history.replaceState(null,'','/');
-    lastUser.current=value.user.id;setSession(value);
+    const before=last.current;
+    last.current={user:value.user.id,session:value.session_id};
+    // Another account never starts on a page address of the previous one, and no account on a used email link.
+    // This happens before its router mounts.
+    if((before&&before.user!==value.user.id)||location.pathname in MAIL_PATHS)history.replaceState(null,'','/');
+    if(before&&before.session!==value.session_id){
+      setSeed(null);setSessions([]);setDevices([]);setMore({sessions:null,devices:null});setNewEmail('');
+      setPassword('');setCode('');setNewPassword('');setNewCode('');setMessage('');
+      // Codes shown only once stay in front of their own account, also after it signed in again elsewhere.
+      if(before.user!==value.user.id)setCodes([]);
+    }
+    setSession(value);
   },[]);
   useEffect(()=>{
-    const mailMode={'/reset-password':'reset','/verify-email':'verify','/confirm-email':'confirm_email'}[location.pathname] as 'reset'|'verify'|'confirm_email'|undefined;
+    const mailMode=MAIL_PATHS[location.pathname as keyof typeof MAIL_PATHS] as 'reset'|'verify'|'confirm_email'|undefined;
     const token=new URLSearchParams(location.hash.slice(1)).get('token');
     if(mailMode&&token){history.replaceState(null,'',location.pathname);if(/^[A-Za-z0-9_-]{43}$/.test(token))setMailIntent({mode:mailMode,token});}
     const client=new AuthClient();api.current=client;let active=true;
@@ -56,7 +66,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     return ()=>{active=false;client.clear();};
   },[reload,adopt]);
   const held=useRef<S['SessionContext']|null>(null);held.current=session;
-  const verifying=useRef(false),[verified,setVerified]=useState(0);
+  const verifying=useRef(false),verifyAgain=useRef(false),[verified,setVerified]=useState(0);
   const sessionEnded=useCallback(()=>{
     if(!held.current)return;
     held.current=null;
@@ -66,32 +76,48 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   },[]);
   const verify=useCallback(async()=>{
     const current=api.current,before=held.current;
-    if(!current||!before||verifying.current)return;
+    if(!current||!before)return;
+    // The question already sent may have been answered before whatever asks for another one.
+    if(verifying.current){verifyAgain.current=true;return;}
     verifying.current=true;
     try {
-      const now=await current.bootstrap();
-      if(api.current!==current||held.current!==before)return;
-      if(!now)sessionEnded();
-      else if(now.session_id!==before.session_id)adopt(now);
-      else setVerified(value=>value+1);
+      do {
+        verifyAgain.current=false;
+        const now=await current.currentSession();
+        if(api.current!==current||held.current?.session_id!==before.session_id)return;
+        if(!now){sessionEnded();return;}
+        adopt(now);
+        if(now.session_id!==before.session_id)return;
+        setVerified(value=>value+1);
+      } while(verifyAgain.current);
     } catch {/* unreachable: nothing changes, and the workspace shows that it is offline */}
     finally{verifying.current=false;}
   },[sessionEnded,adopt]);
   const signedIn=session?.session_id;
   useEffect(()=>{
     if(!workspace||!signedIn)return;
-    let last=Date.now();
-    const onReturn=()=>{if(document.visibilityState!=='visible'||Date.now()-last<VERIFY_INTERVAL_MS)return;last=Date.now();void verify();};
+    let asked=Date.now(),later:ReturnType<typeof setTimeout>|undefined;
+    const onReturn=()=>{
+      if(document.visibilityState!=='visible')return;
+      const wait=asked+VERIFY_INTERVAL_MS-Date.now();
+      clearTimeout(later);
+      if(wait>0){later=setTimeout(onReturn,wait);return;}
+      asked=Date.now();void verify();
+    };
     const channel=typeof BroadcastChannel==='undefined'?null:new BroadcastChannel(SIGN_IN_CHANNEL);
     if(channel){channel.onmessage=event=>{if(event.data!==signedIn)void verify();};channel.postMessage(signedIn);}
     window.addEventListener('focus',onReturn);document.addEventListener('visibilitychange',onReturn);
-    return ()=>{channel?.close();window.removeEventListener('focus',onReturn);document.removeEventListener('visibilitychange',onReturn);};
+    return ()=>{clearTimeout(later);channel?.postMessage(null);channel?.close();window.removeEventListener('focus',onReturn);document.removeEventListener('visibilitychange',onReturn);};
   },[workspace,signedIn,verify]);
   useEffect(()=>{if(screen==='login'&&mailIntent){setMode(mailIntent.mode);setLinkToken(mailIntent.token);}},[screen,mailIntent]);
   const client=()=>{if(!api.current)throw new AuthError('STORAGE_UNAVAILABLE');return api.current;};
   async function run(action:()=>Promise<void>) {
     setBusy(true);setMessage('');
     try{await action();}catch(error){
+      // The answer belongs to a session this page no longer shows.
+      if(error instanceof AuthError && error.code==='STALE_ACCOUNT')return;
+      // A refused or lost request that would have ended the session: only the server knows whether it still exists.
+      if(held.current&&api.current&&!api.current.signedIn&&!(error instanceof AuthError&&error.code==='AUTH_CONTEXT_EXPIRED'))await verify();
       if(error instanceof AuthError && error.code==='AUTH_CONTEXT_EXPIRED') {
         setSession(null);setChallenge(null);setSeed(null);setCodes([]);setSessions([]);setDevices([]);
         setScreen('loading');setReload(value=>value+1);

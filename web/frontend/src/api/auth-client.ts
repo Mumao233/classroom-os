@@ -54,6 +54,7 @@ export class AuthClient {
   private receiver?: CryptoKeyPair;
   private recovery?: Recovery;
   private session: S['SessionContext'] | null = null;
+  private lastSessionId: string | null = null;
   private sessionListeners = new Set<(session: S['SessionContext'] | null) => void>();
   constructor(private transport: typeof fetch = fetch) {}
   private publishSession(session: S['SessionContext'] | null) {
@@ -119,13 +120,24 @@ export class AuthClient {
     }
     return value as T;
   }
-  async bootstrap() {
+  /** False from the moment a session-ending request is sent until the server confirms the session again. */
+  get signedIn() { return this.session !== null; }
+  /** The session the cookie belongs to now. `null` is the server's own answer, whatever happens afterwards. */
+  async currentSession() {
     try {
       const session = await this.request<S['SessionContext']>('/auth/session');
       if (!object(session) || !exact(session,['user','device_id','session_id','csrf_token']) || !user(session.user) || !uuid(session.device_id) || !uuid(session.session_id) || !token(session.csrf_token)) throw new AuthError('OUTPUT_INVALID');
+      // An answer to the previous session's request never reaches the next one.
+      if (this.lastSessionId !== null && this.lastSessionId !== session.session_id) this.generation++;
+      this.lastSessionId = session.session_id;
       this.csrf = session.csrf_token; this.publishSession(session); return session;
     } catch (e) { if (!(e instanceof AuthError) || e.status !== 401) throw e; }
-    await this.refreshCsrf(); return null;
+    return null;
+  }
+  async bootstrap() {
+    const session = await this.currentSession();
+    if (!session) await this.refreshCsrf();
+    return session;
   }
   async refreshCsrf() {
     const value = await this.request<S['CsrfBootstrap']>('/auth/csrf');
