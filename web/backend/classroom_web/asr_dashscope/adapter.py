@@ -122,7 +122,7 @@ class DashScopeAdapter:
         if self._state != 'idle' or self._disposed:
             raise ProtocolError('adapter already used')
         if (type(config) is not dict or not _CONFIG_FIELDS <= config.keys()
-                or config.keys() - (_CONFIG_FIELDS | {'mode'})):
+                or config.keys() - (_CONFIG_FIELDS | {'mode', 'language'})):
             raise ProtocolError('invalid start config')
         if config.get('mode', 'synthetic') != 'synthetic':
             raise ProtocolError('real ASR is disabled pending verified billing bounds and approval')
@@ -131,6 +131,7 @@ class DashScopeAdapter:
         session = uid(config['class_session_id'])
         epoch = uid(config['capture_epoch_id'])
         stream = StreamIdentity(**{field: config[field] for field in _ID_FIELDS})
+        command = run_task(stream.provider_task_id, language=config.get('language', 'auto'))
         if stream.provider_task_id in (session, epoch):
             raise ProtocolError('provider task identity must be allocated separately')
         if type(self._permit) is not SyntheticRequestPermit:
@@ -142,6 +143,7 @@ class DashScopeAdapter:
             raise ProtocolError('transport ownership unavailable') from None
 
         self._identity, self._session, self._epoch = stream, session, epoch
+        self._run_command = command
         self._loop = asyncio.get_running_loop()
         self._session_deadline = self._loop.time() + self._deadlines.session
         self._state = 'starting'
@@ -271,9 +273,8 @@ class DashScopeAdapter:
             await asyncio.shield(self._finisher)
 
     async def _send_run(self):
-        message = run_task(self._identity.provider_task_id)
         self._run_attempted = True
-        await self._transport.send_json(message, on_dispatched=self._mark_run_handoff)
+        await self._transport.send_json(self._run_command, on_dispatched=self._mark_run_handoff)
         if self._run_handoff_sequence is None:
             raise ProtocolError('transport omitted run handoff')
 

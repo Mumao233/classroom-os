@@ -52,7 +52,8 @@ class Database:
             unsafe = connection.scalar(text("""
                 SELECT r.rolsuper OR r.rolbypassrls OR EXISTS (
                     SELECT 1 FROM pg_roles reader
-                    WHERE reader.rolname IN ('classroom_web_feedback_admin','classroom_web_feedback_excerpt')
+                    WHERE reader.rolname IN ('classroom_web_feedback_admin','classroom_web_feedback_excerpt',
+                                             'classroom_web_profile_writer','classroom_web_catalog_history')
                       AND (pg_has_role(current_user, reader.oid, 'MEMBER')
                            OR pg_has_role(session_user, reader.oid, 'MEMBER'))
                 ) OR EXISTS (
@@ -67,7 +68,7 @@ class Database:
                       'qa_sources','qa_source_versions','source_snapshots','source_items','generation_plans','questions',
                       'review_batches','review_documents','review_revisions','review_document_history','review_conflicts',
                       'deletion_assets','deletion_executions','retention_policies','restore_task_quarantine',
-                      'capture_policy','consent_records','capture_epochs','capture_leases','capture_gaps',
+                      'capture_policy','capture_consent_texts','consent_records','capture_epochs','capture_leases','capture_gaps',
                       'audio_chunks','capture_epoch_state','capture_recovery_grants','audio_chunk_state',
                       'asr_streams','asr_dispatches','asr_final_segments',
                       'filetrans_approvals','filetrans_runs','filetrans_versions','filetrans_segments',
@@ -79,7 +80,7 @@ class Database:
                 ) FROM pg_roles r WHERE r.rolname=current_user
             """))
             if unsafe is not False:
-                raise PermissionError("runtime must not be superuser, BYPASSRLS, table owner or a feedback reader")
+                raise PermissionError("runtime must not be privileged, a table owner, feedback reader or catalog function owner")
             connection.execute(text("SET LOCAL search_path = public, pg_temp"))
             connection.execute(text("SET LOCAL timezone = 'UTC'"))
             from .auth_deadlines import remaining
@@ -89,7 +90,7 @@ class Database:
             remaining()
 
     @contextmanager
-    def transaction(self, context: OwnerContext, *, isolation_level='READ COMMITTED'):
+    def transaction(self, context: OwnerContext, *, isolation_level='READ COMMITTED', profile_write=False):
         """Commit once; any exception, including deferred constraints, rolls back."""
         from .repositories import PgCatalogRepository, PgTombstoneRepository
         from .task_events import PgEventRepository, PgReceiptRepository
@@ -103,7 +104,9 @@ class Database:
             if not connection.scalar(text("SELECT classroom_web_owner_active()")):
                 raise InactiveOwner("principal is missing or inactive")
             try:
-                connection.execute(text("SELECT classroom_web_lock_owner()"))
+                owner_lock = ("SELECT classroom_web_catalog_lock_profile()" if profile_write
+                              else "SELECT classroom_web_lock_owner()")
+                connection.execute(text(owner_lock))
             except DBAPIError as error:
                 # A user can become unavailable while FOR SHARE waits behind
                 # an identity update. Treat that exact lock-boundary rejection
@@ -184,7 +187,7 @@ class Database:
         self.engine.dispose()
 
     @contextmanager
-    def authorized_transaction(self, principal, *, isolation_level='READ COMMITTED',activity=False):
+    def authorized_transaction(self, principal, *, isolation_level='READ COMMITTED',activity=False, profile_write=False):
         """Web authorization port. PR-03b must supply verified session evidence.
 
         Activation does not return a Principal. Worker/internal OwnerContext UoW
@@ -195,7 +198,8 @@ class Database:
         if not isinstance(principal, Principal):
             raise AuthorizationDenied()
         try:
-            with self.transaction(OwnerContext(principal.user_id), isolation_level=isolation_level) as tx:
+            with self.transaction(OwnerContext(principal.user_id), isolation_level=isolation_level,
+                                  profile_write=profile_write) as tx:
                 now = tx.connection.scalar(text('SELECT clock_timestamp()'))
                 if principal.expires_at <= now or not tx.connection.scalar(text(
                         'SELECT classroom_web_principal_valid(:uid,:epoch,:role)'),

@@ -22,6 +22,7 @@ from jsonschema import Draft202012Validator,FormatChecker
 from ..domain.auth import AuthRejected,AuthReply,BrowserContext
 from ..domain.identity import IdentityRejected
 from ..infrastructure.auth_deadlines import DEADLINE,remaining
+from .catalog_http import REVISION_WRITES, normalize_revision, register_catalog
 
 PREFIX='/api/web/v1'
 # Opaque to clients: rank, creation time in microseconds and row id of the last item served.
@@ -60,10 +61,12 @@ def strict_json(raw, *, operation_id=None):
         return value
     def reject(_):raise ValueError('nonfinite JSON')
     try:
-        exact = operation_id in ADMIN_INTEGER_FIELDS or operation_id == 'reauthenticate'
+        exact = operation_id in ADMIN_INTEGER_FIELDS or operation_id in REVISION_WRITES or operation_id == 'reauthenticate'
         value=json.loads(raw.decode('utf8'),object_pairs_hook=pairs,parse_constant=reject,
                          parse_float=Decimal if exact else float)
-        if exact:
+        if operation_id in REVISION_WRITES:
+            normalize_revision(value)
+        elif exact:
             normalize_admin_write_integer(operation_id, value)
         def scalars(node):
             if isinstance(node, Decimal):
@@ -101,14 +104,14 @@ def failure(error,request_id):
         headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
 
 
-def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admission=None,cache=None,media=None,media_spool_directory=None,billing=None,billing_admin=None,qa=None,review=None,deletion=None,capture=None,sync=None,portable=None,portable_transfers=None,portable_jobs=None,asr=None,asr_worker=None,filetrans=None,filetrans_worker=None,operations=None):
+def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admission=None,cache=None,media=None,media_spool_directory=None,billing=None,billing_admin=None,qa=None,review=None,deletion=None,capture=None,sync=None,portable=None,portable_transfers=None,portable_jobs=None,asr=None,asr_worker=None,filetrans=None,filetrans_worker=None,operations=None,catalog=None):
     parsed=urlsplit(origin)
     if parsed.scheme!='https' or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:raise ValueError('one exact HTTPS origin is required')
     if contract.get('info', {}).get('version') != '0.5.0':
         raise ValueError('approved HTTP contract 0.5.0 required')
     from .operations_http import OperationsRoutes, SearchQueryRedaction
     from .asgi_paths import route_path
-    operation_routes = OperationsRoutes(operations, auth, contract, deletion, business, asr, filetrans, review)
+    operation_routes = OperationsRoutes(operations, auth, contract, deletion, business, asr, filetrans, review, catalog)
     if asr is not None and (asr.capture is not capture or asr.auth is not auth):
         raise ValueError('ASR requires the same capture and auth services')
     if asr_worker is not None and (asr is None or asr_worker.service is not asr or not asr.enabled):
@@ -187,6 +190,8 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         # Route-relative path: under an ASGI root_path, request.url.path carries the mount prefix.
         route=route_path(request.scope)
         limit=131072 if route==PREFIX+'/feedback' else 32768 if route==PREFIX+'/auth/reauth' else 16384
+        if operation_id == 'writeCourseMaterial':
+            limit = 32_000_000  # Full syllabus and 2,000 glossary entries, including escaped Unicode.
         if review is not None and (route == PREFIX+'/review-documents'
                 or re.fullmatch(re.escape(PREFIX)+r'/review-documents/[0-9a-fA-F-]{36}/personal-revisions', route)):
             limit=2_000_000
@@ -316,7 +321,7 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
     selected=set(reads)|set(changes)|{'/auth/login','/auth/login/mfa','/auth/logout','/auth/reauth','/auth/register','/auth/verify-email','/auth/resend-verification',
         '/auth/password/forgot','/auth/password/reset','/auth/email/confirm','/auth/recovery/enroll','/auth/recovery/confirm','/ws-tickets',
         '/me/sessions/{session_id}/revoke','/me/devices/{device_id}/revoke'}
-    if business is not None:selected.add('/courses/{course_id}')
+    if business is not None and catalog is None:selected.add('/courses/{course_id}')
     selected.update(qa_paths)
     selected.update(review_paths)
     selected.update(sync_paths)
@@ -336,7 +341,7 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         selected.add('/me/cache-unlock')
         if cache.allow_recovery and contract.get('x-pr05a-candidate') is True:
             selected.add('/me/cache-recover')
-    def endpoint(path,method,operation):
+    def endpoint(path,method,operation,service=None):
         success=next(k for k in operation['responses'] if k.startswith('2'))
         response_schema=operation['responses'][success]['content']['application/json']['schema']
         schema=operation.get('requestBody',{}).get('content',{}).get('application/json',{}).get('schema')
@@ -352,13 +357,13 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
             entered=time.monotonic();deadline=entered+(120 if path == '/imports/preview' and portable_jobs is not None else 5);deadline_token=DEADLINE.set(deadline);dispatched=False
             try:
                 secure(request,write=method!='get');ctx=request_context(request);key=None;body={};params=dict(request.path_params)
-                if path in admin_paths:
+                if path in admin_paths or service is not None:
                     for item in operation.get('parameters', []):
                         if item.get('in') == 'path':
                             check(item['schema'], params[item['name']])
                 if path in operation_routes.paths:
                     params.update(operation_routes.query(request, operation, method, check))
-                if (path in review_paths or path in sync_paths or path in asr_paths or path in filetrans_paths
+                if (service is not None or path in review_paths or path in sync_paths or path in asr_paths or path in filetrans_paths
                         or operation['operationId'] in ('adminListUsers', 'adminListInvitations')) and method == 'get':
                     query_schemas = {item['name']: item['schema'] for item in operation.get('parameters', [])
                                      if item.get('in') == 'query'}
@@ -415,7 +420,7 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                             from zoneinfo import ZoneInfo
                             params['period_start']=datetime.fromisoformat(pairs[0][1]).replace(tzinfo=ZoneInfo('Asia/Shanghai')).isoformat()
                         except ValueError:raise AuthRejected('VALIDATION_FAILED',422) from None
-                if path=='/courses/{course_id}':
+                if service is None and path=='/courses/{course_id}':
                     pairs=list(request.query_params.multi_items())
                     if pairs:
                         if len(pairs)!=1 or pairs[0][0]!='revision' or not pairs[0][1].isascii() or not pairs[0][1].isdecimal() or not 1<=int(pairs[0][1])<=9007199254740991:raise AuthRejected('VALIDATION_FAILED',422)
@@ -455,7 +460,11 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                 if not slots.acquire(False):raise AuthRejected('RATE_LIMITED',429)
                 context=copy_context()
                 def work():
-                    try:remaining();return dispatch(path,ctx,body,key,params,method,operation['operationId'])
+                    try:
+                        remaining()
+                        if service is not None:
+                            return service.dispatch(operation['operationId'], ctx, body, key, params)
+                        return dispatch(path,ctx,body,key,params,method,operation['operationId'])
                     finally:slots.release()
                 try:future=workers.submit(context.run,work)
                 except BaseException:slots.release();raise
@@ -488,6 +497,8 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                     or (path in sync_paths and method=='patch')):
                 app.add_api_route(PREFIX+path,endpoint(path,method,operation),methods=[method.upper()])
     operation_routes.register(app, PREFIX, endpoint)
+    if catalog is not None:
+        register_catalog(app, PREFIX, endpoint, service=catalog, auth=auth, deletion=deletion, contract=contract)
 
     if deletion is not None:
         # Covers every API route, including media and the event socket.
@@ -595,4 +606,6 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         finally:
             if permit:permit.__exit__(None,None,None)
     app.add_middleware(SearchQueryRedaction, path=PREFIX+'/search')
+    if catalog is not None:
+        app.add_middleware(SearchQueryRedaction, path=PREFIX+'/courses')
     return app
