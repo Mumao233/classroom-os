@@ -295,6 +295,14 @@ END $f$;
 ALTER FUNCTION billing_api.lock_adjustment_key(uuid,uuid) OWNER TO classroom_billing_control;
 REVOKE ALL ON FUNCTION billing_api.lock_adjustment_key(uuid,uuid) FROM PUBLIC;
 
+CREATE FUNCTION billing_api.lock_adjustment_actor(p_actor uuid) RETURNS uuid
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $f$
+  SELECT id FROM public.users WHERE id=p_actor FOR KEY SHARE
+$f$;
+ALTER FUNCTION billing_api.lock_adjustment_actor(uuid) OWNER TO classroom_web_session_writer;
+REVOKE ALL ON FUNCTION billing_api.lock_adjustment_actor(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION billing_api.lock_adjustment_actor(uuid) TO classroom_billing_control;
+
 CREATE FUNCTION billing_api.adjust_quota(p_actor uuid,p_op uuid,p_quota uuid,p_delta bigint,p_reason text) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,billing_control AS $f$
 DECLARE q public.quota_periods%ROWTYPE;old billing_control.audit%ROWTYPE;detail jsonb;
@@ -304,6 +312,11 @@ BEGIN
   -- Caller sets only a verified target owner scope. Runtime has no EXECUTE.
   SELECT * INTO STRICT q FROM public.quota_periods WHERE id=p_quota;
   detail:=jsonb_build_object('quota_id',p_quota,'delta',p_delta);
+  -- Take the actor's FK lock before the idempotency key and budget. HTTP
+  -- already holds both user rows in UUID order before validating its session.
+  IF billing_api.lock_adjustment_actor(p_actor) IS NULL THEN
+    RAISE EXCEPTION 'quota adjustment actor does not exist' USING ERRCODE='23503';
+  END IF;
   IF billing_api.lock_adjustment_key(p_actor,p_op) THEN
     SELECT * INTO STRICT old FROM billing_control.audit WHERE action='quota_adjustment' AND actor_id=p_actor AND op_id=p_op;
     IF old.reason<>p_reason OR old.detail<>detail THEN RAISE EXCEPTION 'IDEMPOTENCY_MISMATCH';END IF;
@@ -324,4 +337,4 @@ END $f$;
 ALTER FUNCTION billing_api.adjust_quota(uuid,uuid,uuid,bigint,text) OWNER TO classroom_billing_control;
 REVOKE ALL ON FUNCTION billing_api.adjust_quota(uuid,uuid,uuid,bigint,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION billing_api.adjust_quota(uuid,uuid,uuid,bigint,text) TO classroom_billing_operator;
-COMMENT ON FUNCTION billing_api.adjust_quota(uuid,uuid,uuid,bigint,text) IS 'classroom-admin-0.4.0-sql-4';
+COMMENT ON FUNCTION billing_api.adjust_quota(uuid,uuid,uuid,bigint,text) IS 'classroom-admin-0.4.0-sql-5';

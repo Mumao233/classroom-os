@@ -12,6 +12,7 @@ import pytest
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
+from classroom_web.domain.data import OwnerContext
 from classroom_web.infrastructure.auth_crypto import digest
 from test_authentication import BASE, auth
 from test_billing_integration import fee_api, fee_control, headers, pg, prove, sign_in
@@ -98,6 +99,72 @@ def test_status_write_can_finish_while_quota_waits_for_its_lower_uuid_recipient(
     with database.connect() as db:
         assert db.scalar(bucket_count, dict(id=recipient.a.uid)) == 0
         assert db.scalar(sa.text('SELECT state FROM users WHERE id=:id'), dict(id=actor.a.uid)) == 'disabled'
+
+
+@pytest.mark.parametrize('fee_api', ['formal'], indirect=True)
+def test_direct_operator_adjustment_locks_actor_before_key_and_budget(fee_api, ordered_admins):
+    control = fee_api.c
+    operator_actor, owner = ordered_admins  # The status write locks the lower UUID first.
+    actor_id, owner_id = operator_actor.a.uid, owner.a.uid
+    with control.pg.admin.begin() as db:
+        revision = db.scalar(sa.text("UPDATE users SET role='admin' WHERE id=:id RETURNING revision"),
+                             dict(id=actor_id))
+        quota_id = db.execute(sa.text("""INSERT INTO quota_periods(id,owner_id,resource,period_start,period_end,limit_value)
+            SELECT gen_random_uuid(), :owner, 'interactive_month_count', period_start, period_end, 20
+            FROM billing_control.platform_budgets WHERE clock_timestamp() >= period_start AND clock_timestamp() < period_end
+            RETURNING id"""), dict(owner=owner_id)).scalar_one()
+    patch = dict(base_revision=revision, status='active', reason='Synthetic status confirmation')
+    payload = signed_write(owner, 'adminUpdateUser', dict(kind='user', id=str(actor_id)), patch)
+    operation = uuid4()
+    worker_pids = Queue()
+
+    def announce(db):
+        db.exec_driver_sql("SET LOCAL lock_timeout='15s'")
+        worker_pids.put(db.scalar(sa.text('SELECT pg_backend_pid()')))
+
+    def write_status():
+        with control.gateway.engine.begin() as db:
+            announce(db)
+            return db.scalar(sa.text('SELECT billing_api.apply_admin(CAST(:payload AS jsonb))'), dict(payload=payload))
+
+    def adjust():
+        with control.operator.begin() as db:
+            db.execute(sa.text("SELECT set_config('app.owner_id',:owner,true)"), dict(owner=str(owner_id)))
+            announce(db)
+            db.execute(sa.text("SELECT billing_api.adjust_quota(:actor,:op,:quota,3,'Synthetic operator adjustment')"),
+                       dict(actor=actor_id, op=operation, quota=quota_id))
+
+    def wait_for_blocker(db, worker, blocker):
+        pid = worker_pids.get(timeout=5)
+        deadline = monotonic() + 5
+        while blocker not in db.scalar(sa.text('SELECT pg_blocking_pids(:pid)'), dict(pid=pid)):
+            assert not worker.done(), f'expected backend {pid} to wait for {blocker}, got {worker.result()}'
+            assert monotonic() < deadline, f'backend {pid} did not wait for {blocker}'
+        return pid
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with control.pg.db.transaction(OwnerContext(owner_id)) as reader:
+            # The owner holds its user row. The status write holds the operator's row
+            # while waiting for the owner. The direct adjustment then waits for status.
+            db = reader.connection
+            reader_pid = db.scalar(sa.text('SELECT pg_backend_pid()'))
+            status = pool.submit(write_status)
+            status_pid = wait_for_blocker(db, status, reader_pid)
+            adjustment = pool.submit(adjust)
+            operator_pid = wait_for_blocker(db, adjustment, status_pid)
+            key_held = db.scalar(sa.text("""SELECT EXISTS(SELECT FROM pg_locks
+                WHERE pid=:pid AND locktype='advisory' AND granted)"""), dict(pid=operator_pid))
+            # On the old order the adjustment already held the budget. This read
+            # closed the cycle and PostgreSQL selected a deadlock victim (40P01).
+            buckets = reader.billing.quota()['buckets']
+            assert next(b['limit'] for b in buckets if b['kind'] == 'interactive_month_count') == 20
+        changed = status.result(timeout=15)
+        assert (changed['id'], changed['revision']) == (str(actor_id), revision + 1)
+        adjustment.result(timeout=15)
+    assert not key_held
+    with control.pg.admin.connect() as db:
+        assert db.scalar(sa.text('SELECT limit_value FROM quota_periods WHERE id=:id'), dict(id=quota_id)) == 23
+        assert db.scalar(sa.text('SELECT count(*) FROM quota_adjustments WHERE op_id=:op'), dict(op=operation)) == 1
 
 
 @pytest.mark.parametrize('fee_api', ['formal'], indirect=True)

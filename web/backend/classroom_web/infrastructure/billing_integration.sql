@@ -354,6 +354,10 @@ BEGIN
   END IF;
   IF s IS NULL OR s->>'role'<>'admin' OR s->>'mfa_level'<>'totp' THEN RETURN jsonb_build_object('error','FORBIDDEN');END IF;
   uid:=(s->>'owner_id')::uuid;
+  -- Older gateways bound these proofs to the actor but omitted target_id on apply.
+  IF action IN ('adminUpdateSwitches','adminAdjustQuota') AND NOT (p ? 'target_id') THEN
+    target:=uid;
+  END IF;
   IF action IS NULL OR target IS NULL OR op IS NULL
     OR action NOT IN ('adminUpdateSwitches','adminAdjustQuota','adminUpdateUser','adminCreateInvitation','adminRevokeInvitation','adminReissueInvitation')
     OR b->>'reason' IS NULL OR length(b->>'reason') NOT BETWEEN 1 AND 500 OR length(btrim(b->>'reason'))=0 THEN
@@ -541,7 +545,14 @@ BEGIN
   RETURN answer;
 END $f$;
 ALTER FUNCTION billing_api.threshold_messages(uuid) OWNER TO classroom_billing_control;
+-- Generate once so two databases built from the same SQL have different IDs.
+DO $install$
+BEGIN
+  EXECUTE format('CREATE FUNCTION billing_api.installation_id() RETURNS uuid
+    LANGUAGE sql IMMUTABLE RETURN %L::uuid', pg_catalog.gen_random_uuid());
+END $install$;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA billing_api FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION billing_api.installation_id() TO classroom_web_runtime;
 GRANT EXECUTE ON FUNCTION billing_api.execution_metadata(uuid),billing_api.pending_fee_tasks() TO classroom_billing_reconciler;
 GRANT EXECUTE ON FUNCTION billing_api.maintain_period(uuid),billing_api.threshold_messages(uuid) TO classroom_billing_operator;
 
@@ -555,4 +566,4 @@ BEGIN
     END IF;
 END
 $filetrans$;
-COMMENT ON FUNCTION billing_api.apply_admin(jsonb) IS 'classroom-admin-0.4.0-sql-4';
+COMMENT ON FUNCTION billing_api.apply_admin(jsonb) IS 'classroom-admin-0.4.0-sql-5';

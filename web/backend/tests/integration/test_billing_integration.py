@@ -62,8 +62,8 @@ def installed_fee_control(pg):
             connection.exec_driver_sql(f'CREATE ROLE "{name}" LOGIN {inherit} NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS')
             if key=='gateway':
                 connection.exec_driver_sql(f'GRANT USAGE ON SCHEMA billing_api TO "{name}"')
-                for function in ('issue_admin_proof','apply_admin','read_admin'):
-                    connection.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION billing_api.{function}(jsonb) TO "{name}"')
+                for signature in ('issue_admin_proof(jsonb)', 'apply_admin(jsonb)', 'read_admin(jsonb)', 'installation_id()'):
+                    connection.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION billing_api.{signature} TO "{name}"')
             else:
                 role = 'classroom_web_scheduler' if key=='scheduler' else 'classroom_billing_'+key
                 connection.exec_driver_sql(f'GRANT {role} TO "{name}"')

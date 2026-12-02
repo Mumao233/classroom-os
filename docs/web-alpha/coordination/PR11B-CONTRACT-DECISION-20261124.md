@@ -153,6 +153,16 @@ PR-08c 移植包组 15 项通过、1 项失败。5 GB 导入池用例在并发�
 | 5 | P3 | Mock 和表单的邮箱校验没有把本地部分限制在 64 字符以内，真实服务会拒绝。 | Mock 和表单都加上这一限制。 |
 | 6 | 环境 | PR-08c 的 5 GB 池用例在 VMware 来宾上时好时坏：11-27 出现锁超时或写对象 `503`，干净基线同样失败；12-01 一轮通过。 | 单独排查来宾 I/O 与 SeaweedFS，或调整该用例。 |
 
+第 1–5 项已在分支 `fix/web-pr11b-followups` 修复。第 6 项仍开放。
+
+1. `adjust_quota` 先锁操作者，再锁幂等键和预算。三连接回归为 `test_direct_operator_adjustment_locks_actor_before_key_and_budget`。
+2. 旧版开关与额度写入省略 `target_id` 时，`apply_admin` 使用已验证的管理员 ID，邀请操作仍要求显式目标。回归为 `test_legacy_apply_without_target_accepts_account_writes` 和 `test_apply_without_target_rejects_invitation_creation`。
+3. 管理路由挂载时核对网关与运行时的安装 UUID；网关在事务中持有随机 advisory 锁，运行时拿不到才算同一在线数据库（排除恢复出的克隆库）；运行时须有额度投影所需的函数和表权限，且事务不能只读。另有回归 `test_admin_mount_refuses_runtime_on_a_clone_with_the_same_installation_id`、`test_admin_mount_refuses_read_only_runtime_transactions`、`test_admin_mount_refuses_runtime_without_quota_projection_grant`。回归为 `test_admin_mount_refuses_other_runtime_installation`、`test_admin_mount_refuses_runtime_without_authorize_quota_execute` 和 `test_admin_mount_accepts_matching_runtime_installation`。
+4. 邀请编号尾号相同时显示完整 ID；回复丢失的创建提示完整 ID，并直接对该行提供重新签发。
+5. 表单和 Mock 都把邮箱本地部分限制在 64 个码点以内。
+
+前端 9 项的修法见 [PR-11b 前端验收记录](../../../web/frontend/PR11B-ACCEPTANCE.md)。
+
 另有一项限制：本 PR 之前写下的邀请创建回执不含邀请 ID，重放这类回执时 `conflict_id` 为空，界面退回到通用提示。前端页面的 9 项遗留问题见 [PR-11b 前端验收记录](../../../web/frontend/PR11B-ACCEPTANCE.md)。
 
 ## 第 0 轮独立复审核实 · 2026-11-24

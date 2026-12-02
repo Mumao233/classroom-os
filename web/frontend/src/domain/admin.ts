@@ -96,6 +96,30 @@ export const operationLabel: Record<string, string> = {
 export const targetTypeLabel: Record<string, string> = { user: '用户', invitation: '邀请', platform: '平台' };
 /** Short, stable, non-secret reference of an invitation, shown in its list row and in audit records. */
 export const invitationRef = (id: string) => `#${id.replace(/-/g, '').slice(-6)}`;
+/**
+ * Labels for invitations shown together: the short reference, or the full ID for every invitation whose
+ * short reference is shared by another one on screen (two rows must never look like the same invitation).
+ */
+export function invitationRefs(ids: Iterable<string>): Map<string, string> {
+  const unique = [...new Set(ids)];
+  const counts = new Map<string, number>();
+  for (const id of unique) counts.set(invitationRef(id), (counts.get(invitationRef(id)) ?? 0) + 1);
+  return new Map(unique.map(id => [id, (counts.get(invitationRef(id)) ?? 0) > 1 ? id : invitationRef(id)]));
+}
+
+/**
+ * Email of an email-bound invitation, checked as registration's normalize_email does where that is
+ * possible without IDNA: at most 254 code points, exactly one `@`, a local part of 1–64 code points, no
+ * white space or control character, a dotted domain.
+ */
+export function invitationEmailValid(value: string): boolean {
+  const points = [...value];
+  if (points.length > 254 || points.some(ch => /\s/u.test(ch) || ch.codePointAt(0)! < 33)) return false;
+  const parts = value.split('@');
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts as [string, string];
+  return [...local].length >= 1 && [...local].length <= 64 && /^[^.]+(\.[^.]+)+$/.test(domain);
+}
 
 /** Seconds between the worker's last heartbeat and the health check; null when it never reported. */
 export function heartbeatAge(health: Pick<S['AdminHealth'], 'checked_at' | 'worker_heartbeat_at'>): number | null {

@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
+import { ApiClientError } from '../../api/client';
 import type { components } from '../../generated/openapi';
 import { additionalUnits, bucketLabel, formatUnits, isDurationBucket, reasonError, roleLabel, statusLabel } from '../../domain/admin';
 import { formatDate, formatDateTime } from '../../domain/dashboard';
-import { useAdminAccessLost, useAdminUserQuota, useAdminUsers, useAdminWrite } from '../../features/admin';
+import { isAdminDenial, useAdminAccessLost, useAdminUserQuota, useAdminUsers, useAdminWrite } from '../../features/admin';
 import { ReadOnlyWhile, readableCache, useMe } from '../../features/data';
 import { Badge, Empty } from '../common';
 import { AdminActionDialog, AdminData, AdminPage, ReasonField } from './AdminShell';
@@ -46,12 +47,18 @@ function UsersBody() {
       </AdminData>
     </section>
     {quotaUser && users.data?.items.find(user => user.id === quotaUser.id)?.status === 'active' && <QuotaPanel key={quotaUser.id} user={quotaUser} onClose={() => setQuotaUser(null)} />}
-    {statusTarget && <StatusDialog key={`${statusTarget.id}:${statusTarget.revision}`} user={statusTarget} onClose={() => setStatusTarget(null)} />}
+    {statusTarget && <StatusDialog key={statusTarget.id} user={statusTarget} latest={readableCache(users)?.items.find(item => item.id === statusTarget.id)} reload={() => void users.refetch()} onClose={() => setStatusTarget(null)} />}
   </ReadOnlyWhile>;
 }
 
-function StatusDialog({ user, onClose }: { user: S['User']; onClose: () => void }) {
-  const next = user.status === 'active' ? 'disabled' : 'active';
+/**
+ * The status change chosen when the dialog opened (stop or restore) stays fixed. After a CAS conflict the
+ * reason is kept and the request is rebased onto the re-read revision, once the operator has compared it.
+ */
+function StatusDialog({ user, latest, reload, onClose }: { user: S['User']; latest: S['User'] | undefined; reload: () => void; onClose: () => void }) {
+  const [from] = useState(user.status);
+  const next = from === 'active' ? 'disabled' : 'active';
+  const [base, setBase] = useState(user);
   const [reason, setReason] = useState('');
   const write = useAdminWrite<S['AdminUserPatch'], S['User']>({
     operationId: 'adminUpdateUser', targetId: () => user.id,
@@ -64,16 +71,36 @@ function StatusDialog({ user, onClose }: { user: S['User']; onClose: () => void 
     onSuccess: onClose,
   });
   const error = reasonError(reason);
+  // Rebased onto a revision where the change no longer applies (e.g. another administrator already did it).
+  const applicable = base.status === from;
+  // Rebase only onto a read that reached the revision the conflict named (when the server named one).
+  const conflictRevision = write.error instanceof ApiClientError ? write.error.currentRevision : null;
+  const rebaseReady = latest !== undefined && latest.revision > base.revision && (conflictRevision === null || latest.revision >= conflictRevision);
   return <AdminActionDialog open onClose={onClose} write={write} danger={next === 'disabled'}
     title={next === 'disabled' ? `停用账号 ${user.email}` : `恢复账号 ${user.email}`}
     description={next === 'disabled' ? '停用后该账号的全部会话立即失效，不能再登录；数据保留，可以再恢复。' : '恢复后该账号可以重新登录，原有数据不变。'}
-    prepare={<ReasonField id="user-status-reason" value={reason} onChange={setReason} error={error} />}
-    prepareValid={error === null} build={() => ({ base_revision: user.revision, status: next, reason })} />;
+    prepare={<>
+      {!applicable && <p className={styles.error} data-testid="user-status-not-applicable">该账号当前为“{statusLabel[base.status]}”，这项操作已不适用。</p>}
+      <ReasonField id="user-status-reason" value={reason} onChange={setReason} error={error} />
+    </>}
+    conflict={{
+      ready: rebaseReady,
+      detail: latest && rebaseReady ? <p className={styles.muted} data-testid="user-status-latest">最新状态：{statusLabel[latest.status]}（版本 {latest.revision}）。理由已保留，核对后可以按最新状态重新提交。</p> : null,
+      rebase: () => { if (latest) setBase(latest); },
+      reload,
+    }}
+    prepareValid={error === null && applicable} build={() => ({ base_revision: base.revision, status: next, reason })} />;
 }
 
 function QuotaPanel({ user, onClose }: { user: S['User']; onClose: () => void }) {
   const quota = useAdminUserQuota(user.id);
   const [bucket, setBucket] = useState<S['QuotaBucket'] | null>(null);
+  // A refused quota read (e.g. NOT_FOUND once the account is no longer active) closes the adjustment it
+  // was opened from: no limit read before the refusal stays on screen. A transport failure keeps the draft.
+  const refused = quota.isError && isAdminDenial(quota.error);
+  useEffect(() => { if (refused) setBucket(null); }, [refused]);
+  // The dialog shows the latest readable bucket, not the copy taken when it was opened.
+  const live = bucket ? readableCache(quota)?.buckets.find(item => item.kind === bucket.kind && item.period_start === bucket.period_start) : undefined;
   return <ReadOnlyWhile stale={quota.isError}><section className={styles.panel} aria-labelledby="admin-quota-title" data-testid="admin-quota">
     <div className={styles.sectionHead}><h2 id="admin-quota-title">{user.email} 的额度</h2><button type="button" className={styles.buttonGhost} onClick={onClose}>收起</button></div>
     <AdminData query={quota} label="正在读取额度…">{view => <>
@@ -89,7 +116,7 @@ function QuotaPanel({ user, onClose }: { user: S['User']; onClose: () => void })
         </tr>)}</tbody>
       </table></div>
     </>}</AdminData>
-    {bucket && <AdjustDialog key={`${bucket.kind}:${bucket.period_start}`} user={user} bucket={bucket} onClose={() => setBucket(null)} />}
+    {bucket && live && !refused && <AdjustDialog key={`${bucket.kind}:${bucket.period_start}`} user={user} bucket={live} onClose={() => setBucket(null)} />}
   </section></ReadOnlyWhile>;
 }
 

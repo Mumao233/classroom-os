@@ -1,4 +1,5 @@
 import type { components } from '../generated/openapi';
+import { invitationEmailValid } from '../domain/admin';
 
 /**
  * PR-11b development-only operations backend (PR11B-SCOPE-GAPS.md). It returns only the metadata
@@ -59,7 +60,8 @@ const token = () => { const bytes = crypto.getRandomValues(new Uint8Array(32)); 
 const canonical = (value: unknown): string => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
   : typeof value === 'object' && value !== null ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(',')}}` : JSON.stringify(value);
 const maskEmail = (email: string) => { const [name, domain] = email.split('@'); return `${name!.slice(0, 1)}***@${domain}`; };
-const isEmail = (value: unknown) => typeof value === 'string' && value.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+/** normalize_email without IDNA: the local part at most 64 code points, the whole address at most 254. */
+const isEmail = (value: unknown) => typeof value === 'string' && invitationEmailValid(value);
 const isUuid = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
 /** AdminWriteReason (0.4.0): 1–500 code points, one character outside the listed white space, no U+0000. */
 // The contract pattern names these control characters as white space on purpose.
@@ -67,19 +69,128 @@ const isUuid = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{8}-[0
 const REASON_VISIBLE = /[^\u0009-\u000D\u001C-\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]/u;
 const reasonOk = (value: unknown) => typeof value === 'string' && [...value].length >= 1 && [...value].length <= 500 && REASON_VISIBLE.test(value) && !value.includes('\u0000');
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
-/**
- * Exact integer check on the raw JSON text, before it is parsed into (rounded) JavaScript numbers, as the
- * producer's strict_json does: `1.0` and `1e0` are integers, `1.0000000000000001` is not.
- */
-export function rawIntegersOk(text: string, fields: readonly string[] = ['base_revision', 'additional_units']) {
-  const pattern = new RegExp(`"(?:${fields.join('|')})"\\s*:\\s*(-?)(\\d+)(?:\\.(\\d+))?(?:[eE]([+-]?\\d+))?`, 'g');
-  for (const match of text.matchAll(pattern)) {
-    const digits = match[2]! + (match[3] ?? '');
-    const point = match[2]!.length + Number(match[4] ?? 0);
-    if (point < digits.length && /[1-9]/.test(digits.slice(Math.max(0, point)))) return false;
-  }
-  return true;
+/** Fields the producer reads exactly (http.py ADMIN_INTEGER_FIELDS), per admin operation. */
+const EXACT_INTEGER: Partial<Record<AdminOperationId, string>> = { adminUpdateUser: 'base_revision', adminUpdateSwitches: 'base_revision', adminAdjustQuota: 'additional_units' };
+/** Raw JSON value: numbers keep their lexeme, strings their decoded value, member names are decoded (escapes included). */
+type RawJson = { number: string } | { string: string } | { members: Map<string, RawJson> } | { other: true };
+// JSON forbids raw control characters inside strings.
+// eslint-disable-next-line no-control-regex
+const JSON_STRING = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
+const JSON_NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+/** Parses JSON keeping number lexemes; null when the text is not JSON or an object repeats a (decoded) member name. */
+function parseRawJson(text: string): RawJson | null {
+  let at = 0;
+  const token = (pattern: RegExp) => { pattern.lastIndex = at; const match = pattern.exec(text); if (!match) return null; at = pattern.lastIndex; return match[0]; };
+  const space = () => { token(/[ \t\n\r]*/y); };
+  const value = (depth: number): RawJson | null => {
+    if (depth > 64) return null;
+    space();
+    const head = text[at];
+    if (head === '{') {
+      at += 1; space();
+      const members = new Map<string, RawJson>();
+      if (text[at] === '}') { at += 1; return { members }; }
+      for (;;) {
+        space();
+        const name = token(JSON_STRING);
+        if (name === null) return null;
+        const decoded = JSON.parse(name) as string;
+        space();
+        if (text[at] !== ':') return null;
+        at += 1;
+        const item = value(depth + 1);
+        if (item === null || members.has(decoded)) return null;
+        members.set(decoded, item);
+        space();
+        if (text[at] === ',') { at += 1; continue; }
+        if (text[at] === '}') { at += 1; return { members }; }
+        return null;
+      }
+    }
+    if (head === '[') {
+      at += 1; space();
+      if (text[at] === ']') { at += 1; return { other: true }; }
+      for (;;) {
+        if (value(depth + 1) === null) return null;
+        space();
+        if (text[at] === ',') { at += 1; continue; }
+        if (text[at] === ']') { at += 1; return { other: true }; }
+        return null;
+      }
+    }
+    if (head === '"') { const literal = token(JSON_STRING); return literal === null ? null : { string: JSON.parse(literal) as string }; }
+    const number = token(JSON_NUMBER);
+    if (number !== null) return { number };
+    return token(/true|false|null/y) === null ? null : { other: true };
+  };
+  const result = value(0);
+  space();
+  return result !== null && at === text.length ? result : null;
 }
+const member = (node: RawJson | undefined, name: string) => node && 'members' in node ? node.members.get(name) : undefined;
+/** `1.0`, `1e0` and `10e-1` are integers; `1.0000000000000001` is not (it would round in JavaScript). */
+function exactInteger(lexeme: string) {
+  const match = /^-?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(lexeme)!;
+  const digits = match[1]! + (match[2] ?? '');
+  const point = match[1]!.length + Number(match[3] ?? 0);
+  return !(point < digits.length && /[1-9]/.test(digits.slice(Math.max(0, point))));
+}
+/**
+ * The producer's strict_json on the raw request text, before JSON.parse rounds numbers or merges repeated
+ * members: a repeated member name (after decoding escapes) is refused, and the operation's exact integer
+ * field (for `/auth/reauth`, the one of the planned body) must be an exact integer. Text that is not JSON
+ * passes here and is refused by the ordinary parse.
+ */
+export function rawIntegersOk(text: string, operation: AdminOperationId | 'reauthenticate'): boolean {
+  const root = parseRawJson(text);
+  if (root === null) { try { JSON.parse(text); } catch { return true; } return false; }
+  let body: RawJson | undefined = root;
+  let purpose: string | undefined = operation;
+  if (operation === 'reauthenticate') {
+    const planned = member(root, 'operation');
+    const named = member(planned, 'purpose');
+    purpose = named && 'string' in named ? named.string : undefined;
+    body = member(member(planned, 'candidate_parameters'), 'body');
+  }
+  const field = purpose ? EXACT_INTEGER[purpose as AdminOperationId] : undefined;
+  const number = field ? member(body, field) : undefined;
+  return !number || !('number' in number) || exactInteger(number.number);
+}
+/** The admin write a Mock request is (for the raw JSON check), `reauthenticate`, or null for other requests. */
+export function adminRequestOperation(method: string, rawPath: string): AdminOperationId | 'reauthenticate' | null {
+  // The dispatcher matches `path.split('/').filter(Boolean)`: normalise the same way, so a spelling it accepts
+  // (a trailing or doubled slash) never skips this check.
+  const path = `/${rawPath.split('/').filter(Boolean).join('/')}`;
+  if (method === 'POST' && path === '/auth/reauth') return 'reauthenticate';
+  if (method === 'PATCH' && path === '/admin/switches') return 'adminUpdateSwitches';
+  if (method === 'PATCH' && /^\/admin\/users\/[^/]+$/.test(path)) return 'adminUpdateUser';
+  if (method === 'POST' && path === '/admin/quota-adjustments') return 'adminAdjustQuota';
+  if (method === 'POST' && path === '/admin/invitations') return 'adminCreateInvitation';
+  if (method === 'POST' && /^\/admin\/invitations\/[^/]+\/revoke$/.test(path)) return 'adminRevokeInvitation';
+  if (method === 'POST' && /^\/admin\/invitations\/[^/]+\/reissue$/.test(path)) return 'adminReissueInvitation';
+  return null;
+}
+/**
+ * A timestamptz at the producer's microsecond precision (further digits rounded like PostgreSQL), or null. Two spellings
+ * of one instant compare equal; one microsecond apart they do not.
+ */
+export function timestampMicros(value: string): bigint | null {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+  if (!match) return null;
+  const millis = Date.parse(`${match[1]}${match[3]}`);
+  if (Number.isNaN(millis)) return null;
+  // ParseFractionalSecond: rint(strtod("0.<digits>") * 1e6), i.e. ties to even, in the same double arithmetic.
+  const scaled = match[2] ? Number(`0.${match[2]}`) * 1_000_000 : 0;
+  const nearest = Math.round(scaled);
+  const micros = Math.abs(scaled % 1) === 0.5 && nearest % 2 !== 0 ? nearest - 1 : nearest;
+  return BigInt(millis) * 1000n + BigInt(micros);
+}
+/** Start of the Beijing month an instant (signed microseconds) falls in; floored, so instants before 1970 stay in their month. */
+export function budgetMonthOf(micros: bigint): string {
+  const remainder = ((micros % 1000n) + 1000n) % 1000n;
+  return beijingMonthStart(new Date(Number((micros - remainder) / 1000n)).toISOString());
+}
+const samePeriod = (a: string, b: string) => { const left = timestampMicros(a); return left !== null && left === timestampMicros(b); };
 const only = (body: Record<string, unknown>, keys: string[]) => Object.keys(body).every(key => keys.includes(key));
 /** identity_api.verify_auth: the verified factor is good for 120 s, and an admin proof never outlives it. */
 const PROOF_MS = 120_000;
@@ -118,7 +229,7 @@ export function createAdminBackend(host: AdminHost, accountUsers: S['User'][]) {
   const adjustments = new Map<string, Array<{ kind: S['QuotaBucket']['kind']; period_start: string; units: number }>>();
   const withAdjustments = (userId: string, quota: S['QuotaView']): S['QuotaView'] => {
     let next = applyGates(quota);
-    for (const change of adjustments.get(userId) ?? []) next = { ...next, buckets: next.buckets.map(item => item.kind === change.kind && Date.parse(item.period_start) === Date.parse(change.period_start) ? { ...item, limit: item.limit + change.units, remaining: item.remaining + change.units } : item) };
+    for (const change of adjustments.get(userId) ?? []) next = { ...next, buckets: next.buckets.map(item => item.kind === change.kind && samePeriod(item.period_start, change.period_start) ? { ...item, limit: item.limit + change.units, remaining: item.remaining + change.units } : item) };
     return next;
   };
 
@@ -287,7 +398,10 @@ export function createAdminBackend(host: AdminHost, accountUsers: S['User'][]) {
     const prior = receipts.get(scope);
     const binding = operationOf(operationId, actorId, ACCOUNT_TARGETED.has(operationId) ? null : targetId, key as string, body);
     const proof = reauth ? proofs.get(reauth) : undefined;
-    const proofValid = (allowUsed: boolean) => proof !== undefined && (allowUsed || !proof.used) && proof.actor === actorId && proof.generation === host.sessionGeneration(actorId) && proof.expires > host.clockMs() && proof.binding === binding;
+    // billing_api.apply_admin: an expired proof is refused, except the consumed proof of a switch write
+    // whose receipt is replayed (the stored snapshot is returned).
+    const proofValid = (allowUsed: boolean) => proof !== undefined && (allowUsed || !proof.used) && proof.actor === actorId && proof.generation === host.sessionGeneration(actorId)
+      && (proof.expires > host.clockMs() || (allowUsed && proof.used && operationId === 'adminUpdateSwitches')) && proof.binding === binding;
     if (prior) {
       if (prior.body !== serialized) return fail(409, 'IDEMPOTENCY_MISMATCH', '同一操作键对应了不同的对象或内容');
       // A replay is authorised like the write: a current-session proof bound to this exact write (the
@@ -395,8 +509,13 @@ export function createAdminBackend(host: AdminHost, accountUsers: S['User'][]) {
           const target = user(body.user_id as string);
           if (target?.status !== 'active') return fail(404, 'NOT_FOUND', '用户不存在或未启用');
           const quota = quotaOf(target.id);
-          const bucket = quota.buckets.find(item => item.kind === body.bucket_kind && Date.parse(item.period_start) === Date.parse(body.period_start as string));
-          if (!bucket) return fail(422, 'VALIDATION_FAILED', '该周期没有对应的额度桶');
+          // billing_api.adjustment_period locks the month's platform budget first: a month without one fails in
+          // storage (lock_budget's SELECT STRICT, 503). Then it compares timestamptz at microsecond precision;
+          // no period is NOT_FOUND.
+          const instant = timestampMicros(body.period_start as string);
+          if (instant === null || !usage.has(budgetMonthOf(instant))) return fail(503, 'STORAGE_UNAVAILABLE', '该月份的平台预算尚未开启');
+          const bucket = quota.buckets.find(item => item.kind === body.bucket_kind && samePeriod(item.period_start, body.period_start as string));
+          if (!bucket) return fail(404, 'NOT_FOUND', '该周期没有对应的额度桶');
           const units = body.additional_units as number;
           // The resulting limit stays within the safe integer range of the public DTO.
           if (bucket.limit + units > MAX_SAFE) return fail(422, 'VALIDATION_FAILED', '调整后的额度上限超出范围');

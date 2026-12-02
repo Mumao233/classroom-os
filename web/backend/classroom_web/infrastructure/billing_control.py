@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 import os
+import secrets
 
 import sqlalchemy as sa
 from sqlalchemy.engine import make_url
@@ -12,7 +13,7 @@ from .auth_deadlines import remaining
 
 class PgBillingAdminRepository:
     OPERATIONS = frozenset(('issue_admin_proof', 'apply_admin', 'read_admin'))
-    SQL_REVISION = 'classroom-admin-0.4.0-sql-4'
+    SQL_REVISION = 'classroom-admin-0.4.0-sql-5'
 
     def __init__(self, url):
         parsed = make_url(url)
@@ -38,20 +39,34 @@ class PgBillingAdminRepository:
                 raise PermissionError('billing gateway requires a separate restricted NOINHERIT login')
             yield connection
 
-    def require_current_schema(self):
-        """Both SQL assets must be installed before any HTTP admin consumer is mounted."""
+    def require_current_schema(self, verify_runtime=None):
+        """Check both SQL assets, then let the runtime prove it reaches this same live database.
+
+        `verify_runtime(installation, challenge)` runs while this gateway transaction holds a random
+        transaction-scoped advisory lock. A runtime connected to a restored clone (same installation UUID)
+        or another cluster can take that lock itself and is refused.
+        """
+        challenge = secrets.randbits(63)
         try:
             with self._connection() as connection:
-                current = connection.scalar(sa.text("""
+                current, installation, locked = connection.execute(sa.text("""
                     SELECT pg_catalog.obj_description(pg_catalog.to_regprocedure(
                         'billing_api.adjust_quota(uuid,uuid,uuid,bigint,text)'), 'pg_proc') = :revision
                        AND pg_catalog.obj_description(pg_catalog.to_regprocedure(
-                        'billing_api.apply_admin(jsonb)'), 'pg_proc') = :revision
-                """), {'revision': self.SQL_REVISION})
-        except sa.exc.SQLAlchemyError:
-            current = False
-        if current is not True:
-            raise ValueError(f'Billing admin requires installed SQL revision {self.SQL_REVISION}. See docs/web-alpha/pr11a/README.md')
+                        'billing_api.apply_admin(jsonb)'), 'pg_proc') = :revision,
+                        billing_api.installation_id(), pg_catalog.pg_try_advisory_xact_lock(:challenge)
+                """), {'revision': self.SQL_REVISION, 'challenge': challenge}).one()
+                if current is not True or installation is None:
+                    raise ValueError(f'Billing admin requires installed SQL revision {self.SQL_REVISION}. '
+                                     'See docs/web-alpha/pr11a/README.md')
+                if locked is not True:
+                    raise ValueError('Billing admin gateway could not take its mount challenge lock.')
+                if verify_runtime is not None:
+                    verify_runtime(installation, challenge)
+        except (sa.exc.SQLAlchemyError, PermissionError):
+            raise ValueError(f'Billing admin gateway must be able to verify SQL revision {self.SQL_REVISION} '
+                             'and read billing_api.installation_id(). See docs/web-alpha/pr11a/README.md') from None
+        return installation
 
     def call(self, operation, payload):
         if operation not in self.OPERATIONS:
