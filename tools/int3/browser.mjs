@@ -20,7 +20,7 @@ try {
   let pageError = false;
   page.on('pageerror', () => { pageError = true; });
   stage = 'production-login-form';
-  await page.goto(origin + '/settings/security');
+  await page.goto(origin + '/account/security');
   await page.getByRole('heading', { name: '登录课间', exact: true }).waitFor();
   await page.getByLabel('邮箱', { exact: true }).fill(student.email);
   await page.getByLabel('密码', { exact: true }).fill(student.password);

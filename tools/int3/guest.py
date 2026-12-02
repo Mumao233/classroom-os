@@ -364,9 +364,11 @@ def run_guest(action, acceptance):
         save(evidence/'results.json', dict(synthetic=True,passed=failure is None,run=run_id,action=action,
               source=source,error=failure,python=sys.version.split()[0],provided_acceptance=acceptance.name if acceptance else None))
         with ZipFile(evidence/'evidence.zip','x') as archive:
-            for name in ('results.json','stages.jsonl','composition.json','browser.json'):
+            for name in ('results.json','stages.jsonl','composition.json','browser.json','acceptance.json'):
                 if (evidence/name).exists():
                     archive.write(evidence/name, name)
+            for picture in sorted(evidence.glob('acceptance-*.png')):
+                archive.write(picture, picture.name)
     if failure:
         print(f"INT-3 failed {failure['stage']} ({failure['error']}); evidence: {evidence}",file=sys.stderr)
     return int(failure is not None)
