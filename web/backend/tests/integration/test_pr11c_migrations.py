@@ -13,7 +13,7 @@ from test_task_migrations import previous_schema, upgrade, version
 
 
 def test_migrations_from_empty_and_previous_head(pg, previous_schema):
-    assert version(SimpleNamespace(engine=pg.admin)) == '0019_search_operations'
+    assert version(SimpleNamespace(engine=pg.admin)) == '0022_deletion_admission'
     upgrade(previous_schema, '0018_filetrans')
     assert version(previous_schema) == '0018_filetrans'
     owner = OwnerContext(previous_schema.owner_id)
@@ -32,7 +32,7 @@ def test_migrations_from_empty_and_previous_head(pg, previous_schema):
             assert sync.resolve(UUID(resolved['conflict_id']), dict(base_revision=2, resolution='use_server'),
                                 uuid4())['status'] == 'applied'
         upgrade(previous_schema, 'head')
-        assert version(previous_schema) == '0019_search_operations'
+        assert version(previous_schema) == '0022_deletion_admission'
         upgrade(previous_schema, 'head')
         with database.transaction(owner) as tx:
             operations = PgOperationsRepository(tx)

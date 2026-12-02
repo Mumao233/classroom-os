@@ -30,7 +30,7 @@ def register_capture_ws(app, *, capture, auth, admission, secure, request_contex
             secure(ws,write=True,websocket=True)
             if ws.url.query or ws.headers.get('sec-websocket-protocol')!='classroom.v1':
                 raise AuthRejected('FORBIDDEN',403)
-            capture.available()
+            await run_in_threadpool(capture.available)
             if admission is None or capture.database.cursor_secret is None:
                 raise AuthRejected('SERVICE_DISABLED',503)
             ctx=request_context(ws)

@@ -394,9 +394,9 @@ def test_unready_deletion_gate_and_classroom_deletion_prevent_dispatch(filetrans
         raise AssertionError('no object read or Filetrans submit allowed')
     monkeypatch.setattr(m.capture.store, 'read', forbidden)
     monkeypatch.setattr(w.provider, 'submit', forbidden)
-    with monkeypatch.context() as guard:
-        guard.setattr(m.deletion, 'ready', False)
-        assert not w.run_once()
+    m.deletion.reconcile(admit=False)
+    assert not w.run_once()
+    m.deletion.reconcile()
     assert delete(m, 'class_session', m.classroom.id)
     w.run_once()
     assert plan(m).json()['error']['code'] == 'GONE'

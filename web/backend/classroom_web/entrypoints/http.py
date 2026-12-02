@@ -486,7 +486,8 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                     or (path in admin_paths and method=='patch')
                     or (path in review_paths and method=='patch')
                     or (path in sync_paths and method=='patch')):
-                app.add_api_route(PREFIX+path,endpoint(path,method,operation),methods=[method.upper()])
+                app.add_api_route(PREFIX+path,endpoint(path,method,operation),methods=[method.upper()],
+                                  operation_id=operation['operationId'])
     operation_routes.register(app, PREFIX, endpoint)
 
     if deletion is not None:
@@ -561,7 +562,7 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                 except asyncio.TimeoutError:
                     pass
                 await run_in_threadpool(auth.ws_current,ctx)
-                if operations is not None and not deletion.ready:
+                if deletion is not None and not await run_in_threadpool(lambda: deletion.ready):
                     raise AuthRejected('SERVICE_DISABLED',503)
                 if event_cursor is not None:
                     from ..domain.tasks import ResyncRequired

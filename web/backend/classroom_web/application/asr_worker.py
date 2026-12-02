@@ -52,6 +52,12 @@ class AsrWorker:
             self.lifecycle.synchronize(claim.owner_id, claim.id)
 
     async def run_once(self):
+        # A sibling's startup/restore reconciliation temporarily closes capture.
+        # Leave unclaimed streams and their reservations available to resume.
+        try:
+            await asyncio.to_thread(self.service.require_enabled)
+        except AuthRejected:
+            return False
         await asyncio.to_thread(self.recover_expired)
         claims = await asyncio.to_thread(self.queue.claim, self.worker_id, lease_seconds=60, schema_version=ASR_SCHEMA)
         if not claims:

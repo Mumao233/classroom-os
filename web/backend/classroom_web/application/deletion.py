@@ -17,7 +17,7 @@ import json
 import time
 from uuid import UUID
 
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from ..domain.auth import AuthRejected, AuthReply
 from ..domain.data import Gone, InactiveOwner, NotFound, OwnerContext, RevisionConflict
@@ -71,12 +71,25 @@ class DeletionService:
         self.auth, self.database, self.queue, self.store, self.ledger = auth, database, queue, store, ledger
         self.secret, self.policy, self.clock = confirmation_secret, policy or DeletionPolicy(), clock or SystemClock()
         # Closed until reconcile() has verified the ledger and found nothing unapplied.
-        self.ready = False
+        self._verified = False
 
-    def _set_ready(self, ready):
-        self.ready = False
-        self.queue.publish_feedback_admission(ready)
-        self.ready = ready
+    @property
+    def ready(self):
+        if not self._verified:
+            return False
+        try:
+            return self.queue.admitted()
+        except (SQLAlchemyError, PermissionError):
+            # An unavailable connection, missing proof or unsafe DB identity cannot admit a read.
+            return False
+
+    def _close(self):
+        self._verified = False
+        return self.queue.close_admission()
+
+    def _open(self, verification):
+        self._verified = self.queue.open_admission(verification)
+        return self._verified
 
     @property
     def settle_seconds(self):
@@ -182,7 +195,7 @@ class DeletionService:
             except LedgerUnavailable:
                 entry = None
             except (LedgerCorrupt, LedgerConflict):
-                self._set_ready(False)
+                self._close()
                 raise AuthRejected('STORAGE_UNAVAILABLE', 503) from None
             if entry is None:
                 # Not durably accepted. Deny access locally now, in this same transaction,
@@ -240,7 +253,11 @@ class DeletionService:
         if not isinstance(owner, OwnerContext):
             raise TypeError('an authenticated OwnerContext is required')
         intent = DeletionIntent.for_scope(owner.owner_id, 'account', owner.owner_id)
-        generation = self.ledger.append(intent).generation
+        try:
+            generation = self.ledger.append(intent).generation
+        except (LedgerCorrupt, LedgerConflict):
+            self._close()
+            raise
         try:
             self._apply(intent, generation)
         except InactiveOwner:
@@ -259,7 +276,20 @@ class DeletionService:
         recorded outside the ledger store; with it a ledger that lost its newest entries
         is refused. ``admit=False`` never opens the service, whatever the outcome.
         """
-        self._set_ready(False)
+        verification = self._close()
+        try:
+            report = self._replay(witness)
+        except Exception:
+            # Another verifier could have completed while this one was reading the ledger.
+            self._close()
+            raise
+        if admit and not report['unresolved']:
+            self._open(verification)
+        else:
+            self._close()
+        return report
+
+    def _replay(self, witness):
         # Local state first: a deletion accepted between the two reads is then already in
         # the ledger read (and replayed idempotently), never local-only and "ahead".
         local = {row['intent_id']: row for row in self.queue.ledger_state()}
@@ -318,8 +348,6 @@ class DeletionService:
                     report['accepted'].append(entry.generation)
                 except (InactiveOwner, DBAPIError, ScopeExpanded, ValueError) as error:
                     report['unresolved'].append(dict(generation=None, reason=type(error).__name__))
-        if admit:
-            self._set_ready(not report['unresolved'])
         return report
 
     def expire_due(self, batch=50, rounds=20):
@@ -331,16 +359,20 @@ class DeletionService:
                 intent = DeletionIntent.for_scope(owner_id, 'media_asset', asset_id, 'expiry')
                 # The candidate list was read without locks; an upload may have completed
                 # since. Only an asset still expired under lock is journaled and revoked.
-                with self.queue.expiring(owner_id, asset_id) as (eligible, expire):
-                    if not eligible:
-                        continue
-                    try:
-                        generation = self.ledger.append(intent).generation
-                    except LedgerUnavailable:
-                        # Reads are already refused by the deadline. Revoke locally now;
-                        # reconcile() completes the acceptance before any physical work.
-                        generation = None
-                    expire(intent, generation, self.settle_seconds)
+                try:
+                    with self.queue.expiring(owner_id, asset_id) as (eligible, expire):
+                        if not eligible:
+                            continue
+                        try:
+                            generation = self.ledger.append(intent).generation
+                        except LedgerUnavailable:
+                            # Reads are already refused by the deadline. Revoke locally now;
+                            # reconcile() completes the acceptance before any physical work.
+                            generation = None
+                        expire(intent, generation, self.settle_seconds)
+                except (LedgerCorrupt, LedgerConflict):
+                    self._close()
+                    raise
                 expired += 1
             if len(due) < batch:
                 break
@@ -430,7 +462,7 @@ class RestoreCoordinator:
         The service is admitted only by the last line, after every step succeeded.
         """
         service = self.service
-        service._set_ready(False)
+        service._close()
         revoked = list(revoked_owners)
         report = {}
         # 1. The live ledger must be readable, intact and at least as long as its witness.
@@ -440,7 +472,8 @@ class RestoreCoordinator:
         report['seal'] = self.operator.seal()
         report['blocked'] = self.operator.block(revoked)
         # 3. Replay deletions and revocations recorded after the backup.
-        report['reconcile'] = service.reconcile(witness=ledger_witness, admit=False)
+        verification = service._close()
+        report['reconcile'] = service._replay(ledger_witness)
         # 4. Deadlines are evaluated against the present, not the backup time.
         report['expired'] = service.expire_due()
         # 5. Objects whose manifests are deleted or (only on request) missing.
@@ -452,7 +485,10 @@ class RestoreCoordinator:
                                and report['audit']['unaccepted_requests'] == 0
                                and report['audit']['dispatchable_tasks'] == 0
                                and report['orphans']['failed'] == 0)
-        service._set_ready(report['ready'])
+        if report['ready']:
+            report['ready'] = service._open(verification)
+        else:
+            service._close()
         return report
 
 
