@@ -1,6 +1,6 @@
 {
   "base_version": "0.5.0",
-  "base_sha256": "953329c55dc5db93569e38c7c55614511c293501ff2c8d48fa4533a8629ad21a",
+  "base_sha256": "7fa124556a969e118243e5a4b47bb74170772489af6fcc49c89045cb0f08ac0b",
   "status": "unapproved integration candidate",
   "operations": [
     "getQuota",
