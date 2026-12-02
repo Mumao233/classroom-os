@@ -573,7 +573,7 @@ describe('PR-11b #38 review round 1 regressions (mock)', () => {
 });
 
 describe('PR-11b new capture admission', () => {
-  const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'm', recovery_consent_version: 'r', asr_consent_version: 'a', confirm_takeover: false, expected_lease_id: null };
+  const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'mock-microphone-1', recovery_consent_version: 'mock-recovery-1', asr_consent_version: 'mock-asr-1', confirm_takeover: false, expected_lease_id: null };
   const command = (lease: S['CaptureLease']) => ({ capture_epoch_id: lease.capture_epoch_id, fence_token: lease.fence_token, last_local_seq: 0, last_sample: 0, client_monotonic_ms: 0 });
 
   function captureHarness() {

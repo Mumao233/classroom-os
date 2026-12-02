@@ -9,6 +9,8 @@
 - 按需解释沿成功任务的 `result_id` 读取 Question。课件图片使用冻结的图片版本。问答、解释和总结只显式新建重试 attempt，保留原风险与预留，重复计费须确认。
 - 四项 D4 操作保留路径并标注 `x-alpha-enabled: false`。事件 v1 的认证及续传命令按实际 WS 入口校正，Alpha 以整段结果显示 AI 输出。严格消费者需更新 HTTP/WS 类型、Mock 和页面，与服务成对升级或回退。
 
+- 合并前复审补登 `SOURCE_LIMIT`（429）：课堂可引用来源超过 512 项时准备请求被拒绝。已发布的问答随完整冻结来源读取，来源项缺失时 `getQuestion` 返回 409 `SOURCE_UNAVAILABLE`。
+
 [逐项裁决、生产与消费交接、待确认项](../../coordination/INT1-CONTRACT-DECISION-20261202.md)
 
 ## 0.4.0 补充 · 2026-11-27 · 新采集开关

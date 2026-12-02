@@ -17,7 +17,7 @@ function harness() {
   let key = 0;
   const call = (account: MockAccountKey, method: string, path: string, body?: unknown, query = '', idempotencyKey?: string) =>
     backend.handle(account, method, path, q(query), body, idempotencyKey ?? (method === 'GET' ? null : `00000000-0000-4000-8000-${String(++key).padStart(12, '0')}`))!;
-  const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'm', recovery_consent_version: 'r', asr_consent_version: 'a', confirm_takeover: false, expected_lease_id: null };
+  const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'mock-microphone-1', recovery_consent_version: 'mock-recovery-1', asr_consent_version: 'mock-asr-1', confirm_takeover: false, expected_lease_id: null };
   const newClass = (account: MockAccountKey = 'A', course: string = mockIds.la) => call(account, 'POST', '/class-sessions', { course_id: course, title: '第 6 讲', language: 'zh' }).body as S['ClassSession'];
   const start = (classId: string) => call('A', 'POST', `/class-sessions/${classId}/capture/acquire`, acquire).body as S['CaptureLease'];
   const stopBody = (lease: S['CaptureLease'], lastSeq = 3) => ({ capture_epoch_id: lease.capture_epoch_id, fence_token: lease.fence_token, last_local_seq: lastSeq, last_sample: lastSeq * 16000, client_monotonic_ms: 1, manifest_sha256: SHA, known_gaps: [] });
@@ -433,7 +433,7 @@ describe('PR-10a review round 3 regressions', () => {
     let resumes = 0;
     const bindLease = (lease: CaptureBinding) => { state.captureEpochId = lease.captureEpochId; state.fenceToken = lease.fenceToken; state.lastSeq = 0; state.lastSample = 0; return true; };
     const shell = {
-      deviceId: h.acquire.device_id, consent: { microphone: 'm', recovery: 'r', asr: 'a' }, now: () => 1,
+      deviceId: h.acquire.device_id, consent: { microphone: 'mock-microphone-1', recovery: 'mock-recovery-1', asr: 'mock-asr-1' }, now: () => 1,
       capture: {
         bound: () => state.captureEpochId ? { classId: state.classId, captureEpochId: state.captureEpochId, fenceToken: state.fenceToken, active: state.active, flows: { ...created.flows, capture: state.active ? (state.paused ? 'paused' : 'recording') : 'ended' }, leaseLost: false, classroomRevoked: false, lastSeq: state.lastSeq, lastSample: state.lastSample } : null,
         start: (_classId: string, lease: CaptureBinding) => { bindLease(lease); state.active = true; state.paused = false; return true; },

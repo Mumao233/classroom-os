@@ -26,7 +26,7 @@ describe('PR-10a classroom mock responses conform to contract 0.2.1', () => {
 
     const created = ok('ClassSession', call('POST', '/class-sessions', { course_id: mockIds.la, title: '契约检查', language: 'auto' }));
     const id = created.id as string;
-    const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'm', recovery_consent_version: 'r', asr_consent_version: 'a', confirm_takeover: false, expected_lease_id: null };
+    const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'mock-microphone-1', recovery_consent_version: 'mock-recovery-1', asr_consent_version: 'mock-asr-1', confirm_takeover: false, expected_lease_id: null };
     const lease = ok('CaptureLease', call('POST', `/class-sessions/${id}/capture/acquire`, acquire));
     const conflict = call('POST', `/class-sessions/${id}/capture/acquire`, acquire);
     expect(conflict).toMatchObject({ status: 409, body: { error: { code: 'LEASE_CONFLICT', conflict_id: lease.id } } });
