@@ -186,6 +186,27 @@ def test_revocation_blocks_answer_snapshot_task_and_receipt_replay(qa_api):
     assert prepare(api, key=key).status_code in (404, 409)
 
 
+def test_published_answer_requires_its_complete_frozen_sources(qa_api):
+    api = qa_api
+    plan = prepare(api).json()
+    task = execute(api, plan).json()
+    run_worker(api)
+    task = api.client.get(BASE + '/tasks/' + task['id']).json()
+    question = '/questions/' + task['result_id']
+    assert api.client.get(BASE + question).status_code == 200
+    with api.a.pg.admin.begin() as connection:
+        # A historical snapshot that lost one frozen row; the source itself is still visible.
+        connection.execute(sa.text('SET LOCAL session_replication_role=replica'))
+        removed = connection.execute(sa.text('DELETE FROM source_items WHERE snapshot_id=:snapshot AND source_id=:source'),
+                                     dict(snapshot=UUID(task['source_snapshot_id']), source=api.first.source_id))
+        assert removed.rowcount == 1
+    for path in (question, '/source-snapshots/' + task['source_snapshot_id']):
+        response = api.client.get(BASE + path)
+        assert response.status_code == 409, response.text
+        assert response.json()['error']['code'] == 'SOURCE_UNAVAILABLE'
+        assert '边际成本' not in response.text
+
+
 def test_csrf_session_and_query_validation_precede_qa_work(qa_api):
     api = qa_api
     response = api.client.post(BASE + f'/class-sessions/{api.classroom.id}/generation-plans',

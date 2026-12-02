@@ -397,7 +397,7 @@ describe('PR-10b mock: third-round review findings', () => {
 });
 
 describe('PR-10b mock: fourth-round review findings', () => {
-  const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'm', recovery_consent_version: 'r', asr_consent_version: 'a', confirm_takeover: false, expected_lease_id: null };
+  const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'mock-microphone-1', recovery_consent_version: 'mock-recovery-1', asr_consent_version: 'mock-asr-1', confirm_takeover: false, expected_lease_id: null };
   function stoppedClass(gaps: Array<{ start_sample: number; end_sample: number; reason: string }>) {
     const { backend, call } = harness();
     const created = call('A', 'POST', '/class-sessions', { course_id: mockIds.la, title: '缺口检查', language: 'auto' }).body as S['ClassSession'];
@@ -427,7 +427,7 @@ describe('PR-10b mock: fourth-round review findings', () => {
 });
 
 describe('PR-10b mock: fifth-round review finding', () => {
-  const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'm', recovery_consent_version: 'r', asr_consent_version: 'a', confirm_takeover: false, expected_lease_id: null };
+  const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'mock-microphone-1', recovery_consent_version: 'mock-recovery-1', asr_consent_version: 'mock-asr-1', confirm_takeover: false, expected_lease_id: null };
   it('a window wholly inside a reported capture gap freezes and meters nothing; a gap is never billed', () => {
     const { backend, call } = harness();
     const created = call('A', 'POST', '/class-sessions', { course_id: mockIds.la, title: '缺口计费检查', language: 'auto' }).body as S['ClassSession'];
