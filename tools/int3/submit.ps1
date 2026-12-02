@@ -55,13 +55,15 @@ try {
     Remove-Item -LiteralPath $archive -ErrorAction SilentlyContinue
 }
 @{ commit = $job.Commit; archive_sha256 = $job.Sha256 } | ConvertTo-Json | Set-Content -LiteralPath "$root\INT3-SOURCE.json" -Encoding Ascii
-$params = @{}
-foreach ($property in $job.Arguments.PSObject.Properties) { $params[$property.Name] = $property.Value }
-if ($job.Acceptance) { $params.AcceptanceScript = Join-Path $root $job.Acceptance }
+# The TEST guest runs no script files by default. Only this child process may, and only the delivered copy.
+$guest = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',"$root\tools\int3\guest.ps1")
+$params = @()
+foreach ($property in $job.Arguments.PSObject.Properties) { $params += "-$($property.Name)", $property.Value }
+if ($job.Acceptance) { $params += '-AcceptanceScript', (Join-Path $root $job.Acceptance) }
 $env:INT3_JOB_ID = $job.Tag
 $code = 1
 try {
-    & "$root\tools\int3\guest.ps1" @params
+    & powershell.exe @guest @params
     $code = $LASTEXITCODE
 } finally {
     $artifact = "$root\outputs\int3\$($job.Tag)\evidence.zip"
@@ -71,7 +73,7 @@ try {
     }
     if (!$job.Keep) {
         # Only this run's own copy: its database, object stores and dependency copy.
-        & "$root\tools\int3\guest.ps1" -Action Clean
+        & powershell.exe @guest -Action Clean
         Remove-Item -LiteralPath "$root\work" -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
