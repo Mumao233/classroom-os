@@ -1,6 +1,7 @@
 """Authenticated current catalog reads in the caller's PostgreSQL transaction."""
 from datetime import timedelta
 from hashlib import sha256
+from uuid import UUID
 
 from sqlalchemy import text
 
@@ -14,10 +15,16 @@ from .media import identifier
 
 
 CURSOR_LIFETIME = timedelta(minutes=15)
-MATERIAL_PAGE_BYTES = 4_000_000
+# Every entry is checked against the contract, so many short ones cost more than their bytes.
+MATERIAL_PAGE_BYTES = 1_000_000
 DETAILS = {'getSemester': 'semester', 'getCourse': 'course', 'getClassSession': 'class_session'}
 LISTS = {'listSemesters': 'semester', 'listCourses': 'course', 'listClassSessions': 'class_session',
          'listCourseMaterials': 'course_material_version'}
+
+
+def resource_id(value):
+    """A reference the contract already checked as a UUID; its letter case carries no meaning."""
+    return UUID(str(value))
 
 
 def _keyset(order, anchor, bindings):
@@ -34,7 +41,7 @@ def _keyset(order, anchor, bindings):
 def read_catalog(operation, tx, params):
     if operation in DETAILS:
         kind = DETAILS[operation]
-        return catalog_detail(tx, kind, identifier(params[kind + '_id']), params.get('revision'))
+        return catalog_detail(tx, kind, resource_id(params[kind + '_id']), params.get('revision'))
 
     kind = LISTS[operation]
     source, project = PROJECTIONS[kind]
@@ -46,7 +53,7 @@ def read_catalog(operation, tx, params):
     if kind == 'course':
         parent = params.get('semester_id')
         if parent is not None:
-            parent = identifier(parent)
+            parent = resource_id(parent)
         archived = params.get('archived', False)
         sort = params.get('sort', 'recent')
         query = params.get('q', '').strip()
@@ -73,7 +80,7 @@ def read_catalog(operation, tx, params):
     else:
         parent = params.get('course_id')
         if parent is not None:
-            parent = identifier(parent)
+            parent = resource_id(parent)
         scope.append(str(parent))
         if kind == 'class_session':
             source = f'SELECT s.*, coalesce(effective_start,created_at) AS sort_stamp FROM ({source}) s'
