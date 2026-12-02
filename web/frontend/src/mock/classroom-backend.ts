@@ -1,6 +1,7 @@
 import type { components } from '../generated/openapi';
 import { sha256Hex } from './sha256';
-import { numbered, slideSource, textSource } from './source-items';
+import { meta } from './fixtures';
+import { MOCK_SLIDE_SHA256, numbered, slideSource, textSource } from './source-items';
 
 /**
  * PR-10a classroom routes for the development-only Mock backend. Same rules as backend.ts:
@@ -95,8 +96,8 @@ const uuid = (prefix: string, n: number) => `${prefix}-0000-4000-8000-${n.toStri
 const hex = (n: number) => n.toString(16).padStart(64, '0');
 /** Digest of an immutable transcript revision's content (its text). */
 const segmentDigest = (segment: S['TranscriptSegment']) => sha256Hex(segment.text);
-/** Digest of an immutable slide version's content: the image bytes' digest and the applied rotation. */
-const slideDigest = (store: ClassroomStore, slide: S['Slide']) => sha256Hex(`${store.assets.find(item => item.id === slide.asset_id)?.sha256 ?? slide.asset_id}:${slide.rotation}`);
+/** Digest of a slide's image bytes. The rotation is frozen on its own and does not change it. */
+const slideDigest = (store: ClassroomStore, slide: S['Slide']) => store.assets.find(item => item.id === slide.asset_id)!.sha256;
 
 /** Moves a task's reserved quota units exactly once along its outcome. */
 function moveReservation(store: ClassroomStore, host: ClassroomHost, taskId: string, to: 'submitted' | 'settled' | 'unknown' | 'released') {
@@ -134,11 +135,12 @@ export function seedClassroom(sessionIds: { ended: string; uploadFailed: string;
   store.manifests.set(sessionIds.uploadFailed, { class_session_id: sessionIds.uploadFailed, capture_epoch_id: uuid('74000000', 2), sealed: true, expected_last_seq: 299, durable_ranges: [{ first_seq: 0, last_seq: 240 }], missing_ranges: [{ first_seq: 241, last_seq: 299 }], unknown_provider_ranges: [], audio_expires_at: null });
   store.marks.push({ id: uuid('75000000', 1), revision: 1, created_at: created, updated_at: created, class_session_id: sessionIds.ended, kind: 'unclear', note: '特征多项式的符号（合成）', understood: false,
     anchor: { kind: 'source', source_ref: { kind: 'transcript_segment', id: uuid('73000000', 3), revision_id: uuid('73100000', 3), content_sha256: hex(3) } } });
+  store.assets.push({ id: uuid('77000000', 1), revision: 1, created_at: created, updated_at: created, class_session_id: sessionIds.ended, kind: 'slide', sha256: MOCK_SLIDE_SHA256, byte_length: 10, mime_type: 'image/png', state: 'available', expires_at: null });
   store.slides.push({ id: uuid('76000000', 1), revision: 1, created_at: created, updated_at: created, class_session_id: sessionIds.ended, asset_id: uuid('77000000', 1), version_id: uuid('76100000', 1), title: '板书：特征多项式（合成）', start_ms: 40_000, end_ms: null, rotation: '0', removed: false });
   store.tasks.push(task({ id: uuid('78000000', 1), classId: sessionIds.unknownAi, kind: 'review_summary', state: 'unknown', created: '2026-10-24T03:00:00Z', mayHaveCharged: true, providerOutcome: 'unknown', snapshotId: uuid('79000000', 1) }));
   // Its frozen plan, so the snapshot resolves (a completion notice stays visible while its sources do). It froze
   // no segment or slide of the synthetic classroom; its task link stays unset so retries and results are unchanged.
-  const frozen: S['SourceSnapshot'] = { id: uuid('79000000', 1), class_session_id: sessionIds.unknownAi, snapshot_sha256: hex(4095), source_refs: [], items: [], start_ms: 0, end_ms: 0, scope_complete: true, missing_reasons: [], created_at: '2026-10-24T03:00:00Z' };
+  const frozen: S['SourceSnapshot'] = { id: uuid('79000000', 1), class_session_id: sessionIds.unknownAi, snapshot_sha256: hex(4095), source_refs: [], items: [], start_ms: null, end_ms: null, scope_complete: true, missing_reasons: [], created_at: '2026-10-24T03:00:00Z' };
   const seededPlan: S['GenerationPlan'] = { id: uuid('79100000', 1), class_session_id: sessionIds.unknownAi, kind: 'review_summary', plan_sha256: hex(8191), source_snapshot: frozen, audio_manifest_sha256: null, audio_chunk_ids: [],
     destination: MOCK_DESTINATION, prompt_version: 'mock-prompt-1', output_schema_version: 'mock-output-1', price_version: 'mock-price-1', estimated_batches: 1, maximum_cost_microyuan: '120000', quota_units: 1,
     expires_at: '2026-10-24T03:10:00Z', source_status: 'unchanged', contains_images: false };
@@ -375,6 +377,8 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
       if (!only(body, ['device_id', 'microphone_consent_version', 'recovery_consent_version', 'asr_consent_version', 'confirm_takeover', 'expected_lease_id'])
         || !isUuid(body.device_id) || typeof body.confirm_takeover !== 'boolean'
         || !['microphone_consent_version', 'recovery_consent_version', 'asr_consent_version'].every(name => typeof body[name] === 'string' && (body[name] as string).length > 0)) return h.error(400, 'VALIDATION_FAILED', '采集请求无效');
+      const consents = meta.capture_consents;
+      if (body.microphone_consent_version !== consents.microphone.version || body.recovery_consent_version !== consents.recovery.version || body.asr_consent_version !== consents.asr.version) return h.error(403, 'CONSENT_REQUIRED', '采集授权文本已更新，请重新阅读并同意');
       const holder = store.leases.values().next().value;
       const previous = holder ?? store.releasedLease;
       if (!host.newCaptureEnabled() && (holder?.class_session_id !== id || expired(holder))) return h.error(503, 'SERVICE_DISABLED', '新采集已暂停', null, { retryable: true });
@@ -583,7 +587,13 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
     });
 
     case 'POST /class-sessions/:id/generation-plans': return h.idempotent(key, `plan:${id}`, body, () => planFor(store, host, h, id, body));
-    case 'GET /generation-plans/:id': { const record = store.plans.get(id); return record && findSession(record.plan.class_session_id) ? ok({ ...record.plan, source_status: sourceStatus(store, record.plan, h.now(), findSession(record.plan.class_session_id)) }) : h.error(404, 'NOT_FOUND', '计划不存在'); }
+    case 'GET /generation-plans/:id': {
+      const record = store.plans.get(id);
+      if (!record || !findSession(record.plan.class_session_id)) return h.error(404, 'NOT_FOUND', '计划不存在');
+      const status = sourceStatus(store, record.plan, h.now(), findSession(record.plan.class_session_id));
+      // The plan embeds the frozen text: without its sources there is nothing left to read.
+      return status === 'unavailable' ? h.error(404, 'SOURCE_UNAVAILABLE', '来源已不可用') : ok({ ...record.plan, source_status: status });
+    }
     case 'POST /generation-plans/:id/execute': return h.idempotent(key, `execute:${id}`, body, () => {
       const record = store.plans.get(id);
       if (!record || !findSession(record.plan.class_session_id)) return h.error(404, 'NOT_FOUND', '计划不存在');
@@ -976,12 +986,12 @@ function planFor(store: ClassroomStore, host: ClassroomHost, h: ClassroomHelpers
     const segment = selected.find(item => ref.kind === 'transcript_segment' && item.id === ref.id);
     if (segment) return textSource(classId, ref, segment.text, segment.start_ms, segment.end_ms, segment.created_at);
     const slide = slides.find(item => item.id === ref.id)!;
-    return slideSource(classId, ref, slide, store.assets.find(item => item.id === slide.asset_id)?.sha256 ?? ref.content_sha256);
+    return slideSource(classId, ref, slide);
   }));
-  const timed = selected.filter(item => item.start_ms !== null);
-  const starts = timed.map(item => item.start_ms as number);
+  const starts = items.flatMap(item => item.start_ms === null ? [] : [item.start_ms]);
+  const ends = items.flatMap(item => item.end_ms === null ? [] : [item.end_ms]);
   const snapshot: S['SourceSnapshot'] = { id: h.newId(), class_session_id: classId, snapshot_sha256: hex(store.plans.size + 4096), source_refs: refs, items,
-    start_ms: starts.length ? Math.min(...starts) : 0, end_ms: timed.length ? Math.max(...timed.map(item => item.end_ms ?? item.start_ms ?? 0)) : 0, scope_complete: missing.length === 0, missing_reasons: missing, created_at: created };
+    start_ms: starts.length ? Math.min(...starts) : null, end_ms: ends.length ? Math.max(...ends) : null, scope_complete: missing.length === 0, missing_reasons: missing, created_at: created };
   const plan: S['GenerationPlan'] = { id: h.newId(), class_session_id: classId, kind, plan_sha256: hex(store.plans.size + 8192), source_snapshot: snapshot, audio_manifest_sha256: null, audio_chunk_ids: [],
     destination: MOCK_DESTINATION, prompt_version: 'mock-prompt-1', output_schema_version: 'mock-output-1', price_version: 'mock-price-1',
     estimated_batches: kind === 'review_summary' ? Math.max(1, Math.ceil(selected.length / 40)) : 1, maximum_cost_microyuan: kind === 'review_summary' ? '120000' : '20000', quota_units: 1,
@@ -1035,10 +1045,11 @@ export function advanceTask(store: ClassroomStore, host: ClassroomHost, h: Class
   if (next.kind === 'review_summary' && outcome === 'succeeded' && next.class_session_id) {
     // A generated summary is only a candidate; nothing becomes the adopted version automatically.
     const scope = originPlan(store, next)?.plan.source_snapshot;
-    const documentId = h.newId();
+    const documentId = next.result_id!;
+    const revisionId = h.newId();
     host.addDocument({ id: documentId, revision: 1, created_at: h.now(), updated_at: h.now(), class_session_id: next.class_session_id, kind: 'summary',
-      title: scope && !scope.scope_complete ? '课堂总结（部分范围候选）' : '课堂总结（候选）', adopted_revision_id: null, latest_personal_revision_id: null, candidate_revision_ids: [next.result_id!], understood: false, source_status: 'unchanged' });
-    host.addCandidate({ revisionId: next.result_id!, documentId, snapshot: scope ?? null, created: h.now(), rawOutputRef: h.newId() });
+      title: scope && !scope.scope_complete ? '课堂总结（部分范围候选）' : '课堂总结（候选）', adopted_revision_id: null, latest_personal_revision_id: null, candidate_revision_ids: [revisionId], understood: false, source_status: 'unchanged' });
+    host.addCandidate({ revisionId, documentId, snapshot: scope ?? null, created: h.now(), rawOutputRef: h.newId() });
   }
   if (next.class_session_id) syncAi(store, host, h, next.class_session_id);
   return next;

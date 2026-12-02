@@ -10338,6 +10338,7 @@
                   "INVALID_SCOPE",
                   "PLAN_CHANGED",
                   "RESULT_UNAVAILABLE",
+                  "SOURCE_LIMIT",
                   "SOURCE_TIME_UNALIGNED",
                   "SOURCE_TIME_UNAVAILABLE",
                   "TASK_CONFLICT",

@@ -1,6 +1,6 @@
 import type { components } from '../generated/openapi';
 import { sha256Hex } from './sha256';
-import { numbered, slideSource, textSource } from './source-items';
+import { MOCK_SLIDE_SHA256, numbered, slideSource, textSource } from './source-items';
 
 /**
  * PR-10b review routes for the development-only Mock backend: review documents, their immutable
@@ -50,7 +50,7 @@ export function seedReview(seeded: boolean): ReviewStore {
   const ended = uuid('c0000000', 1);
   const segRef = (n: number, text: string, revision = uuid('73100000', n)): S['SourceRef'] => ({ kind: 'transcript_segment', id: uuid('73000000', n), revision_id: revision, content_sha256: sha256Hex(text) });
   const lines = ['今天讨论特征值与特征向量的定义（合成）。', '若 Av 等于 λv 且 v 非零，则 λ 称为特征值（合成）。', '求特征值时先写出特征多项式（合成）。'];
-  const slideRef: S['SourceRef'] = { kind: 'slide_version', id: uuid('76000000', 1), revision_id: uuid('76100000', 1), content_sha256: sha256Hex('mock-slide:0') };
+  const slideRef: S['SourceRef'] = { kind: 'slide_version', id: uuid('76000000', 1), revision_id: uuid('76100000', 1), content_sha256: MOCK_SLIDE_SHA256 };
   const markRef: S['SourceRef'] = { kind: 'mark', id: uuid('75000000', 1), revision_id: uuid('75100000', 1), content_sha256: sha256Hex('mark') };
   const spans = [[0, 18_000], [20_000, 38_000], [40_000, 58_000]];
   const classText = (n: number, text: string, revision?: string) => textSource(ended, segRef(n, text, revision), text, spans[n - 1][0], spans[n - 1][1], '2026-10-27T07:35:00Z');
@@ -59,7 +59,7 @@ export function seedReview(seeded: boolean): ReviewStore {
   const partialRef: S['SourceRef'] = { kind: 'transcript_segment', id: uuid('73000000', 10), revision_id: uuid('73100000', 10), content_sha256: sha256Hex(partialLine) };
   store.snapshots.push(
     { id: uuid('e2000000', 1), class_session_id: ended, snapshot_sha256: sha256Hex('snapshot-1'), source_refs: [segRef(1, lines[0]), segRef(2, lines[1]), segRef(3, lines[2]), slideRef, markRef],
-      items: numbered([...lines.map((text, index) => classText(index + 1, text)), slideSource(ended, slideRef, { asset_id: uuid('77000000', 1), rotation: '0', start_ms: 40_000, end_ms: null }, slideRef.content_sha256)]), start_ms: 0, end_ms: 58_000, scope_complete: true, missing_reasons: [], created_at: '2026-10-27T07:40:00Z' },
+      items: numbered([...lines.map((text, index) => classText(index + 1, text)), slideSource(ended, slideRef, { asset_id: uuid('77000000', 1), rotation: '0', start_ms: 40_000, end_ms: null })]), start_ms: 0, end_ms: 58_000, scope_complete: true, missing_reasons: [], created_at: '2026-10-27T07:40:00Z' },
     // Frozen before segment 2 was corrected: its revision no longer matches the current one.
     { id: uuid('e2000000', 2), class_session_id: ended, snapshot_sha256: sha256Hex('snapshot-2'), source_refs: [segRef(1, lines[0]), segRef(2, oldLine, uuid('73100000', 0x99)), segRef(3, lines[2])],
       items: numbered([classText(1, lines[0]), classText(2, oldLine, uuid('73100000', 0x99)), classText(3, lines[2])]), start_ms: 0, end_ms: 58_000, scope_complete: true, missing_reasons: [], created_at: '2026-10-28T07:00:00Z' },
@@ -121,6 +121,8 @@ export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelp
     return ok({ items: items.slice(start, end), next_cursor: end < items.length ? `r${end}` : null });
   };
   const visible = () => new Map(host.visibleSessions().map(item => [item.session.id, item]));
+  /** Frozen text is served while every source is still there; a newer revision of a source does not matter. */
+  const readable = (snapshot: S['SourceSnapshot']) => !host.sourceState || snapshot.source_refs.every(ref => host.sourceState!(ref) !== 'missing');
   const findDocument = (documentId: string) => { const doc = host.documents().find(item => item.id === documentId); return doc && visible().has(doc.class_session_id) ? doc : undefined; };
   const notFound = () => h.error(404, 'NOT_FOUND', '复习资料不存在');
   const conflict = (current: { revision: number }) => h.error(409, 'REVISION_CONFLICT', '内容已在其他地方更新', current.revision);
@@ -222,7 +224,9 @@ export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelp
     });
     case 'GET /questions/:id': {
       const question = host.questions().find(item => item.id === id);
-      return question && visible().has(question.class_session_id) ? ok(question) : h.error(404, 'NOT_FOUND', '疑问不存在');
+      if (!question || !visible().has(question.class_session_id)) return h.error(404, 'NOT_FOUND', '疑问不存在');
+      const snapshot = store.snapshots.find(item => item.id === question.source_snapshot_id);
+      return snapshot && readable(snapshot) ? ok(question) : h.error(409, 'SOURCE_UNAVAILABLE', '来源已不可用');
     }
     case 'PATCH /questions/:id': return h.idempotent(key, `question-patch:${id}`, body, () => {
       const question = host.questions().find(item => item.id === id)!;
@@ -234,7 +238,8 @@ export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelp
     });
     case 'GET /source-snapshots/:id': {
       const snapshot = store.snapshots.find(item => item.id === id);
-      return snapshot && visible().has(snapshot.class_session_id) ? ok(snapshot) : h.error(404, 'NOT_FOUND', '来源快照不存在');
+      if (!snapshot || !visible().has(snapshot.class_session_id)) return h.error(404, 'NOT_FOUND', '来源快照不存在');
+      return readable(snapshot) ? ok(snapshot) : h.error(404, 'SOURCE_UNAVAILABLE', '来源已不可用');
     }
     default: return null;
   }
