@@ -20,8 +20,9 @@ for (const [path, methods] of Object.entries(document.paths)) {
     }
   }
 }
+// A server default does not make a request field required.
 const targets = [
-  [new URL('../src/generated/openapi.ts', import.meta.url), astToString(await openapiTS(openapi))],
+  [new URL('../src/generated/openapi.ts', import.meta.url), astToString(await openapiTS(openapi, { defaultNonNullable: false }))],
   [new URL('../src/generated/uuid-v4-write-keys.json', import.meta.url), JSON.stringify(v4WriteKeys, null, 2) + '\n'],
   [new URL('../src/generated/events.ts', import.meta.url), await compile(JSON.parse(await readFile(events, 'utf8')), 'WebEvent', { bannerComment: '/* Generated from the PR-01 events schema. Do not edit. */' })],
   [new URL('../src/generated/identity-control.ts', import.meta.url), await compile(JSON.parse(await readFile(control, 'utf8')), 'IdentityControlMessage', { bannerComment: '/* Generated from the approved PR-03b identity-control schema. Do not edit. */' })],

@@ -7,7 +7,6 @@ from uuid import UUID, uuid4
 
 from ..domain.auth import AuthRejected
 from ..domain.capture import DurableCaptureChunk
-from ..domain.data import Resource
 from .media_repository import PgMediaRepository
 
 
@@ -23,7 +22,7 @@ class PgCaptureRepository(PgMediaRepository):
             classroom=classroom_id).scalar_one()
 
     def scope(self, classroom, *, audio_deleted_code='GONE'):
-        self.tx.catalog._load(Resource.CLASS_SESSION, classroom, share=True)
+        self.tx.catalog.readable_class_session(classroom)
         if self.execute("""SELECT EXISTS(SELECT FROM deletion_requests WHERE owner_id=:owner
                 AND scope_type='audio' AND scope_id=:classroom)""", classroom=classroom).scalar_one():
             raise AuthRejected(audio_deleted_code, 410)

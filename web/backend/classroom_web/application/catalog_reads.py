@@ -14,6 +14,7 @@ from .media import identifier
 
 
 CURSOR_LIFETIME = timedelta(minutes=15)
+MATERIAL_PAGE_BYTES = 4_000_000
 DETAILS = {'getSemester': 'semester', 'getCourse': 'course', 'getClassSession': 'class_session'}
 LISTS = {'listSemesters': 'semester', 'listCourses': 'course', 'listClassSessions': 'class_session',
          'listCourseMaterials': 'course_material_version'}
@@ -116,12 +117,23 @@ def read_catalog(operation, tx, params):
     selection = f'SELECT * FROM ({source}) r WHERE {filters} ORDER BY {ordering} LIMIT :count'
     if kind == 'class_session':
         selection = f'{class_rows(selection)} ORDER BY {ordering}'
+    elif kind == 'course_material_version':
+        # Full versions can be very large. PostgreSQL measures the page, so bodies past the
+        # budget (and the lookahead row) never reach this process. One version always fits.
+        bindings.update(page=limit, budget=MATERIAL_PAGE_BYTES)
+        selection = f"""SELECT * FROM (
+            SELECT q.*, row_number() OVER ordered AS place, count(*) OVER () AS found,
+                sum(octet_length(syllabus)+octet_length(glossary::text)) OVER ordered AS page_bytes
+            FROM ({selection}) q WINDOW ordered AS (ORDER BY {ordering} ROWS UNBOUNDED PRECEDING)) p
+            WHERE place<=:page AND (place=1 OR page_bytes<=:budget) ORDER BY place"""
     rows = tx.connection.execute(text(selection), bindings).mappings().all()
+    more = len(rows) > limit or bool(rows) and rows[0].get('found', 0) > len(rows)
+    rows = rows[:limit]
     next_cursor = None
-    if len(rows) > limit:
-        last = rows[limit - 1]
+    if more:
+        last = rows[-1]
         values = [last[key] if last[key] is not None else '-infinity' for key in fields]
         if fields[0] == 'name':
             values[0] = sha256(values[0].encode()).hexdigest()
         next_cursor = pages.encode(scope, expiry, *values)
-    return dict(items=[project(row) for row in rows[:limit]], next_cursor=next_cursor)
+    return dict(items=[project(row) for row in rows], next_cursor=next_cursor)

@@ -5,6 +5,7 @@ from ..domain.auth import AuthRejected, AuthReply
 from ..domain.data import Gone, InactiveOwner, NotFound, RevisionConflict
 from ..domain.identity import AuthorizationDenied
 from ..domain.tasks import IdempotencyMismatch
+from ..infrastructure.auth_crypto import digest
 from .catalog_reads import read_catalog
 from .catalog_writes import read_profile, write_catalog
 
@@ -65,9 +66,9 @@ class CatalogService:
                                         {'owner': principal.user_id}):
                     raise Gone()
                 if operation == 'getMe':
-                    value = read_profile(tx)
+                    value = read_profile(tx, digest('session', ctx.session))
                 elif operation in WRITES:
-                    value = write_catalog(operation, tx, body, key, params, self.auth.crypto)
+                    value = write_catalog(operation, tx, body, key, params, digest('session', ctx.session))
                 else:
                     value = read_catalog(operation, tx, params)
             return AuthReply(value)

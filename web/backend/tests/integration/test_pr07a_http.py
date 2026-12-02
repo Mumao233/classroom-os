@@ -195,6 +195,15 @@ def test_published_answer_requires_its_complete_frozen_sources(qa_api):
     question = '/questions/' + task['result_id']
     assert api.client.get(BASE + question).status_code == 200
     with api.a.pg.admin.begin() as connection:
+        # The frozen rows are all there, but one no longer holds what was hashed.
+        connection.execute(sa.text('SET LOCAL session_replication_role=replica'))
+        altered = connection.execute(sa.text('''UPDATE source_items SET frozen_text=left(frozen_text,2),excerpt_end=excerpt_start+2
+            WHERE snapshot_id=:snapshot AND source_id=:source'''),
+            dict(snapshot=UUID(task['source_snapshot_id']), source=api.first.source_id))
+        assert altered.rowcount == 1
+    response = api.client.get(BASE + '/source-snapshots/' + task['source_snapshot_id'])
+    assert (response.status_code, response.json()['error']['code']) == (409, 'SOURCE_UNAVAILABLE')
+    with api.a.pg.admin.begin() as connection:
         # A historical snapshot that lost one frozen row; the source itself is still visible.
         connection.execute(sa.text('SET LOCAL session_replication_role=replica'))
         removed = connection.execute(sa.text('DELETE FROM source_items WHERE snapshot_id=:snapshot AND source_id=:source'),

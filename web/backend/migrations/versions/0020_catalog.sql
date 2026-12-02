@@ -1,5 +1,21 @@
 -- Run as the trusted migration principal. Fail if RLS could omit legacy rows.
 SET LOCAL row_security = off;
+-- The catalog appends material at (current revision + 1). A live course pointing below
+-- its highest revision could never be edited again, and choosing which text is current
+-- is the owner's decision. Report it before changing anything.
+DO $pointer$
+DECLARE broken uuid[];
+BEGIN
+  SELECT array_agg(c.id ORDER BY c.id) INTO broken FROM public.courses c
+    JOIN public.course_material_versions m ON (m.owner_id,m.id)=(c.owner_id,c.current_material_version_id)
+   WHERE c.deleted_at IS NULL AND m.revision<(SELECT max(v.revision) FROM public.course_material_versions v
+                                               WHERE (v.owner_id,v.course_id)=(c.owner_id,c.id));
+  IF broken IS NOT NULL THEN
+    RAISE EXCEPTION 'courses do not point at their highest material revision: %', broken
+      USING ERRCODE='55000', HINT='Append the selected material as a new highest revision for each course, then rerun 0020.';
+  END IF;
+END
+$pointer$;
 ALTER TABLE public.class_sessions ADD COLUMN language text;
 -- This is a projection backfill, including tombstoned classrooms. Preserve
 -- revisions, timestamps and sync history. The DDL lock lasts until commit.
@@ -62,28 +78,36 @@ END
 $roles$;
 GRANT USAGE ON SCHEMA public TO classroom_web_profile_writer,classroom_web_catalog_history;
 
-GRANT SELECT(id,revision,created_at,updated_at,normalized_email,profile,role,state,deleted_at),
+GRANT SELECT(id,revision,profile,state,deleted_at),
       UPDATE(profile,revision,updated_at) ON public.users TO classroom_web_profile_writer;
 CREATE POLICY catalog_profile_self ON public.users TO classroom_web_profile_writer
   USING (id=nullif(current_setting('app.owner_id',true),'')::uuid AND state='active' AND deleted_at IS NULL)
   WITH CHECK (id=nullif(current_setting('app.owner_id',true),'')::uuid AND state='active' AND deleted_at IS NULL);
-GRANT SELECT(owner_id,state) ON public.mfa_credentials TO classroom_web_profile_writer;
-CREATE POLICY catalog_profile_factor ON public.mfa_credentials FOR SELECT TO classroom_web_profile_writer
-  USING (owner_id=nullif(current_setting('app.owner_id',true),'')::uuid AND state='active');
+GRANT USAGE ON SCHEMA identity_api TO classroom_web_profile_writer;
+GRANT EXECUTE ON FUNCTION identity_api.validate_session(jsonb) TO classroom_web_profile_writer;
 
-CREATE FUNCTION public.classroom_web_catalog_me()
-RETURNS TABLE(id uuid,revision bigint,created_at timestamptz,updated_at timestamptz,email text,
-              nickname text,school text,major text,role text,status text,mfa_enabled boolean)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $me$
-  SELECT u.id,u.revision,u.created_at,u.updated_at,u.normalized_email,
-         coalesce(u.profile->>'nickname',''),coalesce(u.profile->>'school',''),coalesce(u.profile->>'major',''),
-         u.role,u.state,EXISTS(SELECT FROM public.mfa_credentials m WHERE m.owner_id=u.id AND m.state='active')
-    FROM public.users u WHERE u.id=nullif(current_setting('app.owner_id',true),'')::uuid
-      AND u.state='active' AND u.deleted_at IS NULL
+-- app.owner_id alone is available to every runtime worker. Account data needs the
+-- live browser session; the owner setting must only agree with it.
+CREATE FUNCTION public.classroom_web_catalog_session(session_hash text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $session$
+DECLARE s jsonb;
+BEGIN
+  s:=identity_api.validate_session(jsonb_build_object('token_hash',session_hash,'touch',false));
+  IF s IS NULL OR (s->>'owner_id')::uuid IS DISTINCT FROM nullif(current_setting('app.owner_id',true),'')::uuid THEN
+    RETURN NULL;
+  END IF;
+  RETURN s;
+END
+$session$;
+
+CREATE FUNCTION public.classroom_web_catalog_me(session_hash text) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $me$
+  SELECT public.classroom_web_catalog_session(session_hash)->'user'
 $me$;
 
 -- Take this as the transaction's FIRST owner lock for a profile mutation.
 -- Two concurrent profile requests must not both start with a shared row lock.
+-- It returns nothing and changes nothing, so the owner setting is sufficient.
 CREATE FUNCTION public.classroom_web_catalog_lock_profile() RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $lock$
 BEGIN
@@ -95,9 +119,14 @@ BEGIN
 END
 $lock$;
 
-CREATE FUNCTION public.classroom_web_catalog_profile(expected bigint,patch jsonb) RETURNS boolean
+CREATE FUNCTION public.classroom_web_catalog_profile(session_hash text,expected bigint,patch jsonb) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $patch$
+DECLARE s jsonb;
 BEGIN
+  s:=public.classroom_web_catalog_session(session_hash);
+  IF s IS NULL THEN
+    RAISE EXCEPTION 'a live session is required' USING ERRCODE='42501';
+  END IF;
   IF expected IS NULL OR expected<1 OR patch IS NULL OR jsonb_typeof(patch)<>'object' OR patch='{}'::jsonb
      OR patch-ARRAY['nickname','school','major']<>'{}'::jsonb THEN
     RAISE EXCEPTION 'invalid profile patch' USING ERRCODE='22023';
@@ -107,18 +136,19 @@ BEGIN
     RAISE EXCEPTION 'invalid profile value' USING ERRCODE='22023';
   END IF;
   UPDATE public.users u SET profile=u.profile || patch,revision=u.revision+1,updated_at=clock_timestamp()
-    WHERE u.id=nullif(current_setting('app.owner_id',true),'')::uuid AND u.state='active'
+    WHERE u.id=(s->>'owner_id')::uuid AND u.state='active'
       AND u.deleted_at IS NULL AND u.revision=expected;
   RETURN FOUND;
 END
 $patch$;
-ALTER FUNCTION public.classroom_web_catalog_me() OWNER TO classroom_web_profile_writer;
+ALTER FUNCTION public.classroom_web_catalog_session(text) OWNER TO classroom_web_profile_writer;
+ALTER FUNCTION public.classroom_web_catalog_me(text) OWNER TO classroom_web_profile_writer;
 ALTER FUNCTION public.classroom_web_catalog_lock_profile() OWNER TO classroom_web_profile_writer;
-ALTER FUNCTION public.classroom_web_catalog_profile(bigint,jsonb) OWNER TO classroom_web_profile_writer;
-REVOKE ALL ON FUNCTION public.classroom_web_catalog_me(),public.classroom_web_catalog_lock_profile(),
-    public.classroom_web_catalog_profile(bigint,jsonb) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.classroom_web_catalog_me(),public.classroom_web_catalog_lock_profile(),
-    public.classroom_web_catalog_profile(bigint,jsonb) TO classroom_web_runtime;
+ALTER FUNCTION public.classroom_web_catalog_profile(text,bigint,jsonb) OWNER TO classroom_web_profile_writer;
+REVOKE ALL ON FUNCTION public.classroom_web_catalog_session(text),public.classroom_web_catalog_me(text),
+    public.classroom_web_catalog_lock_profile(),public.classroom_web_catalog_profile(text,bigint,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.classroom_web_catalog_me(text),public.classroom_web_catalog_lock_profile(),
+    public.classroom_web_catalog_profile(text,bigint,jsonb) TO classroom_web_runtime;
 
 -- Content visibility can change after transcription or plan preparation. A
 -- language change only needs existence of same-owner historical evidence.

@@ -65,7 +65,7 @@ class CacheKeyService:
         with self.repository.authorized(principal, authorization) as (tx, grant):
             if classroom is not None:
                 # Catalog lookup enforces the existing owner/ancestor/tombstone chain.
-                tx.catalog.get_class_session(classroom)
+                tx.catalog.readable_class_session(classroom, share=False)
                 if self.recording_authorizer is None:
                     raise AuthRejected("SERVICE_DISABLED", 503)
                 self.recording_authorizer.authorize(tx.connection, principal, classroom)

@@ -116,6 +116,24 @@ def test_cursor_binds_owner_parent_operation_filters_and_sort_even_after_expiry(
             assert (error.value.code, error.value.status) == ('VALIDATION_FAILED', 422)
 
 
+def test_material_history_pages_stop_at_the_byte_budget(pg, owners, tree, monkeypatch):
+    monkeypatch.setattr(pg.db, 'cursor_secret', b'synthetic-int2-pagination-secret-key')
+    monkeypatch.setattr(catalog_reads, 'MATERIAL_PAGE_BYTES', 10_000)
+    with pg.db.transaction(owners.a) as tx:
+        # Revisions 2 to 5 from oldest to newest: small, small, over budget alone, medium.
+        for revision, size in enumerate((4_000, 4_000, 20_000, 9_000), 1):
+            tx.catalog.update_material(tree.course.id, revision, syllabus='x'*size, glossary=[], language='auto')
+        params, pages = dict(course_id=tree.course.id, limit=100), []
+        while True:
+            page = read_catalog('listCourseMaterials', tx, params)
+            pages.append([item['revision'] for item in page['items']])
+            if page['next_cursor'] is None:
+                break
+            params['cursor'] = page['next_cursor']
+        assert pages == [[5], [4], [3, 2, 1]]
+        assert [item['revision'] for item in all_pages(tx, 'listCourseMaterials', course_id=tree.course.id)] == [5, 4, 3, 2, 1]
+
+
 def test_moved_class_with_revoked_material_ancestor_is_absent_from_every_projection(pg, owners, tree):
     readers = dict(courses=True, classrooms=True, transcripts=False, reviews=False)
     with pg.db.transaction(owners.a) as tx:

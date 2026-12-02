@@ -1,23 +1,34 @@
 """Catalog commands executed in an authorized owner transaction."""
 from datetime import date
+from hashlib import sha256
 import json
 from uuid import uuid4
 
 from sqlalchemy import text
 
-from ..domain.data import NotFound, Resource, RevisionConflict
+from ..domain.data import Resource, RevisionConflict
+from ..domain.identity import AuthorizationDenied
 from ..domain.policies import base_revision, bounded_text
 from ..infrastructure.catalog_projection import catalog_detail
 from ..infrastructure.task_schema import operation_receipts
 from .media import identifier
 
 
-def read_profile(tx):
-    row = tx.connection.execute(text("SELECT * FROM classroom_web_catalog_me()")).mappings().one_or_none()
-    if row is None:
-        raise NotFound("profile unavailable")
-    return dict(row, id=str(row["id"]), created_at=row["created_at"].isoformat(),
-                updated_at=row["updated_at"].isoformat())
+def request_digest(params, body):
+    """The receipt's request_sha256, reproducible by the client that sent the request.
+
+    UTF-8 JSON of {"body": <body>, "target": <path parameters>} with sorted keys, no
+    whitespace and unescaped Unicode. Revisions stay JSON integers of any size.
+    """
+    return sha256(json.dumps({"body": body, "target": params}, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+
+
+def read_profile(tx, session_hash):
+    profile = tx.connection.scalar(text("SELECT classroom_web_catalog_me(:session)"), {"session": session_hash})
+    if profile is None:
+        raise AuthorizationDenied()
+    return profile
 
 
 def _semester_fields(body):
@@ -38,25 +49,25 @@ def _course_fields(body):
     return fields
 
 
-def _update_profile(tx, fields):
+def _update_profile(tx, fields, session_hash):
     expected = fields.pop("base_revision")
     if expected > 2**63 - 1:
-        raise RevisionConflict(read_profile(tx)["revision"])
+        raise RevisionConflict(read_profile(tx, session_hash)["revision"])
     for field, value in fields.items():
         bounded_text(value, {"nickname": 100, "school": 200, "major": 200}[field])
     applied = tx.connection.scalar(text(
-        "SELECT classroom_web_catalog_profile(:expected, CAST(:patch AS jsonb))"
-    ), {"expected": expected, "patch": json.dumps(fields)})
+        "SELECT classroom_web_catalog_profile(:session, :expected, CAST(:patch AS jsonb))"
+    ), {"session": session_hash, "expected": expected, "patch": json.dumps(fields)})
     if not applied:
-        raise RevisionConflict(read_profile(tx)["revision"])
+        raise RevisionConflict(read_profile(tx, session_hash)["revision"])
     return "user", tx.catalog.owner_id
 
 
-def _apply(tx, operation, body, params):
+def _apply(tx, operation, body, params, session_hash):
     catalog = tx.catalog
     fields = dict(body)
     if operation == "updateProfile":
-        return _update_profile(tx, fields)
+        return _update_profile(tx, fields, session_hash)
     if operation == "createSemester":
         return "semester", catalog.create_semester(**_semester_fields(fields)).id
     if operation == "updateSemester":
@@ -87,22 +98,18 @@ def _parents(tx, semester=None, course=None):
     return ({str(semester)} if semester else set(), {str(course)} if course else set())
 
 
-def write_catalog(operation, tx, body, key, params, crypto):
+def write_catalog(operation, tx, body, key, params, session_hash):
     if operation.startswith("update") and ("base_revision" not in body or len(body) < 2):
         raise ValueError("patch requires a revision and a mutable field")
     key = identifier(key)
-    content = body
     if "base_revision" in body:
         base_revision(body["base_revision"])
-        # The contract has no JS safe-integer maximum on catalog revisions.
-        # Keep their exact digits in the canonical request commitment.
-        content = dict(body, base_revision=str(body["base_revision"]))
-    digest = crypto.commitment("catalog:" + operation, {"target": params, "body": content})
+    digest = request_digest(params, body)
     receipt = tx.receipts.lock_and_get(operation, key, digest, require_v4=False)
     if receipt is not None:
         tx.catalog.authorize_catalog_receipt(receipt)
         kind, identity = receipt["resource_type"], receipt["resource_id"]
-        return read_profile(tx) if kind == "user" else catalog_detail(tx, kind, identity)
+        return read_profile(tx, session_hash) if kind == "user" else catalog_detail(tx, kind, identity)
 
     # A move may have changed the parent by the time a caller retries. Bind
     # both ends of the successful move without saving private response data.
@@ -116,8 +123,8 @@ def write_catalog(operation, tx, body, key, params, crypto):
                                                identifier(body["course_id"]))
         old_semesters, old_courses = _parents(tx, course=current.course_id)
 
-    kind, identity = _apply(tx, operation, body, params)
-    result = read_profile(tx) if kind == "user" else catalog_detail(tx, kind, identity)
+    kind, identity = _apply(tx, operation, body, params, session_hash)
+    result = read_profile(tx, session_hash) if kind == "user" else catalog_detail(tx, kind, identity)
     semesters, courses = _parents(tx, semester=result.get("semester_id"), course=result.get("course_id"))
     receipt_data = {"revision": result["revision"]}
     if old_semesters or semesters:
