@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { components } from '../generated/openapi';
 import { AuthClient, AuthError } from '../api/auth-client';
 import { Button, Input, Panel } from '../ui';
+import type { WorkspaceHost } from './Workspace';
 import styles from './AuthWorkbench.module.css';
 
 type S = components['schemas'];
@@ -18,7 +19,15 @@ const messages: Record<string,string> = {
   AUTH_CONTEXT_EXPIRED:'登录或验证流程已过期，请重新登录。',
 };
 
-export default function AuthWorkbench() {
+/** Signed-in tabs of this browser share one cookie: a new sign-in anywhere is announced to all of them. */
+const SIGN_IN_CHANNEL='classroom-os-sign-in';
+const VERIFY_INTERVAL_MS=5000;
+
+/**
+ * Sign-in, recovery and account security. With `workspace`, a signed-in account sees the application and
+ * the security page becomes one of its routes; without it the security page is shown on its own.
+ */
+export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHost)=>ReactNode}={}) {
   const api=useRef<AuthClient|null>(null);
   const [reload,setReload]=useState(0),[screen,setScreen]=useState<Screen>('loading');
   const [session,setSession]=useState<S['SessionContext']|null>(null),[challenge,setChallenge]=useState<Challenge|null>(null);
@@ -31,15 +40,53 @@ export default function AuthWorkbench() {
   const [more,setMore]=useState<{sessions:string|null;devices:string|null}>({sessions:null,devices:null});
   const [mode,setMode]=useState<'login'|'register'|'forgot'|'reset'|'verify'|'confirm_email'>('login'),[linkToken,setLinkToken]=useState('');
   const [mailIntent,setMailIntent]=useState<{mode:'reset'|'verify'|'confirm_email';token:string}|null>(null);
+  const lastUser=useRef<string|null>(null);
+  const adopt=useCallback((value:S['SessionContext'])=>{
+    // Another account never starts on a page address of the previous one. This happens before its router mounts.
+    if(lastUser.current&&lastUser.current!==value.user.id)history.replaceState(null,'','/');
+    lastUser.current=value.user.id;setSession(value);
+  },[]);
   useEffect(()=>{
     const mailMode={'/reset-password':'reset','/verify-email':'verify','/confirm-email':'confirm_email'}[location.pathname] as 'reset'|'verify'|'confirm_email'|undefined;
     const token=new URLSearchParams(location.hash.slice(1)).get('token');
     if(mailMode&&token){history.replaceState(null,'',location.pathname);if(/^[A-Za-z0-9_-]{43}$/.test(token))setMailIntent({mode:mailMode,token});}
     const client=new AuthClient();api.current=client;let active=true;
-    void client.bootstrap().then(value=>{if(active){setSession(value);setScreen(value?'account':client.orphanedRecovery?'orphan':'login');}})
+    void client.bootstrap().then(value=>{if(active){if(value)adopt(value);else setSession(null);setScreen(value?'account':client.orphanedRecovery?'orphan':'login');}})
       .catch(()=>{if(active)setScreen('unavailable');});
     return ()=>{active=false;client.clear();};
-  },[reload]);
+  },[reload,adopt]);
+  const held=useRef<S['SessionContext']|null>(null);held.current=session;
+  const verifying=useRef(false),[verified,setVerified]=useState(0);
+  const sessionEnded=useCallback(()=>{
+    if(!held.current)return;
+    held.current=null;
+    api.current?.clear();setSession(null);setChallenge(null);setSeed(null);setCodes([]);setSessions([]);setDevices([]);
+    setPassword('');setCode('');setNewPassword('');setNewCode('');
+    setMessage('会话已结束，请重新登录。');setScreen('loading');setReload(value=>value+1);
+  },[]);
+  const verify=useCallback(async()=>{
+    const current=api.current,before=held.current;
+    if(!current||!before||verifying.current)return;
+    verifying.current=true;
+    try {
+      const now=await current.bootstrap();
+      if(api.current!==current||held.current!==before)return;
+      if(!now)sessionEnded();
+      else if(now.session_id!==before.session_id)adopt(now);
+      else setVerified(value=>value+1);
+    } catch {/* unreachable: nothing changes, and the workspace shows that it is offline */}
+    finally{verifying.current=false;}
+  },[sessionEnded,adopt]);
+  const signedIn=session?.session_id;
+  useEffect(()=>{
+    if(!workspace||!signedIn)return;
+    let last=Date.now();
+    const onReturn=()=>{if(document.visibilityState!=='visible'||Date.now()-last<VERIFY_INTERVAL_MS)return;last=Date.now();void verify();};
+    const channel=typeof BroadcastChannel==='undefined'?null:new BroadcastChannel(SIGN_IN_CHANNEL);
+    if(channel){channel.onmessage=event=>{if(event.data!==signedIn)void verify();};channel.postMessage(signedIn);}
+    window.addEventListener('focus',onReturn);document.addEventListener('visibilitychange',onReturn);
+    return ()=>{channel?.close();window.removeEventListener('focus',onReturn);document.removeEventListener('visibilitychange',onReturn);};
+  },[workspace,signedIn,verify]);
   useEffect(()=>{if(screen==='login'&&mailIntent){setMode(mailIntent.mode);setLinkToken(mailIntent.token);}},[screen,mailIntent]);
   const client=()=>{if(!api.current)throw new AuthError('STORAGE_UNAVAILABLE');return api.current;};
   async function run(action:()=>Promise<void>) {
@@ -59,7 +106,7 @@ export default function AuthWorkbench() {
   }
   async function accept(value:S['LoginResult']) {
     setSeed(null);setCodes([]);
-    if(value.state==='authenticated') {const current=await client().bootstrap();setSession(current);setScreen('account');setChallenge(null);}
+    if(value.state==='authenticated') {const current=await client().bootstrap();if(current)adopt(current);setScreen('account');setChallenge(null);}
     else if(value.state==='mfa_required'){setChallenge(value);setScreen('mfa');}
     else {setChallenge(null);setScreen('recovery');}
   }
@@ -113,7 +160,7 @@ export default function AuthWorkbench() {
   }
   const controls=<><Input label="当前密码" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} maxLength={2048}/>
     {session?.user.mfa_enabled&&<Input label="当前验证器验证码" inputMode="numeric" autoComplete="one-time-code" value={code} onChange={e=>setCode(e.target.value)} maxLength={6}/>}</>;
-  return <main className={styles.main} id="main-content"><header className={styles.brand}><span aria-hidden="true">课间</span><p>Classroom OS · Web Alpha</p></header>
+  const view=<main className={styles.main} id="main-content"><header className={styles.brand}><span aria-hidden="true">课间</span><p>Classroom OS · Web Alpha</p></header>
     <Panel className={styles.card}>
       {screen==='loading'?<><h1>正在检查会话…</h1><p role="status">请稍候。</p></>:screen==='unavailable'?<><h1>服务暂不可用</h1><p>无法连接认证服务。请连接可用的服务后重试。</p><Button onClick={()=>{setScreen('loading');setReload(x=>x+1);}}>重新连接</Button></>:
       screen==='account'&&session?<>
@@ -165,4 +212,9 @@ export default function AuthWorkbench() {
       {message&&<p role="status" className={styles.message}>{message}</p>}
     </Panel>
   </main>;
+  // An email link that needs this account to sign out first, and recovery codes shown only once, keep the
+  // security page in front.
+  if(workspace&&screen==='account'&&session&&api.current&&!mailIntent&&!codes.length)return workspace({client:api.current,session,verified,security:view,
+    onLeaveSecurity:()=>{setPassword('');setCode('');setNewPassword('');setNewCode('');setMessage('');},onVerify:()=>{void verify();},onSessionEnded:sessionEnded});
+  return view;
 }

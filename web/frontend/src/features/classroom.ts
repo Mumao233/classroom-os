@@ -57,6 +57,8 @@ export type ClassroomShell = {
   drafts: DraftStore;
   /** Stable synthetic device identity of this browser profile (Mock). */
   deviceId: string;
+  /** Why this page cannot capture; while set, starting is disabled and no lease is ever requested. */
+  captureUnavailable?: string;
   /** Consent texts the user sees before starting; versions are echoed to the server. */
   consent: { microphone: string; recovery: string; asr: string };
   pendingStops: { get(classId: string): PendingStop | null; set(classId: string, value: PendingStop | null): void };

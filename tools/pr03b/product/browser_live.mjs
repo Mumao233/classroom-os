@@ -49,7 +49,9 @@ try {
     if(loginPosts!==1)throw new Error('credential_write_was_automatically_replayed');
   }
   await page.getByLabel('密码',{exact:true}).fill(cfg.password);
-  await page.getByRole('button',{name:'继续',exact:true}).click();await page.getByRole('heading',{name:cfg.email,exact:true}).waitFor();mark('real_https_authenticated');
+  await page.getByRole('button',{name:'继续',exact:true}).click();
+  // A signed-in account lands in the application; the security page is one of its routes.
+  await page.getByRole('link',{name:'账号与安全',exact:true}).click();await page.getByRole('heading',{name:cfg.email,exact:true}).waitFor();mark('real_https_authenticated');
   if(cfg.retryCredentials) {
     if(loginPosts!==2)throw new Error('credential_retry_count');
     mark('wrong_password_then_correct_login_without_reload');
@@ -73,6 +75,7 @@ try {
   },ticket);mark('real_WSS_single_ticket_authentication');
   if(cfg.retryCredentials) {
     const otherTab=await context.newPage();await otherTab.goto(cfg.origin+'/');
+    await otherTab.getByRole('link',{name:'账号与安全',exact:true}).click();
     await otherTab.getByRole('heading',{name:cfg.email,exact:true}).waitFor();
     await otherTab.getByRole('button',{name:'退出当前会话',exact:true}).click();
     await otherTab.getByRole('heading',{name:'登录课间',exact:true}).waitFor();
