@@ -85,7 +85,7 @@ export function seedReview(seeded: boolean): ReviewStore {
         { section: 'focus', title: '重点', body: '定义、求法与几何意义（合成）。', supplement: '', source_ids: ['S2', 'S3'], missing: [] },
       ] } }),
     rev(2, 2, 'ai_candidate', '2026-10-27T08:10:00Z', { source_snapshot_id: uuid('e2000000', 1), raw_output_ref: uuid('e3000000', 2), body_markdown: '特征多项式复习卡片（合成）。',
-      structured_content: { schema_version: 1, notes: [{ section: 'focus', title: '卡片说明', body: '三张卡片，按课堂内容生成（合成）。', supplement: '', source_ids: [], missing: [] }], cards: [
+      structured_content: { schema_version: 1, notes: [{ section: 'focus', title: '卡片说明', body: '三张卡片，按课堂内容生成（合成）。', supplement: '', source_ids: ['S2', 'S3'], missing: [] }], cards: [
         { type: 'concept', title: '特征值', front: '什么是矩阵 A 的特征值？', back: '存在非零向量 v 使 Av = λv 的数 λ（合成）。', supplement: '', english: 'eigenvalue', english_meaning: '特征值', source_ids: ['S2'], missing: [] },
         { type: 'derivation', title: '特征多项式', front: '如何求特征值？', back: '解 det(A − λI) = 0（合成）。', supplement: '对 n 阶矩阵是 n 次多项式。', english: 'characteristic polynomial', english_meaning: '特征多项式', source_ids: ['S3'], missing: [] },
         { type: 'pitfall', title: '零向量', front: '零向量能作为特征向量吗？', back: '不能，定义要求 v ≠ 0（合成）。', supplement: '', english: '', english_meaning: '', source_ids: ['S2'], missing: ['课堂未讨论复数特征值的情形'] },
@@ -104,7 +104,8 @@ export function addCandidate(store: ReviewStore, input: { revisionId: string; do
   store.revisions.push({ id: input.revisionId, revision: 1, created_at: input.created, updated_at: input.created, document_id: input.documentId, kind: 'ai_candidate', parent_revision_id: null,
     source_snapshot_id: input.snapshot?.id ?? null, raw_output_ref: input.rawOutputRef,
     body_markdown: input.snapshot && !input.snapshot.scope_complete ? '## 课堂结构\n合成候选总结（部分范围）：只覆盖已经持久确认的内容。' : '## 课堂结构\n合成候选总结：这是开发预览中的示例，没有调用任何模型。',
-    structured_content: { schema_version: 1, cards: [], notes: [{ section: 'structure', title: '课堂结构', body: '合成候选总结：这是开发预览中的示例，没有调用任何模型。', supplement: '', source_ids: [], missing: input.snapshot?.missing_reasons ?? [] }] }, personal_note: '' });
+    // A generated section always cites its snapshot; without a citable source there is only the plain text.
+    structured_content: input.snapshot?.items.length ? { schema_version: 1, cards: [], notes: [{ section: 'structure', title: '课堂结构', body: '合成候选总结：这是开发预览中的示例，没有调用任何模型。', supplement: '', source_ids: [input.snapshot.items[0].alias], missing: input.snapshot.missing_reasons }] } : null, personal_note: '' });
 }
 
 export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelpers, method: string, route: string, id: string, query: URLSearchParams, body: Record<string, unknown>, key: string | null): ReviewReply | null {
