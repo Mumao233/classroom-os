@@ -96,7 +96,7 @@ export function ClassroomProcessing() {
         </div></li>)}</ul>
         <h3 style={{ marginTop: '1rem' }}>任务</h3>
         <TaskList classId={classId} kinds={['asr_live', 'asr_retranscribe', 'ai_question', 'ai_explanation', 'review_summary']} emptyText="这节课还没有任务。" />
-        <p className={`${styles.small} ${styles.muted}`}>结果未知的任务只能核对，不会自动重试，以免重复计费。</p>
+        <p className={`${styles.small} ${styles.muted}`}>结果未知的任务不会自动重试。先核对结果；确需重试时，要先确认可能重复计费。</p>
       </section>
 
       <section className={styles.panel} aria-labelledby="summary-title" data-testid="summary-section">
