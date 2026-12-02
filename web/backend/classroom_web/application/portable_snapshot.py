@@ -13,7 +13,7 @@ from ..domain.portable_export import ArchiveAsset, ArchiveClassroom
 
 def scope_members(life, tx, scope, scope_id):
     if scope == 'class_session':
-        return (tx.catalog._load(Resource.CLASS_SESSION, scope_id, share=True).id,)
+        return (tx.catalog.readable_class_session(scope_id).id,)
     if scope == 'account':
         if scope_id != life.owner:
             raise AuthRejected('NOT_FOUND', 404)
@@ -25,6 +25,7 @@ def scope_members(life, tx, scope, scope_id):
         JOIN courses c ON (s.owner_id,s.course_id)=(c.owner_id,c.id)
         JOIN semesters t ON (c.owner_id,c.semester_id)=(t.owner_id,t.id)
         WHERE s.owner_id=:owner AND s.deleted_at IS NULL AND c.deleted_at IS NULL AND t.deleted_at IS NULL
+            AND classroom_web_qa_class_live(s.id)
             AND (CAST(:course AS uuid) IS NULL OR s.course_id=:course)
         ORDER BY s.id LIMIT :limit''', course=scope_id if scope == 'course' else None,
         limit=PORTABLE_V21.files // 2 + 1).all()
@@ -61,7 +62,7 @@ class ExportSnapshot:
 
     def _read(self, classroom_id):
         with self.transfers._transaction(self.owner) as (life, repo, _):
-            clazz = repo.tx.catalog._load(Resource.CLASS_SESSION, classroom_id, share=True)
+            clazz = repo.tx.catalog.readable_class_session(classroom_id)
             history = life.rows('''SELECT snapshot,id_map FROM portable_imported_classrooms
                 WHERE owner_id=:owner AND class_session_id=:id''', id=classroom_id).one_or_none()
             sources = life.rows('''SELECT s.id,s.start_ms,s.end_ms,v.text,v.revision,v.content_sha256

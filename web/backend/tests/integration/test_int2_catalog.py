@@ -1,6 +1,9 @@
 """INT-2 contract over real PostgreSQL sessions, capture leases and the deletion ledger."""
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from hashlib import sha256
+import json
 from threading import Barrier, Event
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -11,14 +14,16 @@ from fastapi.testclient import TestClient
 
 from catalog_support import catalog_for
 from classroom_web.application.operations import OperationsService
-from classroom_web.domain.data import Resource
+from classroom_web.domain.data import OwnerContext, Resource
 from classroom_web.entrypoints.http import create_app
+from classroom_web.infrastructure.auth_crypto import digest
 from classroom_web.infrastructure.repositories import PgCatalogRepository
 from classroom_web.infrastructure.sync_repository import PgSyncRepository
 from deletion_support import auth, as_user, contract, d, deploy, new_user, one, pg, services
 from test_authentication import BASE, login
 from test_capture_recovery import acquire_body, capture, command_body, headers
 from test_deletion_lifecycle import delete
+from test_private_media import access, available
 
 
 def catalog_app(m):
@@ -109,6 +114,10 @@ def test_two_accounts_material_language_move_and_revocation(catalog):
                id=UUID(a['id']))['id'] == UUID(first['id'])
     assert result(patch(m, a_url, move, move_key)) == moved
     assert move_receipt()['revision'] == moved['revision']
+    # The client can recompute this value from its own request, without a server key.
+    sent = ('{"body":{"base_revision":%d,"course_id":"%s"},"target":{"class_session_id":"%s"}}'
+            % (a['revision'], other_course['id'], a['id']))
+    assert move_receipt()['request_sha256'] == sha256(sent.encode()).hexdigest()
     assert error(m.client.get(BASE + a_url, params=dict(revision=1)), 409, 'REVISION_CONFLICT')['current_revision'] == 2
     assert get(m, '/courses', q=' hYs ', semester_id=term['id'])['items'] == [get(m, course_url)]
     assert get(m, '/search', q='合成 B')['items'][0]['object_id'] == b['id']
@@ -140,6 +149,96 @@ def test_two_accounts_material_language_move_and_revocation(catalog):
     error(m.client.post(BASE + materials, json=body, headers=headers(m, key)), 410, 'GONE')
     assert get(m, '/courses', semester_id=term['id'])['items'] == []
     assert get(m, '/class-sessions', course_id=other_course['id'])['items'] == []
+
+
+def test_moved_class_content_closes_with_the_course_that_owns_its_material(capture):
+    m = capture
+    media = SimpleNamespace(**dict(vars(m), client=TestClient(m.app, base_url='https://testserver')))
+    media.client.cookies.update(m.client.cookies)
+    _, asset = available(media)
+    path = access(media, asset)
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        destination = tx.catalog.create_course(m.semester.id, 'Synthetic destination')
+        tx.catalog.move_class_session(m.classroom.id, 1, destination.id)
+    assert media.client.get(path).status_code == 200
+    delete(m, 'course', m.course.id)
+    assert media.client.get(path).status_code in (404, 410)
+    error(media.client.post(BASE + f'/media/{asset["id"]}/access', json={}, headers=headers(m)), 410, 'GONE')
+    error(media.client.post(BASE + '/media/uploads', headers=headers(m), json=dict(
+        purpose='slide', class_session_id=str(m.classroom.id), mime_type='image/png', byte_length=1,
+        sha256='0'*64, filename='synthetic.png')), 410, 'GONE')
+    room = f'/class-sessions/{m.classroom.id}'
+    error(m.client.post(BASE + room + '/capture/acquire', json=acquire_body(m), headers=headers(m)), 410, 'GONE')
+    assert one(m, 'SELECT count(*) AS n FROM capture_leases WHERE owner_id=:owner', owner=m.uid)['n'] == 0
+    # The owner can still erase what the moved classroom holds.
+    delete(m, 'class_session', m.classroom.id)
+
+
+def test_profile_functions_require_the_matching_live_session(catalog):
+    m = catalog
+    session = digest('session', m.ctx.session)
+    read = sa.text('SELECT classroom_web_catalog_me(:session)')
+    write = sa.text("SELECT classroom_web_catalog_profile(:session,1,'{\"nickname\":\"synthetic\"}')")
+    other = new_user(m)
+    # A worker knows an account UUID but holds no browser session; another account's session is no substitute.
+    for owner, proof in ((m.uid, '0'*64), (m.uid, None), (other.uid, session)):
+        with m.pg.db.transaction(OwnerContext(owner)) as tx:
+            assert tx.connection.scalar(read, {'session': proof}) is None
+        with pytest.raises(sa.exc.DBAPIError) as refused, m.pg.db.transaction(OwnerContext(owner)) as tx:
+            tx.connection.execute(write, {'session': proof})
+        assert refused.value.orig.sqlstate == '42501'
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        assert tx.connection.scalar(read, {'session': session}) == get(m, '/me')
+
+
+def test_material_upload_admits_the_caller_before_reading_the_body(catalog):
+    m = catalog
+    path = BASE + f'/courses/{m.course.id}/materials'
+    content = json.dumps(dict(base_revision=1, syllabus='合成', glossary=[], language='zh')).encode()
+
+    async def call(receive, *, session=m.ctx.session, csrf=m.ctx.csrf):
+        sent = []
+        async def send(message):
+            sent.append(message)
+        fields = {'host': 'testserver', 'origin': 'https://testserver', 'sec-fetch-site': 'same-origin',
+                  'content-type': 'application/json', 'idempotency-key': str(uuid4()), 'x-csrf-token': csrf}
+        if session is not None:
+            fields['cookie'] = '__Host-classroom_session=' + session
+        await m.client.app(dict(
+            type='http', asgi={'version': '3.0'}, http_version='1.1', method='POST', scheme='https', path=path,
+            raw_path=path.encode(), root_path='', query_string=b'', client=('127.0.0.1', 50000),
+            server=('testserver', 443), headers=[(k.encode(), v.encode()) for k, v in fields.items()]), receive, send)
+        return sent[0]['status']
+
+    async def scenario():
+        reads = []
+        async def untouched():
+            reads.append(1)
+            return {'type': 'http.disconnect'}
+        assert await call(untouched, session=None) == 401
+        assert await call(untouched, csrf='A'*43) == 403
+        assert reads == []
+        waiting, full, opened = [], asyncio.Event(), asyncio.Event()
+        def held():
+            done = []
+            async def receive():
+                if done:
+                    return {'type': 'http.disconnect'}
+                done.append(1)
+                waiting.append(1)
+                if len(waiting) == 4:
+                    full.set()
+                await opened.wait()
+                return {'type': 'http.request', 'body': content, 'more_body': False}
+            return receive
+        uploads = [asyncio.create_task(call(held())) for _ in range(4)]
+        await asyncio.wait_for(full.wait(), 5)
+        assert await call(untouched) == 429 and reads == []
+        opened.set()
+        assert sorted(await asyncio.gather(*uploads)) == [201, 409, 409, 409]
+        assert await call(held()) == 409  # every slot came back
+
+    asyncio.run(scenario())
 
 
 def test_account_cas_replay_csrf_and_session_revocation(catalog):

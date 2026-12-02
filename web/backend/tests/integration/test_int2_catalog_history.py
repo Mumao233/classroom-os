@@ -61,11 +61,13 @@ def test_catalog_definers_hold_only_scoped_column_grants(pg):
         reader = 'classroom_web_catalog_history'
         runtime = 'classroom_web_runtime'
         assert allowed(writer, 'users', 'profile', 'UPDATE')
-        assert allowed(writer, 'mfa_credentials', 'state', 'SELECT')
         assert allowed(reader, 'qa_sources', 'kind', 'SELECT')
         assert not allowed(reader, 'qa_source_versions', 'text', 'SELECT')
         assert not allowed(reader, 'generation_plans', 'request', 'SELECT')
-        assert not allowed(writer, 'mfa_credentials', 'encrypted_seed', 'SELECT')
+        assert not allowed(writer, 'users', 'normalized_email', 'SELECT')
+        assert not allowed(writer, 'mfa_credentials', 'state', 'SELECT')
+        assert conn.scalar(text("""SELECT has_function_privilege('classroom_web_runtime',
+            'classroom_web_catalog_session(text)','EXECUTE')""")) is False
         assert not allowed(writer, 'users', 'password_hash', 'SELECT')
         assert not allowed(writer, 'users', 'role', 'UPDATE')
         assert not allowed(runtime, 'users', 'profile', 'UPDATE')

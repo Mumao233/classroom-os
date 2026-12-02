@@ -321,7 +321,7 @@ class PortableTransfers:
     @staticmethod
     def _authorize_sources(repo, sources):
         for source in sorted(sources):
-            repo.tx.catalog._load(Resource.CLASS_SESSION, source, share=True)
+            repo.tx.catalog.readable_class_session(source)
 
     @staticmethod
     def authorize_dependencies(life, repo, transfer_id):

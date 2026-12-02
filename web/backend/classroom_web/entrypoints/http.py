@@ -157,6 +157,21 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
     if billing_admin is not None:
         billing_admin.require_current_schema()
     workers=ThreadPoolExecutor(max_workers=64,thread_name_prefix='auth-ingress');slots=threading.BoundedSemaphore(64)
+    # A course material body may reach 32 MB: bound how many are held at once.
+    material_slots=threading.BoundedSemaphore(4)
+    async def offload(work,deadline,finished=lambda:None):
+        """Run blocking work in a bounded slot; finished() runs once the work has really ended."""
+        if not slots.acquire(False):
+            finished()
+            raise AuthRejected('RATE_LIMITED',429)
+        context=copy_context()
+        def run():
+            try:return work()
+            finally:slots.release();finished()
+        try:future=workers.submit(context.run,run)
+        except BaseException:slots.release();finished();raise
+        async with asyncio.timeout(max(0,deadline-time.monotonic())):
+            return await asyncio.shield(asyncio.wrap_future(future))
     @asynccontextmanager
     async def lifespan(app):
         stop_asr=asyncio.Event()
@@ -185,7 +200,7 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         if write and (request.headers.get('origin')!=origin or request.headers.get('sec-fetch-site') not in sites):raise AuthRejected('FORBIDDEN',403)
         if request.headers.get('origin') not in (None,origin):raise AuthRejected('FORBIDDEN',403)
 
-    async def body_for(request,schema,*,operation_id=None):
+    async def read_body(request,*,operation_id=None):
         if request.headers.get('content-type','').split(';')[0].strip().lower()!='application/json' or request.headers.get('content-encoding','identity')!='identity':raise AuthRejected('VALIDATION_FAILED',422)
         # Route-relative path: under an ASGI root_path, request.url.path carries the mount prefix.
         route=route_path(request.scope)
@@ -208,7 +223,13 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
             data.extend(chunk)
             if len(data)>limit:
                 raise AuthRejected('CAPACITY_EXCEEDED' if capacity_limited else 'VALIDATION_FAILED',413 if capacity_limited else 422)
-        result=strict_json(bytes(data),operation_id=operation_id);check(schema,result);return result
+        return bytes(data)
+
+    def parse_body(raw,schema,*,operation_id=None):
+        result=strict_json(raw,operation_id=operation_id);check(schema,result);return result
+
+    async def body_for(request,schema,*,operation_id=None):
+        return parse_body(await read_body(request,operation_id=operation_id),schema,operation_id=operation_id)
 
     changes={'/auth/logout-all':'logoutAll','/auth/password/change':'changePassword','/auth/email/change':'requestEmailChange',
              '/auth/mfa/enroll':'enrollMfa','/auth/mfa/confirm':'confirmMfa','/auth/mfa/disable':'disableMfa','/auth/mfa/recovery-codes':'rotateRecoveryCodes'}
@@ -357,6 +378,7 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
             entered=time.monotonic();deadline=entered+(120 if path == '/imports/preview' and portable_jobs is not None else 5);deadline_token=DEADLINE.set(deadline);dispatched=False
             try:
                 secure(request,write=method!='get');ctx=request_context(request);key=None;body={};params=dict(request.path_params)
+                parse=None;finished=lambda:None
                 if path in admin_paths or service is not None:
                     for item in operation.get('parameters', []):
                         if item.get('in') == 'path':
@@ -443,7 +465,18 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                     except (ValueError,TypeError,AttributeError):raise AuthRejected('VALIDATION_FAILED',422) from None
                     if key_validator is not None and not key_validator.is_valid(key):
                         raise AuthRejected('VALIDATION_FAILED', 422)
-                    if schema is not None or path not in operation_routes.paths:
+                    if operation['operationId'] == 'writeCourseMaterial':
+                        # Admit the caller before accepting 32 MB, and parse it off the event loop.
+                        def admit():auth.context(ctx);auth.require_csrf(ctx,'session')
+                        await offload(admit,deadline)
+                        if not material_slots.acquire(False):raise AuthRejected('RATE_LIMITED',429)
+                        try:
+                            async with asyncio.timeout(max(0,min(1,deadline-time.monotonic()))):
+                                raw=await read_body(request,operation_id='writeCourseMaterial')
+                        except BaseException:material_slots.release();raise
+                        finished=material_slots.release
+                        parse=lambda:parse_body(raw,schema,operation_id='writeCourseMaterial')
+                    elif schema is not None or path not in operation_routes.paths:
                         async with asyncio.timeout(max(0,entered+1-time.monotonic())):
                             body=await body_for(request,schema,operation_id=operation['operationId'])
                     else:
@@ -457,19 +490,13 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                 # Cancellation detaches the reply, not the actual worker/hash.
                 # Cross-process slots stay held until computation really exits;
                 # DB calls recheck the same absolute budget before COMMIT.
-                if not slots.acquire(False):raise AuthRejected('RATE_LIMITED',429)
-                context=copy_context()
                 def work():
-                    try:
-                        remaining()
-                        if service is not None:
-                            return service.dispatch(operation['operationId'], ctx, body, key, params)
-                        return dispatch(path,ctx,body,key,params,method,operation['operationId'])
-                    finally:slots.release()
-                try:future=workers.submit(context.run,work)
-                except BaseException:slots.release();raise
-                async with asyncio.timeout(max(0,deadline-time.monotonic())):
-                    reply=await asyncio.shield(asyncio.wrap_future(future))
+                    remaining()
+                    content=body if parse is None else parse()
+                    if service is not None:
+                        return service.dispatch(operation['operationId'], ctx, content, key, params)
+                    return dispatch(path,ctx,content,key,params,method,operation['operationId'])
+                reply=await offload(work,deadline,finished)
                 value=reply.body
                 if response_schema.get('$ref','').endswith('/Acknowledged') and path != '/feedback':value=dict(accepted=True,request_id=request_id)
                 check(response_schema,value,response=True)

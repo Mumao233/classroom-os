@@ -231,6 +231,16 @@ class PgCatalogRepository:
     def get_class_session(self, resource_id):
         return self._load(Resource.CLASS_SESSION, resource_id)
 
+    def readable_class_session(self, resource_id, *, share=True):
+        """Require the current course and the course that owns the bound material.
+
+        A move keeps the material binding, so either course being revoked closes the
+        classroom's content. Plain ``_load`` stays for deleting such a classroom.
+        """
+        initial = self.get_class_session(resource_id)
+        self._live_material(initial.course_material_version_id, lock_parent=share, metadata_only=True)
+        return self._load(Resource.CLASS_SESSION, resource_id, share=share)
+
     def move_class_session(self, resource_id, base_revision, course_id):
         return self.update_class_session(resource_id, base_revision, course_id=course_id)
 
@@ -272,10 +282,9 @@ class PgCatalogRepository:
                 raise NotFound("profile unavailable")
         elif kind == "course_material_version":
             self._live_material(identity, lock_parent=True, metadata_only=True)
+        elif kind == "class_session":
+            self.readable_class_session(identity)
         else:
-            if kind == "class_session":
-                current = self.get_class_session(identity)
-                self._live_material(current.course_material_version_id, lock_parent=True, metadata_only=True)
             self._load(Resource(kind), identity, share=True)
 
 
