@@ -100,10 +100,7 @@ def test_only_required_tables_and_contract_columns_exist(pg):
     for table in contract["tables"]:
         if table["name"] in expected | capture_contract_tables:
             actual = {column["name"]: column for column in inspector.get_columns(table["name"])}
-            extra = {'language'} if table['name'] == 'class_sessions' else set()
-            assert set(actual) == {column["name"] for column in table["columns"]} | extra
-            if extra:
-                assert actual['language']['nullable'] is False
+            assert set(actual) == {column["name"] for column in table["columns"]}
             for column in table["columns"]:
                 assert actual[column["name"]]["nullable"] == column["nullable"]
     with pg.admin.connect() as connection:
