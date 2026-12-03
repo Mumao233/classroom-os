@@ -89,6 +89,7 @@ app = create_app(auth=auth, contract=contract, origin=origin, deletion=deletion,
 ## 待负责人确认
 
 - 课堂从课程 A 移到 B 后再删除 A：课堂绑定的教材属于 A，现在目录、媒体、采集、问答和导出都会一起关闭（410），删除预览只统计仍在 A 中的课堂，移走课堂的录音和图片不会被物理删除，用户仍可单独删除该课堂。可选做法是让移走的课堂继续可用，或把它计入删除预览并一并擦除。擦除不可恢复，所以先保留数据。
+  这改变了 PR-04b 的已有行为：此前问答和文字会关闭，录音和图片仍可读。`test_deletion_restore.py::test_restore_stops_when_the_copy_would_widen_an_accepted_cascade` 原先断言移走课堂的媒体可下载，现改为断言 HTTP 返回 410、记录仍为 `committed`、对象字节不变。若选择让移走的课堂继续可用，这条断言须一并改回。
 
 - 三项真实采集授权原文、各自版本号及首次生效时间由负责人审定。INT-3 先提供合成文案与实际部署参数。
 - 裁决第 7 节要求验证旧课堂的材料绑定。0.5.0 的 `ClassSession` 提供语言，没有材料版本 ID。本次在 HTTP 验证语言，并在同一用例查询数据库核对不可变 ID。若验收要求客户端直接从课堂详情取到该 ID，最小契约增量是在下一版 `ClassSession` 添加只读 UUID `course_material_version_id`，同步示例和消费端类型。
