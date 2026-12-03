@@ -130,7 +130,11 @@ export async function refused(target, addresses, secrets) {
     if (!url.pathname.startsWith('/api/')) return;
     if (response.status() >= 400) named(url, ids).forEach(value => denied.add(value));
     // A refusal must not describe what it refuses, so its body is read as well.
-    if (response.status() !== 204) answers.push(response.text());
+    if (response.status() === 204) return;
+    const answer = response.text().catch(error => { throw new Error(`the body of ${url.pathname.replace(id, '{id}')} could not be read: ${error.message}`); });
+    // It is awaited below. Until then a failed read must not end the process without a result.
+    answer.catch(() => undefined);
+    answers.push(answer);
   };
   target.on('response', watch);
   for (const address of addresses) {
