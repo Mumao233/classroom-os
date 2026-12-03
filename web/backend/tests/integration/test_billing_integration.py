@@ -38,9 +38,6 @@ ROOT = Path(__file__).resolve().parents[4]
 spec = importlib.util.spec_from_file_location('pr11a_contract_candidate',ROOT/'tools/pr11a/contract_candidate.py')
 contract_candidate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(contract_candidate)
-qa_spec = importlib.util.spec_from_file_location('pr07a_billing_contract_candidate', ROOT/'tools/pr07a/contract_candidate.py')
-qa_contract_candidate = importlib.util.module_from_spec(qa_spec)
-qa_spec.loader.exec_module(qa_contract_candidate)
 
 
 @pytest.fixture(scope='module')
@@ -106,7 +103,7 @@ def fee_api(fee_control,auth,request):
     browser = BillingBrowser(a.service,c.pg.db,c.lifecycle)
     admin = BillingAdmin(a.service,c.pg.db,c.gateway)
     base=json.loads((ROOT/'docs/web-alpha/architecture/contracts/openapi.json').read_text(encoding='utf-8'))
-    contract = base if getattr(request, 'param', 'candidate') == 'formal' else contract_candidate.build(base)
+    contract = base if getattr(request, 'param', 'formal') == 'formal' else contract_candidate.build(base)
     app=create_app(auth=a.service,contract=contract,origin='https://testserver',billing=browser,billing_admin=admin)
     with TestClient(app,base_url='https://testserver') as client:
         yield SimpleNamespace(client=client,a=a,c=c,browser=browser,admin=admin,contract=contract)
@@ -123,8 +120,7 @@ def qa_fee_api(fee_api):
                   destination=dict(provider='fake', model='qa-deterministic-v1', region='synthetic',
                                    configuration_revision='pr07a-fake-1'))
     qa = QaBrowser(auth=api.a.service, database=api.c.pg.db, config=config)
-    contract = qa_contract_candidate.build(api.contract)
-    app = create_app(auth=api.a.service, contract=contract, origin='https://testserver',
+    app = create_app(auth=api.a.service, contract=api.contract, origin='https://testserver',
                      billing=api.browser, qa=qa)
     with TestClient(app, base_url='https://testserver') as client:
         yield SimpleNamespace(client=client, a=api.a, c=api.c, qa=qa)

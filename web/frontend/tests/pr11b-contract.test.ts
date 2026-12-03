@@ -15,7 +15,7 @@ const check = (name: string, value: unknown) => { const validate = ajv.compile({
 const A_ID = 'a0000000-0000-4000-8000-000000000001';
 const B_ID = 'b0000000-0000-4000-8000-000000000001';
 
-describe('PR-11b admin mock responses conform to contract 0.4.0', () => {
+describe('PR-11b admin mock responses conform to the contract', () => {
   it('every admin route is in the frozen contract, requires admin + MFA, and writes require reauth', () => {
         const admin = Object.entries(openapi.paths as Record<string, Record<string, Record<string, unknown>>>).filter(([path]) => path.startsWith('/admin'));
     expect(admin.map(([path]) => path).sort()).toEqual(['/admin/audit', '/admin/health', '/admin/invitations', '/admin/invitations/{invitation_id}/reissue', '/admin/invitations/{invitation_id}/revoke', '/admin/quota-adjustments', '/admin/switches', '/admin/usage', '/admin/users', '/admin/users/{user_id}', '/admin/users/{user_id}/quota']);
@@ -25,7 +25,6 @@ describe('PR-11b admin mock responses conform to contract 0.4.0', () => {
       if (method !== 'get') expect(operation['x-requires-reauth']).toBe(true);
     }
     // HTTP 0.4.0: the six admin writes each have a reauthentication purpose.
-    expect(openapi.info.version).toBe('0.4.0');
     const purposes = (openapi.components.schemas.ReauthOperation.oneOf as Array<{ properties: { purpose: { const: string } } }>).map(item => item.properties.purpose.const);
     expect(purposes.filter(purpose => purpose.startsWith('admin')).sort()).toEqual(['adminAdjustQuota', 'adminCreateInvitation', 'adminReissueInvitation', 'adminRevokeInvitation', 'adminUpdateSwitches', 'adminUpdateUser']);
   });

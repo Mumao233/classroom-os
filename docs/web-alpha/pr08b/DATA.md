@@ -18,7 +18,7 @@
 
 普通可信缓存入口拒绝释放同步记录的明文、写入受保护的同步记录或按操作键清理同步草稿。已有同步密文继续使用原存储格式，交由同步入口按精确版本和冲突重新授权。用户更正已明确拒绝的决策时，先保留仍需恢复的本地输入，再按原决策标识原子替换待提交记录。个人合并另有来源版本时，独立恢复同时核验该精确版本。旧格式的待确认决策也按原请求和原键核对。
 
-冲突读取完整保留既有 ReviewRevision，包括生成候选的原 source_ids、structured_content 和 generation_task_id。main 的 PR-07b 来源别名为 S1 至 S512，使用 `tools/pr07b/contract_candidate.py::build(base)` 组合对应来源定义与生成任务导航。Sync 与 Review 的应用装配均要求既有 x-pr07b-candidate 标识，缺少 overlay 时在启动前明确拒绝。启用 Sync 时须同时注入已启用的 ReviewBrowser，供客户端通过既有精确文档与版本读取接口核验来源授权。
+冲突读取完整保留既有 ReviewRevision，包括生成候选的原 source_ids、structured_content 和 generation_task_id。HTTP 0.5.0 定义 S1 至 S512 的总结来源别名及生成任务导航。Sync 与 Review 使用同一份正式契约装配。启用 Sync 时须同时注入已启用的 ReviewBrowser，供客户端通过既有精确文档与版本读取接口核验来源授权。
 
 `copy_to_new_note` 为个人稿保留原 Markdown 与 personal_note。标记、课程、偏好冲突的副本正文采用 typed payload 的规范 JSON，保留所提交字段及值。副本返回新 note 的标识和文档 CAS。三种决策同时核对请求 base_revision、冲突冻结 server_revision 与当前 CAS。旧冲突遇到云端后续编辑时需要重新比较，原分支持续保留。
 

@@ -19,8 +19,7 @@ const SUMMARY = 'e0000000-0000-4000-8000-000000000001';
 const CARDS = 'e0000000-0000-4000-8000-000000000002';
 
 describe('PR-10b review mock responses conform to the frozen contract', () => {
-  it('retains the four retranscription error codes in HTTP 0.4.0', () => {
-    expect(openapi.info.version).toBe('0.4.0');
+  it('retains the four retranscription error codes', () => {
     const codes: string[] = openapi.components.schemas.Error.properties.error.properties.code.enum;
     for (const code of ['AUDIO_EXPIRED', 'AUDIO_DELETED', 'QUOTA_SESSION_EXCEEDED', 'QUOTA_MONTH_EXCEEDED']) expect(codes).toContain(code);
   });
@@ -36,9 +35,13 @@ describe('PR-10b review mock responses conform to the frozen contract', () => {
     for (const documentId of [SUMMARY, CARDS, 'e0000000-0000-4000-8000-000000000003', 'e0000000-0000-4000-8000-000000000004']) {
       ok('ReviewDocument', call('GET', `/review-documents/${documentId}`));
       const revisions = ok('ReviewRevisionPage', call('GET', `/review-documents/${documentId}/revisions`));
-      for (const revision of revisions.items as Array<{ id: string; source_snapshot_id: string | null }>) {
+      for (const revision of revisions.items as Array<{ id: string; source_snapshot_id: string | null; structured_content: { notes: Array<{ source_ids: string[] }>; cards: Array<{ source_ids: string[] }> } | null }>) {
         ok('ReviewRevision', call('GET', `/review-revisions/${revision.id}`));
-        if (revision.source_snapshot_id) ok('SourceSnapshot', call('GET', `/source-snapshots/${revision.source_snapshot_id}`));
+        if (!revision.source_snapshot_id) continue;
+        const snapshot = ok('SourceSnapshot', call('GET', `/source-snapshots/${revision.source_snapshot_id}`)) as { items: Array<{ alias: string }> };
+        // Every cited label is found in this revision's own frozen snapshot.
+        const cited = [...revision.structured_content?.notes ?? [], ...revision.structured_content?.cards ?? []].flatMap(item => item.source_ids);
+        expect(snapshot.items.map(item => item.alias)).toEqual(expect.arrayContaining(cited));
       }
     }
     ok('ReviewDocument', call('PATCH', `/review-documents/${SUMMARY}`, { base_revision: 1, understood: true }));
@@ -92,6 +95,7 @@ describe('PR-10b review mock responses conform to the frozen contract', () => {
     expect(schema('ReviewRevision')({ ...revision, auto_adopted: true })).toBe(false);
     expect(schema('ReviewRevision')({ ...revision, kind: 'adopted' })).toBe(false);
     const snapshot = backend.reviewStore('A').snapshots[0]!;
-    expect(schema('SourceSnapshot')({ ...snapshot, items: [] })).toBe(false);
+    expect(schema('SourceSnapshot')({ ...snapshot, excerpts: [] })).toBe(false);
+    expect(schema('SourceSnapshot')({ ...snapshot, items: undefined })).toBe(false);
   });
 });

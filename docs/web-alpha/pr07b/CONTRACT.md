@@ -1,10 +1,10 @@
-# PR-07b 候选 HTTP 与版本接入契约
+# PR-07b 总结、卡片与版本接入契约
 
-负责人为林珈诚。候选标识为 `pr07b-1`，基于正式 OpenAPI 0.2.0 和 PR-07a 来源 overlay。生成入口为 `tools/pr07b/contract_candidate.py::build(base)`。正式 0.2.0 契约与现有前端生成类型升级继续遵循项目冻结流程，独立 Astra 审查及后续结论记录在审查文件。[候选生成器](../../../tools/pr07b/contract_candidate.py) · [独立审查](REVIEW.md)
+负责人为林珈诚。本文记录 PR-07b 基于 HTTP 0.2.0 和 PR-07a 来源规则的历史增量。INT-1 已将这些规则合入正式 HTTP 0.5.0；正反例统一纳入正式 fixtures。[正式契约](../architecture/contracts/openapi.json) · [示例](../architecture/contracts/examples.json) · [独立审查](REVIEW.md)
 
 ## 应用组合
 
-服务端显式构造 `ReviewBrowser(auth=..., database=..., config=..., billing=..., qa=...)`，注入 `create_app(review=..., contract=...)`。应用要求 `x-pr07b-candidate=pr07b-1`。共享 generation-plan/task 路由按持久计划或任务 kind 分派，qa 参数用于接入既有问答能力。
+服务端显式构造 `ReviewBrowser(auth=..., database=..., config=..., billing=..., qa=...)`，注入 `create_app(review=..., contract=...)`。当前装配使用正式 HTTP 0.5.0。共享 generation-plan/task 路由按持久计划或任务 kind 分派，qa 参数用于接入既有问答能力。
 
 `ReviewWorker(database, scheduler, provider, worker_id=..., enabled=True, billing=...)` 协调根任务，并通过内部 ReviewBatchWorker 执行子批次。根任务协议为 `pr07b-1`，子批次协议为 `pr07b-batch-1`。其默认 enabled 为 false，继承的 Worker 保留模拟 Provider 限制。生产组合的启用、正式费用迁移与真实收费调用按已有授权执行。
 
@@ -33,7 +33,7 @@
 
 列表支持 semester_id、course_id、class_session_id、kind、understood、limit 和 cursor。limit 为 1–100，默认 50。分页游标绑定 owner 和完整筛选条件。内容历史使用独立版本查询，文档 GET 的 revision 参数对应文档元数据 revision，缺失准确历史投影返回 409。
 
-## 生成请求与候选增量
+## 总结生成请求
 
 `GenerationPlanRequest.kind` 使用 `review_summary`。一次总结操作通过根任务和必要的子批次生成总结与所选卡片，scope 支持 all、recent30、recent120、range。`include_images` 必须为 false。`seen_sources` 为空时由服务器选择指定课堂的授权来源，显式列表进一步限定来源及确切版本/hash。
 
@@ -68,21 +68,21 @@
 
 ## 来源及模型输出
 
-ReviewCard 与 ReviewNoteSection 的 `source_ids` 在候选 overlay 中限制为 S1–S512 的规范别名，包含 1–512 个唯一值，对应 PR-07a 的实际 source_snapshot.items。单次模型返回的引用必须属于该批来源子集，最终合并结果可保留多个批次的引用。服务器验证引用关系，模型输出中的任意资源 ID 均无法替代该映射。
+ReviewCard 与 ReviewNoteSection 的 `source_ids` 在 HTTP 0.5.0 中限制为 S1–S512 的规范别名，包含 1–512 个唯一值，对应 PR-07a 的实际 source_snapshot.items。单次模型返回的引用必须属于该批来源子集，最终合并结果可保留多个批次的引用。服务器验证引用关系，模型输出中的任意资源 ID 均无法替代该映射。
 
 `ReviewModelOutput` 保留 schema_version、cards 和 notes。最终 cards 最多 40 张，notes 为 1–80 条。按批次数为每批分配数量上限，分别采用 `floor(40 / batch_count)` 和 `floor(80 / batch_count)`，实际生成数量可以更少。notes 的 section 为 structure、focus、questions、slides。卡片包含题目、答案、补充、成对英文、引用和缺失说明，每条总结同样保留引用及缺失说明。完整渲染后的 summary Markdown 上限为 120000 Unicode 字符，各批原始输出和最终序列化结果均受 200000 字符和 262144 UTF-8 字节预算约束。
 
 完整来源单位超出单批预算时返回 CONTEXT_BUDGET_EXCEEDED。来源超过 512 个或分批超过 32 批时返回 CONTEXT_LIMIT。SOURCE_TIME_UNAVAILABLE 和 SOURCE_TIME_UNALIGNED 用于报告范围与时间定位问题。输入分批始终保留完整来源单位。
 
-候选 overlay 同时继承 PR-07a 的 SourceRef、SourceSnapshot.items、可空课堂时间和问答引用字段，将 SourceSnapshot.items 上限扩至 512，并增加 Task.batch_tasks。严格消费正式 0.2.0 schema 的客户端需要升级候选类型，正式合约冻结时需同步版本、fixtures、生成类型及最低客户端要求。[PR-07a 候选增量](../pr07a/CONTRACT.md)
+HTTP 0.5.0 合并 PR-07a 的 SourceRef、SourceSnapshot.items、可空课堂时间和问答引用字段。总结快照上限为 512 项，根任务可返回 Task.batch_tasks。客户端按正式 OpenAPI 更新类型，按冻结别名读取对应的来源条目。[问答来源字段](../pr07a/CONTRACT.md)
 
 ## 文档与版本
 
 `ReviewDocument.kind` 为 summary/card/note。文档保存 title、revision、created_at、updated_at、class_session_id、adopted_revision_id、latest_personal_revision_id、candidate_revision_ids、understood 和 source_status。其数据库 owner 与课程归属通过授权主体及课堂关系确定。
 
-`ReviewRevision.kind` 为 ai_candidate/personal。内容包含 document_id、revision、父版本、source_snapshot_id、raw_output_ref、body_markdown、structured_content 和 personal_note。候选契约增加可选、可空的 generation_task_id，AI revision 返回该历史修订对应的根任务 ID，personal 返回 null，并可通过 parent_revision_id 追到 AI 来源。AI revision 的 raw_output_ref 绑定根任务第 0 批的实际 Provider result，多批 structured_content 保存本地合并结果。
+`ReviewRevision.kind` 为 ai_candidate/personal。内容包含 document_id、revision、父版本、source_snapshot_id、raw_output_ref、body_markdown、structured_content 和 personal_note。正式契约包含可选、可空的 generation_task_id，AI revision 返回该历史修订对应的根任务 ID，personal 返回 null，并可通过 parent_revision_id 追到 AI 来源。AI revision 的 raw_output_ref 绑定根任务第 0 批的实际 Provider result，多批 structured_content 保存本地合并结果。
 
-新客户端从版本列表或版本详情取得 generation_task_id，读取 Task，再按 batch_tasks 中的 task_id 读取各批 raw-output。单批直接使用根任务 ID。每个历史重新生成版本各自绑定原任务，服务端每一步重新检查当前来源权限。personal revision 继承父版本快照，个人正文与备注归入 personal 来源。严格消费 additionalProperties=false 的旧客户端需要随候选契约升级该字段。
+新客户端从版本列表或版本详情取得 generation_task_id，读取 Task，再按 batch_tasks 中的 task_id 读取各批 raw-output。单批直接使用根任务 ID。每个历史重新生成版本各自绑定原任务，服务端每一步重新检查当前来源权限。personal revision 继承父版本快照，个人正文与备注归入 personal 来源。严格校验响应的旧客户端需升级到 HTTP 0.5.0 后读取该字段。
 
 生成文档固定创建时的 origin_snapshot_id。该快照撤权会使整个派生文档及后续个人版本不可访问。可访问的历史文档投影保持原字段，source_status 按当前来源权限计算。正文必须通过版本端点重新授权。
 
@@ -112,4 +112,4 @@ candidate_revision_ids、latest_personal_revision_id 和 adopted_revision_id 分
 
 PR-10b 应展示候选、个人稿、采用稿、逐批进度及来源状态，并使用服务器返回的全局 source_snapshot.items 导航。各批 raw-output 通过对应 task_id 读取，最终总结从根任务 result_id 指向的文档进入。Markdown、模型 raw 和个人内容均按不可信文本渲染。PR-08b 复用文档 CAS、操作收据、稳定 draft_id、冲突分支及准确历史 revision。PR-11b 消费根与子任务状态、逐调用费用、一次总结配额归属、既有功能开关和最小审计信息。
 
-Alembic `pr07b_001` 接在 `pr07a_001` 后。PR-04b 合并前需协调迁移顺序，重验单头、五张 Review 表、根与子计划、Task/Attempt/Provider result 的清理及引用关系，以及恢复前墓碑和来源级撤权重放。批次清单与学习版本的不可变约束需要由受控清理迁移接入。生产启用继续遵循已确定的数据库、费用和恢复门禁。[架构与生命周期](README.md)
+Alembic `pr07b_001` 接在 `pr07a_001` 后。PR-07b 验收期要求在 PR-04b 合并前协调迁移顺序，重验单头、五张 Review 表、根与子计划、Task/Attempt/Provider result 的清理及引用关系，以及恢复前墓碑和来源级撤权重放。批次清单与学习版本的不可变约束需要由受控清理迁移接入。生产启用继续遵循已确定的数据库、费用和恢复门禁。[架构与生命周期](README.md)

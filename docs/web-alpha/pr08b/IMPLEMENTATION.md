@@ -6,7 +6,7 @@
 
 `SyncBrowser(auth=auth, database=database, enabled=True)` 通过 `create_app(..., review=review, sync=sync)` 接入既有认证、Cookie、CSRF、Origin、严格 JSON 与响应校验。启用同步时需显式提供已启用的 ReviewBrowser，供准确文档和版本授权读取使用。构造参数默认关闭。生产启用继续使用原发布审批流程。
 
-与 ReviewBrowser 一样，应用装配需传入现有 `tools/pr07b/contract_candidate.py` 生成的完整契约。同步冲突携带实际候选的 `S1` 等来源别名、结构化内容和 `generation_task_id`。入口检查 `x-pr07b-candidate=pr07b-1`，确保实际候选与响应校验一致。
+自 INT-1 起，Sync 与 ReviewBrowser 均传入正式 HTTP 0.5.0 契约。同步冲突携带原 AI 候选的 `S1` 等来源别名、结构化内容和 `generation_task_id`。
 
 公开端点包括 `/sync/bootstrap`、`/sync/changes`、`/sync/operations`、`/operations/{op_id}`、`/sync/conflicts/{conflict_id}` 及其 `/resolve`。标记和偏好使用同一持久适配器提供正常在线入口，四类同步命令共用 CAS 与幂等记录。
 

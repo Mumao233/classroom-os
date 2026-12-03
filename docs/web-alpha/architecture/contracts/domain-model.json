@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
-  "contract_version": "0.4.0",
-  "status": "PR-03b S2 identity contract proposal 0.2.0; S1 approved; no migrations applied; independent S2 review pending",
+  "contract_version": "0.5.0",
+  "status": "Web Alpha HTTP 0.5.0 逻辑模型。课堂语言独立存储由 INT-2 迁移，手动解释和显式重试由 INT-5 实现。",
   "database": "PostgreSQL 17 target; patch/driver lock and actual validation in PR-02",
   "runtime": "Python 3.12 target; independent Web dependency environment",
   "id_strategy": "UUIDv4; no semantic IDs or course-name keys",
@@ -1616,6 +1616,11 @@
           "type": "jsonb",
           "nullable": false,
           "default": "disabled versioned policy"
+        },
+        {
+          "name": "language",
+          "type": "text",
+          "nullable": false
         }
       ],
       "primary_key": [
@@ -1692,12 +1697,14 @@
       ],
       "checks": [
         "scheduled_class_ref IS NULL",
-        "revision >= 1"
+        "revision >= 1",
+        "language IN ('auto','zh','en','mixed')"
       ],
       "transactional_invariants": [
         "adopted transcript belongs to same class session; reassignment changes course_id only, preserving source snapshot and capture clock",
         "retention expiry is server-calculated from approved normal/abnormal policy, never client-clock extended",
-        "course_material_version_id and adopted transcript lineage enforced by deferred constraint triggers; all posted content references same class unless explicitly historical origin"
+        "course_material_version_id and adopted transcript lineage enforced by deferred constraint triggers; all posted content references same class unless explicitly historical origin",
+        "创建时显式语言优先，省略时复制课程当前语言。历史课堂以绑定资料版本的语言回填；首次持久采集、有转写（含导入）、ASR 流或冻结重转写计划后保持不变。课堂移动保留课堂语言和资料版本。"
       ],
       "row_security": "FORCE RLS: owner_id = nullif(current_setting('app.owner_id', true), '')::uuid; empty scope denies"
     },
@@ -3549,7 +3556,8 @@
       "checks": [],
       "transactional_invariants": [
         "immutable frozen range, source versions and missing ranges; do not mutate hash after import remap",
-        "classroom move must not silently rebind frozen course material version"
+        "classroom move must not silently rebind frozen course material version",
+        "来源读取重新授权。问答快照最多 12 项，总结最多 512 项；公开 start_ms/end_ms 从有可用课堂时间的条目聚合。"
       ],
       "row_security": "FORCE RLS: owner_id = nullif(current_setting('app.owner_id', true), '')::uuid; empty scope denies"
     },
@@ -3609,6 +3617,11 @@
           "name": "availability",
           "type": "text",
           "nullable": false
+        },
+        {
+          "name": "course_material_version_id",
+          "type": "uuid",
+          "nullable": true
         }
       ],
       "primary_key": [
@@ -3679,16 +3692,31 @@
             ]
           },
           "on_delete": "RESTRICT"
+        },
+        {
+          "columns": [
+            "owner_id",
+            "course_material_version_id"
+          ],
+          "references": {
+            "table": "course_material_versions",
+            "columns": [
+              "owner_id",
+              "id"
+            ]
+          },
+          "on_delete": "RESTRICT"
         }
       ],
       "indexes": [],
       "checks": [
-        "num_nonnulls(segment_revision_id, slide_version_id) = 1",
+        "num_nonnulls(segment_revision_id, slide_version_id, course_material_version_id) = 1",
         "availability IN ('available','removed','expired','missing','corrupt')"
       ],
       "transactional_invariants": [
         "lineage trigger ensures referenced segment/slide belongs to snapshot class session; partial forbidden",
-        "content frozen; availability overlay may change upon erasure without substituting another source"
+        "content frozen; availability overlay may change upon erasure without substituting another source",
+        "问答与总结冻结 source_key、不可变来源版本、原文哈希、摘录、摘录哈希与字符起止位置。课堂时间允许为空。HTTP items 以冻结别名排序，具体存储映射见 web/backend/classroom_web/infrastructure/qa_schema.py。"
       ],
       "row_security": "FORCE RLS: owner_id = nullif(current_setting('app.owner_id', true), '')::uuid; empty scope denies"
     },
@@ -3766,6 +3794,12 @@
           "type": "text",
           "nullable": false,
           "default": "unresolved"
+        },
+        {
+          "name": "cited_source_ids",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "[]"
         }
       ],
       "primary_key": [
@@ -3854,7 +3888,9 @@
         "understanding IN ('unresolved','understood')"
       ],
       "transactional_invariants": [
-        "prepare freezes snapshot; dispatch requires consent and budget; creation never sends model implicitly"
+        "prepare freezes snapshot; dispatch requires consent and budget; creation never sends model implicitly",
+        "手动解释与问答使用同一种 Question 结果，以 task.kind 区分。引用为对应授权快照中的别名 S1 至 S12，兼容投影只返回已验证的引用。",
+        "公开 Task.result_id 在成功发布后指向 Question.id，内部记录的 provider result 用于持久化原始输出。"
       ],
       "row_security": "FORCE RLS: owner_id = nullif(current_setting('app.owner_id', true), '')::uuid; empty scope denies"
     },
@@ -4683,7 +4719,8 @@
       ],
       "transactional_invariants": [
         "immutable; draft save may append revision but does not mutate adopted pointer unless explicit adopt operation",
-        "base_revision belongs to document; AI candidate requires validated provider result and snapshot; personal text not indexed until server-confirmed"
+        "base_revision belongs to document; AI candidate requires validated provider result and snapshot; personal text not indexed until server-confirmed",
+        "可选 generation_task_id 指向生成该 AI 历史修订的根任务，个人修订投影 null。读原始输出时重新授权。"
       ],
       "row_security": "FORCE RLS: owner_id = nullif(current_setting('app.owner_id', true), '')::uuid; empty scope denies"
     },
@@ -4978,7 +5015,8 @@
       ],
       "transactional_invariants": [
         "SKIP LOCKED claim and lease token increment in transaction; every writeback checks current lease token",
-        "input_ref is schema-validated ID data not executable code/URL; worker reauthorizes owner and deletion state"
+        "input_ref is schema-validated ID data not executable code/URL; worker reauthorizes owner and deletion state",
+        "pr07a-1、pr07b-1、pr07b-batch-1 为持久协议名。总结根任务可投影 batch_tasks，每条使用全局快照的来源别名，待调度的 task_id 为 null。"
       ],
       "row_security": "FORCE RLS: owner_id = nullif(current_setting('app.owner_id', true), '')::uuid; empty scope denies"
     },
@@ -7383,7 +7421,8 @@
       "transactional_invariants": [
         "immutable prepared plan until atomic consume; plan row lock prevents execute with a different op_id creating another task",
         "expired or changed model/price/material requires fresh plan and confirmation; audio_chunk_ids validated against owned class and frozen manifest in same transaction",
-        "task/reservations/plan consume/receipt/outbox committed together; no external request before commit"
+        "task/reservations/plan consume/receipt/outbox committed together; no external request before commit",
+        "仅总结可设置 granularity 以及成对的 target_document_id、base_revision。目标文档必须是同课堂已授权的 summary。准备阶段冻结不可变选项。"
       ],
       "row_security": "FORCE RLS: owner_id = nullif(current_setting('app.owner_id', true), '')::uuid; empty scope denies"
     },
