@@ -100,28 +100,20 @@ INT-2 和 INT-5 在 [HTTP 入口](../../../web/backend/classroom_web/entrypoints
 
 待负责人确认的两项是三类真实采集授权的原文与版本，以及 INT-4/6 接线后首次可用于区分协议兼容性的正式前端构建标识。D4 的恢复时点、INT-7 的可信设备及账户注销继续按原决议推进。合成 ASR 和 AI 测试只检查协议、账本和工作流。依据见 [INT-1 契约决议](../coordination/INT1-CONTRACT-DECISION-20261202.md)。
 
-## 改动文件和本轮验证
+## 会话行与锁顺序
 
-下表列出相对工作树根目录的文件，同目录内以文件名列出。
+同一登录会话的请求共用 `auth_sessions` 的一行。Web 请求先锁这一行，再取采集锁和业务行。后台 worker 也必须用这个顺序。ASR worker 原来先取采集锁、再验证会话，与音频上传并发时形成死锁，PostgreSQL 取消其中一个事务，页面收到 503。`9fdb4d3` 调整了 `request_scope` 和 `_persist_product_event` 两处的顺序，`test_int3_asr_worker.py` 用一个持有会话行的事务检查 worker 等待时不持有采集锁和字幕窗口行。
 
-| 目录 | 文件 |
-|---|---|
-| `web/backend/classroom_web/entrypoints/` | `runtime_config.py`、`runtime_services.py`、`runtime_http.py`、`runtime_static.py`、`runtime_worker.py`、`http.py`、`worker.py`、`deletion_http.py`、`capture_ws.py`、`media_http.py` |
-| `web/backend/classroom_web/application/` | `asr_worker.py`、`deletion.py`、`identity.py` |
-| `web/backend/classroom_web/infrastructure/` | `deletion_repository.py`、`synthetic_delivery.py` |
-| `web/backend/migrations/versions/` | `0022_deletion_admission.py`、`0022_deletion_admission.sql` |
-| `tools/int3/` | `guest.ps1`、`guest.py`、`submit.ps1`、`provision.py`、`smoke.py`、`browser.mjs`、`composition_report.py` |
-| `web/backend/tests/integration/` 新测试 | `test_int3_composition.py`、`test_int3_deletion_admission.py`、`test_int3_worker.py`、`test_int3_asr_worker.py` |
-| 同目录的适配 | `conftest.py`、`test_capture_recovery.py`、`test_deletion_lifecycle.py`、`test_filetrans.py`、`test_pr11c_migrations.py`、`test_pr11c_operations.py`、`test_trusted_device_guard.py` |
-| `docs/web-alpha/int3/` | `RUNTIME.md` |
+已知限制：会话行要等业务事务结束才释放，其他请求对它最多等 500 ms，超时返回 503 `STORAGE_UNAVAILABLE`。因此一个慢请求会让同一会话的其他请求失败。目前观察到的慢请求是 INT-5 的 `GET /tasks`，它逐条读取任务详情，十几个任务需要 0.5 至 1 秒。这一项没有在 INT-3 修复。
 
-宿主为 Windows，使用已有 Python 3.12.14 和 INT-1 只读 `validation-deps`。系统 `python3.12` 启动器缺少目标，改用 PR-03b 工具目录中的同版本解释器。下列检查均退出 0。
+## 本轮验证
 
-| 命令 | 结果 |
-|---|---|
-| `python -m py_compile <新增及修改的 Python 文件>` | 31 个文件编译通过，字节码在 `work/int3/` |
-| `git diff HEAD --check`；新增文件逐个执行 `git diff --no-index --check` | 已跟踪改动及 20 个新增文件均无空白诊断 |
-| `python -I -B tools/overnight/check_contracts.py --deps <INT-1 validation-deps>` | 9 项通过，121 条路径、138 个操作、168 个 schema |
-| `python -I -B tools/pr07b/check_contract.py --deps <INT-1 validation-deps>` | 正式与计费组合各通过 118 个正例、164 个反例 |
+全部测试在 VMware 来宾运行，使用合成数据，真实供应商调用为 0。
 
-来宾的 pytest、PostgreSQL、对象存储、TLS/WSS 与浏览器测试由负责人运行后，以当次来宾证据填写结果。
+| 运行 | 提交 | 结果 | 证据 SHA-256 |
+|---|---|---|---|
+| 后端完整测试 `b11b-r1-1e16675699` | `9fdb4d3` | 8 批 96 个测试文件，2502 项通过，0 失败，0 跳过 | `162ca18b0a4e503fb602a87b3a29a41720ef9e0d241aeacd8d986b1aa6fd62c0` |
+| 完整栈 `int3-20261203T193713Z-33973680` | `8e3926b` | 通过。启动、重启、Chromium 登录刷新和 19 项合成配置测试 | `fef724bdba7bf4bf60fd8a602d3b05a4251a211d74e5da0e40dc23ee0aee07a3` |
+| 完整栈 `int3-20261203T230504Z-8c382c06`（INT-6 分支，含 `9fdb4d3`） | `8deeb13` | 栈本身的检查和 19 项合成配置测试通过。INT-6 的课堂验收脚本未通过，原因包括上面的 `GET /tasks` 限制 | `93936c552477661dc43c02786e27ab9ff9d67b7e767e8ffe0de61f3e04d9bfb8` |
+
+后端完整测试不含 `test_int3_composition.py`。它需要已配置的合成实例，只由 `tools/int3/guest.py` 在完整栈中运行。
