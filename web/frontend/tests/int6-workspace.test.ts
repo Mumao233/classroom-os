@@ -105,7 +105,7 @@ describe('INT-6 signed-in classroom', () => {
       effective_capture_ms: 0, known_gap_count: 0, unknown_gap_count: 0, audio_expires_at: null, adopted_transcript_version_id: null, deleted_at: null,
       flows: { capture: 'idle', upload: 'pending', asr: 'idle', ai: 'idle', sync: 'synced' } };
     const consents = (n: number) => ({ microphone: { version: `m${n}`, text: `麦克风原文 ${n}` }, recovery: { version: `r${n}`, text: `恢复原文 ${n}` }, asr: { version: `a${n}`, text: `识别原文 ${n}` } });
-    const state = { version: 1, refuse: false, lose: false, held: null as string | null, calls: [] as { method: string; path: string; body: Record<string, unknown> | null; key: string | null }[], classroom };
+    const state = { version: 1, refuse: false, lose: false, signedOut: false, held: null as string | null, calls: [] as { method: string; path: string; body: Record<string, unknown> | null; key: string | null }[], classroom };
     const chunks = new Map<string, Record<string, unknown>>();
     vi.stubGlobal('fetch', vi.fn(async (target: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(target), 'https://classroom.test').pathname.replace('/api/web/v1', '');
@@ -126,6 +126,7 @@ describe('INT-6 signed-in classroom', () => {
         return Response.json({ id: crypto.randomUUID(), class_session_id: id, capture_epoch_id: epoch, fence_token: 1, expires_at: new Date(Date.now() + 30_000).toISOString(), renew_after_seconds: 15, timeline_offset_ms: 0, sample_rate: 16000, channel_count: 1, encoding: 'pcm_s16le' });
       }
       if (path.endsWith('/audio-chunks')) {
+        if (state.signedOut) return Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 });
         const chunk = { id: crypto.randomUUID(), descriptor: { class_session_id: id, encoding: 'pcm_s16le', sample_rate: 16000, channels: 1, ...body! }, state: 'pending', durable_at: null, receipt_id: crypto.randomUUID(), asr_submission: 'not_submitted' };
         delete (chunk.descriptor as Record<string, unknown>).fence_token;
         chunks.set(chunk.id, chunk);
@@ -246,6 +247,16 @@ describe('INT-6 signed-in classroom', () => {
     expect(changed).toHaveBeenCalled();
     shell.close();
     expect(shell.capture.liveSegments('c1')).toEqual([]);
+  });
+
+  it('leaves the account when an upload is the first to learn that the session is over', async () => {
+    const { state, id, host } = server();
+    await start(id, host);
+    await waitFor(() => expect(input.opened).toBe(1));
+    expect(host.onSessionEnded).not.toHaveBeenCalled();
+    state.signedOut = true;
+    await act(() => input.deliver!(new Uint8Array(32000)));
+    await waitFor(() => expect(host.onSessionEnded).toHaveBeenCalled(), { timeout: 3000 });
   });
 
   it('closes the input when the signed-in session ends', async () => {

@@ -63,23 +63,22 @@ function Content(host: WorkspaceHost) {
 
   const [connectivity] = useState(() => createConnectivity());
   const online = useSyncExternalStore(connectivity.subscribe, connectivity.online);
-  const api = useMemo(() => createApiClient({ epoch: 1, isCurrent: () => live.current }, {
-    csrfToken: () => client.csrf || null,
-    transport: async (input, init) => {
-      const response = await connectivity.transport(input, init);
-      // A refused write may mean that the cookie and the CSRF token no longer belong together.
-      if (response.status === 403 && init?.method && init.method !== 'GET') hostRef.current.onVerify();
-      // The session is over, whoever asked. A refused reauthentication may also be a wrong password.
-      if (response.status === 401 && live.current) {
-        if (String(input).endsWith('/auth/reauth')) hostRef.current.onVerify(); else hostRef.current.onSessionEnded();
-      }
-      return response;
-    },
-  }), [client, connectivity]);
+  // Every request of this session, the uploads of a capture included.
+  const [transport] = useState(() => async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await connectivity.transport(input, init);
+    // A refused write may mean that the cookie and the CSRF token no longer belong together.
+    if (response.status === 403 && init?.method && init.method !== 'GET') hostRef.current.onVerify();
+    // The session is over, whoever asked. A refused reauthentication may also be a wrong password.
+    if (response.status === 401 && live.current) {
+      if (String(input).endsWith('/auth/reauth')) hostRef.current.onVerify(); else hostRef.current.onSessionEnded();
+    }
+    return response;
+  });
+  const api = useMemo(() => createApiClient({ epoch: 1, isCurrent: () => live.current }, { csrfToken: () => client.csrf || null, transport }), [client, transport]);
   const accountKey = `${session.user.id}:${session.session_id}`;
   const apiRef = useRef(api);
   apiRef.current = api;
-  const [classroom] = useState(() => captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client, api: () => apiRef.current, transport: connectivity.transport, openSource: captureInput.open, notice: captureInput.notice }) : createViewerClassroomShell(session.device_id));
+  const [classroom] = useState(() => captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client, api: () => apiRef.current, transport, openSource: captureInput.open, notice: captureInput.notice }) : createViewerClassroomShell(session.device_id));
   useEffect(() => () => classroom.close(), [classroom]);
   useSyncExternalStore(classroom.subscribe, classroom.version, classroom.version);
   const [revocation] = useState(() => createRevocationLedger({ client: queryClient, accountKey, api, hooks: {
