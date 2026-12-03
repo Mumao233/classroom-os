@@ -22,6 +22,7 @@ import styles from './Shell.module.css';
 type Session = components['schemas']['SessionContext'];
 const UNFINISHED = new Set<components['schemas']['Task']['state']>(['queued', 'running', 'cancel_requested']);
 const TASK_POLL_MS = 3000;
+const TASK_LISTS = ['tasks', 'export-tasks'];
 export type WorkspaceHost = {
   client: AuthClient;
   session: Session;
@@ -78,7 +79,14 @@ function Content(host: WorkspaceHost) {
   const accountKey = `${session.user.id}:${session.session_id}`;
   const apiRef = useRef(api);
   apiRef.current = api;
-  const [classroom] = useState(() => captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client, api: () => apiRef.current, transport, openSource: captureInput.open, notice: captureInput.notice }) : createViewerClassroomShell(session.device_id));
+  // A capture request may be the first to learn that its class was deleted. The refusal of the class itself is what
+  // the revocation ledger acts on, in every page that shows something of it.
+  const [readClass] = useState(() => async (classId: string) => {
+    const queryKey = ['account', accountKey, 'class-session', classId];
+    await queryClient.cancelQueries({ queryKey, exact: true });
+    return queryClient.fetchQuery({ queryKey, queryFn: ({ signal }) => apiRef.current.classSession(classId, signal), staleTime: 0 }).then(() => true, () => false);
+  });
+  const [classroom] = useState(() => captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client, api: () => apiRef.current, transport, openSource: captureInput.open, readClass, notice: captureInput.notice }) : createViewerClassroomShell(session.device_id));
   useEffect(() => () => classroom.close(), [classroom]);
   useSyncExternalStore(classroom.subscribe, classroom.version, classroom.version);
   const [revocation] = useState(() => createRevocationLedger({ client: queryClient, accountKey, api, hooks: {
@@ -94,8 +102,11 @@ function Content(host: WorkspaceHost) {
     onUnauthenticated: () => hostRef.current.onSessionEnded(),
   } }));
   useEffect(() => revocation.install(), [revocation]);
-  // A confirmed revocation also drops the dashboard's notification snapshot, which may name revoked content.
-  useEffect(() => revocation.subscribe(() => queueMicrotask(() => { void queryClient.resetQueries({ queryKey: ['account', accountKey, 'notifications'] }); })), [revocation, queryClient, accountKey]);
+  // A confirmed revocation also drops lists that may name revoked content: the dashboard's notifications, and the
+  // exports, of which the server hides every one with a source that is gone.
+  useEffect(() => revocation.subscribe(() => queueMicrotask(() => {
+    for (const kind of ['notifications', 'export-tasks']) void queryClient.resetQueries({ queryKey: ['account', accountKey, kind] });
+  })), [revocation, queryClient, accountKey]);
   // Private feedback context (an excerpt) never outlives the session that captured it.
   useEffect(() => () => forgetFeedbackContexts(), []);
   const seen = useRef(verified);
@@ -128,11 +139,12 @@ function Content(host: WorkspaceHost) {
     if (!online) return;
     let working = new Set<string>();
     const timer = setInterval(() => {
-      const shown = queryClient.getQueryCache().findAll({ queryKey: ['account', accountKey, 'tasks'], type: 'active' })
+      const shown = TASK_LISTS.flatMap(kind => queryClient.getQueryCache().findAll({ queryKey: ['account', accountKey, kind], type: 'active' }))
         .flatMap(query => (query.state.data as components['schemas']['TaskPage'] | undefined)?.items ?? []);
       const next = new Set(shown.filter(task => UNFINISHED.has(task.state)).map(task => task.id));
       if (shown.some(task => working.has(task.id) && !next.has(task.id))) refreshSoon();
-      else if (next.size) void queryClient.invalidateQueries({ queryKey: ['account', accountKey, 'tasks'] });
+      // A slow read is left to finish: starting it again every time would never show its result.
+      else if (next.size) for (const kind of TASK_LISTS) void queryClient.invalidateQueries({ queryKey: ['account', accountKey, kind] }, { cancelRefetch: false });
       working = next;
     }, TASK_POLL_MS);
     return () => clearInterval(timer);

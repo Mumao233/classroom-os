@@ -6,7 +6,7 @@ import { ApiClientError } from '../../api/client';
 import { Dialog } from '../../ui';
 import { describeError, useAppData, useCourse, useInvalidateAccount, useMeta, usePreferences, useQuota } from '../../features/data';
 import { CONSENT_TEXT, commandCapture, reconcileCommand, startCapture, startUnconfirmed, stopCapture, textDigest, useClassSession, useClassroomShell, useMarks, useSlides, useTranscript, type BoundCapture, type CaptureConsent } from '../../features/classroom';
-import { buildTimeline, currentThoughtGroup, formatClock, preparationQuotaLines } from '../../domain/classroom';
+import { buildTimeline, currentThoughtGroup, formatClock, preparationQuotaLines, transcriptionStopText } from '../../domain/classroom';
 import { flowItems } from '../../domain/flows';
 import { DataSourceNote } from '../common';
 import { TranscriptTimeline } from './TranscriptTimeline';
@@ -104,7 +104,8 @@ export function ClassroomLive() {
       : boundHere && shell.pendingStops.get(classId) !== null ? 'stopped_here'
         : data.flows.capture === 'recording' || data.flows.capture === 'paused' ? 'elsewhere' : 'prep';
   // Deletion revokes access first: no cached content, no further marks, slides or AI requests.
-  const revoked = boundHere?.classroomRevoked === true;
+  const revoked = bound?.classId === classId && bound.classroomRevoked;
+  const transcriptionBlocked = shell.capture.transcription?.blocked(classId) ?? null;
   const readOnly = !app.online || phase === 'elsewhere' || revoked;
   // AI requests need connectivity and a writable view; transcript scopes also need a final subtitle,
   // the slide scope needs an available slide.
@@ -165,8 +166,9 @@ export function ClassroomLive() {
     {!app.online && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div><strong>当前离线</strong>：已加载的字幕可以继续阅读；开始采集、AI 请求和上传图片已停用。</div></div>}
     {otherActive && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="other-capture"><div>另一节课堂正在采集。同一时间只能采集一节课堂。<Link to={`/classrooms/${otherActive.classId}/live`}>返回正在采集的课堂</Link></div></div>}
     {bound?.classId === classId && bound.consentWithdrawn && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert" data-testid="consent-withdrawn"><div><strong>采集授权说明已更新</strong>：本机已停止采集，原授权下还没有上传的录音不再发送。继续采集需要重新阅读并同意。</div></div>}
-    {lostHere && !bound.consentWithdrawn && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div><strong>采集租约已失效</strong>：本机已停止采集。已采集的音频仍会尝试上传，重新开始需要明确操作。</div></div>}
-    {boundHere?.classroomRevoked && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div><strong>该课堂已被删除或撤权</strong>：不能继续采集或上传，课堂内容已从本页移除。<Link to="/classrooms">返回课堂入口</Link></div></div>}
+    {lostHere && !revoked && !bound.consentWithdrawn && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div><strong>采集租约已失效</strong>：本机已停止采集。已采集的音频仍会尝试上传，重新开始需要明确操作。</div></div>}
+    {transcriptionBlocked !== null && transcriptionBlocked !== 'CONSENT_REQUIRED' && !revoked && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="transcription-blocked"><div><strong>转写已停止</strong>：{transcriptionStopText(transcriptionBlocked)}录音仍会保存。<button type="button" className={styles.buttonSecondary} disabled={!app.online} onClick={() => shell.capture.transcription!.retry(classId)}>继续转写</button></div></div>}
+    {revoked && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div><strong>该课堂已被删除或撤权</strong>：不能继续采集或上传，课堂内容已从本页移除。<Link to="/classrooms">返回课堂入口</Link></div></div>}
     {phase === 'elsewhere' && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div>这节课堂正在其他设备或页面采集，或上次采集没有正常结束。本页只读。{!reopened && <button type="button" className={styles.buttonSecondary} onClick={() => setReopened(true)}>在本页继续采集…</button>}</div></div>}
     {phase === 'ended' && <div className={`${styles.banner} ${styles.bannerSuccess}`} role="status"><div>采集已结束。<Link to={`/classrooms/${classId}/processing`}>查看课后处理</Link> · <Link to={`/classrooms/${classId}/record`}>查看课堂记录</Link></div></div>}
     {phase === 'stopped_here' && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div>本机已停止采集，停止范围尚未被服务端确认。<Link to={`/classrooms/${classId}/processing`}>前往课后处理确认</Link></div></div>}

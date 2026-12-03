@@ -198,7 +198,7 @@ export type ProcessingInput = {
   /** Chunks this device still holds that the server has not durably acknowledged. */
   localPendingChunks: number;
   /** Confirmed audio whose transcription only this page asks for, and recovered audio nobody asked to transcribe. */
-  localTranscription?: { waiting: boolean; recovered: number };
+  localTranscription?: { waiting: boolean; recovered: number; blocked: string | null };
   tasks: readonly S['Task'][];
 };
 export type ProcessingAssessment = {
@@ -212,6 +212,14 @@ export type ProcessingAssessment = {
   missing: string[];
   unknownTasks: S['Task'][];
 };
+
+const STOPPED: Record<string, string> = {
+  QUOTA_EXCEEDED: '本月的语音识别额度已用完。', BUDGET_BLOCKED: '语音识别服务因预算限制已暂停。', SERVICE_DISABLED: '语音识别服务暂未开放。',
+  PROVIDER_FAILED: '语音识别连续失败。', RESULT_UNKNOWN: '有一次语音识别请求的结果未知，可能已经计费。继续转写会再次请求，可能重复计费。',
+  CONSENT_REQUIRED: '采集授权说明已更新，原来的授权不再用于转写。',
+};
+/** Why transcription stopped, for the code the capture session reports. */
+export const transcriptionStopText = (code: string) => STOPPED[code] ?? '服务没有接受转写请求。';
 
 const countRanges = (ranges: ReadonlyArray<{ first_seq: number; last_seq: number }>) => ranges.reduce((n, range) => n + range.last_seq - range.first_seq + 1, 0);
 
@@ -235,6 +243,11 @@ export function assessProcessing(input: ProcessingInput): ProcessingAssessment {
   if (waiting) {
     items.push({ key: 'submit', tone: 'warning', title: '还有录音没有提交转写', detail: '录音已保存在服务器，由本页分段提交转写。请保持页面打开，直到全部提交。' });
     missing.push('部分录音尚未提交转写');
+  }
+  const blocked = input.localTranscription?.blocked ?? null;
+  if (blocked !== null) {
+    items.push({ key: 'blocked', tone: 'danger', title: '部分录音没有转写', detail: `${transcriptionStopText(blocked)}录音已保存在服务器。` });
+    missing.push('部分录音没有转写');
   }
   if (recovered > 0) {
     items.push({ key: 'recovered', tone: 'warning', title: `恢复上传的 ${recovered} 个音频分片没有转写`, detail: '采集中断后才上传的录音只会保存，不会自动转写。转写会使用语音识别额度。' });
@@ -288,12 +301,15 @@ export function assessProcessing(input: ProcessingInput): ProcessingAssessment {
   if (failed.length) items.push({ key: 'failed', tone: 'danger', title: `${failed.length} 个任务失败`, detail: '失败任务保留原记录。' });
   // All five flows (AI included) plus every task: a queued, running, failed or unknown task is unfinished work.
   const unfinishedTasks = input.tasks.filter(task => task.state === 'queued' || task.state === 'running' || task.state === 'failed' || task.state === 'unknown' || task.state === 'cancel_requested');
-  const complete = stopped && !input.localStopPending && input.localPendingChunks === 0 && !waiting && recovered === 0 && isClassComplete(session.flows)
+  const complete = stopped && !input.localStopPending && input.localPendingChunks === 0 && !waiting && recovered === 0 && blocked === null && isClassComplete(session.flows)
     && unfinishedTasks.length === 0 && audioListed && missingChunks === 0;
-  const canLeaveSafely = stopped && !input.localStopPending && input.localPendingChunks === 0 && !waiting;
+  // The server does not tell which stored audio was never transcribed: only this page knows, until it is closed.
+  const undecided = recovered > 0 || blocked !== null;
+  const canLeaveSafely = stopped && !input.localStopPending && input.localPendingChunks === 0 && !waiting && !undecided;
   const leaveWarning = input.localPendingChunks > 0 ? `本机仍有 ${input.localPendingChunks} 个音频分片未上传，离开或关闭页面可能丢失。`
     : input.localStopPending ? '停止范围尚未被服务端确认，离开前请先重试确认。'
-      : waiting ? '还有录音没有提交转写，离开或关闭页面后这部分不会继续转写。' : null;
+      : waiting ? '还有录音没有提交转写，离开或关闭页面后这部分不会继续转写。'
+        : undecided ? '部分录音还没有转写。录音已保存在服务器，但关闭或刷新后，本页不再显示哪些录音没有转写，也不能再从这里转写它们。' : null;
   return { items, complete, canLeaveSafely, leaveWarning, missing, unknownTasks };
 }
 

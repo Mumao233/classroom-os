@@ -49,6 +49,9 @@ export interface ClassroomCapturePort {
     /** Chunks uploaded after the capture had ended, which are stored but not transcribed. */
     recovered(classId: string): number;
     submitRecovered(classId: string): void;
+    /** Why confirmed audio is not transcribed and stays so until the user decides (an error code), or null. */
+    blocked(classId: string): string | null;
+    retry(classId: string): void;
   };
 }
 

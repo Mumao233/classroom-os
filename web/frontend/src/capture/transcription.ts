@@ -12,6 +12,8 @@ export type TranscriptionState = { asr: S['FlowStates']['asr']; stopped: string 
 const TERMINAL = new Set<S['AsrStream']['state']>(['succeeded', 'failed', 'unknown']);
 /** Answers that will not change by asking again in this class; the reason is shown instead. */
 const FINAL_REFUSALS = new Set(['QUOTA_EXCEEDED', 'BUDGET_BLOCKED', 'CONSENT_REQUIRED', 'FORBIDDEN', 'NOT_FOUND', 'GONE', 'UNAUTHENTICATED', 'STALE_FENCE', 'VALIDATION_FAILED']);
+/** The running window cannot be read any more, whoever asks. */
+const UNREADABLE = new Set(['FORBIDDEN', 'NOT_FOUND', 'GONE', 'UNAUTHENTICATED']);
 const WINDOW_SAMPLES = 20_000 * 16;
 const MAX_FAILURES = 3;
 const READ_EVERY_MS = 2000;
@@ -23,7 +25,8 @@ const MAX_CLOSED_MS = 60_000;
  * Keeps one capture epoch transcribed. The server bills windows of at most 20 seconds and allows one at a time:
  * while recording, the next live window starts when the previous one ended and new audio is durable; afterwards
  * the remaining audio is sent in catch-up windows. Audio a window already submitted is never submitted again here,
- * so an unknown result is never repeated without the user's explicit retry.
+ * and a window that may have reached the service although none of its audio is recorded as submitted stops
+ * everything behind it until the user decides: the next window would repeat that call.
  */
 export function createTranscription(port: TranscriptionPort, scope: { classroom: string; epoch: string; fence: number; consent: string }, now: () => number = Date.now) {
   const chunks = new Map<string, DurableChunk>();
@@ -34,6 +37,8 @@ export function createTranscription(port: TranscriptionPort, scope: { classroom:
   let stream: S['AsrStream'] | null = null;
   let pending: { key: string; body: S['AsrStreamCreate'] } | null = null;
   let frontier = 0;
+  /** Where the current window started. */
+  let windowStart = 0;
   let failures = 0;
   let stopped: string | null = null;
   let readAt = 0;
@@ -48,6 +53,7 @@ export function createTranscription(port: TranscriptionPort, scope: { classroom:
     handedOver = 0;
     failures = value.state === 'succeeded' ? 0 : failures + 1;
     if (failures >= MAX_FAILURES) stopped = 'PROVIDER_FAILED';
+    if (value.state === 'unknown' && value.submitted_end_sample <= windowStart) stopped = 'RESULT_UNKNOWN';
   };
   /** The first contiguous run that fits one window. */
   const catchUp = () => {
@@ -60,12 +66,18 @@ export function createTranscription(port: TranscriptionPort, scope: { classroom:
     return run.map(item => item.id);
   };
 
+  const retry = () => { stopped = null; failures = 0; closedSince = null; retryAt = 0; };
+
   return {
     durable(chunk: DurableChunk) { chunks.set(chunk.id, chunk); },
     recovered(chunk: DurableChunk) { recovered.set(chunk.id, chunk); },
     recoveredCount: () => recovered.size,
     /** The user's explicit decision to transcribe what was recovered. */
-    submitRecovered() { for (const [id, chunk] of recovered) chunks.set(id, chunk); recovered.clear(); stopped = null; failures = 0; },
+    submitRecovered() { for (const [id, chunk] of recovered) chunks.set(id, chunk); recovered.clear(); retry(); },
+    /** Why durable audio is left that nothing submits any more, or null. Only the user's decision goes on with it. */
+    blocked: () => stopped !== null && remaining().length > 0 ? stopped : null,
+    retry,
+    stop(reason: string) { stopped ??= reason; pending = null; },
     /** Durable audio the server does not transcribe unless this page still asks for it. */
     waiting: () => stopped === null && (pending !== null || remaining().some(item => item.endSample > handedOver)),
     state(): TranscriptionState {
@@ -74,15 +86,19 @@ export function createTranscription(port: TranscriptionPort, scope: { classroom:
       if (remaining().length) return { asr: 'catching_up', stopped };
       return { asr: stream?.state ?? 'idle', stopped };
     },
-    /** Nothing more will be submitted: everything durable was, or submission stopped for a reason. */
-    done: () => recovered.size === 0 && (stopped !== null || (pending === null && (stream === null || TERMINAL.has(stream.state)) && remaining().length === 0)),
+    /** Everything durable was submitted and has its result. What was blocked stays known. */
+    done: () => recovered.size === 0 && remaining().length === 0 && (stopped !== null || (pending === null && (stream === null || TERMINAL.has(stream.state)))),
     /** One step: read the running window, or open the next one. Network failures are retried by the next step. */
     async step(live: boolean): Promise<void> {
       if (stopped || now() < retryAt) return;
       if (stream && !TERMINAL.has(stream.state)) {
         if (now() - readAt < READ_EVERY_MS) return;
         readAt = now();
-        settle(await port.read(stream.id));
+        try { settle(await port.read(stream.id)); }
+        catch (error) {
+          if (!(error instanceof CaptureError) || !UNREADABLE.has(error.code)) throw error;
+          stopped = error.code;
+        }
         return;
       }
       if (!pending) {
@@ -94,6 +110,7 @@ export function createTranscription(port: TranscriptionPort, scope: { classroom:
         const { body, key } = pending;
         const opened = await port.create(scope.classroom, body, key);
         handedOver = Math.max(0, ...body.source_chunk_ids.map(id => chunks.get(id)!.endSample));
+        windowStart = frontier;
         settle(opened); pending = null; closedSince = null;
       }
       catch (error) {

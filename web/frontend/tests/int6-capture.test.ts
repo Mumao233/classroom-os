@@ -77,9 +77,10 @@ function rig(pendingCommand: () => number | null = () => null) {
     input.deliver = append;
     return { failed: () => input.broken, async stop() { input.closed++; if (input.tail) { await append(input.tail); input.tail = null; } } };
   };
-  const session = createCaptureSession({ transport: remote.transport, transcription: remote.transcription, openSource, pendingCommandTime: pendingCommand, now: () => remote.state.time, stepMs: 1 });
+  const gone: string[] = [];
+  const session = createCaptureSession({ onGone: classId => { gone.push(classId); }, transport: remote.transport, transcription: remote.transcription, openSource, pendingCommandTime: pendingCommand, now: () => remote.state.time, stepMs: 1 });
   open.push(session);
-  return { ...remote, input, session };
+  return { ...remote, input, session, gone };
 }
 const open: { close(): void }[] = [];
 afterEach(() => { open.splice(0).forEach(item => item.close()); });
@@ -142,11 +143,27 @@ describe('INT-6 capture session', () => {
     expect(r.input.closed).toBe(1);
     expect(r.session.snapshot()).toMatchObject({ active: false, leaseLost: true, classroomRevoked: false });
     expect(r.session.pendingChunks()).toBe(0);
+    // All that was confirmed is transcribed.
+    expect(r.session.transcriptionBlocked(CLASS)).toBeNull();
     r.state.withdrawn = false; r.state.time = 60_000;
     await new Promise(resolve => setTimeout(resolve, 30));
     expect([r.state.uploads.length, r.state.streams.length, r.state.renewals.length, r.state.recoveries.length]).toEqual([1, 1, 0, 0]);
     expect(r.session.start(CLASS, r.grant(), 'asr-2')).toBe(true);
     expect(r.session.snapshot()).toMatchObject({ active: true, consentWithdrawn: false });
+  });
+
+  it('confirmed audio that the withdrawn consent leaves without a transcript stays known', async () => {
+    const r = rig(() => 1);
+    const create = vi.spyOn(r.transcription, 'create').mockRejectedValue(new CaptureError('RESULT_UNKNOWN'));
+    r.session.start(CLASS, r.grant(), 'asr-1');
+    await until(() => r.input.opened === 1, 'input');
+    await r.input.deliver(second());
+    await until(() => create.mock.calls.length > 0, 'transcription asked for');
+    r.state.withdrawn = true; r.state.time = 16_000;
+    await until(() => r.session.snapshot()!.consentWithdrawn, 'withdrawn');
+    expect(r.session.transcriptionBlocked(CLASS)).toBe('CONSENT_REQUIRED');
+    r.session.retryTranscription(CLASS);
+    expect(r.session.transcriptionBlocked(CLASS)).toBe('CONSENT_REQUIRED');
   });
 
   it('a renewal, too, ends capture when it is the first to hear that the consent is gone', async () => {
@@ -243,6 +260,21 @@ describe('INT-6 capture session', () => {
     expect(r.state.uploads).toHaveLength(0);
     expect(r.session.pendingChunks()).toBe(0);
     expect(r.session.snapshot()).toMatchObject({ active: false, classroomRevoked: true });
+  });
+
+  it('tells the page when an upload is the first to learn that the class is gone, and shows it again if it is not', async () => {
+    const r = rig();
+    r.session.start(CLASS, r.grant(), 'asr-1');
+    await until(() => r.input.opened === 1, 'input');
+    r.state.revoked = true;
+    await r.input.deliver(second());
+    await until(() => r.gone.length > 0, 'told');
+    expect(r.gone[0]).toBe(CLASS);
+    expect(r.session.snapshot()).toMatchObject({ active: false, leaseLost: true, classroomRevoked: true });
+    r.session.readable(OTHER);
+    expect(r.session.snapshot()!.classroomRevoked).toBe(true);
+    r.session.readable(CLASS);
+    expect(r.session.snapshot()).toMatchObject({ active: false, leaseLost: true, classroomRevoked: false });
   });
 
   it('an input that fails stops recording without ending the class, and pausing allows an explicit resume', async () => {
@@ -350,6 +382,55 @@ describe('INT-6 transcription windows', () => {
     time = 61_000;
     await closed.step(true);
     expect(closed.state().stopped).toBe('SERVICE_DISABLED');
+  });
+
+  it('a window with an unknown result and no submitted audio is repeated only when the user says so', async () => {
+    let time = 0;
+    const create = vi.fn(async () => stream({ state: 'unknown', submitted_end_sample: 0 }));
+    const driver = createTranscription({ create, read: vi.fn() }, scope, () => time);
+    driver.durable(chunk(0));
+    for (let n = 0; n < 4; n++) { time += 5000; await driver.step(n < 2); }
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(driver.blocked()).toBe('RESULT_UNKNOWN');
+    expect([driver.waiting(), driver.done()]).toEqual([false, false]);
+    driver.retry();
+    expect(driver.blocked()).toBeNull();
+    await driver.step(false);
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps audio behind a refused window known, and goes on with it when the user asks', async () => {
+    let time = 0;
+    const create = vi.fn().mockResolvedValueOnce(stream({ state: 'succeeded', submitted_end_sample: 16000 }))
+      .mockRejectedValueOnce(new CaptureError('QUOTA_EXCEEDED')).mockResolvedValueOnce(stream({ state: 'succeeded', submitted_end_sample: 32000 }));
+    const driver = createTranscription({ create, read: vi.fn() }, scope, () => time);
+    driver.durable(chunk(0));
+    await driver.step(false);
+    expect([driver.blocked(), driver.done()]).toEqual([null, true]);
+    driver.durable(chunk(1));
+    await driver.step(false);
+    expect([driver.blocked(), driver.waiting(), driver.done()]).toEqual(['QUOTA_EXCEEDED', false, false]);
+    time = 5000;
+    driver.retry();
+    await driver.step(false);
+    expect([driver.blocked(), driver.done()]).toEqual([null, true]);
+  });
+
+  it('stops reading a window the server no longer shows, and keeps reading through a failure that passes', async () => {
+    let time = 0;
+    const read = vi.fn().mockRejectedValueOnce(new CaptureError('RESULT_UNKNOWN')).mockRejectedValue(new CaptureError('NOT_FOUND'));
+    const create = vi.fn(async () => stream({}));
+    const driver = createTranscription({ create, read }, scope, () => time);
+    driver.durable(chunk(0));
+    await driver.step(true);
+    time = 3000;
+    await expect(driver.step(true)).rejects.toThrow();
+    expect(driver.state().stopped).toBeNull();
+    for (let n = 0; n < 3; n++) { time += 3000; await driver.step(true); }
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(driver.state().stopped).toBe('NOT_FOUND');
+    expect(driver.waiting()).toBe(false);
+    expect(create).toHaveBeenCalledTimes(1);
   });
 
   it('never submits audio of an unknown window again and gives up after three failed ones', async () => {

@@ -43,7 +43,7 @@ export function ClassroomProcessing() {
   const pendingStop = shell.pendingStops.get(classId);
   const localPending = shell.capture.pendingChunks(classId);
   const transcription = shell.capture.transcription;
-  const localTranscription = transcription && { waiting: transcription.waiting(classId), recovered: transcription.recovered(classId) };
+  const localTranscription = transcription && { waiting: transcription.waiting(classId), recovered: transcription.recovered(classId), blocked: transcription.blocked(classId) };
   const assessment = session.data ? assessProcessing({ session: session.data, manifests: manifests.isSuccess && manifests.fetchStatus === 'idle' ? manifests.data.items : null, manifestsUnavailable: manifests.error instanceof ApiClientError && manifests.error.code === 'GONE', localStopPending: pendingStop !== null, localPendingChunks: localPending, localTranscription, tasks: tasks.data?.items ?? [] }) : null;
   const unsafe = assessment !== null && !assessment.canLeaveSafely;
   // Closing the tab cannot continue an upload; the browser asks before discarding local-only audio.
@@ -96,6 +96,7 @@ export function ClassroomProcessing() {
           <strong className={toneClass[item.tone]}>{item.tone === 'success' ? '✓ ' : item.tone === 'danger' ? '! ' : item.tone === 'warning' ? '! ' : '◌ '}{item.title}</strong>
           <p className={`${styles.small} ${styles.muted}`}>{item.detail}</p>
           {item.key === 'recovered' && transcription && <div className={styles.row}><button type="button" className={styles.buttonSecondary} disabled={!app.online} onClick={() => transcription.submitRecovered(classId)}>转写这部分录音</button></div>}
+          {item.key === 'blocked' && transcription && localTranscription?.blocked !== 'CONSENT_REQUIRED' && <div className={styles.row}><button type="button" className={styles.buttonSecondary} disabled={!app.online} onClick={() => transcription.retry(classId)}>继续转写</button></div>}
           {item.key === 'stop' && pendingStop && <div className={styles.row}><button type="button" className={styles.button} disabled={retrying || !app.online} onClick={() => void retryStop()}>{retrying ? '正在确认…' : '重试确认停止范围'}</button>{stopError && <span className={styles.error} role="alert">{stopError}</span>}</div>}
         </div></li>)}</ul>
         <h3 style={{ marginTop: '1rem' }}>任务</h3>

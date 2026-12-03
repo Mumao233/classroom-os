@@ -33,6 +33,8 @@ export function createLiveClassroom(options: {
   api: () => ApiClient;
   transport: typeof fetch;
   openSource: CaptureSource;
+  /** Reads the class again after a capture request was told that it is gone: whether it still exists. */
+  readClass: (classId: string) => Promise<boolean>;
   notice?: string;
 }): LiveClassroom {
   const { api } = options;
@@ -55,6 +57,7 @@ export function createLiveClassroom(options: {
       read: streamId => coded(api().asrStream(streamId)),
     },
     openSource: options.openSource,
+    onGone: classId => { void options.readClass(classId).then(exists => { if (exists) session.readable(classId); }); },
     pendingCommandTime: classId => commands.values.get(classId)?.body.client_monotonic_ms ?? null,
   });
   session.subscribe(changed);
@@ -85,7 +88,8 @@ export function createLiveClassroom(options: {
       durableSeqs: (_classId, epochId) => session.durableSeqs(epochId),
       pendingChunks: classId => session.pendingChunks(classId),
       liveSegments: transcript.of,
-      transcription: { waiting: classId => session.transcriptionWaiting(classId), recovered: classId => session.recoveredChunks(classId), submitRecovered: classId => session.submitRecovered(classId) },
+      transcription: { waiting: classId => session.transcriptionWaiting(classId), recovered: classId => session.recoveredChunks(classId), submitRecovered: classId => session.submitRecovered(classId),
+        blocked: classId => session.transcriptionBlocked(classId), retry: classId => session.retryTranscription(classId) },
     },
     pendingStops: stops,
     pendingCommands: commands,

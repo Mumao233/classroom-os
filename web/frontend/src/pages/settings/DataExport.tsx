@@ -11,7 +11,7 @@ type S = components['schemas'];
 type Scope = S['ExportRequest']['scope'];
 const FORMAT: Record<S['ExportRequest']['format'], string> = { zip: 'ZIP（包含图片）', markdown: 'Markdown 文本', json: 'JSON 数据' };
 
-/** Text, notes and pictures of one class, one course or everything, made by the server. Recordings are never included. */
+/** Subtitles, review notes and slides of one class, one course or everything, made by the server. */
 export function DataExport() {
   const { api, online } = useAppData();
   const invalidate = useInvalidateAccount();
@@ -19,7 +19,7 @@ export function DataExport() {
   // Every course and class can be chosen, however many there are.
   const courses = useAccountQuery(['courses', 'all'], (client, signal) => client.allCourses({}, signal));
   const classes = useAccountQuery(['class-sessions', 'all'], (client, signal) => client.allClassSessions({}, signal));
-  const tasks = useAccountQuery(['tasks', 'exports'], (client, signal) => client.allTasks(signal));
+  const tasks = useAccountQuery(['export-tasks'], (client, signal) => client.allTasks(signal));
   const [scope, setScope] = useState<Scope>('class_session');
   const [chosen, setChosen] = useState<Record<Scope, string>>({ account: '', course: '', class_session: '' });
   const [format, setFormat] = useState<S['ExportRequest']['format']>('zip');
@@ -31,7 +31,7 @@ export function DataExport() {
   const pending = useRef<{ key: string; body: string } | null>(null);
 
   const options = scope === 'course' ? (courses.data?.items ?? []).map(item => ({ id: item.id, label: item.name }))
-    : scope === 'class_session' ? (classes.data?.items ?? []).filter(item => item.capture_ended_at !== null).map(item => ({ id: item.id, label: `${item.title || '未命名课堂'} · ${(item.started_at ?? item.created_at).slice(0, 10)}` })) : [];
+    : scope === 'class_session' ? (classes.data?.items ?? []).map(item => ({ id: item.id, label: `${item.title || '未命名课堂'} · ${(item.started_at ?? item.created_at).slice(0, 10)}` })) : [];
   const scopeId = scope === 'account' ? me.data?.id ?? '' : chosen[scope] || options[0]?.id || '';
   const targets = scope === 'course' ? courses : classes;
   const submit = async () => {
@@ -56,7 +56,7 @@ export function DataExport() {
   const exports = (tasks.data?.items ?? []).filter(task => task.kind === 'export');
   return <section className={styles.panel} aria-labelledby="export-title" data-testid="data-export">
     <h2 id="export-title">导出学习资料</h2>
-    <p className={`${styles.small} ${styles.muted}`}>导出文件包含字幕、笔记、标记、问答和复习资料，不包含录音。文件由服务器生成，保留一段时间后自动删除。</p>
+    <p className={`${styles.small} ${styles.muted}`}>导出文件包含字幕和复习笔记，ZIP 另含课件图片。不包含录音、课堂标记和 AI 问答。文件由服务器生成，保留一段时间后自动删除。</p>
     <div className={styles.form}>
       <div className={styles.field}><label htmlFor="export-scope">范围</label><select id="export-scope" value={scope} onChange={event => setScope(event.target.value as Scope)}>
         <option value="class_session">一节课堂</option><option value="course">一门课程</option><option value="account">全部资料</option></select></div>

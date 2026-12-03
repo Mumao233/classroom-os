@@ -105,7 +105,7 @@ describe('INT-6 signed-in classroom', () => {
       effective_capture_ms: 0, known_gap_count: 0, unknown_gap_count: 0, audio_expires_at: null, adopted_transcript_version_id: null, deleted_at: null,
       flows: { capture: 'idle', upload: 'pending', asr: 'idle', ai: 'idle', sync: 'synced' } };
     const consents = (n: number) => ({ microphone: { version: `m${n}`, text: `麦克风原文 ${n}` }, recovery: { version: `r${n}`, text: `恢复原文 ${n}` }, asr: { version: `a${n}`, text: `识别原文 ${n}` } });
-    const state = { version: 1, refuse: false, lose: false, signedOut: false, held: null as string | null, calls: [] as { method: string; path: string; body: Record<string, unknown> | null; key: string | null }[], classroom };
+    const state = { version: 1, refuse: false, lose: false, signedOut: false, deleted: false, quota: false, held: null as string | null, calls: [] as { method: string; path: string; body: Record<string, unknown> | null; key: string | null }[], classroom };
     const chunks = new Map<string, Record<string, unknown>>();
     vi.stubGlobal('fetch', vi.fn(async (target: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(target), 'https://classroom.test').pathname.replace('/api/web/v1', '');
@@ -117,6 +117,7 @@ describe('INT-6 signed-in classroom', () => {
       if (path === '/me/preferences') return Response.json({ revision: 1, reading_font_px: 17, explanation_language: 'auto', automatic_explanation: false });
       if (path === '/meta') return Response.json({ capture_consents: consents(state.version) });
       if (path === '/ws-tickets') return Response.json({ ticket: 't', expires_at: at, path: '/api/web/v1/ws/events', subprotocol: 'classroom.v1' }, { status: 201 });
+      if (state.deleted && path.includes(id)) return Response.json({ error: { code: 'NOT_FOUND' } }, { status: 404 });
       if (path === `/class-sessions/${id}`) return Response.json(classroom);
       if (path.endsWith('/capture/acquire')) {
         if (state.refuse) { state.refuse = false; state.version = 2; return Response.json({ error: { code: 'CONSENT_REQUIRED' } }, { status: 409 }); }
@@ -133,6 +134,7 @@ describe('INT-6 signed-in classroom', () => {
         return Response.json(chunk);
       }
       if (method === 'PUT') return Response.json({ ...chunks.get(path.split('/')[2]!)!, state: 'durable', durable_at: at });
+      if (path.endsWith('/asr-streams') && state.quota) return Response.json({ error: { code: 'QUOTA_EXCEEDED' } }, { status: 409 });
       if (path.endsWith('/asr-streams')) return Response.json({ id: crypto.randomUUID(), state: 'succeeded', submitted_end_sample: 16000 }, { status: 201 });
       if (path.endsWith('/capture/stop')) { classroom.capture_ended_at = at; classroom.flows.capture = 'ended'; return Response.json({ class_session_id: id, capture_epoch_id: epoch, sealed: true, expected_last_seq: 0, durable_ranges: [], missing_ranges: [], unknown_provider_ranges: [], audio_expires_at: null }); }
       return Response.json(empty);
@@ -247,6 +249,38 @@ describe('INT-6 signed-in classroom', () => {
     expect(changed).toHaveBeenCalled();
     shell.close();
     expect(shell.capture.liveSegments('c1')).toEqual([]);
+  });
+
+  it('hides the class and what was said in it when an upload is the first to learn that it was deleted', async () => {
+    const { state, id, host } = server();
+    await start(id, host);
+    await waitFor(() => expect(input.opened).toBe(1));
+    await act(async () => {
+      FakeSocket.all[0]!.open();
+      FakeSocket.all[0]!.push({ protocol_version: 1, type: 'transcript.partial', sent_at: at, connection_seq: 1, data: { class_session_id: id, stream_id: 's', segment_id: crypto.randomUUID(), sequence: 0, audio_offset_ms: 0, status: 'partial', text: '临时字幕', provider_request_id: null, revision: 1 } });
+    });
+    await screen.findByText('临时字幕');
+    state.deleted = true;
+    await act(() => input.deliver!(new Uint8Array(32000)));
+    await waitFor(() => expect(screen.queryByText('临时字幕')).toBeNull(), { timeout: 3000 });
+    await waitFor(() => expect(document.body.textContent).not.toContain('合成课堂'), { timeout: 3000 });
+    expect(screen.queryByTestId('capture-bar')).toBeNull();
+  });
+
+  it('says why transcription stopped and goes on with it only when asked', async () => {
+    const { state, id, host } = server();
+    state.quota = true;
+    await start(id, host);
+    await waitFor(() => expect(input.opened).toBe(1));
+    await act(() => input.deliver!(new Uint8Array(32000)));
+    const banner = await screen.findByTestId('transcription-blocked', {}, { timeout: 3000 });
+    expect(banner.textContent).toContain('额度已用完');
+    const asked = () => state.calls.filter(call => call.path.endsWith('/asr-streams')).length;
+    expect(asked()).toBe(1);
+    state.quota = false;
+    fireEvent.click(within(banner).getByRole('button', { name: '继续转写' }));
+    await waitFor(() => expect(asked()).toBe(2), { timeout: 3000 });
+    await waitFor(() => expect(screen.queryByTestId('transcription-blocked')).toBeNull());
   });
 
   it('leaves the account when an upload is the first to learn that the session is over', async () => {

@@ -17,6 +17,18 @@ async function confirmPlan(page) {
 }
 const phase = (page, text) => page.getByTestId('capture-phase').filter({ hasText: text }).waitFor(SERVER);
 const finals = page => page.getByTestId('transcript-timeline').locator('li[data-status="final"]');
+/** The page needs to submit nothing more at this point. The server may still be working on the last window. */
+async function transcribed(page, classroom) {
+  for (const deadline = Date.now() + SERVER.timeout; Date.now() < deadline; await page.waitForTimeout(1000)) {
+    const done = await page.evaluate(async id => {
+      const read = async path => (await fetch('/api/web/v1' + path, { cache: 'no-store' })).json();
+      const { items } = await read(`/tasks?class_session_id=${id}`);
+      return items.filter(task => task.kind === 'asr_live').every(task => task.state === 'succeeded') && (await read(`/class-sessions/${id}`)).flows.asr === 'succeeded';
+    }, classroom);
+    if (done) return;
+  }
+  check(false, 'the transcription did not finish');
+}
 /** Every formal subtitle with its time, as the record page shows it. */
 async function recorded(page, classroom) {
   await visit(page, `/classrooms/${classroom}/record`, names.classroom);
@@ -90,6 +102,7 @@ await acceptance(2, async () => {
   await page.getByRole('button', { name: '结束课堂', exact: true }).click();
   await page.waitForURL(/\/processing$/);
   await page.getByTestId('leave-safe').waitFor(SERVER);
+  await transcribed(page, classroom);
 
   // How many windows a stretch takes depends on how long the steps above took. Both stretches have subtitles.
   step('record');
