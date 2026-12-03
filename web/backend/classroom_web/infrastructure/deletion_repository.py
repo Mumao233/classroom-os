@@ -277,10 +277,11 @@ class PgDeletionQueue(_SystemIdentity):
         rows = self._call('SELECT * FROM public.classroom_web_ledger_witness()')
         return (rows[0]['generation'], rows[0]['entry_hash']) if rows else None
 
-    def unaccepted(self, limit=50):
-        """Local revocations that the ledger has not recorded yet, oldest first."""
-        return self._call('SELECT * FROM classroom_web_deletion_ledger_state() WHERE ledger_generation IS NULL LIMIT :limit',
-                          limit=limit)
+    def unaccepted(self, limit=50, after=None):
+        """Local revocations that the ledger has not recorded yet, in a circle that starts behind ``after``."""
+        return self._call('''SELECT * FROM classroom_web_deletion_ledger_state() WHERE ledger_generation IS NULL
+                             ORDER BY request_id <= CAST(:after AS uuid), request_id LIMIT :limit''',
+                          limit=limit, after=after)
 
     def portable_maintenance(self):
         return dict(self._call('SELECT * FROM classroom_web_portable_gate()')[0])

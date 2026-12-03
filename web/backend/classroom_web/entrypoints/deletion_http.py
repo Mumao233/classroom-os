@@ -43,23 +43,20 @@ class DeletionGate:
             return
 
         # A slow request or an open stream may outlive a withdrawal in another process.
-        # Check successful responses immediately before the browser receives any content.
+        # Check immediately before the browser receives any content. Refusals may describe private data too.
         denied = False
-        streaming = False
 
         async def checked_send(message):
-            nonlocal denied, streaming
-            if message['type'] == 'http.response.start' and 200 <= message['status'] < 300 and not await admitted():
+            nonlocal denied
+            if message['type'] == 'http.response.start' and not await admitted():
                 denied = True
                 # A write may have committed. Only a request that was never dispatched may be repeated.
                 code = 'SERVICE_DISABLED' if scope['method'] in ('GET', 'HEAD') else 'RESULT_UNKNOWN'
                 await self.failure(AuthRejected(code, 503), str(uuid4()))(scope, receive, send)
                 raise Withdrawn()
-            if message['type'] == 'http.response.body':
-                if (streaming or message.get('more_body')) and message.get('body') and not await admitted():
-                    # Headers were sent. Abort the transfer so truncated bytes cannot look complete.
-                    raise ConnectionError('deletion admission withdrawn')
-                streaming = message.get('more_body', False)
+            if message['type'] == 'http.response.body' and message.get('body') and not await admitted():
+                # Headers were sent. Abort the transfer so truncated bytes cannot look complete.
+                raise ConnectionError('deletion admission withdrawn')
             if message['type'] == 'websocket.send' and not await admitted():
                 raise AuthRejected('SERVICE_DISABLED', 503)
             await send(message)

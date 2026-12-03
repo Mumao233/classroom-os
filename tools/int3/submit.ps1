@@ -74,7 +74,13 @@ try {
     if (!$job.Keep) {
         # Only this run's own copy: its database, object stores and dependency copy.
         & powershell.exe @guest -Action Clean
-        Remove-Item -LiteralPath "$root\work" -Recurse -Force -ErrorAction SilentlyContinue
+        if ($LASTEXITCODE) {
+            # It refuses while a process of the instance may still run. Deleting the files under it would hide that.
+            Write-Output "INT3-CLEANUP-REFUSED=$root"
+            if (!$code) { $code = 1 }
+        } else {
+            Remove-Item -LiteralPath "$root\work" -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 exit $code

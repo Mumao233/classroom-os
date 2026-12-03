@@ -68,8 +68,11 @@ def deployment_meta(config, shared):
             minimum_client_build=config.minimum_client_build,
             features=dict(
                 registration=switches['registration'],
-                asr=enabled.asr and switches['asr_streaming'],
-                ai=(enabled.qa and switches['ai_interaction']) or (enabled.review and switches['ai_summary']),
+                # Every call to a provider needs billing as well, as the account's usage page reports it.
+                asr=switches['billing'] and ((enabled.asr and switches['asr_streaming'])
+                                             or (enabled.filetrans and switches['asr_filetrans'])),
+                ai=switches['billing'] and ((enabled.qa and switches['ai_interaction'])
+                                            or (enabled.review and switches['ai_summary'])),
                 persistent_recovery=False, trusted_cache=False),
             limits=dict(max_upload_bytes=shared.media.policy.max_bytes, max_archive_entries=PackageLimits().files,
                         max_audio_chunk_bytes=MAX_CHUNK_BYTES))
