@@ -89,7 +89,7 @@ $artifact = $lines[0].Substring('INT3-EVIDENCE='.Length)
 if (!$artifact.EndsWith("\outputs\int3\$tag\evidence.zip", [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected evidence path' }
 $copyId = "$tag-copy"
 & $submit -Id $copyId -Kind copyFrom -GuestPath $artifact -TimeoutSeconds 120
-if ($LASTEXITCODE) { throw 'Could not collect guest evidence' }
+if (!(Test-Path -LiteralPath (Join-Path $base "incoming\$copyId\evidence.zip"))) { throw 'Could not collect guest evidence' }
 $output = Join-Path $root "outputs\int3\$tag"
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $base "incoming\$copyId\evidence.zip") -Destination $output
