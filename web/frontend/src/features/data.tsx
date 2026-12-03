@@ -111,6 +111,7 @@ const messages: Partial<Record<NonNullable<ApiClientError['code']>, string>> = {
   SOURCE_CHANGED: '来源内容在准备后已更新。可以重新准备，或明确选择按准备时的原版本发送。',
   SOURCE_UNAVAILABLE: '所需的来源内容暂不可用。',
   CONSENT_REQUIRED: '采集授权说明已更新。请重新阅读并确认后再开始。',
+  STALE_FENCE: '这次采集已经失效，可能已超时，或已在其他设备上继续。请重新开始。',
   LEASE_CONFLICT: '已有课堂正在采集，或采集状态已变化。同一时间只能采集一节课堂。',
   INCOMPATIBLE_CLIENT: '客户端版本与服务不兼容，请刷新页面。',
 };

@@ -13,6 +13,7 @@ vi.mock('../src/app/capture-source', () => ({ captureInput: { notice: '测试输
   return { failed: () => false, stop: async () => { input.closed++; } };
 }) as CaptureSource } }));
 import Workspace, { type WorkspaceHost } from '../src/app/Workspace';
+import { createViewerClassroomShell } from '../src/app/viewer-classroom';
 
 const at = '2026-12-02T00:00:00Z';
 const empty = { items: [], next_cursor: null };
@@ -34,6 +35,7 @@ beforeEach(() => {
   vi.stubGlobal('crypto', webcrypto);
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }));
   vi.stubGlobal('WebSocket', FakeSocket);
+  vi.stubGlobal('ResizeObserver', class { observe() { /* no layout */ } unobserve() { /* no layout */ } disconnect() { /* no layout */ } });
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); localStorage.clear(); history.replaceState(null, '', '/'); });
 
@@ -103,13 +105,13 @@ describe('INT-6 signed-in classroom', () => {
       effective_capture_ms: 0, known_gap_count: 0, unknown_gap_count: 0, audio_expires_at: null, adopted_transcript_version_id: null, deleted_at: null,
       flows: { capture: 'idle', upload: 'pending', asr: 'idle', ai: 'idle', sync: 'synced' } };
     const consents = (n: number) => ({ microphone: { version: `m${n}`, text: `麦克风原文 ${n}` }, recovery: { version: `r${n}`, text: `恢复原文 ${n}` }, asr: { version: `a${n}`, text: `识别原文 ${n}` } });
-    const state = { version: 1, refuse: false, calls: [] as { method: string; path: string; body: Record<string, unknown> | null }[], classroom };
+    const state = { version: 1, refuse: false, lose: false, held: null as string | null, calls: [] as { method: string; path: string; body: Record<string, unknown> | null; key: string | null }[], classroom };
     const chunks = new Map<string, Record<string, unknown>>();
     vi.stubGlobal('fetch', vi.fn(async (target: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(target), 'https://classroom.test').pathname.replace('/api/web/v1', '');
       const method = init?.method ?? 'GET';
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null;
-      state.calls.push({ method, path, body });
+      state.calls.push({ method, path, body, key: new Headers(init?.headers).get('Idempotency-Key') });
       if (path === '/me') return Response.json(user);
       if (path === '/me/quota') return Response.json({ buckets: [], platform_billing_state: 'normal', asr_enabled: true, ai_enabled: true });
       if (path === '/me/preferences') return Response.json({ revision: 1, reading_font_px: 17, explanation_language: 'auto', automatic_explanation: false });
@@ -118,7 +120,9 @@ describe('INT-6 signed-in classroom', () => {
       if (path === `/class-sessions/${id}`) return Response.json(classroom);
       if (path.endsWith('/capture/acquire')) {
         if (state.refuse) { state.refuse = false; state.version = 2; return Response.json({ error: { code: 'CONSENT_REQUIRED' } }, { status: 409 }); }
+        if (state.held && body!.expected_lease_id !== state.held) return Response.json({ error: { code: 'LEASE_CONFLICT', conflict_id: state.held } }, { status: 409 });
         classroom.started_at = at; classroom.flows.capture = 'recording';
+        if (state.lose) { state.lose = false; throw new TypeError('Failed to fetch'); }
         return Response.json({ id: crypto.randomUUID(), class_session_id: id, capture_epoch_id: epoch, fence_token: 1, expires_at: new Date(Date.now() + 30_000).toISOString(), renew_after_seconds: 15, timeline_offset_ms: 0, sample_rate: 16000, channel_count: 1, encoding: 'pcm_s16le' });
       }
       if (path.endsWith('/audio-chunks')) {
@@ -192,6 +196,56 @@ describe('INT-6 signed-in classroom', () => {
     fireEvent.click(screen.getByRole('button', { name: '开始采集' }));
     await waitFor(() => expect(input.opened).toBe(1));
     expect(state.calls.filter(call => call.path.endsWith('/capture/acquire')).at(-1)!.body).toMatchObject({ asr_consent_version: 'a2' });
+  });
+
+  it('offers the same start again when its answer was lost, instead of calling it another page', async () => {
+    const { state, id, host } = server();
+    state.lose = true;
+    await start(id, host);
+    await screen.findByTestId('start-unconfirmed');
+    expect(input.opened).toBe(0);
+    const again = () => screen.getByRole('button', { name: '再次确认开始' }) as HTMLButtonElement;
+    await waitFor(() => expect(again().disabled).toBe(false));
+    fireEvent.click(again());
+    await waitFor(() => expect(input.opened).toBe(1));
+    const sent = state.calls.filter(call => call.path.endsWith('/capture/acquire'));
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual(sent[0]);
+  });
+
+  it('continues a capture that was never ended only after the user agreed to end that one', async () => {
+    const { state, id, host } = server();
+    state.held = crypto.randomUUID();
+    state.classroom.started_at = at; state.classroom.flows.capture = 'recording';
+    history.replaceState(null, '', `/classrooms/${id}/live`);
+    render(createElement(Workspace, host));
+    fireEvent.click(await screen.findByRole('button', { name: /在本页继续采集/ }));
+    const agree = await screen.findByRole('checkbox', { name: /同意开始采集/ }) as HTMLInputElement;
+    await waitFor(() => expect(agree.disabled).toBe(false));
+    fireEvent.click(agree);
+    fireEvent.click(screen.getByRole('button', { name: '开始采集' }));
+    const takeover = within(await screen.findByTestId('takeover')).getByRole('checkbox');
+    const button = () => screen.getByRole('button', { name: '开始采集' }) as HTMLButtonElement;
+    expect(button().disabled).toBe(true);
+    expect(input.opened).toBe(0);
+    fireEvent.click(takeover);
+    await waitFor(() => expect(button().disabled).toBe(false));
+    fireEvent.click(button());
+    await waitFor(() => expect(input.opened).toBe(1));
+    expect(state.calls.filter(call => call.path.endsWith('/capture/acquire')).map(call => [call.body!.confirm_takeover, call.body!.expected_lease_id])).toEqual([[false, null], [true, state.held]]);
+  });
+
+  it('shows subtitles on a page that cannot record, and forgets them with the session', () => {
+    const shell = createViewerClassroomShell(crypto.randomUUID());
+    const changed = vi.fn();
+    shell.subscribe(changed);
+    const event = { protocol_version: 1, type: 'transcript.partial', sent_at: at, connection_seq: 1, data: { class_session_id: 'c1', stream_id: 's', segment_id: 'g', sequence: 0, audio_offset_ms: 0, status: 'partial', text: '临时字幕', provider_request_id: null, revision: 1 } };
+    shell.applyTranscript(event as Parameters<typeof shell.applyTranscript>[0]);
+    expect(shell.capture.liveSegments('c1').map(item => item.text)).toEqual(['临时字幕']);
+    expect(shell.capture.liveSegments('c2')).toEqual([]);
+    expect(changed).toHaveBeenCalled();
+    shell.close();
+    expect(shell.capture.liveSegments('c1')).toEqual([]);
   });
 
   it('closes the input when the signed-in session ends', async () => {

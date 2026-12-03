@@ -188,10 +188,10 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     writeMaterial: (courseId: string, body: S['CourseMaterialWrite']) => post<S['CourseMaterial']>(`/courses/${segment(courseId)}/materials`, body),
 
     classSessions: (query: { course_id?: string }, signal?: AbortSignal) => get<S['ClassSessionPage']>('/class-sessions', { ...query, limit: 100 }, signal),
-    /** Every classroom of a course, read to the last page (a cascade deletion lists what it removes first). */
-    allClassSessions: (query: { course_id: string }, signal?: AbortSignal) => allPages<S['ClassSession']>('/class-sessions', signal, query),
-    /** Every course of a semester, archived ones included, read to the last page. */
-    allCourses: async (query: { semester_id: string }, signal?: AbortSignal) => {
+    /** Every classroom, or those of a course, read to the last page (a cascade deletion lists what it removes first). */
+    allClassSessions: (query: { course_id?: string }, signal?: AbortSignal) => allPages<S['ClassSession']>('/class-sessions', signal, query),
+    /** Every course, or those of a semester, archived ones included, read to the last page. */
+    allCourses: async (query: { semester_id?: string }, signal?: AbortSignal) => {
       // Both outcomes first: an expired session wins over a sibling's transport failure.
       const results = await Promise.allSettled([allPages<S['Course']>('/courses', signal, { ...query, archived: false }), allPages<S['Course']>('/courses', signal, { ...query, archived: true })]);
       const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason as unknown] : []);
@@ -224,6 +224,7 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     /** Single use: every connection of the account's event stream asks for a new one. */
     eventsTicket: () => post<S['WsTicket']>('/ws-tickets', { channel: 'events', class_session_id: null, capture_epoch_id: null, fence_token: null } satisfies S['WsTicketRequest']),
     captureCommand: (id: string, action: 'pause' | 'resume', body: S['CaptureCommand'], key?: string) => post<S['CaptureLease']>(`/class-sessions/${segment(id)}/capture/${action}`, body, key),
+    authorizeRecovery: (id: string, body: S['RecoveryAuthorization'], key: string) => post<S['RecoveryAuthorizationResult']>(`/class-sessions/${segment(id)}/capture/recovery-authorize`, body, key),
     stopCapture: (id: string, body: S['CaptureStop'], key?: string) => post<S['AudioManifest']>(`/class-sessions/${segment(id)}/capture/stop`, body, key),
     /** One capture epoch's manifest (0.3.0: the epoch is required). Without a known epoch, use audioManifests. */
     audioManifest: (id: string, captureEpochId: string, signal?: AbortSignal) => get<S['AudioManifest']>(`/class-sessions/${segment(id)}/audio-manifest`, { capture_epoch_id: captureEpochId }, signal),

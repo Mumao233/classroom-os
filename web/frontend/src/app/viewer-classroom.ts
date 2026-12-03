@@ -1,14 +1,18 @@
 import { createDraftStore } from '../domain/classroom';
-import type { ClassroomShell } from '../features/classroom';
+import type { LiveClassroom } from './live-classroom';
+import { createLiveTranscript } from './live-transcript';
 
 const LAYOUT_KEY = 'classroom-layout-v1';
 
 /**
- * Classroom shell of a page that cannot capture: classrooms are created, prepared and read, but nothing
- * is ever bound, so no lease is requested and no microphone is opened. The capture adapter (INT-6)
- * replaces it. One instance per session: drafts never cross an account change.
+ * Classroom shell of a page that cannot capture: classrooms are created, prepared and read, and subtitles of a
+ * capture on another device are shown, but nothing is ever bound, so no lease is requested and no microphone is
+ * opened. One instance per session: drafts and subtitles never cross an account change.
  */
-export function createViewerClassroomShell(deviceId: string): ClassroomShell {
+export function createViewerClassroomShell(deviceId: string): LiveClassroom {
+  const listeners = new Set<() => void>();
+  let changes = 0;
+  const transcript = createLiveTranscript(() => { changes++; listeners.forEach(listener => listener()); });
   const empty = { get: () => null, set: () => undefined };
   return {
     deviceId,
@@ -17,16 +21,19 @@ export function createViewerClassroomShell(deviceId: string): ClassroomShell {
     now: () => Date.now(),
     capture: {
       bound: () => null, start: () => false, pause: () => false, resume: () => false,
-      positionMs: () => null, stopLocal: () => undefined, durableSeqs: () => [], pendingChunks: () => 0, liveSegments: () => [],
+      positionMs: () => null, stopLocal: () => undefined, durableSeqs: () => [], pendingChunks: () => 0, liveSegments: transcript.of,
     },
     pendingStops: empty,
     pendingCommands: empty,
     unsafeToLeave: () => false,
-    subscribe: () => () => undefined,
-    version: () => 0,
+    subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    version: () => changes,
     layoutStorage: {
       read: () => { try { return localStorage.getItem(LAYOUT_KEY); } catch { return null; } },
       write: value => { try { localStorage.setItem(LAYOUT_KEY, value); } catch { /* layout memory is optional */ } },
     },
+    applyTranscript: transcript.apply,
+    revoke: transcript.forget,
+    close: () => transcript.forget(),
   };
 }

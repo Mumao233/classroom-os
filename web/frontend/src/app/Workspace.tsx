@@ -75,13 +75,12 @@ function Content(host: WorkspaceHost) {
   const accountKey = `${session.user.id}:${session.session_id}`;
   const apiRef = useRef(api);
   apiRef.current = api;
-  const [recorder] = useState(() => captureInput && createLiveClassroom({ deviceId: session.device_id, identity: client, api: () => apiRef.current, transport: connectivity.transport, openSource: captureInput.open, notice: captureInput.notice }));
-  const [classroom] = useState(() => recorder ?? createViewerClassroomShell(session.device_id));
-  useEffect(() => () => recorder?.close(), [recorder]);
+  const [classroom] = useState(() => captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client, api: () => apiRef.current, transport: connectivity.transport, openSource: captureInput.open, notice: captureInput.notice }) : createViewerClassroomShell(session.device_id));
+  useEffect(() => () => classroom.close(), [classroom]);
   useSyncExternalStore(classroom.subscribe, classroom.version, classroom.version);
   const [revocation] = useState(() => createRevocationLedger({ client: queryClient, accountKey, api, hooks: {
     boundClassId: () => classroom.capture.bound()?.classId ?? null,
-    onClassRevoked: classId => recorder?.revoke(classId),
+    onClassRevoked: classId => classroom.revoke(classId),
     // The class may have been deleted, but that is not confirmed: end the capture the normal way.
     onCaptureSuspended: classId => {
       const bound = classroom.capture.bound();
@@ -117,7 +116,7 @@ function Content(host: WorkspaceHost) {
     onEvent: event => {
       if (event.type === 'task.changed') refreshSoon();
       else if (event.type === 'notification.created') { setNoticeToken(value => value + 1); void queryClient.invalidateQueries({ queryKey: ['account', accountKey, 'notifications'] }); }
-      else if (!revocation.isClassRevoked(event.data.class_session_id)) recorder?.applyTranscript(event);
+      else if (!revocation.isClassRevoked(event.data.class_session_id)) classroom.applyTranscript(event);
     },
   }));
   useEffect(() => online ? events.start() : undefined, [events, online]);
@@ -137,9 +136,9 @@ function Content(host: WorkspaceHost) {
   }, [online, queryClient, accountKey, refreshSoon]);
 
   const bound = classroom.capture.bound();
-  const localAudio = bound !== null && !bound.active && classroom.capture.pendingChunks(bound.classId) > 0;
-  const hadLocalAudio = useRef(false);
-  useEffect(() => { if (hadLocalAudio.current && !localAudio) refreshSoon(); hadLocalAudio.current = localAudio; }, [localAudio, refreshSoon]);
+  const localWork = bound !== null && !bound.active && (classroom.capture.pendingChunks(bound.classId) > 0 || classroom.capture.transcription?.waiting(bound.classId) === true);
+  const hadLocalWork = useRef(false);
+  useEffect(() => { if (hadLocalWork.current && !localWork) refreshSoon(); hadLocalWork.current = localWork; }, [localWork, refreshSoon]);
   const unsafe = classroom.unsafeToLeave();
   // Closing the page ends capture and loses audio the server has not confirmed.
   useEffect(() => {
@@ -206,5 +205,5 @@ function SecurityPage({ children, unsafe, onLeave }: { children: ReactNode; unsa
   leave.current = onLeave;
   useEffect(() => () => leave.current(), []);
   // On a phone the navigation has no place for the settings.
-  return <><nav className={styles.accountNav} aria-label="账号"><Link to="/settings/profile">个人设置</Link></nav>{unsafe && <p className={styles.panel} role="alert">课堂仍在采集，或还有录音没有上传完。现在退出登录会丢失尚未上传的录音，请先结束课堂并等待上传完成。</p>}{children}</>;
+  return <><nav className={styles.accountNav} aria-label="账号"><Link to="/settings/profile">个人设置</Link></nav>{unsafe && <p className={styles.panel} role="alert">课堂仍在采集，或还有录音没有上传、没有提交转写。现在退出登录会丢下这些内容，请先结束课堂，等课后处理页显示可以离开。</p>}{children}</>;
 }

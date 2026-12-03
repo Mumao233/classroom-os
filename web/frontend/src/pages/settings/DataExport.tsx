@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import type { components } from '../../generated/openapi';
-import { describeError, useAccountQuery, useAppData, useClassSessions, useCourses, useInvalidateAccount, useMe } from '../../features/data';
+import { describeError, useAccountQuery, useAppData, useInvalidateAccount, useMe } from '../../features/data';
 import { isDefinitiveRejection } from '../../features/classroom';
 import { TASK_STATE_LABEL } from '../../domain/classroom';
 import { formatDateTime } from '../../domain/dashboard';
@@ -16,8 +16,9 @@ export function DataExport() {
   const { api, online } = useAppData();
   const invalidate = useInvalidateAccount();
   const me = useMe();
-  const courses = useCourses();
-  const classes = useClassSessions();
+  // Every course and class can be chosen, however many there are.
+  const courses = useAccountQuery(['courses', 'all'], (client, signal) => client.allCourses({}, signal));
+  const classes = useAccountQuery(['class-sessions', 'all'], (client, signal) => client.allClassSessions({}, signal));
   const tasks = useAccountQuery(['tasks', 'exports'], (client, signal) => client.allTasks(signal));
   const [scope, setScope] = useState<Scope>('class_session');
   const [chosen, setChosen] = useState<Record<Scope, string>>({ account: '', course: '', class_session: '' });
@@ -32,6 +33,7 @@ export function DataExport() {
   const options = scope === 'course' ? (courses.data?.items ?? []).map(item => ({ id: item.id, label: item.name }))
     : scope === 'class_session' ? (classes.data?.items ?? []).filter(item => item.capture_ended_at !== null).map(item => ({ id: item.id, label: `${item.title || '未命名课堂'} · ${(item.started_at ?? item.created_at).slice(0, 10)}` })) : [];
   const scopeId = scope === 'account' ? me.data?.id ?? '' : chosen[scope] || options[0]?.id || '';
+  const targets = scope === 'course' ? courses : classes;
   const submit = async () => {
     const body: S['ExportRequest'] = { scope, scope_id: scopeId, format, include_audio: false, allow_missing: partial, confirmed_audio_privacy: false };
     const text = JSON.stringify(body);
@@ -59,7 +61,7 @@ export function DataExport() {
       <div className={styles.field}><label htmlFor="export-scope">范围</label><select id="export-scope" value={scope} onChange={event => setScope(event.target.value as Scope)}>
         <option value="class_session">一节课堂</option><option value="course">一门课程</option><option value="account">全部资料</option></select></div>
       {scope !== 'account' && <div className={styles.field}><label htmlFor="export-target">{scope === 'course' ? '课程' : '课堂'}</label>
-        <select id="export-target" value={scopeId} disabled={options.length === 0} onChange={event => setChosen({ ...chosen, [scope]: event.target.value })}>{options.length === 0 ? <option value="">没有可导出的内容</option> : options.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></div>}
+        <select id="export-target" value={scopeId} disabled={options.length === 0} onChange={event => setChosen({ ...chosen, [scope]: event.target.value })}>{options.length === 0 ? <option value="">{targets.isPending ? '正在读取…' : targets.isError ? '暂时无法读取' : '没有可导出的内容'}</option> : options.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></div>}
       <div className={styles.field}><label htmlFor="export-format">格式</label><select id="export-format" value={format} onChange={event => setFormat(event.target.value as S['ExportRequest']['format'])}>{Object.entries(FORMAT).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></div>
       <label className={styles.row}><input type="checkbox" checked={partial} onChange={event => setPartial(event.target.checked)} /><span>部分内容已不可用时，仍导出其余内容</span></label>
       <div className={styles.row}><button type="button" className={styles.button} disabled={!online || busy || !scopeId} onClick={() => void submit()}>{busy ? '正在提交…' : '生成导出文件'}</button></div>

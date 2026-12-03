@@ -3,7 +3,7 @@ import type { components } from '../../generated/openapi';
 import { ApiClientError, type ApiClient } from '../../api/client';
 import { describeError, useAppData, useInvalidateAccount } from '../../features/data';
 import { isDefinitiveRejection, textDigest, useClassQuestions, useDraft, useQuestion, useTasks } from '../../features/classroom';
-import { TASK_LABEL, TASK_STATE_LABEL, formatYuan, type TimedFinal } from '../../domain/classroom';
+import { TASK_LABEL, TASK_STATE_LABEL, batchMembers, formatYuan, type TimedFinal } from '../../domain/classroom';
 import { Citations } from '../Citations';
 import { PlanDialog } from './PlanDialog';
 import styles from './classroom.module.css';
@@ -98,7 +98,9 @@ export function TaskList({ classId, kinds, emptyText }: { classId: string; kinds
     try { const result = await api.reconcileTask(task.id, crypto.randomUUID()); setChecked(value => ({ ...value, [task.id]: result })); void invalidate(); }
     catch { setChecked(value => ({ ...value, [task.id]: 'error' })); }
   };
-  const retried = new Set((tasks.data?.items ?? []).map(task => task.parent_task_id));
+  // A later batch also names its summary as parent. Only the summary itself is retried.
+  const batches = batchMembers(tasks.data?.items ?? []);
+  const retried = new Set((tasks.data?.items ?? []).filter(task => !batches.has(task.id)).map(task => task.parent_task_id));
   return <ul className={styles.list} data-testid="task-list">{items.map(task => {
     const result = checked[task.id];
     return <li key={task.id} className={styles.listItem} data-task-state={task.state}>
@@ -106,7 +108,7 @@ export function TaskList({ classId, kinds, emptyText }: { classId: string; kinds
         <p className={`${styles.small} ${styles.muted}`}>费用上限 {formatYuan(task.maximum_cost_microyuan)}{task.settled_cost_microyuan ? `，已结算 ${formatYuan(task.settled_cost_microyuan)}` : ''}{task.may_have_charged && !task.settled_cost_microyuan ? '，可能已产生费用' : ''}</p>
         {result && result !== 'error' && <p className={styles.small} role="status">已核对：{TASK_STATE_LABEL[result.state]}。{result.provider_query_supported ? '' : '服务暂不支持远端查询，'}没有重新发送请求。</p>}
         {result === 'error' && <p className={styles.error} role="alert">核对失败，请稍后再试。没有重新发送请求。</p>}
-        {RETRYABLE.has(task.kind) && (task.state === 'failed' || task.state === 'unknown') && (task.attempt_id !== null || task.batch_tasks) && (retried.has(task.id) ? <p className={`${styles.small} ${styles.muted}`}>已有新的重试任务。</p> : <RetryTask task={task} />)}
+        {RETRYABLE.has(task.kind) && (task.state === 'failed' || task.state === 'unknown') && (task.attempt_id !== null || task.batch_tasks) && (retried.has(task.id) ? <p className={`${styles.small} ${styles.muted}`}>已有新的重试任务。</p> : !batches.has(task.id) && <RetryTask task={task} />)}
       </div>
       {task.state === 'unknown' && <button type="button" className={styles.buttonSecondary} onClick={() => void reconcile(task)}>核对结果</button>}
     </li>;
@@ -116,8 +118,8 @@ export function TaskList({ classId, kinds, emptyText }: { classId: string; kinds
 const EXPLAIN_SCOPES: Array<{ scope: Scope; label: string }> = [{ scope: 'recent30', label: '最近 30 秒' }, { scope: 'recent120', label: '最近 2 分钟' }, { scope: 'thought_group', label: '当前意群' }, { scope: 'slides', label: '课件' }];
 
 /** One finished explanation: the whole answer and the sources it cites. */
-function Explanation({ questionId }: { questionId: string }) {
-  const question = useQuestion(questionId);
+function Explanation({ classId, questionId }: { classId: string; questionId: string }) {
+  const question = useQuestion(classId, questionId);
   return <li className={styles.listItem} data-testid="explanation"><div>
     {question.isPending ? <p role="status" className={styles.muted}>正在读取解释…</p>
       : question.isError ? <p className={styles.error} role="alert">{describeError(question.error)}</p>
@@ -144,7 +146,7 @@ export function ExplanationPanel({ classId, blockedReason, transcriptReason, sli
     {flow.error !== null && <p className={styles.error} role="alert">{describeError(flow.error)}</p>}
     {flow.submitted && <p className={styles.small} role="status">已提交解释请求，完成后显示在下方。</p>}
     <TaskList classId={classId} kinds={['ai_explanation']} emptyText="还没有解释请求。" />
-    {answers.length > 0 && <ul className={styles.list} aria-label="本节课的解释">{answers.map(task => <Explanation key={task.id} questionId={task.result_id!} />)}</ul>}
+    {answers.length > 0 && <ul className={styles.list} aria-label="本节课的解释">{answers.map(task => <Explanation key={task.id} classId={classId} questionId={task.result_id!} />)}</ul>}
     {flow.dialog}
   </div>;
 }

@@ -158,8 +158,8 @@ const mergeStrict = (a: NonNullable<Strict>, b: NonNullable<Strict>): NonNullabl
 /** A single classroom revoked by ID (event or denial): only projections whose classroom is unknown are affected. */
 const CLASS_ONLY: NonNullable<Strict> = { cascade: false, semesterCascade: false, classes: true, exempt: null, distrust: false, verified: NO_IDS, unresolved: NO_IDS };
 
-/** Queries whose fourth key part is a classroom ID and whose whole content belongs to it. */
-const CLASS_KEYED = new Set(['audio-manifests', 'marks', 'slides', 'tasks', 'questions', 'transcript', 'transcript-versions', 'class-segments']);
+/** Queries whose fourth key part is a classroom ID and whose whole content belongs to it (`question` adds its own ID). */
+const CLASS_KEYED = new Set(['audio-manifests', 'marks', 'slides', 'tasks', 'questions', 'question', 'transcript', 'transcript-versions', 'class-segments']);
 /** Every query kind the ledger judges (the rest are account-level and never revoked by content deletions). */
 const REVOCABLE = new Set([...CLASS_KEYED, 'semesters', 'courses', 'course', 'materials', 'class-sessions', 'class-session', 'review-library', 'review-documents', 'review-document', 'review-revisions', 'source-snapshot', 'transcript-segments']);
 /** Single resources whose earlier successful read makes a later denial evidence of revocation. */

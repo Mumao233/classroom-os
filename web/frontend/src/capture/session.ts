@@ -12,14 +12,18 @@ export type Binding = { captureEpochId: string; fenceToken: number; timelineOffs
 export type CaptureSnapshot = {
   classId: string; captureEpochId: string; fenceToken: number; active: boolean;
   capture: S['FlowStates']['capture']; upload: S['FlowStates']['upload']; asr: S['FlowStates']['asr'];
-  leaseLost: boolean; classroomRevoked: boolean; lastSeq: number; lastSample: number; transcriptionStopped: string | null;
+  leaseLost: boolean; classroomRevoked: boolean; consentWithdrawn: boolean; lastSeq: number; lastSample: number; transcriptionStopped: string | null;
 };
 export type CaptureSessionOptions = {
   transport: CaptureTransport;
   transcription: TranscriptionPort;
   openSource: CaptureSource;
-  /** A pause or resume of this class is unconfirmed: a refused renewal then says nothing about the lease. */
-  commandPending?: (classId: string) => boolean;
+  /**
+   * The client time an unconfirmed pause or resume of this class states, or null. Renewals sent meanwhile state no
+   * later time, or the server would refuse that command; and a refused renewal then says nothing about the lease.
+   */
+  pendingCommandTime?: (classId: string) => number | null;
+  /** The clock the pause, resume and stop commands state as well. It never goes back. */
   now?: () => number;
   /** Loop pause between steps (tests). */
   stepMs?: number;
@@ -31,6 +35,8 @@ type Epoch = {
   classId: string; consent: string; binding: Binding; runtime: CaptureRuntime; transcription: Transcription; source: Awaited<ReturnType<CaptureSource>> | null;
   lease: Lease; grantedAt: number; broken: boolean; retryAt: number; failures: number; phase: 'recording' | 'paused' | 'closed'; durable: number[]; abandoned: boolean; settled: Promise<void>;
 };
+/** Close to the wall clock, but never set back while the page is open. */
+export const captureClock = () => performance.timeOrigin + performance.now();
 /** The server no longer holds this epoch for this page. */
 const LOST = new Set(['STALE_FENCE', 'NOT_FOUND', 'GONE', 'FORBIDDEN', 'UNAUTHENTICATED']);
 const REVOKED = new Set(['NOT_FOUND', 'GONE']);
@@ -41,7 +47,7 @@ const REVOKED = new Set(['NOT_FOUND', 'GONE']);
  * happens locally at once and the server range is taken from `snapshot()` after `settled()`.
  */
 export function createCaptureSession(options: CaptureSessionOptions) {
-  const now = options.now ?? (() => Date.now());
+  const now = options.now ?? captureClock;
   const stepMs = options.stepMs ?? 500;
   const listeners = new Set<() => void>();
   let version = 0;
@@ -50,6 +56,7 @@ export function createCaptureSession(options: CaptureSessionOptions) {
   let leaseLost = false;
   let revoked = false;
   let inputFailed = false;
+  let withdrawn: string | null = null;
   let generation = 0;
   const timers: ReturnType<typeof setTimeout>[] = [];
   const changed = () => { version++; listeners.forEach(listener => listener()); };
@@ -66,7 +73,7 @@ export function createCaptureSession(options: CaptureSessionOptions) {
         const receipt = await options.transport.upload(chunk, bytes, held, token);
         if (matchesReceipt(chunk.descriptor, receipt) && !durable.includes(chunk.descriptor.seq)) {
           durable.push(chunk.descriptor.seq);
-          transcription.durable({ id: receipt.id, startSample: chunk.descriptor.start_sample, endSample: chunk.descriptor.end_sample });
+          transcription[token ? 'recovered' : 'durable']({ id: receipt.id, startSample: chunk.descriptor.start_sample, endSample: chunk.descriptor.end_sample });
         }
         return receipt;
       } };
@@ -106,15 +113,14 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     if (now() < epoch.grantedAt + epoch.lease.renew_after_seconds * 1000) return;
     const state = epoch.runtime.snapshot();
     if (!state) return;
-    // The time of the previous grant, not of this request: a pause or stop sent meanwhile is always later, so it is
-    // never refused as going back in time when this renewal overtakes it.
     const body: S['CaptureCommand'] = { capture_epoch_id: epoch.binding.captureEpochId, fence_token: epoch.binding.fenceToken,
-      last_local_seq: Math.max(0, state.nextSeq - 1), last_sample: state.nextSample, client_monotonic_ms: Math.floor(epoch.grantedAt) };
+      last_local_seq: Math.max(0, state.nextSeq - 1), last_sample: state.nextSample, client_monotonic_ms: Math.floor(options.pendingCommandTime?.(epoch.classId) ?? now()) };
     try { epoch.lease = await options.transport.command(epoch.classId, 'renew', body, crypto.randomUUID()); epoch.grantedAt = now(); }
     catch (error) {
       const code = error instanceof CaptureError ? error.code : 'RESULT_UNKNOWN';
+      if (code === 'CONSENT_REQUIRED') return withdraw(epoch);
       // A renewal that raced the resume or stop of the same epoch is refused; that command already decided.
-      if (epoch !== current() || epoch.phase === 'closed' || options.commandPending?.(epoch.classId)) return;
+      if (epoch !== current() || epoch.phase === 'closed' || (options.pendingCommandTime?.(epoch.classId) ?? null) !== null) return;
       // Only the server's answer ends the lease. Offline, capture goes on and its audio is recovered afterwards.
       if (LOST.has(code)) lose(REVOKED.has(code));
     }
@@ -126,6 +132,13 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     if (epoch) { pauseInput(epoch, 'closed'); if (gone) for (const item of epochs) if (item.classId === epoch.classId) item.abandoned = true; }
     changed();
   }
+  /** The server no longer accepts anything recorded under this epoch's consent, and nothing more is sent under it. */
+  function withdraw(epoch: Epoch) {
+    epoch.abandoned = true;
+    withdrawn = epoch.classId;
+    if (epoch === current()) lose(false);
+    changed();
+  }
 
   async function upload(epoch: Epoch) {
     if (pending(epoch) === 0 || now() < epoch.retryAt) return;
@@ -135,6 +148,7 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     } catch (error) {
       const code = error instanceof CaptureError ? error.code : 'RESULT_UNKNOWN';
       epoch.retryAt = now() + Math.min(5000, 500 * 2 ** epoch.failures++);
+      if (code === 'CONSENT_REQUIRED') return withdraw(epoch);
       if (REVOKED.has(code)) { epoch.abandoned = true; if (epoch === current()) lose(true); return; }
       if (code === 'STALE_FENCE' || code === 'LEASE_CONFLICT' || code === 'FORBIDDEN' || code === 'RECOVERY_AUTHORIZATION_REQUIRED') {
         // The server closed this epoch (paused, stopped or taken over) with audio still here. It only accepts the
@@ -142,7 +156,8 @@ export function createCaptureSession(options: CaptureSessionOptions) {
         if (epoch.phase === 'recording') { if (code !== 'LEASE_CONFLICT') lose(false); return; }
         await epoch.settled;
         await epoch.runtime.suspend('stopped');
-        await epoch.runtime.authorizeRecovery().then(() => { epoch.retryAt = 0; }, () => undefined);
+        await epoch.runtime.authorizeRecovery().then(() => { epoch.retryAt = 0; },
+          (refusal: unknown) => { if (refusal instanceof CaptureError && refusal.code === 'CONSENT_REQUIRED') withdraw(epoch); });
       }
       return;
     }
@@ -188,7 +203,7 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     start(classroom: string, lease: Lease, asrConsent: string): boolean {
       const held = current();
       if (held && held.phase !== 'closed') return false;
-      classId = classroom; leaseLost = false; revoked = false; inputFailed = false;
+      classId = classroom; leaseLost = false; revoked = false; inputFailed = false; withdrawn = null;
       epochs = [...epochs, open(classroom, lease, asrConsent)];
       changed(); schedule();
       return true;
@@ -237,12 +252,20 @@ export function createCaptureSession(options: CaptureSessionOptions) {
       return { classId, captureEpochId: epoch.binding.captureEpochId, fenceToken: epoch.binding.fenceToken, active: epoch.phase !== 'closed' && !leaseLost,
         capture: inputFailed ? 'failed' : leaseLost ? 'failed' : epoch.phase === 'recording' ? 'recording' : epoch.phase === 'paused' ? 'paused' : 'ended',
         upload: left > 0 ? 'uploading' : own.some(item => item.durable.length) ? 'durable' : 'pending',
-        asr: asr.asr, transcriptionStopped: asr.stopped, leaseLost, classroomRevoked: revoked,
+        asr: asr.asr, transcriptionStopped: asr.stopped, leaseLost, classroomRevoked: revoked, consentWithdrawn: withdrawn === classId,
         lastSeq: Math.max(0, (state?.nextSeq ?? 0) - 1), lastSample: state?.nextSample ?? 0 };
     },
     timelineOffsetMs: () => current()?.binding.timelineOffsetMs ?? 0,
     /** Audio of one class, or of all, that only this page holds. */
     pendingChunks: (classroom?: string) => epochs.reduce((sum, item) => sum + (classroom === undefined || item.classId === classroom ? pending(item) : 0), 0),
+    /** Confirmed audio of one class, or of all, whose transcription this page still has to ask for. */
+    transcriptionWaiting: (classroom?: string) => epochs.some(item => !item.abandoned && (classroom === undefined || item.classId === classroom) && item.transcription.waiting()),
+    /** Chunks uploaded by recovery. They are stored; transcribing them is a separate decision. */
+    recoveredChunks: (classroom: string) => epochs.reduce((sum, item) => sum + (item.classId === classroom && !item.abandoned ? item.transcription.recoveredCount() : 0), 0),
+    submitRecovered(classroom: string) {
+      for (const item of epochs) if (item.classId === classroom && !item.abandoned && item.transcription.recoveredCount()) item.transcription.submitRecovered();
+      changed(); schedule();
+    },
     durableSeqs: (epochId: string) => [...epochs.find(item => item.binding.captureEpochId === epochId)?.durable ?? []],
     /** Signing out or closing the page: the input closes now; unconfirmed audio of this page is lost. */
     close() {

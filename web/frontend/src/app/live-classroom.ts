@@ -1,10 +1,11 @@
 import { ApiClientError, type ApiClient } from '../api/client';
 import { CaptureClient } from '../capture/client';
 import { CaptureError } from '../capture/ports';
-import { createCaptureSession, type CaptureSource } from '../capture/session';
-import { createDraftStore, type LiveSegmentInput } from '../domain/classroom';
+import { captureClock, createCaptureSession, type CaptureSource } from '../capture/session';
+import { createDraftStore } from '../domain/classroom';
 import type { ClassroomShell, PendingCommand, PendingStop } from '../features/classroom';
 import type { TranscriptFinal, TranscriptPartial } from '../generated/events';
+import { createLiveTranscript } from './live-transcript';
 
 const LAYOUT_KEY = 'classroom-layout-v1';
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -44,7 +45,7 @@ export function createLiveClassroom(options: {
   };
   const stops = store<PendingStop>();
   const commands = store<PendingCommand>();
-  const segments = new Map<string, LiveSegmentInput>();
+  const transcript = createLiveTranscript(changed);
   // A request that hangs must not hold the audio behind it; its key finds the same result again.
   const timed: typeof fetch = (input, init) => options.transport(input, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   const session = createCaptureSession({
@@ -54,27 +55,26 @@ export function createLiveClassroom(options: {
       read: streamId => coded(api().asrStream(streamId)),
     },
     openSource: options.openSource,
-    commandPending: classId => commands.values.has(classId),
+    pendingCommandTime: classId => commands.values.get(classId)?.body.client_monotonic_ms ?? null,
   });
   session.subscribe(changed);
   const revoke = (classId: string) => {
     session.revoke(classId);
     stops.values.delete(classId);
     commands.values.delete(classId);
-    for (const [key, item] of segments) if (item.classroomId === classId) segments.delete(key);
-    changed();
+    transcript.forget(classId);
   };
   return {
     deviceId: options.deviceId,
     captureNotice: options.notice,
     drafts: createDraftStore(),
-    now: () => Date.now(),
+    now: captureClock,
     capture: {
       bound() {
         const state = session.snapshot();
         return state && { classId: state.classId, captureEpochId: state.captureEpochId, fenceToken: state.fenceToken, active: state.active,
           flows: { capture: state.capture, upload: state.upload, asr: state.asr, ai: 'idle', sync: 'synced' },
-          leaseLost: state.leaseLost, classroomRevoked: state.classroomRevoked, lastSeq: state.lastSeq, lastSample: state.lastSample };
+          leaseLost: state.leaseLost, classroomRevoked: state.classroomRevoked, consentWithdrawn: state.consentWithdrawn, lastSeq: state.lastSeq, lastSample: state.lastSample };
       },
       start: (classId, lease, consent) => session.start(classId, lease, consent.asr),
       pause: () => session.pause(),
@@ -84,29 +84,20 @@ export function createLiveClassroom(options: {
       stopLocal: () => session.stop(),
       durableSeqs: (_classId, epochId) => session.durableSeqs(epochId),
       pendingChunks: classId => session.pendingChunks(classId),
-      liveSegments: classId => [...segments.values()].filter(item => item.classroomId === classId),
+      liveSegments: transcript.of,
+      transcription: { waiting: classId => session.transcriptionWaiting(classId), recovered: classId => session.recoveredChunks(classId), submitRecovered: classId => session.submitRecovered(classId) },
     },
     pendingStops: stops,
     pendingCommands: commands,
-    unsafeToLeave: () => session.snapshot()?.active === true || session.pendingChunks() > 0 || stops.values.size > 0,
+    unsafeToLeave: () => session.snapshot()?.active === true || session.pendingChunks() > 0 || session.transcriptionWaiting() || stops.values.size > 0,
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     version: () => changes,
     layoutStorage: {
       read: () => { try { return localStorage.getItem(LAYOUT_KEY); } catch { return null; } },
       write: value => { try { localStorage.setItem(LAYOUT_KEY, value); } catch { /* layout memory is optional */ } },
     },
-    applyTranscript(event) {
-      const { data } = event;
-      const known = segments.get(data.segment_id);
-      const final = event.type === 'transcript.final';
-      if (known && (known.revision > data.revision || (known.revision === data.revision && known.status === 'final'))) return;
-      // A partial whose window ended without a final never gets one: drop it when the next window speaks.
-      for (const [key, item] of segments) if (item.status === 'partial' && item.classroomId === data.class_session_id && item.streamId !== data.stream_id) segments.delete(key);
-      segments.set(data.segment_id, { classroomId: data.class_session_id, streamId: data.stream_id, segmentId: data.segment_id, sequence: data.sequence, revision: data.revision, text: data.text,
-        status: data.status, startMs: data.audio_offset_ms, endMs: final ? event.data.end_ms : null, segmentRevisionId: final ? event.data.segment_revision_id : null });
-      changed();
-    },
+    applyTranscript: transcript.apply,
     revoke,
-    close() { session.close(); segments.clear(); stops.values.clear(); commands.values.clear(); changed(); },
+    close() { session.close(); stops.values.clear(); commands.values.clear(); transcript.forget(); },
   };
 }

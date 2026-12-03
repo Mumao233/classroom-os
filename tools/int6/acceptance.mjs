@@ -17,6 +17,12 @@ async function confirmPlan(page) {
 }
 const phase = (page, text) => page.getByTestId('capture-phase').filter({ hasText: text }).waitFor(SERVER);
 const finals = page => page.getByTestId('transcript-timeline').locator('li[data-status="final"]');
+/** Every formal subtitle with its time, as the record page shows it. */
+async function recorded(page, classroom) {
+  await visit(page, `/classrooms/${classroom}/record`, names.classroom);
+  await finals(page).filter({ hasText: SUBTITLE }).first().waitFor();
+  return finals(page).allInnerTexts();
+}
 
 await acceptance(2, async () => {
   const page = await person('first');
@@ -48,6 +54,8 @@ await acceptance(2, async () => {
   await phase(page, '已暂停');
   step('final-subtitle');
   await finals(page).filter({ hasText: SUBTITLE }).first().waitFor(SERVER);
+
+  const beforeResume = await finals(page).count();
 
   step('resume');
   await page.getByRole('button', { name: '继续', exact: true }).click();
@@ -83,6 +91,12 @@ await acceptance(2, async () => {
   await page.waitForURL(/\/processing$/);
   await page.getByTestId('leave-safe').waitFor(SERVER);
 
+  // How many windows a stretch takes depends on how long the steps above took. Both stretches have subtitles.
+  step('record');
+  const record = await recorded(page, classroom);
+  check(record.length > beforeResume, 'the record holds no subtitle of the resumed capture');
+  await visit(page, `/classrooms/${classroom}/processing`, names.classroom);
+
   // Nothing is missing once the audio is confirmed and transcribed, so the summary covers the whole class.
   step('summary');
   await page.getByRole('button', { name: '生成课堂总结…', exact: true }).click(SERVER);
@@ -111,9 +125,7 @@ await acceptance(2, async () => {
   step('second-device');
   const second = await person('second');
   await login(second, accounts.student);
-  await visit(second, `/classrooms/${classroom}/record`, names.classroom);
-  await finals(second).filter({ hasText: SUBTITLE }).first().waitFor();
-  check(await finals(second).count() === 2, 'the record does not hold one subtitle for each stretch of capture');
+  check(JSON.stringify(await recorded(second, classroom)) === JSON.stringify(record), 'another device shows other subtitles');
   for (const text of ['重点', names.question, ANSWER]) await second.locator('#main-content').getByText(text, { exact: true }).first().waitFor();
   await second.getByRole('list', { name: '课件图片' }).getByRole('listitem').first().waitFor();
   await visit(second, `/classrooms/${classroom}/processing`, names.classroom);

@@ -5,7 +5,7 @@ import type { components } from '../../generated/openapi';
 import { ApiClientError } from '../../api/client';
 import { Dialog } from '../../ui';
 import { describeError, useAppData, useCourse, useInvalidateAccount, useMeta, usePreferences, useQuota } from '../../features/data';
-import { CONSENT_TEXT, commandCapture, reconcileCommand, startCapture, stopCapture, textDigest, useClassSession, useClassroomShell, useMarks, useSlides, useTranscript, type BoundCapture, type CaptureConsent } from '../../features/classroom';
+import { CONSENT_TEXT, commandCapture, reconcileCommand, startCapture, startUnconfirmed, stopCapture, textDigest, useClassSession, useClassroomShell, useMarks, useSlides, useTranscript, type BoundCapture, type CaptureConsent } from '../../features/classroom';
 import { buildTimeline, currentThoughtGroup, formatClock, preparationQuotaLines } from '../../domain/classroom';
 import { flowItems } from '../../domain/flows';
 import { DataSourceNote } from '../common';
@@ -62,6 +62,9 @@ export function ClassroomLive() {
   const [details, setDetails] = useState(false);
   const [slidesOpen, setSlidesOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Another capture of this account was never ended. Its lease is named here once the server refused a start for it.
+  const [occupied, setOccupied] = useState<string | null>(null);
+  const [reopened, setReopened] = useState(false);
   const ensured = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
 
@@ -85,7 +88,7 @@ export function ClassroomLive() {
   useEffect(() => { if (boundEpoch) shell.ensureBoundClassroom?.(classId); }, [boundEpoch, shell, classId]);
 
   const live = shell.capture.liveSegments(classId);
-  const entries = useMemo(() => buildTimeline(classId, transcript.data?.segments ?? [], live), [classId, transcript.data, live]);
+  const entries = useMemo(() => buildTimeline(classId, transcript.data?.segments ?? [], live, transcript.data?.versions), [classId, transcript.data, live]);
   // Slides attach to the capture clock while capturing here; otherwise to the end of known subtitles.
   const positionMs = shell.capture.positionMs(classId) ?? Math.max(0, ...entries.map(entry => entry.endMs ?? entry.startMs ?? 0));
 
@@ -93,7 +96,10 @@ export function ClassroomLive() {
   if (!session.data || accessLost) return <main id="main-content" className={styles.page}><div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div>{describeError(session.error)} <Link to="/classrooms">返回课堂入口</Link></div></div></main>;
   const data = session.data;
   const flows = effectiveFlows(data, boundHere, shell.capture.pendingChunks(classId));
+  // An answer to the start that never arrived may have been a lease for this page: it is asked for again, not left to expire.
+  const unconfirmed = startUnconfirmed(shell, classId);
   const phase: Phase = boundHere?.active ? 'live'
+    : unconfirmed ? 'prep'
     : data.capture_ended_at !== null ? 'ended'
       : boundHere && shell.pendingStops.get(classId) !== null ? 'stopped_here'
         : data.flows.capture === 'recording' || data.flows.capture === 'paused' ? 'elsewhere' : 'prep';
@@ -107,6 +113,11 @@ export function ClassroomLive() {
   const slidesAvailable = (slides.data?.items ?? []).some(slide => !slide.removed);
 
   const run = async (action: () => Promise<void>) => { setBusy(true); setNotice(null); try { await action(); } catch (error) { setNotice({ tone: 'danger', text: describeError(error) }); } finally { setBusy(false); } };
+  const start = (consent: CaptureConsent, takeover: string | null) => run(async () => {
+    try { await startCapture(app.api, shell, classId, consent, () => crypto.randomUUID(), takeover); setOccupied(null); setReopened(false); }
+    catch (error) { setOccupied(error instanceof ApiClientError && error.code === 'LEASE_CONFLICT' ? error.conflictId : null); throw error; }
+    finally { void invalidate(); }
+  });
   const pauseOrResume = (action: 'pause' | 'resume') => run(async () => {
     const result = await commandCapture(app.api, shell, classId, action, crypto.randomUUID());
     setNotice(result.serverConfirmed ? null : { tone: 'warning', text: action === 'pause' ? `已在本机暂停，服务端尚未确认：${describeError(result.error)}` : `未能继续：服务端没有确认，采集仍处于暂停。${describeError(result.error)}` });
@@ -153,15 +164,16 @@ export function ClassroomLive() {
     {session.isError && !revoked && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div><strong>课堂状态刷新失败</strong>：{describeError(session.error)} 以下为上次读取的内容。</div></div>}
     {!app.online && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div><strong>当前离线</strong>：已加载的字幕可以继续阅读；开始采集、AI 请求和上传图片已停用。</div></div>}
     {otherActive && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="other-capture"><div>另一节课堂正在采集。同一时间只能采集一节课堂。<Link to={`/classrooms/${otherActive.classId}/live`}>返回正在采集的课堂</Link></div></div>}
-    {lostHere && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div><strong>采集租约已失效</strong>：本机已停止采集。已采集的音频仍会尝试上传，重新开始需要明确操作。</div></div>}
+    {bound?.classId === classId && bound.consentWithdrawn && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert" data-testid="consent-withdrawn"><div><strong>采集授权说明已更新</strong>：本机已停止采集，原授权下还没有上传的录音不再发送。继续采集需要重新阅读并同意。</div></div>}
+    {lostHere && !bound.consentWithdrawn && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div><strong>采集租约已失效</strong>：本机已停止采集。已采集的音频仍会尝试上传，重新开始需要明确操作。</div></div>}
     {boundHere?.classroomRevoked && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div><strong>该课堂已被删除或撤权</strong>：不能继续采集或上传，课堂内容已从本页移除。<Link to="/classrooms">返回课堂入口</Link></div></div>}
-    {phase === 'elsewhere' && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div>这节课堂正在其他设备或页面采集，本页只读。接管采集需要在原设备结束，或在后续版本中明确确认接管。</div></div>}
+    {phase === 'elsewhere' && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div>这节课堂正在其他设备或页面采集，或上次采集没有正常结束。本页只读。{!reopened && <button type="button" className={styles.buttonSecondary} onClick={() => setReopened(true)}>在本页继续采集…</button>}</div></div>}
     {phase === 'ended' && <div className={`${styles.banner} ${styles.bannerSuccess}`} role="status"><div>采集已结束。<Link to={`/classrooms/${classId}/processing`}>查看课后处理</Link> · <Link to={`/classrooms/${classId}/record`}>查看课堂记录</Link></div></div>}
     {phase === 'stopped_here' && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div>本机已停止采集，停止范围尚未被服务端确认。<Link to={`/classrooms/${classId}/processing`}>前往课后处理确认</Link></div></div>}
     {notice && <div className={`${styles.banner} ${notice.tone === 'danger' ? styles.bannerDanger : notice.tone === 'warning' ? styles.bannerWarning : ''}`} role={notice.tone === 'danger' ? 'alert' : 'status'}><div>{notice.text}</div></div>}
 
-    {revoked ? null : phase === 'prep'
-      ? <Preparation session={data} courseName={course.data?.name ?? null} blocked={otherActive !== null} busy={busy} onStart={consent => run(async () => { try { await startCapture(app.api, shell, classId, consent, () => crypto.randomUUID()); } finally { void invalidate(); } })} />
+    {revoked ? null : phase === 'prep' || (phase === 'elsewhere' && reopened)
+      ? <Preparation session={data} courseName={course.data?.name ?? null} blocked={otherActive !== null} busy={busy} unconfirmed={unconfirmed} occupied={occupied} onStart={(consent, takeover) => void start(consent, takeover)} />
       : <>
         <Workspace panels={panels} focus={focus} />
         <div className={styles.toolbar} role="toolbar" aria-label="课堂工具栏" data-testid="classroom-toolbar">
@@ -195,7 +207,7 @@ export function ClassroomLive() {
   </main>;
 }
 
-function Preparation({ session, courseName, blocked, busy, onStart }: { session: S['ClassSession']; courseName: string | null; blocked: boolean; busy: boolean; onStart: (consent: CaptureConsent) => void }) {
+function Preparation({ session, courseName, blocked, busy, unconfirmed, occupied, onStart }: { session: S['ClassSession']; courseName: string | null; blocked: boolean; busy: boolean; unconfirmed: boolean; occupied: string | null; onStart: (consent: CaptureConsent, takeover: string | null) => void }) {
   const { online, dataSourceLabel } = useAppData();
   const { captureUnavailable, captureNotice } = useClassroomShell();
   const preview = dataSourceLabel !== null;
@@ -216,7 +228,9 @@ function Preparation({ session, courseName, blocked, busy, onStart }: { session:
     return () => window.clearInterval(timer);
   }, [testing]);
   const billing = quota.data?.platform_billing_state;
-  const canStart = online && consent && !blocked && !busy && !captureUnavailable;
+  const [takeover, setTakeover] = useState<string | null>(null);
+  const confirmed = occupied === null || takeover === occupied;
+  const canStart = online && (unconfirmed || (consent && confirmed)) && !blocked && !busy && !captureUnavailable;
   return <section className={styles.stack} aria-labelledby="prep-title" data-testid="classroom-prep">
     <h2 id="prep-title">课前准备</h2>
     <div className={styles.prepGrid}>
@@ -251,10 +265,12 @@ function Preparation({ session, courseName, blocked, busy, onStart }: { session:
         : <p className={styles.toneWarning} role="status">{meta.isPending ? '正在读取采集授权说明…' : meta.isError ? describeError(meta.error) : '采集授权说明尚未发布，暂时不能开始采集。'}</p>}
       <label className={styles.checkbox}><input type="checkbox" checked={consent} disabled={offered === null} onChange={event => setAgreed(event.target.checked ? JSON.stringify(offered) : null)} /><span>我已了解以上用途和原音 7 天保存期限，同意开始采集</span></label>
     </div>
+    {unconfirmed && <p className={styles.toneWarning} role="status" data-testid="start-unconfirmed">上一次开始没有收到服务端的答复，可能已经生效。再次确认会取回同一次采集，不会另外开始。</p>}
+    {occupied !== null && !unconfirmed && <label className={styles.checkbox} data-testid="takeover"><input type="checkbox" checked={confirmed} onChange={event => setTakeover(event.target.checked ? occupied : null)} /><span>账号中另一次采集还没有结束，可能在其他设备上，或页面被意外关闭。结束那次采集，改在本页采集。那次还没有上传的录音只能在原页面补传。</span></label>}
     {blocked && <p className={styles.toneWarning}>另一节课堂正在采集，请先结束那节课堂。</p>}
     {captureNotice && <p className={styles.small} role="note">{captureNotice}</p>}
     {captureUnavailable && <p className={styles.toneWarning} role="status">{captureUnavailable}</p>}
-    <div className={styles.row}><button type="button" className={styles.button} disabled={!canStart} onClick={() => { if (offered) onStart(offered); }}><IconPlayerPlay size={17} aria-hidden="true" /> {busy ? '正在开始…' : '开始采集'}</button>
+    <div className={styles.row}><button type="button" className={styles.button} disabled={!canStart || offered === null} onClick={() => { if (offered) onStart(offered, occupied); }}><IconPlayerPlay size={17} aria-hidden="true" /> {busy ? '正在开始…' : unconfirmed ? '再次确认开始' : '开始采集'}</button>
       <Link className={styles.buttonGhost} to="/classrooms">返回课堂入口</Link></div>
   </section>;
 }

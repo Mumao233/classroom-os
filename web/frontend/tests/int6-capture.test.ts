@@ -17,7 +17,7 @@ const until = async (check: () => boolean, what: string) => {
 function server() {
   let epochs = 0;
   const state = {
-    time: 0, offline: false, revoked: false, renewals: [] as S['CaptureCommand'][], recoveries: [] as S['RecoveryAuthorization'][],
+    time: 0, offline: false, revoked: false, withdrawn: false, lastMonotonic: 0, expires: Infinity, renewals: [] as S['CaptureCommand'][], recoveries: [] as S['RecoveryAuthorization'][],
     uploads: [] as { epoch: string; seq: number; token?: string }[], streams: [] as S['AsrStreamCreate'][],
     live: new Map<string, 'recording' | 'paused' | 'closed'>(), sealed: new Map<string, string>(), hang: null as Promise<void> | null,
   };
@@ -36,7 +36,12 @@ function server() {
     async command(_classroom, action, body) {
       reach();
       expect(action).toBe('renew');
-      if (state.live.get(body.capture_epoch_id) === 'closed') throw new CaptureError('STALE_FENCE');
+      if (state.withdrawn) throw new CaptureError('CONSENT_REQUIRED');
+      if (state.live.get(body.capture_epoch_id) === 'closed' || state.time > state.expires) throw new CaptureError('STALE_FENCE');
+      // The time of any later command, whatever this one is.
+      if (body.client_monotonic_ms < state.lastMonotonic) throw new CaptureError('VALIDATION_FAILED');
+      state.lastMonotonic = body.client_monotonic_ms;
+      state.expires = state.time + 30_000;
       state.renewals.push(body);
       return held.get(body.capture_epoch_id)!;
     },
@@ -51,6 +56,7 @@ function server() {
     async upload(chunk: PendingChunk, _bytes, _lease, token) {
       await state.hang;
       reach();
+      if (state.withdrawn) throw new CaptureError('CONSENT_REQUIRED');
       const epoch = chunk.descriptor.capture_epoch_id;
       if (state.live.get(epoch) !== 'recording' && !token) throw new CaptureError('LEASE_CONFLICT');
       state.uploads.push({ epoch, seq: chunk.descriptor.seq, token });
@@ -63,7 +69,7 @@ function server() {
   };
   return { state, transport, transcription, grant(offset = 0) { const value = lease(offset); held.set(value.capture_epoch_id, value); return value; } };
 }
-function rig(pendingCommand = () => false) {
+function rig(pendingCommand: () => number | null = () => null) {
   const remote = server();
   const input = { deliver: (async () => undefined) as (bytes: Uint8Array<ArrayBuffer>) => Promise<void>, tail: null as Uint8Array<ArrayBuffer> | null, opened: 0, closed: 0, broken: false };
   const openSource: CaptureSource = async append => {
@@ -71,7 +77,7 @@ function rig(pendingCommand = () => false) {
     input.deliver = append;
     return { failed: () => input.broken, async stop() { input.closed++; if (input.tail) { await append(input.tail); input.tail = null; } } };
   };
-  const session = createCaptureSession({ transport: remote.transport, transcription: remote.transcription, openSource, commandPending: pendingCommand, now: () => remote.state.time, stepMs: 1 });
+  const session = createCaptureSession({ transport: remote.transport, transcription: remote.transcription, openSource, pendingCommandTime: pendingCommand, now: () => remote.state.time, stepMs: 1 });
   open.push(session);
   return { ...remote, input, session };
 }
@@ -99,10 +105,57 @@ describe('INT-6 capture session', () => {
     await r.session.settled();
     expect(r.session.snapshot()).toMatchObject({ active: true, capture: 'paused', lastSeq: 2, lastSample: 32500 });
     expect(r.state.uploads).toHaveLength(3);
-    // A pause sent at 16 s is later than any renewal sent on the lease of 15 s, in whichever order they arrive.
     r.state.time = 30_000;
     await until(() => r.state.renewals.length === 2, 'renewal while paused');
-    expect(r.state.renewals[1]).toMatchObject({ client_monotonic_ms: 15_000, last_local_seq: 2, last_sample: 32500 });
+    expect(r.state.renewals[1]).toMatchObject({ client_monotonic_ms: 30_000, last_local_seq: 2, last_sample: 32500 });
+  });
+
+  it('a pause much longer than the lease can still be resumed', async () => {
+    let command: number | null = null;
+    const r = rig(() => command);
+    r.state.expires = 30_000;
+    r.session.start(CLASS, r.grant(), 'asr-1');
+    await until(() => r.input.opened === 1, 'input');
+    r.session.pause();
+    await r.session.settled();
+    // The pause states 4 s. A renewal sent before its answer arrives states no later time.
+    r.state.time = 4000; command = 4000;
+    r.state.time = 16_000;
+    await until(() => r.state.renewals.length === 1, 'renewal beside the pause');
+    expect(r.state.renewals[0]!.client_monotonic_ms).toBe(4000);
+    command = null;
+    for (let n = 2; n < 8; n++) { r.state.time += 16_000; await until(() => r.state.renewals.length === n, `renewal ${n}`); }
+    expect(r.session.snapshot()).toMatchObject({ active: true, capture: 'paused', leaseLost: false });
+    expect(r.session.resume(r.grant())).toBe(true);
+  });
+
+  it('stops for good once the server no longer accepts the consent, and starts again only under a new one', async () => {
+    const r = rig();
+    r.session.start(CLASS, r.grant(), 'asr-1');
+    await until(() => r.input.opened === 1, 'input');
+    await r.input.deliver(second());
+    await until(() => r.state.streams.length === 1, 'transcription');
+    r.state.withdrawn = true;
+    await r.input.deliver(second());
+    await until(() => r.session.snapshot()!.consentWithdrawn, 'withdrawn');
+    await r.session.settled();
+    expect(r.input.closed).toBe(1);
+    expect(r.session.snapshot()).toMatchObject({ active: false, leaseLost: true, classroomRevoked: false });
+    expect(r.session.pendingChunks()).toBe(0);
+    r.state.withdrawn = false; r.state.time = 60_000;
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect([r.state.uploads.length, r.state.streams.length, r.state.renewals.length, r.state.recoveries.length]).toEqual([1, 1, 0, 0]);
+    expect(r.session.start(CLASS, r.grant(), 'asr-2')).toBe(true);
+    expect(r.session.snapshot()).toMatchObject({ active: true, consentWithdrawn: false });
+  });
+
+  it('a renewal, too, ends capture when it is the first to hear that the consent is gone', async () => {
+    const r = rig(() => 1);
+    r.session.start(CLASS, r.grant(), 'asr-1');
+    await until(() => r.input.opened === 1, 'input');
+    r.state.withdrawn = true; r.state.time = 16_000;
+    await until(() => r.session.snapshot()!.consentWithdrawn, 'withdrawn');
+    expect(r.session.snapshot()!.active).toBe(false);
   });
 
   it('a resumed class continues in a new epoch while the earlier one finishes by recovery', async () => {
@@ -126,6 +179,16 @@ describe('INT-6 capture session', () => {
     r.state.time += 10_000;
     await until(() => r.state.uploads.some(item => item.epoch === first.capture_epoch_id && item.token === 'token'), 'recovered upload');
     expect(r.state.recoveries[0]).toMatchObject({ capture_epoch_id: first.capture_epoch_id, known_last_seq: 0, known_last_sample: 16000, manifest_sha256: await manifestSha256(first.capture_epoch_id, 0, 16000) });
+    // What was uploaded by recovery is stored. Transcribing it is a decision of the user.
+    const streams = () => r.state.streams.filter(item => item.capture_epoch_id === first.capture_epoch_id);
+    await until(() => r.session.recoveredChunks(CLASS) === 1, 'recovered chunk');
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(streams()).toEqual([]);
+    expect(r.session.transcriptionWaiting(CLASS)).toBe(false);
+    r.session.submitRecovered(CLASS);
+    expect(r.session.recoveredChunks(CLASS)).toBe(0);
+    await until(() => streams().length === 1, 'recovered audio transcribed');
+    expect(streams()[0]).toMatchObject({ mode: 'catch_up', source_chunk_ids: [`${first.capture_epoch_id}:0`] });
     await until(() => r.input.opened === 2, 'second input');
     await r.input.deliver(second());
     await until(() => r.state.uploads.some(item => item.epoch === next.capture_epoch_id), 'upload in the new epoch');
@@ -150,7 +213,7 @@ describe('INT-6 capture session', () => {
   });
 
   it('a refused renewal ends capture, unless a command of this page explains it', async () => {
-    let pending = true;
+    let pending: number | null = 0;
     const r = rig(() => pending);
     const lease = r.grant();
     r.session.start(CLASS, lease, 'asr-1');
@@ -159,7 +222,7 @@ describe('INT-6 capture session', () => {
     r.state.time = 20_000;
     await new Promise(resolve => setTimeout(resolve, 30));
     expect(r.session.snapshot()!.leaseLost).toBe(false);
-    pending = false;
+    pending = null;
     await until(() => r.session.snapshot()!.leaseLost, 'lease lost');
     await r.session.settled();
     expect(r.session.snapshot()).toMatchObject({ active: false, capture: 'failed', classroomRevoked: false });
@@ -231,6 +294,7 @@ describe('INT-6 transcription windows', () => {
     time = 5000;
     await driver.step(true);
     expect(read).toHaveBeenCalledTimes(1);
+    expect(driver.waiting()).toBe(true);
     await driver.step(false);
     const sent = create.mock.calls as unknown as [string, S['AsrStreamCreate'], string][];
     expect(sent[1]![1]).toMatchObject({ mode: 'catch_up', source_chunk_ids: Array.from({ length: 20 }, (_, n) => `chunk-${n + 5}`) });
@@ -238,7 +302,25 @@ describe('INT-6 transcription windows', () => {
     await driver.step(false);
     expect(sent[2]![1].source_chunk_ids).toEqual(['chunk-25', 'chunk-26', 'chunk-27', 'chunk-28', 'chunk-29']);
     expect(driver.done()).toBe(true);
+    expect(driver.waiting()).toBe(false);
     expect(driver.state()).toEqual({ asr: 'succeeded', stopped: null });
+  });
+
+  it('needs the page until the server holds the last window, and no longer', async () => {
+    const create = vi.fn(async (_class: string, body: S['AsrStreamCreate']) => stream({ id: body.source_chunk_ids[0], state: 'draining' }));
+    const driver = createTranscription({ create, read: vi.fn(async id => stream({ id, state: 'succeeded', submitted_end_sample: 20 * 16000 })) }, scope, () => time);
+    let time = 0;
+    for (let n = 0; n < 25; n++) driver.durable(chunk(n));
+    expect(driver.waiting()).toBe(true);
+    await driver.step(false);
+    // Twenty of the twenty-five seconds are in the first window.
+    expect(driver.waiting()).toBe(true);
+    time = 5000;
+    await driver.step(false);
+    await driver.step(false);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(driver.waiting()).toBe(false);
+    expect(driver.done()).toBe(false);
   });
 
   it('asks for a window whose reply was lost with the same key and body', async () => {

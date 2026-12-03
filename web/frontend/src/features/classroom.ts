@@ -16,6 +16,8 @@ export type BoundCapture = {
   flows: S['FlowStates'];
   leaseLost: boolean;
   classroomRevoked: boolean;
+  /** The server no longer accepts audio under the consent this class was recorded with. */
+  consentWithdrawn?: boolean;
   lastSeq: number;
   lastSample: number;
 };
@@ -40,6 +42,14 @@ export interface ClassroomCapturePort {
   durableSeqs(classId: string, captureEpochId: string): number[];
   pendingChunks(classId: string): number;
   liveSegments(classId: string): LiveSegmentInput[];
+  /** Transcription this page asks for window by window (the Mock transcribes by itself). */
+  transcription?: {
+    /** Confirmed audio is left that nobody else will submit. */
+    waiting(classId: string): boolean;
+    /** Chunks uploaded after the capture had ended, which are stored but not transcribed. */
+    recovered(classId: string): number;
+    submitRecovered(classId: string): void;
+  };
 }
 
 /**
@@ -47,9 +57,10 @@ export interface ClassroomCapturePort {
  * still unconfirmed: its body is final only once that command is settled (a confirmed resume moves
  * the server to a new epoch and fence, which the stop must name). The key has not been sent yet
  * while `afterCommand` is set. While `ready` is set the input is still closing and the range in `body`
- * is provisional: nobody sends it before that promise settles.
+ * is provisional: nobody sends it before that promise settles. `resumed` is the epoch a resume confirmed in
+ * the meantime; nothing was recorded in it, and it is the one to stop.
  */
-export type PendingStop = { body: S['CaptureStop']; key: string; afterCommand?: boolean; ready?: Promise<void> };
+export type PendingStop = { body: S['CaptureStop']; key: string; afterCommand?: boolean; ready?: Promise<void>; resumed?: S['CaptureLease'] };
 /** A pause or resume the server has not confirmed: replayed with the same body and key. */
 export type PendingCommand = { action: 'pause' | 'resume'; body: S['CaptureCommand']; key: string };
 /** The consent versions whose texts the user saw and accepted before starting. */
@@ -107,7 +118,7 @@ export const useAudioManifests = (id: string, enabled = true) => useAccountQuery
 export const useMarks = (id: string) => useAccountQuery(['marks', id], (api, signal) => api.marks(id, signal));
 export const useSlides = (id: string, enabled = true) => useAccountQuery(['slides', id], (api, signal) => api.slides(id, signal), enabled);
 export const useTasks = (id: string) => useAccountQuery(['tasks', id], (api, signal) => api.tasks(id, signal));
-export const useQuestion = (id: string) => useAccountQuery(['question', id], (api, signal) => api.question(id, signal));
+export const useQuestion = (classId: string, id: string) => useAccountQuery(['question', classId, id], (api, signal) => api.question(id, signal));
 export const useClassQuestions = (id: string) => useAccountQuery(['questions', id], (api, signal) => api.questions(id, signal));
 /**
  * Durable machine segments of the classroom's displayed transcript: the adopted version, or the
@@ -142,13 +153,19 @@ type StartIntent = { key: string; body: S['CaptureAcquire']; consent: CaptureCon
 // bound or definitively rejected, so a lost acquire response is recovered by replay, not competed with.
 const startIntents = new WeakMap<ClassroomShell, Map<string, StartIntent>>();
 
-/** Explicit start: acquire a server lease first, then bind it to the local runtime. */
-export async function startCapture(api: ApiClient, shell: ClassroomShell, classId: string, consent: CaptureConsent, newKey: () => string): Promise<S['CaptureLease']> {
+/** A start of this class was sent and its answer never arrived: the server may be holding a lease for this page. */
+export const startUnconfirmed = (shell: ClassroomShell, classId: string) => startIntents.get(shell)?.has(classId) === true;
+
+/**
+ * Explicit start: acquire a server lease first, then bind it to the local runtime. `takeover` is the lease of a
+ * capture the user decided to end for this one. An unconfirmed start is always repeated as it was sent.
+ */
+export async function startCapture(api: ApiClient, shell: ClassroomShell, classId: string, consent: CaptureConsent, newKey: () => string, takeover: string | null = null): Promise<S['CaptureLease']> {
   const intents = startIntents.get(shell) ?? new Map<string, StartIntent>();
   startIntents.set(shell, intents);
   const intent = intents.get(classId) ?? { key: newKey(), consent, body: {
     device_id: shell.deviceId, microphone_consent_version: consent.microphone, recovery_consent_version: consent.recovery,
-    asr_consent_version: consent.asr, confirm_takeover: false, expected_lease_id: null,
+    asr_consent_version: consent.asr, confirm_takeover: takeover !== null, expected_lease_id: takeover,
   } };
   intents.set(classId, intent);
   let lease: S['CaptureLease'];
@@ -245,12 +262,16 @@ export function reconcileCommand(api: ApiClient, shell: ClassroomShell, classId:
   return run;
 }
 
+/** No audio was captured in the resumed epoch here: capture had already stopped locally. */
+const emptyStopBody = (resumed: S['CaptureLease'], now: number) => stopBody({ captureEpochId: resumed.capture_epoch_id, fenceToken: resumed.fence_token, lastSeq: 0, lastSample: 0 }, now);
+
 /** A stop waiting on a command becomes final: retargeted to a resumed epoch, or kept as recorded. */
 async function settleStopAfterCommand(shell: ClassroomShell, classId: string, resumed: S['CaptureLease'] | null) {
   const stop = shell.pendingStops.get(classId);
   if (!stop?.afterCommand) return;
-  // No audio was captured in the resumed epoch here: capture had already stopped locally.
-  const body = resumed ? await stopBody({ captureEpochId: resumed.capture_epoch_id, fenceToken: resumed.fence_token, lastSeq: 0, lastSample: 0 }, shell.now()) : stop.body;
+  // The input is still closing: stopCapture writes the final body, and needs to know the epoch.
+  if (stop.ready) { shell.pendingStops.set(classId, { ...stop, afterCommand: false, ...(resumed ? { resumed } : {}) }); return; }
+  const body = resumed ? await emptyStopBody(resumed, shell.now()) : stop.body;
   shell.pendingStops.set(classId, { key: stop.key, body });
 }
 
@@ -269,16 +290,16 @@ export async function stopCapture(api: ApiClient, shell: ClassroomShell, classId
     let finish = () => {};
     const ready = new Promise<void>(resolve => { finish = resolve; });
     // Recorded at once, so no page shows this capture as running elsewhere while its input closes.
-    shell.pendingStops.set(classId, { key, ready, body: { ...commandBody(bound, shell.now()), manifest_sha256: '0'.repeat(64), known_gaps: [] } });
+    shell.pendingStops.set(classId, { key, ready, afterCommand: shell.pendingCommands.get(classId) !== null, body: { ...commandBody(bound, shell.now()), manifest_sha256: '0'.repeat(64), known_gaps: [] } });
     try {
       await shell.capture.settled?.();
       const closed = shell.capture.bound();
-      const body = await stopBody(closed?.captureEpochId === bound.captureEpochId ? closed : bound, shell.now());
+      let body = await stopBody(closed?.captureEpochId === bound.captureEpochId ? closed : bound, shell.now());
+      const resumed = shell.pendingStops.get(classId)?.resumed;
+      if (resumed) body = await emptyStopBody(resumed, shell.now());
       // Revoked while closing: nothing of it can be confirmed any more.
-      if (shell.pendingStops.get(classId)?.key === key) {
-        const afterCommand = shell.pendingCommands.get(classId) !== null;
-        shell.pendingStops.set(classId, { key, body, ...(afterCommand ? { afterCommand } : {}) });
-      }
+      const stop = shell.pendingStops.get(classId);
+      if (stop?.key === key) shell.pendingStops.set(classId, { key, body, ...(stop.afterCommand ? { afterCommand: true } : {}) });
     } finally { finish(); }
   }
   return confirmStop(api, shell, classId);
@@ -299,7 +320,25 @@ export async function confirmStop(api: ApiClient, shell: ClassroomShell, classId
     const manifest = await api.stopCapture(classId, pending.body, pending.key);
     shell.pendingStops.set(classId, null);
     return { confirmed: true, manifest };
-  } catch (error) { return { confirmed: false, error }; }
+  } catch (error) { return stopRefused(api, shell, classId, pending, error); }
+}
+
+/**
+ * The lease ended before the stop arrived, so no repetition of it can succeed. The recorded range is sealed by the
+ * recovery command instead, as for a capture that was interrupted. Where that is not possible either (nothing was
+ * recorded, or the consent no longer applies), the class stays open on the server and its page offers to continue.
+ */
+async function stopRefused(api: ApiClient, shell: ClassroomShell, classId: string, stop: PendingStop, error: unknown): Promise<{ confirmed: boolean; error?: unknown }> {
+  const code = error instanceof ApiClientError && error.kind === 'http' ? error.code : undefined;
+  if (code !== 'STALE_FENCE' && code !== 'CONSENT_REQUIRED') return { confirmed: false, error };
+  let sealed = false;
+  if (code === 'STALE_FENCE' && stop.body.last_sample > 0) {
+    const { capture_epoch_id, last_local_seq, last_sample, manifest_sha256 } = stop.body;
+    try { await api.authorizeRecovery(classId, { capture_epoch_id, known_last_seq: last_local_seq, known_last_sample: last_sample, manifest_sha256, confirm_retired_epoch: true }, crypto.randomUUID()); sealed = true; }
+    catch (refusal) { if (!isDefinitiveRejection(refusal)) return { confirmed: false, error: refusal }; }
+  }
+  if (shell.pendingStops.get(classId)?.key === stop.key) shell.pendingStops.set(classId, null);
+  return sealed ? { confirmed: true } : { confirmed: false, error };
 }
 
 /** Consent wording shown before the first start (UI-CLASS-04, ASR-04). */
