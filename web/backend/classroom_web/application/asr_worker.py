@@ -158,6 +158,9 @@ class AsrWorker:
     def _persist_product_event(self, claim, data, kind, epoch):
         with self.database.transaction(OwnerContext(claim.owner_id)) as tx:
             repo = self._repo(tx, claim)
+            if kind in ('asr.final_candidate', 'asr.partial'):
+                # The session comes before the window, as in web requests.
+                repo.check_session(repo.window(task=claim.id, lock=False))
             stream = repo.window(task=claim.id)
             tx.tasks._fenced(claim.id, claim.lease_token, self.worker_id)
             request = data['provider_request_id']
@@ -165,8 +168,6 @@ class AsrWorker:
                 if stream['provider_request_id'] not in (None, request):
                     raise ProtocolError('provider request identity changed')
                 repo.set_state(stream, stream['state'], request=request)
-            if kind in ('asr.final_candidate', 'asr.partial'):
-                repo.check_session(stream)
             if kind == 'asr.final_candidate':
                 repo.record_final(stream, data, epoch['timeline_offset_ms'])
         if kind == 'asr.partial':
