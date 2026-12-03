@@ -1,8 +1,11 @@
 """Real PostgreSQL and SeaweedFS with the runtime’s in-process synthetic ASR worker."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic, sleep
 
 import sqlalchemy as sa
 
+from classroom_web.application.asr_worker import ASR_SCHEMA
 from classroom_web.entrypoints.runtime_worker import make_asr_worker
 from deletion_support import auth, d, deploy, pg, services
 from test_authentication import BASE
@@ -73,3 +76,36 @@ def test_runtime_asr_publishes_owned_final_and_settles_once_across_restart(live,
             SELECT state, settled_microyuan FROM quota_reservations WHERE task_id=:task
         """), {'task': stream['task_id']}).one()
         assert (state, amount) == ('settled', 11)
+
+
+def test_asr_worker_waits_for_the_session_before_locking_capture_rows(live):
+    """A web request holds the session row and then asks for the capture locks. The worker must not hold them meanwhile."""
+    lease = acquire(live)
+    chunk = prepare(live, lease)
+    assert put(live, chunk).status_code == 200
+    stream = create(live, lease).json()
+    worker = make_asr_worker(live.asr, live.fees.scheduler, live.fees.lifecycle)
+    claim, = worker.queue.claim(worker.worker_id, lease_seconds=60, schema_version=ASR_SCHEMA)
+    partials = []
+    worker.on_partial = lambda *event: partials.append(event)
+    data, epoch = {'provider_request_id': None}, {'timeline_offset_ms': 0}
+    operations = (lambda: worker._candidate(claim),
+                  lambda: worker._persist_product_event(claim, data, 'asr.partial', epoch))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for operation in operations:
+            with live.pg.admin.begin() as request:
+                request.execute(sa.text('SELECT id FROM auth_sessions WHERE owner_id=:owner FOR UPDATE'),
+                                {'owner': claim.owner_id})
+                waiting = pool.submit(operation)
+                deadline = monotonic() + 4
+                while not request.scalar(sa.text("""SELECT EXISTS(SELECT FROM pg_locks
+                        WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))""")):
+                    assert not waiting.done() and monotonic() < deadline
+                    sleep(0.02)
+                # The request can take both locks, so it finishes first and the worker goes on afterwards.
+                assert request.scalar(sa.text("""SELECT pg_try_advisory_xact_lock(
+                    hashtextextended(CAST(:owner AS text)||'capture',0))"""), {'owner': claim.owner_id})
+                assert request.scalar(sa.text('SELECT id FROM asr_streams WHERE task_id=:task FOR UPDATE NOWAIT'),
+                                      {'task': claim.id}) is not None
+            waiting.result(timeout=10)
+    assert partials == [(claim.owner_id, data, 0)]
