@@ -45,6 +45,17 @@ test.describe('INT-6 classroom results', () => {
     await expect(source).toHaveAttribute('aria-expanded', 'true');
     await expect(answer.getByTestId('citation-source').locator('blockquote')).not.toBeEmpty();
     await shot(page, 'explanation-source');
+    // Another layout keeps what is open: two columns, one column, focus mode and back.
+    const columns = page.getByTestId('classroom-columns');
+    for (const [width, layout] of [[1000, 'two'], [600, 'one'], [1440, 'three']] as const) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect(columns.locator('..')).toHaveAttribute('data-layout', layout);
+      await expect(answer.getByTestId('citation-source').locator('blockquote')).toHaveCount(1);
+    }
+    await page.getByRole('button', { name: '专注模式' }).click();
+    await expect(answer).toBeHidden();
+    await page.getByRole('button', { name: '退出专注' }).click();
+    await expect(source).toHaveAttribute('aria-expanded', 'true');
     await source.click();
     await expect(answer.getByTestId('citation-source')).toHaveCount(0);
   });
