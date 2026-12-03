@@ -177,7 +177,11 @@ def run_guest(action, acceptance):
                                            r'(\.[a-z_]+)?(?:\.| )',line)
                         error = re.fullmatch(r'(?:INT-3 HTTPS startup failed|worker startup or execution failed|'
                                              r'[a-z_-]+ startup check failed) \(([A-Za-z_][A-Za-z0-9_]*)\)',line)
-                        if setting:
+                        request = re.fullmatch(r'INT-3 HTTPS request failed \(([A-Za-z_][A-Za-z0-9_]*)\)((?: [A-Za-z_<>]'
+                                               r'[A-Za-z0-9_<>]*:[0-9]+)*)',line)
+                        if request:
+                            report(name+'-request-error',kind=request[1],frames=request[2].split())
+                        elif setting:
                             report(name+'-configuration',setting=setting[1]+(setting[2] or ''))
                         elif error:
                             report(name+'-error',kind=error[1])

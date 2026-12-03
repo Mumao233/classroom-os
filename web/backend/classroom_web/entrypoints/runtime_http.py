@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from datetime import timedelta
 import json
 from pathlib import Path
+import sys
 from threading import Lock
 import time
 from urllib.parse import urlsplit
@@ -182,6 +183,10 @@ async def serve(config, certfile, keyfile, stop_file):
             if monitor:
                 monitor.cancel()
                 await asyncio.gather(monitor, return_exceptions=True)
+            # Where requests failed unexpectedly: exception types and code positions, never their text.
+            for error in app.state.errors:
+                places = ' '.join(f"{frame['function']}:{frame['line']}" for frame in error.get('frames', ()))
+                print(f"INT-3 HTTPS request failed ({error['kind']}) {places}".rstrip(), file=sys.stderr)
 
 
 def main():

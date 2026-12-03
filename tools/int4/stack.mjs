@@ -12,7 +12,7 @@ const cert = new X509Certificate(await readFile(path.join(path.dirname(process.e
 const pin = createHash('sha256').update(cert.publicKey.export({ format: 'der', type: 'spki' })).digest('base64');
 const id = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 
-const steps = [], problems = [];
+const steps = [], problems = [], started = Date.now();
 let browser, first, stage = 'launch';
 export const step = name => { stage = name; steps.push(name); };
 export const check = (value, message) => { if (!value) throw new Error(message); };
@@ -28,7 +28,11 @@ export async function person(label) {
   opened.on('response', response => {
     const url = new URL(response.url());
     if (response.status() < 400 || opened.expected?.(url, response.status())) return;
-    report('response', { method: response.request().method(), path: url.pathname.replace(id, '{id}'), status: response.status() });
+    const detail = { method: response.request().method(), path: url.pathname.replace(id, '{id}'), status: response.status(),
+      ms: Math.round(response.request().timing().responseStart), at: Date.now() - started };
+    report('response', detail);
+    const entry = problems.at(-1);
+    response.json().then(body => { entry.code = body?.error?.code; }, () => { /* The page was left, or it is no error document. */ });
   });
   // A page leaves its own unfinished reads behind when it is left. Anything else that got no answer is a failure.
   opened.on('requestfailed', request => {
