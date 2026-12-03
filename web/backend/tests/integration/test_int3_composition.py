@@ -1,13 +1,15 @@
 """Full deployed configuration and HTTPS security regressions, run by the VMware guest."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 import ssl
 from threading import Barrier
 import time
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx
@@ -18,7 +20,8 @@ from classroom_web.domain.data import OwnerContext
 from classroom_web.domain.portable import PackageLimits
 from classroom_web.entrypoints.http import PREFIX
 from classroom_web.entrypoints.runtime_config import ConfigurationError, RuntimeConfig
-from classroom_web.entrypoints.runtime_http import build_app
+from classroom_web.entrypoints.runtime_http import build_app, deployment_meta
+from classroom_web.entrypoints.runtime_services import check_database_settings
 from classroom_web.entrypoints.runtime_static import FrontendFiles
 from classroom_web.infrastructure.database import Database
 from classroom_web.infrastructure.qa_repository import PgQaRepository
@@ -34,6 +37,41 @@ PENDING = {
 @pytest.fixture(scope='module')
 def runtime():
     return RuntimeConfig.load(Path(os.environ['INT3_RUNTIME_CONFIG']))
+
+
+@pytest.fixture(scope='module')
+def admin(runtime):
+    """One signed-in administrator: a time-based code is accepted once, so a second sign-in would have to wait."""
+    accounts = json.loads(Path(os.environ['INT3_ACCOUNTS_FILE']).read_text(encoding='utf8'))
+    tls = ssl.create_default_context(cafile=os.environ['INT3_TEST_CA'])
+    with httpx.Client(base_url=runtime.origin, verify=tls, trust_env=False, timeout=15) as client:
+        sign_in(client, runtime.origin, accounts['admin'])
+        yield client
+
+
+@pytest.mark.parametrize(('off', 'asr', 'ai'), [
+    ((), True, True), (('billing',), False, False), (('asr_streaming',), True, True),
+    (('asr_streaming', 'asr_filetrans'), False, True), (('ai_interaction', 'ai_summary'), True, False)])
+def test_meta_offers_only_what_the_operator_allows_now(runtime, off, asr, ai):
+    flags = {name: name not in off for name in
+             ('registration', 'billing', 'asr_streaming', 'asr_filetrans', 'ai_interaction', 'ai_summary')}
+    replies = iter(['synthetic', {'flags': flags}])
+    connection = SimpleNamespace(scalar=lambda statement: next(replies))
+    shared = SimpleNamespace(database=SimpleNamespace(_runtime_connection=lambda: nullcontext(connection)),
+                             media=SimpleNamespace(policy=SimpleNamespace(max_bytes=1)))
+    features = deployment_meta(runtime, shared)()['features']
+    assert (features['asr'], features['ai']) == (asr, ai)
+
+
+def test_a_configured_consent_text_must_be_the_one_the_database_shows(runtime):
+    database = Database(runtime.database['runtime'])
+    try:
+        check_database_settings(runtime, database)
+        other = dict(runtime.capture_consents, asr=dict(runtime.capture_consents['asr'], text='another text'))
+        with pytest.raises(ConfigurationError, match='capture_consents.asr.text'):
+            check_database_settings(replace(runtime, capture_consents=other), database)
+    finally:
+        database.dispose()
 
 
 @pytest.mark.parametrize('module', ['/src/main.tsx', '/assets/index-Abcd0123.js'])
@@ -148,12 +186,11 @@ def generate(client, origin, csrf, classroom, **request):
     pytest.fail('synthetic generation worker did not publish before the deadline')
 
 
-def test_catalog_and_classroom_routes_serve_the_deployed_configuration(runtime):
+def test_catalog_and_classroom_routes_serve_the_deployed_configuration(runtime, admin):
     accounts = json.loads(Path(os.environ['INT3_ACCOUNTS_FILE']).read_text(encoding='utf8'))
     tls = ssl.create_default_context(cafile=os.environ['INT3_TEST_CA'])
     marker = 'INT3 ' + uuid4().hex
-    with httpx.Client(base_url=runtime.origin, verify=tls, trust_env=False, timeout=15) as student, \
-            httpx.Client(base_url=runtime.origin, verify=tls, trust_env=False, timeout=15) as admin:
+    with httpx.Client(base_url=runtime.origin, verify=tls, trust_env=False, timeout=15) as student:
         meta = student.get(PREFIX + '/meta').json()
         assert meta['schema_revision'] == '0022_deletion_admission'
         assert meta['minimum_client_build'] == runtime.minimum_client_build
@@ -178,13 +215,12 @@ def test_catalog_and_classroom_routes_serve_the_deployed_configuration(runtime):
         assert student.get(PREFIX + f"/class-sessions/{classroom['id']}/slides").json()['items'] == []
         assert student.get(PREFIX + '/tasks', params=dict(class_session_id=classroom['id'])).json()['items'] == []
         assert student.get(PREFIX + '/admin/health').status_code == 403
-        sign_in(admin, runtime.origin, accounts['admin'])
         assert admin.get(PREFIX + '/admin/health').status_code == 200
         assert admin.get(PREFIX + '/admin/audit').status_code == 200
         assert admin.get(PREFIX + '/class-sessions/' + classroom['id']).status_code == 404
 
 
-def test_two_sessions_cas_replay_cursor_and_revoked_review_over_https(runtime):
+def test_two_sessions_cas_replay_cursor_and_revoked_review_over_https(runtime, admin):
     accounts = json.loads(Path(os.environ['INT3_ACCOUNTS_FILE']).read_text(encoding='utf8'))
     tls = ssl.create_default_context(cafile=os.environ['INT3_TEST_CA'])
     marker = 'INT3' + uuid4().hex
@@ -196,10 +232,9 @@ def test_two_sessions_cas_replay_cursor_and_revoked_review_over_https(runtime):
             classroom = tx.catalog.create_class_session(UUID(accounts['course_id']), marker).id
             PgQaRepository(tx).add_source(classroom, kind='transcript_segment', object_id=uuid4(),
                                          text='Synthetic lesson on momentum.', start_ms=1000, end_ms=3000)
-        student, outsider = [stack.enter_context(httpx.Client(base_url=runtime.origin, verify=tls,
-                            trust_env=False, timeout=15)) for _ in range(2)]
+        student = stack.enter_context(httpx.Client(base_url=runtime.origin, verify=tls, trust_env=False, timeout=15))
+        outsider = admin
         csrf = sign_in(student, runtime.origin, accounts['student'])
-        sign_in(outsider, runtime.origin, accounts['admin'])
         path = PREFIX + '/review-documents'
         body = dict(class_session_id=str(classroom), title=marker, draft_id=str(uuid4()), body_markdown=marker)
         initial = headers(runtime.origin, csrf)

@@ -153,6 +153,11 @@ def test_restored_copy_replays_deletions_revokes_sessions_and_never_revives(d, t
         for incomplete in ({}, dict(ledger_witness=witness), dict(revoked_owners=[])):
             with pytest.raises(TypeError):
                 coordinator.run(**incomplete)
+        # The copy remembers a head of its own, which is no witness of what happened after the backup.
+        restored.queue.witness(witness)
+        for useless in (None, (), (head,), (head, 'not a hash')):
+            with pytest.raises(ValueError):
+                coordinator.run(ledger_witness=useless, revoked_owners=[barred.uid])
         assert opened.deletion.ready is False
         assert restored.rows('SELECT state FROM users WHERE id=:id', id=barred.uid)[0]['state'] == 'active'
         report = coordinator.run(ledger_witness=witness, revoked_owners=[barred.uid, uuid4()])
