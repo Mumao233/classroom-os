@@ -11,6 +11,7 @@ from ..domain.identity import AuthorizationDenied
 from ..domain.policies import base_revision, bounded_text
 from ..infrastructure.catalog_projection import catalog_detail
 from ..infrastructure.task_schema import operation_receipts
+from .catalog_reads import resource_id
 from .media import identifier
 
 

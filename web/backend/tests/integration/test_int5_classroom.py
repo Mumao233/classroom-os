@@ -184,7 +184,9 @@ def test_import_task_disappears_with_its_result_classroom(d, enabled, scheduler)
     jobs, old_client = enabled
     data, _ = pack(d)
     task, body, key = enqueue_import(d, old_client, data)
-    assert PortableTaskWorker(jobs, scheduler, worker_id='int5-import').run_once()
+    worker = PortableTaskWorker(jobs, scheduler, worker_id='int5-import')
+    while response(old_client.get(BASE+'/tasks/'+str(task)), 200)['state'] == 'queued':
+        assert worker.run_once()  # Jobs other tests left in the same queue come first.
     def every_reply():
         url = BASE+'/tasks/'+str(task)
         return [old_client.get(url), old_client.post(url+'/cancel', json={}, headers=write_headers(d)),
