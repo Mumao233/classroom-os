@@ -5,7 +5,20 @@ import os
 from pathlib import Path
 import re
 
+import pytest
+
 _tests = []
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(call):
+    report = (yield).get_result()
+    if call.excinfo is not None and report.outcome == 'failed':
+        # Where the test was and the class of the exception, and nothing either held.
+        # The exception itself may come from a library, so every frame of the test file counts.
+        lines = [entry.lineno + 1 for entry in call.excinfo.traceback
+                 if Path(str(entry.path)).name == 'test_int3_composition.py']
+        report.int3_failure = dict(lines=lines, error=call.excinfo.type.__name__)
 
 
 def pytest_runtest_logreport(report):
@@ -15,10 +28,7 @@ def pytest_runtest_logreport(report):
         name = 'test'
     if report.when == 'call' or report.outcome != 'passed':
         item = dict(name=name,phase=report.when,outcome=report.outcome)
-        # The line of the test that failed, and nothing it held.
-        crash = getattr(report.longrepr, 'reprcrash', None)
-        if crash is not None and Path(crash.path).name == 'test_int3_composition.py':
-            item['line'] = int(crash.lineno)
+        item.update(getattr(report, 'int3_failure', {}))
         _tests.append(item)
 
 
