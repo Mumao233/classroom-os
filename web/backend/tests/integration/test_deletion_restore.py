@@ -14,7 +14,7 @@ import sqlalchemy as sa
 from deletion_support import *  # noqa: F401,F403  (fixtures and helpers)
 from deletion_support import POLICY, build, ledger_store
 from test_deletion_lifecycle import asset_state, delete, finished, preview, status, upload
-from test_private_media import access, headers
+from test_private_media import headers
 from classroom_web.application.auth import AuthService
 from classroom_web.application.deletion import DeletionWorker, RestoreCoordinator
 from classroom_web.domain.data import Gone, InactiveOwner, OwnerContext
@@ -490,7 +490,9 @@ def test_restore_stops_when_the_copy_would_widen_an_accepted_cascade(d, tmp_path
     finally:
         restored.close()
     as_user(m, m.a.email)
-    assert m.client.get(access(m, kept_asset)).content == kept_data
+    # The restore attempts on the copy changed nothing in the running service either.
+    assert asset_state(m, kept_asset['id'])['status'] == 'committed'
+    assert m.store.client.get_object(Bucket=m.store.bucket, Key=kept_key)['Body'].read() == kept_data
 
 
 def test_restore_covers_expiry_of_an_owner_the_backup_never_had(d, tmp_path):
