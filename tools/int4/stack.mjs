@@ -136,16 +136,18 @@ export async function refused(target, addresses, secrets) {
     answer.catch(() => undefined);
     answers.push(answer);
   };
-  target.on('response', watch);
   for (const address of addresses) {
+    // The page before this one may still be reading. Its answers are not those of this address.
+    await target.goto('about:blank');
+    target.on('response', watch);
     await target.goto(origin + address);
     await target.waitForLoadState('networkidle');
+    target.off('response', watch);
     const shown = await target.content(), received = (await Promise.all(answers)).join('\n');
     answers = [];
     check(!secrets.some(text => shown.includes(text)), 'another account read private course data');
     check(![...secrets, ...ids].some(text => received.includes(text)), 'another account was sent private course data');
   }
-  target.off('response', watch);
   check(ids.every(value => denied.has(value)), 'a private object was not refused to another account');
   target.expected = undefined;
 }
