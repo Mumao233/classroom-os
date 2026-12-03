@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { components } from '../../generated/openapi';
 import { describeError, useAccountQuery, useAppData, useInvalidateAccount, useMe } from '../../features/data';
 import { isDefinitiveRejection } from '../../features/classroom';
@@ -43,15 +43,23 @@ export function DataExport() {
     catch (caught) { if (isDefinitiveRejection(caught)) pending.current = null; setError(caught); }
     finally { setBusy(false); }
   };
+  const [loading, setLoading] = useState<{ asset: string; percent: number } | null>(null);
+  const reading = useRef<AbortController | null>(null);
+  useEffect(() => () => reading.current?.abort(), []);
   const download = async (assetId: string) => {
-    setError(null);
+    const own = reading.current = new AbortController();
+    setError(null); setLoading({ asset: assetId, percent: 0 });
     try {
-      const access = await api.mediaAccess(assetId);
+      const { blob, name } = await api.exportFile(assetId, own.signal, (received, total) => setLoading({ asset: assetId, percent: Math.floor(received / total * 100) }));
+      if (own.signal.aborted) return;
       const link = document.createElement('a');
-      link.href = access.download_path;
-      link.download = '';
+      link.href = URL.createObjectURL(blob);
+      link.download = name;
       link.click();
-    } catch (caught) { setError(caught); }
+      // The browser has taken the file over by then.
+      setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+    } catch (caught) { if (!own.signal.aborted) setError(caught); }
+    finally { if (!own.signal.aborted) setLoading(null); }
   };
   const exports = (tasks.data?.items ?? []).filter(task => task.kind === 'export');
   return <section className={styles.panel} aria-labelledby="export-title" data-testid="data-export">
@@ -73,7 +81,7 @@ export function DataExport() {
       : exports.length === 0 ? <p className={styles.muted}>还没有导出。</p>
         : <ul className={styles.list}>{exports.map(task => <li key={task.id} className={styles.listItem} data-state={task.state}>
           <div><strong>{TASK_STATE_LABEL[task.state]}</strong><p>{formatDateTime(task.created_at)}</p></div>
-          {task.state === 'succeeded' && task.result_id && <button type="button" className={styles.buttonSecondary} disabled={!online} onClick={() => void download(task.result_id!)}>下载</button>}
+          {task.state === 'succeeded' && task.result_id && <button type="button" className={styles.buttonSecondary} disabled={!online || loading !== null} onClick={() => void download(task.result_id!)}>{loading?.asset === task.result_id ? `正在下载 ${loading.percent}%` : '下载'}</button>}
         </li>)}</ul>}
   </section>;
 }

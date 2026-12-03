@@ -115,7 +115,8 @@ export async function textDigest(text: string): Promise<string> {
 
 // --------------------------------------------------------------------------- data hooks
 
-export const useClassSession = (id: string) => useAccountQuery(['class-session', id], (api, signal) => api.classSession(id, signal));
+/** Waits while the id is still unknown: a review document names its class only once it is read. */
+export const useClassSession = (id: string) => useAccountQuery(['class-session', id], (api, signal) => api.classSession(id, signal), id !== '');
 /** Manifests of every capture epoch of the classroom, read to the last page (works on any device). */
 export const useAudioManifests = (id: string, enabled = true) => useAccountQuery(['audio-manifests', id], (api, signal) => api.audioManifests(id, signal), enabled);
 export const useMarks = (id: string) => useAccountQuery(['marks', id], (api, signal) => api.marks(id, signal));
