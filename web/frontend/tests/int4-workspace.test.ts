@@ -239,7 +239,7 @@ describe('INT-4 end and change of a session', () => {
     await screen.findAllByText(`课程-${one.user.nickname}`);
     const asked = () => state.calls.filter(call => call.path === '/auth/session').length;
     const before = asked();
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     window.dispatchEvent(new Event('focus'));
     expect(asked()).toBe(before);
     state.current = null;
