@@ -12,6 +12,9 @@ const SERVER = { timeout: 60_000 }; // Work of the server and its worker, which 
 async function confirmPlan(page) {
   const dialog = page.getByTestId('plan-dialog');
   await dialog.getByLabel(/确认把上述内容发送给/).check();
+  // Every simulated subtitle has the same words, and the server keeps repeated words once. That is a partial scope.
+  const partial = dialog.getByLabel(/我知道材料不完整/);
+  if (await partial.count()) await partial.check();
   await dialog.getByRole('button', { name: '确认发送', exact: true }).click();
   await dialog.waitFor({ state: 'detached' });
 }
@@ -85,6 +88,8 @@ await acceptance(2, async () => {
   await page.keyboard.press('Escape');
 
   step('question');
+  // The page first asks for the complete scope, which the server refuses for repeated words, and then offers the partial one.
+  page.expected = (url, status) => status === 409 && url.pathname.endsWith('/generation-plans');
   await page.getByLabel(/^向 AI 提问/).fill(names.question);
   await page.getByRole('button', { name: '准备发送', exact: true }).click();
   await confirmPlan(page);
@@ -93,6 +98,7 @@ await acceptance(2, async () => {
   step('explanation');
   await page.getByRole('button', { name: '解释当前意群', exact: true }).click();
   await confirmPlan(page);
+  page.expected = undefined;
   const explanation = page.getByTestId('explanation');
   await explanation.getByText(EXPLANATION).waitFor(SERVER);
   await explanation.getByRole('button', { name: /^来源 / }).first().click();
