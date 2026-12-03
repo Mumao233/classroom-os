@@ -13,7 +13,7 @@ import sqlalchemy as sa
 
 from deletion_support import *  # noqa: F401,F403  (fixtures and helpers)
 from deletion_support import POLICY, build, ledger_store
-from test_deletion_lifecycle import delete, finished, preview, status, upload
+from test_deletion_lifecycle import asset_state, delete, finished, preview, status, upload
 from test_private_media import access, headers
 from classroom_web.application.auth import AuthService
 from classroom_web.application.deletion import DeletionWorker, RestoreCoordinator
@@ -458,7 +458,11 @@ def test_restore_stops_when_the_copy_would_widen_an_accepted_cascade(d, tmp_path
     assert entry.intent.members == (stayer.id,)
     m.worker.drain()
     assert finished(m, done['id'])
-    assert m.client.get(access(m, kept_asset)).content == kept_data
+    # The classroom that left is bound to the deleted course's material, so its content is closed. The accepted
+    # deletion did not cover it, so nothing of it is erased.
+    assert m.client.post(BASE + f'/media/{kept_asset["id"]}/access', json={}, headers=headers(m)).status_code == 410
+    assert asset_state(m, kept_asset['id'])['status'] == 'committed'
+    assert m.store.client.get_object(Bucket=m.store.bucket, Key=kept_key)['Body'].read() == kept_data
     witness = m.deploy.ledger.head()
     restored = Restored(m, dump)
     try:
