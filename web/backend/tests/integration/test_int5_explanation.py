@@ -74,8 +74,15 @@ def test_explanation_limits_the_chosen_segments_and_not_the_whole_class(explanat
     chosen = prepare(api, body=request('thought_group', seen_sources=[ref]))
     assert chosen.status_code == 201 and chosen.json()['source_snapshot']['source_refs'] == [ref]
     # Thirty one-second segments exceed the twelve excerpts of one answer, which is a partial scope.
-    recent = prepare(api, body=request(accept_partial_scope=True))
+    reads = []
+    counted = PgQaRepository._rows
+    with monkeypatch.context() as patch:
+        patch.setattr(PgQaRepository, '_rows', lambda self, query, **values:
+                      (reads.append(query), counted(self, query, **values))[1])
+        recent = prepare(api, body=request(accept_partial_scope=True))
     assert recent.status_code == 201, recent.text
+    # The selection and the stored snapshot are each read at once, however many segments they hold.
+    assert 1 <= len([query for query in reads if 'FROM qa_source_versions' in query]) <= 2
     snapshot = recent.json()['source_snapshot']
     assert snapshot['end_ms'] == last.end_ms and snapshot['start_ms'] >= last.end_ms - 30_000
     # A window boundary inside a segment is still reported instead of silently dropped.

@@ -108,15 +108,38 @@ class PgQaRepository:
         return json.loads(_json(value))
 
     def _source(self, source_id, revision_id=None):
-        source = self._one('qa_sources', source_id)
-        version = self._one('qa_source_versions', revision_id or source['current_revision_id'])
-        if version['source_id'] != source_id or version['class_session_id'] != source['class_session_id']:
+        return self._sources([(source_id, revision_id)])[0]
+
+    def _sources(self, references):
+        """Read (source, revision or None for the current one) together, in the given order.
+
+        The row policy of a version may check every segment of the owner for each statement,
+        so reading a selection one by one can outlast the request.
+        """
+        if not references:
+            return []
+        sources = {row['id']: row for row in self._rows(
+            'SELECT * FROM qa_sources WHERE owner_id=:owner AND id=ANY(:ids)',
+            ids=list({source_id for source_id, _ in references})).all()}
+        if any(source_id not in sources for source_id, _ in references):
             raise QaRejected('SOURCE_UNAVAILABLE', 404)
-        return Source(source_id=source_id, fragment_id=source_id, revision_id=version['id'],
-                      object_id=source['object_id'], class_session_id=source['class_session_id'],
-                      owner_id=self.owner_id, kind=source['kind'], text=version['text'],
-                      content_sha256=version['content_sha256'], start_ms=source['start_ms'],
-                      end_ms=source['end_ms'], visible_at=version['created_at'], origin=source['origin'])
+        wanted = [(source_id, revision_id or sources[source_id]['current_revision_id'])
+                  for source_id, revision_id in references]
+        versions = {row['id']: row for row in self._rows(
+            'SELECT * FROM qa_source_versions WHERE owner_id=:owner AND id=ANY(:ids)',
+            ids=list({revision_id for _, revision_id in wanted})).all()}
+        result = []
+        for source_id, revision_id in wanted:
+            source, version = sources[source_id], versions.get(revision_id)
+            if (version is None or version['source_id'] != source_id
+                    or version['class_session_id'] != source['class_session_id']):
+                raise QaRejected('SOURCE_UNAVAILABLE', 404)
+            result.append(Source(source_id=source_id, fragment_id=source_id, revision_id=version['id'],
+                object_id=source['object_id'], class_session_id=source['class_session_id'],
+                owner_id=self.owner_id, kind=source['kind'], text=version['text'],
+                content_sha256=version['content_sha256'], start_ms=source['start_ms'],
+                end_ms=source['end_ms'], visible_at=version['created_at'], origin=source['origin']))
+        return result
 
     @staticmethod
     def _validate_text(value):
@@ -221,10 +244,11 @@ class PgQaRepository:
             ORDER BY length(source_key),source_key''', id=snapshot_id).all()
         if not rows or {row['source_id'] for row in rows} != set(snapshot['source_ids']):
             raise QaRejected('SOURCE_UNAVAILABLE', 409)
-        entries = tuple(ContextEntry(alias=row['source_key'],
-                        source=self._source(row['source_id'], row['revision_id']),
+        sources = self._sources([(row['source_id'], row['revision_id']) for row in rows])
+        entries = tuple(ContextEntry(alias=row['source_key'], source=source,
                         excerpt=row['frozen_text'], excerpt_start=row['excerpt_start'],
-                        excerpt_end=row['excerpt_end'], token_bound=row['token_bound']) for row in rows)
+                        excerpt_end=row['excerpt_end'], token_bound=row['token_bound'])
+                        for row, source in zip(rows, sources, strict=True))
         return ContextSelection(entries=entries, token_bound=coverage['token_bound'],
                                 scope_complete=coverage['scope_complete'], reasons=tuple(coverage['reasons']))
 
@@ -320,7 +344,7 @@ class PgQaRepository:
             raise QaRejected('SOURCE_LIMIT', 429)
         if explaining and not seen and known['n'] and not rows:
             raise QaRejected('CONTEXT_INSUFFICIENT')
-        sources = [self._source(row['id']) for row in rows]
+        sources = self._sources([(row['id'], None) for row in rows])
         by_id = {str(source.source_id): source for source in sources}
         for reference in seen:
             source = by_id.get(reference.get('id'))
