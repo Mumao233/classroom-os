@@ -75,6 +75,18 @@ review_worker = ReviewWorker(db, scheduler, FakeReviewProvider(), worker_id="int
 
 `contract` 为正式 OpenAPI 字典，`origin` 为部署的确切 HTTPS origin。`scheduler` 使用已有 `PgTaskScheduler` 的调度角色，`reconciler_engine` 为账本核对角色。问答和解释共用 `qa-deterministic-v1`，总结使用 `review-deterministic-v1`。对应价格行必须是 `synthetic=true`，目的地、币种、费率和预算按现有账本配置。开启合成账本及相应产品开关，解释沿用 `ai_interaction / interactive_month_count`（默认 20/36）。INT-3 从其 worker 循环调用两个 worker 的 `run_once()`。图片模式只使用获授权的版本元数据产生本地合成结果，图片展示走原媒体读取接口。
 
+## 长课的响应时间
+
+问答与解释的选段、快照各用一条语句读取来源及其版本，读取次数不随片段数增加。来源的行级策略仍逐行核对课堂可见性，每次写入快照条目时触发器再核对一次。来宾实测如下（12 条引用，普通请求期限 5 秒）：
+
+| 片段数与统计信息 | 预览用时 |
+|---|---|
+| 55 段，表从未 ANALYZE | 1.3 秒 |
+| 130 至 730 段，统计信息落后 70 至 130 行 | 0.6 至 1.1 秒 |
+| 515 段一次写入后立即请求，表从未 ANALYZE | 超过 5 秒，返回 503 `RESULT_UNKNOWN` |
+
+最后一种情况出现在一个事务内写入几百段（整段重转写）而 autovacuum 尚未处理时，autovacuum 默认每分钟检查一次。表已有统计信息、但一次落后几百段的情形没有测。长课用例因此在批量写入后先执行 ANALYZE。部署须保持 autovacuum 开启；若要消除这一窗口，可在重转写发布后执行 ANALYZE，或调整行级策略，本包未做。
+
 ## 迁移与回退
 
 1. `0021_classroom` 接在 INT-2 的 `0020_catalog` 之后，INT-3 的 0022 再接 0021。回执资源类型约束保留 INT-2 增加的 `user`。
