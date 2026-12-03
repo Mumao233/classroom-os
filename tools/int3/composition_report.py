@@ -1,4 +1,4 @@
-"""Guest pytest reporter. Export only test method names, phases, outcomes and counts."""
+"""Guest pytest reporter. Export only test method names, phases, outcomes, failed lines and counts."""
 from collections import Counter
 import json
 import os
@@ -14,7 +14,12 @@ def pytest_runtest_logreport(report):
     if not re.fullmatch(r'test_[a-zA-Z0-9_]+', name):
         name = 'test'
     if report.when == 'call' or report.outcome != 'passed':
-        _tests.append(dict(name=name,phase=report.when,outcome=report.outcome))
+        item = dict(name=name,phase=report.when,outcome=report.outcome)
+        # The line of the test that failed, and nothing it held.
+        crash = getattr(report.longrepr, 'reprcrash', None)
+        if crash is not None and Path(crash.path).name == 'test_int3_composition.py':
+            item['line'] = int(crash.lineno)
+        _tests.append(item)
 
 
 def pytest_sessionfinish(session, exitstatus):

@@ -15,6 +15,7 @@ import pyotp
 import pytest
 
 from classroom_web.domain.data import OwnerContext
+from classroom_web.domain.portable import PackageLimits
 from classroom_web.entrypoints.http import PREFIX
 from classroom_web.entrypoints.runtime_config import ConfigurationError, RuntimeConfig
 from classroom_web.entrypoints.runtime_http import build_app
@@ -157,7 +158,7 @@ def test_catalog_and_classroom_routes_serve_the_deployed_configuration(runtime):
         assert meta['schema_revision'] == '0022_deletion_admission'
         assert meta['minimum_client_build'] == runtime.minimum_client_build
         assert meta['features'] == dict(registration=True, asr=True, ai=True, persistent_recovery=False, trusted_cache=False)
-        assert meta['limits'] == dict(max_upload_bytes=16_000_000, max_archive_entries=10_000, max_audio_chunk_bytes=32_000,
+        assert meta['limits'] == dict(max_upload_bytes=16_000_000, max_archive_entries=PackageLimits().files, max_audio_chunk_bytes=32_000,
                                       capture_lease_seconds=30, heartbeat_seconds=None)
         assert meta['capture_consents'] == {kind: dict(version=value['version'], text=value['text'])
                                             for kind, value in runtime.capture_consents.items()}
