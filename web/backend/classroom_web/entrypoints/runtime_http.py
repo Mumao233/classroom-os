@@ -163,7 +163,9 @@ async def serve(config, certfile, keyfile, stop_file):
         server = uvicorn.Server(uvicorn.Config(
             app, host='127.0.0.1', port=urlsplit(config.origin).port,
             ssl_certfile=str(certfile), ssl_keyfile=str(keyfile), proxy_headers=False,
-            access_log=False, log_level='critical', server_header=False, workers=1))
+            access_log=False, log_level='critical', server_header=False, workers=1,
+            # A browser that left without closing its connections must not hold a stop or a restart.
+            timeout_graceful_shutdown=20))
         async def watch_stop():
             while not server.should_exit:
                 if stop_file.exists():
