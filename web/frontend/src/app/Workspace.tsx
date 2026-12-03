@@ -62,6 +62,10 @@ function Content(host: WorkspaceHost) {
       const response = await connectivity.transport(input, init);
       // A refused write may mean that the cookie and the CSRF token no longer belong together.
       if (response.status === 403 && init?.method && init.method !== 'GET') hostRef.current.onVerify();
+      // The session is over, whoever asked. A refused reauthentication may also be a wrong password.
+      if (response.status === 401 && live.current) {
+        if (String(input).endsWith('/auth/reauth')) hostRef.current.onVerify(); else hostRef.current.onSessionEnded();
+      }
       return response;
     },
   }), [client, connectivity]);

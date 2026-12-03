@@ -112,9 +112,8 @@ export class AuthClient {
       const code = object(value) && object(value.error) && typeof value.error.code === 'string' ? value.error.code : 'STORAGE_UNAVAILABLE';
       if (body!==undefined && [401,403].includes(response.status) && path!=='/auth/csrf') {
         await this.checkRejectedContext(generation,sentCsrf);
-      } else if (response.status === 401) {
-          this.clear();
-          if(path!=='/auth/session')throw new AuthError('AUTH_CONTEXT_EXPIRED',401);
+      } else if (response.status === 401 && path!=='/auth/session') {
+          this.clear(); throw new AuthError('AUTH_CONTEXT_EXPIRED',401);
       }
       throw new AuthError(code, response.status);
     }
@@ -122,16 +121,25 @@ export class AuthClient {
   }
   /** False from the moment a session-ending request is sent until the server confirms the session again. */
   get signedIn() { return this.session !== null; }
-  /** The session the cookie belongs to now. `null` is the server's own answer, whatever happens afterwards. */
-  async currentSession() {
+  /**
+   * The session the cookie belongs to now. `null` is the server's own answer, whatever happens afterwards.
+   * A question that `wanted` no longer needs when it is answered changes nothing and gives `undefined`: the
+   * answer may already show the effect of a command whose own answer is still being read.
+   */
+  async currentSession(): Promise<S['SessionContext'] | null>;
+  async currentSession(wanted: () => boolean): Promise<S['SessionContext'] | null | undefined>;
+  async currentSession(wanted = () => true) {
     try {
       const session = await this.request<S['SessionContext']>('/auth/session');
+      if (!wanted()) return undefined;
       if (!object(session) || !exact(session,['user','device_id','session_id','csrf_token']) || !user(session.user) || !uuid(session.device_id) || !uuid(session.session_id) || !token(session.csrf_token)) throw new AuthError('OUTPUT_INVALID');
       // An answer to the previous session's request never reaches the next one.
       if (this.lastSessionId !== null && this.lastSessionId !== session.session_id) this.generation++;
       this.lastSessionId = session.session_id;
       this.csrf = session.csrf_token; this.publishSession(session); return session;
     } catch (e) { if (!(e instanceof AuthError) || e.status !== 401) throw e; }
+    if (!wanted()) return undefined;
+    this.clear();
     return null;
   }
   async bootstrap() {

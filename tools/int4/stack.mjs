@@ -27,7 +27,7 @@ export async function person(label) {
   opened.on('pageerror', error => report('page-error', { name: error.name }));
   opened.on('response', response => {
     const url = new URL(response.url());
-    if (response.status() < 400 || opened.expected?.(url.pathname, response.status())) return;
+    if (response.status() < 400 || opened.expected?.(url, response.status())) return;
     report('response', { method: response.request().method(), path: url.pathname.replace(id, '{id}'), status: response.status() });
   });
   // A page leaves its own unfinished reads behind when it is left. Anything else that got no answer is a failure.
@@ -51,7 +51,7 @@ function totp(seed, at = Date.now()) {
 
 export async function login(target, account) {
   // The signed-out page asks who the visitor is, and the server answers 401.
-  target.expected = (url, status) => status === 401 && url.startsWith('/api/web/v1/auth/');
+  target.expected = (url, status) => status === 401 && url.pathname.startsWith('/api/web/v1/auth/');
   await target.goto(origin + '/dashboard');
   await target.getByRole('heading', { name: '登录课间', exact: true }).waitFor();
   await target.getByLabel('邮箱', { exact: true }).fill(account.email);
@@ -66,9 +66,12 @@ export async function login(target, account) {
   target.expected = undefined;
 }
 
+/** The private objects an address asks for, in its path or as the class it filters by. */
+const named = (url, ids) => ids.filter(value => url.pathname.split('/').includes(value) || url.searchParams.get('class_session_id') === value);
+
 /** The account exists only after an invitation, and works only after the mailed link. */
 export async function register(target, account) {
-  target.expected = (url, status) => status === 401 && url.startsWith('/api/web/v1/auth/');
+  target.expected = (url, status) => status === 401 && url.pathname.startsWith('/api/web/v1/auth/');
   await target.goto(origin + '/');
   await target.getByRole('button', { name: '邀请注册', exact: true }).click();
   await target.getByRole('heading', { name: '使用邀请注册', exact: true }).waitFor();
@@ -115,20 +118,21 @@ export async function visit(target, address, title) {
  */
 export async function refused(target, addresses, secrets) {
   const ids = addresses.flatMap(address => address.match(id) ?? []);
-  target.expected = (url, status) => [403, 404].includes(status) && ids.some(value => url.includes(value));
+  target.expected = (url, status) => [403, 404].includes(status) && named(url, ids).length > 0;
   const denied = new Set();
   let answers = [];
   const watch = response => {
-    const { pathname } = new URL(response.url());
-    if (!pathname.startsWith('/api/')) return;
-    if (response.status() >= 400) ids.filter(value => pathname.includes(value)).forEach(value => denied.add(value));
-    else if (response.status() !== 204) answers.push(response.json());
+    const url = new URL(response.url());
+    if (!url.pathname.startsWith('/api/')) return;
+    if (response.status() >= 400) named(url, ids).forEach(value => denied.add(value));
+    // A refusal must not describe what it refuses, so its body is read as well.
+    if (response.status() !== 204) answers.push(response.text());
   };
   target.on('response', watch);
   for (const address of addresses) {
     await target.goto(origin + address);
     await target.waitForLoadState('networkidle');
-    const shown = await target.content(), received = JSON.stringify(await Promise.all(answers));
+    const shown = await target.content(), received = (await Promise.all(answers)).join('\n');
     answers = [];
     check(!secrets.some(text => shown.includes(text)), 'another account read private course data');
     check(![...secrets, ...ids].some(text => received.includes(text)), 'another account was sent private course data');

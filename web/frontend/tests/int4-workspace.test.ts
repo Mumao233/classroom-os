@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { createElement } from 'react';
+import { createElement, type ReactNode } from 'react';
 import { webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -14,6 +14,9 @@ const account = (letter: string, role: 'student' | 'admin' = 'student') => {
   return { user, session_id: crypto.randomUUID(), device_id: crypto.randomUUID(), csrf_token: letter.repeat(43) };
 };
 type Session = ReturnType<typeof account>;
+/** What a tab of this browser tells the others about its own session. */
+const active = (session: Session) => ({ session: session.session_id, user: session.user.id, ended: false });
+const ended = (session: Session) => ({ ...active(session), ended: true });
 const empty = { items: [], next_cursor: null };
 const unauthenticated = () => Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 });
 
@@ -109,7 +112,7 @@ describe('INT-4 production workspace', () => {
     open('/courses');
     await screen.findAllByText(`课程-${one.user.nickname}`);
     state.current = two;
-    await act(async () => { listeners.at(-1)!({ data: two.session_id }); });
+    await act(async () => { listeners.at(-1)!({ data: active(two) }); });
     await waitFor(() => expect(location.pathname).toBe('/dashboard'));
     expect(document.body.textContent).not.toContain(one.user.nickname);
     fireEvent.click(screen.getAllByRole('link', { name: '课程' })[0]!);
@@ -185,7 +188,7 @@ describe('INT-4 end and change of a session', () => {
     fireEvent.click(screen.getByRole('button', { name: '生成或轮换恢复码' }));
     await screen.findByText(codes[0]!);
     state.current = two;
-    await other.say(two.session_id);
+    await other.say(active(two));
     await nav();
     expect(document.body.textContent).not.toContain(codes[0]);
     expect(document.body.textContent).not.toContain(one.user.nickname);
@@ -193,7 +196,7 @@ describe('INT-4 end and change of a session', () => {
     // The same with the answer still on its way when the other account takes over.
     const three = account('n', 'admin');
     state.current = three;
-    await other.say(three.session_id);
+    await other.say(active(three));
     fireEvent.click(await nav());
     await screen.findByRole('heading', { name: three.user.nickname });
     let answer!: (response: Response) => void;
@@ -202,7 +205,7 @@ describe('INT-4 end and change of a session', () => {
     fireEvent.click(screen.getByRole('button', { name: '生成或轮换恢复码' }));
     await waitFor(() => expect(state.calls.at(-1)!.path).toBe('/auth/mfa/recovery-codes'));
     state.current = two;
-    await other.say(two.session_id);
+    await other.say(active(two));
     await act(async () => { answer(Response.json({ codes, shown_once: true })); });
     await nav();
     expect(document.body.textContent).not.toContain(codes[0]);
@@ -213,11 +216,11 @@ describe('INT-4 end and change of a session', () => {
     const state = server(one), other = tabs();
     open('/account/security');
     await screen.findByRole('heading', { name: one.user.nickname });
-    expect(other.told).toEqual([one.session_id]);
+    expect(other.told).toEqual([active(one)]);
     state.overrides['POST /auth/logout'] = () => { state.current = null; return new Response('{}', { status: 200 }); };
     fireEvent.click(screen.getByRole('button', { name: '退出当前会话' }));
     await screen.findByRole('heading', { name: '登录课间' });
-    expect(other.told).toEqual([one.session_id, null]);
+    expect(other.told).toEqual([active(one), ended(one)]);
   });
 
   it('leaves the private page at once when the server ended the session, even if nothing else answers', async () => {
@@ -227,8 +230,104 @@ describe('INT-4 end and change of a session', () => {
     await screen.findAllByText(`课程-${one.user.nickname}`);
     state.current = null;
     state.overrides['GET /auth/csrf'] = () => Promise.reject(new TypeError('Failed to fetch'));
-    await other.say(null);
+    await other.say(ended(one));
     await screen.findByRole('heading', { name: '服务暂不可用' });
+    expect(document.body.textContent).not.toContain(`课程-${one.user.nickname}`);
+  });
+
+  it('hides the account at once when another tab changed it, also while the server cannot confirm that', async () => {
+    const one = account('a'), two = account('b');
+    const state = server(one), other = tabs();
+    open('/courses');
+    await screen.findAllByText(`课程-${one.user.nickname}`);
+    let answer!: (response: Response) => void;
+    state.overrides['GET /auth/session'] = () => new Promise<Response>(resolve => { answer = resolve; });
+    await other.say(active(two));
+    await screen.findByRole('heading', { name: '正在核对当前账号' });
+    expect(document.body.textContent).not.toContain(one.user.nickname);
+    state.overrides['GET /auth/session'] = () => Promise.reject(new TypeError('Failed to fetch'));
+    await act(async () => { answer(Response.json({ error: { code: 'STORAGE_UNAVAILABLE' } }, { status: 503 })); });
+    const again = await screen.findByRole('button', { name: '重新核对' });
+    expect(document.body.textContent).not.toContain(one.user.nickname);
+    delete state.overrides['GET /auth/session'];
+    state.current = two;
+    fireEvent.click(again);
+    fireEvent.click(await nav());
+    await screen.findByRole('heading', { name: two.user.nickname });
+  });
+
+  it('is not disturbed by what other tabs say about sessions that are not its own', async () => {
+    const one = account('a');
+    const state = server(one), other = tabs();
+    open('/courses');
+    await screen.findAllByText(`课程-${one.user.nickname}`);
+    const asked = () => state.calls.filter(call => call.path === '/auth/session').length;
+    const before = asked();
+    await other.say(ended(account('o')));
+    await other.say(active(one));
+    expect(asked()).toBe(before);
+    expect(screen.getAllByText(`课程-${one.user.nickname}`).length).toBeGreaterThan(0);
+  });
+
+  it('keeps the codes of a confirmed authenticator for their own account, whatever ends the session meanwhile', async () => {
+    const one = account('m', 'admin'), two = account('b');
+    const state = server(one), other = tabs();
+    const codes = ['k'.repeat(43), 'n'.repeat(43)];
+    state.overrides['POST /auth/reauth'] = proof;
+    state.overrides['POST /auth/mfa/enroll'] = () => Response.json({ enrollment_id: crypto.randomUUID(), expires_at: at, otpauth_uri: 'otpauth://totp/synthetic' });
+    let answer!: (response: Response) => void;
+    state.overrides['POST /auth/mfa/confirm'] = () => new Promise<Response>(resolve => { answer = resolve; });
+    open('/account/security');
+    await screen.findByRole('heading', { name: one.user.nickname });
+    type('当前密码', 'synthetic-password');
+    fireEvent.click(screen.getByRole('button', { name: '更换验证器' }));
+    await screen.findByText('otpauth://totp/synthetic');
+    type('当前密码', 'synthetic-password');
+    type('新验证器验证码', '123456');
+    fireEvent.click(screen.getByRole('button', { name: '确认新验证器' }));
+    await waitFor(() => expect(state.calls.at(-1)!.path).toBe('/auth/mfa/confirm'));
+    // The server already ended the session, and another tab noticed before the codes were read here.
+    state.current = null;
+    await other.say(ended(one));
+    expect(document.body.textContent).not.toContain(one.user.nickname);
+    await act(async () => { answer(Response.json({ codes, shown_once: true })); });
+    await screen.findByRole('heading', { name: '登录课间' });
+    expect(document.body.textContent).toContain(codes[0]);
+    // Their own account signing in elsewhere leaves them, another one does not.
+    await other.say(active({ ...one, session_id: crypto.randomUUID() }));
+    expect(document.body.textContent).toContain(codes[0]);
+    await other.say(active(two));
+    await waitFor(() => expect(document.body.textContent).not.toContain(codes[0]));
+  });
+
+  it('keeps the application and its unsent drafts behind new recovery codes', async () => {
+    const one = account('m', 'admin');
+    const state = server(one);
+    state.overrides['POST /auth/reauth'] = proof;
+    state.overrides['POST /auth/mfa/recovery-codes'] = () => Response.json({ codes: ['k'.repeat(43)], shown_once: true });
+    const Application = ({ security }: { security: ReactNode }) => createElement('div', null, createElement('input', { 'aria-label': '草稿' }), security);
+    history.replaceState(null, '', '/account/security');
+    render(createElement(AuthWorkbench, { workspace: (host: WorkspaceHost) => createElement(Application, host) }));
+    await screen.findByRole('heading', { name: one.user.nickname });
+    type('草稿', '还没有发送的问题');
+    type('当前密码', 'synthetic-password');
+    fireEvent.click(screen.getByRole('button', { name: '生成或轮换恢复码' }));
+    await screen.findByText('k'.repeat(43));
+    expect(screen.getAllByRole('heading', { name: one.user.nickname })).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: '我已妥善保存' }));
+    expect((await screen.findByLabelText('草稿') as HTMLInputElement).value).toBe('还没有发送的问题');
+  });
+
+  it('leaves the account when a request outside the cache learns that the session is over', async () => {
+    const one = account('a');
+    const state = server(one);
+    open('/classrooms');
+    const title = await screen.findByLabelText('课堂标题');
+    fireEvent.change(title, { target: { value: '合成课堂' } });
+    state.current = null;
+    fireEvent.submit(title.closest('form')!);
+    await screen.findByRole('heading', { name: '登录课间' });
+    expect(document.body.textContent).toContain('会话已结束');
     expect(document.body.textContent).not.toContain(`课程-${one.user.nickname}`);
   });
 
@@ -309,7 +408,7 @@ describe('INT-4 end and change of a session', () => {
     open('/account/security');
     await screen.findByRole('heading', { name: one.user.nickname });
     state.current = { ...one, user: { ...one.user, revision: 2, nickname: '合成新昵称' } };
-    await other.say(null);
+    await other.say(ended(one));
     await screen.findByRole('heading', { name: '合成新昵称' });
   });
 });
