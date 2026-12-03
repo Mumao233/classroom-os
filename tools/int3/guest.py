@@ -301,7 +301,11 @@ def run_guest(action, acceptance):
         info = generated(STATE)
         config = json.loads(BOOT.read_text(encoding='utf8'))
         data = STATE/'pg'
+        # Written once the database is migrated and seeded. From then on a missing cluster means lost data.
+        established = STATE/'database.established'
         if not (data/'PG_VERSION').is_file():
+            if established.exists():
+                raise StageError('database cluster is missing from an established instance')
             call('initdb',[pg/'initdb.exe','-D',data,'-U',info['admin_login'],'-A','scram-sha-256',
                  '--pwfile',STATE/'bootstrap.pw','--encoding=UTF8','--locale=C'])
         phase = 'postgres-start'
@@ -312,7 +316,8 @@ def run_guest(action, acceptance):
         call('postgres-start',[pg/'pg_ctl.exe','-D',data,'-o',pg_options,'-l',STATE/'postgres.log','-w','-t','30','start'])
         pg_started = True
         phase = 'migrate-and-seed'
-        migration(STATE,info)
+        migration(STATE,info,established.exists())
+        established.touch()
         report(phase)
         for name in ('media','ledger'):
             phase = name+'-start'

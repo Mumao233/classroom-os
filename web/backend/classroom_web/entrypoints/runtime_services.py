@@ -58,6 +58,10 @@ def check_database_settings(config, database):
             for kind, consent in config.capture_consents.items():
                 if policy[kind + '_consent_version'] != consent['version']:
                     raise ConfigurationError(f'capture_consents.{kind}.version disagrees with capture_policy')
+                body = connection.scalar(sa.text('SELECT body FROM capture_consent_texts WHERE kind=:kind AND version=:version'),
+                                         dict(kind=kind, version=consent['version']))
+                if body != consent['text']:
+                    raise ConfigurationError(f'capture_consents.{kind}.text disagrees with capture_consent_texts')
 
         destinations = {'qa': (FakeProvider.provider, FakeProvider.model, 'synthetic'),
                         'review': (FakeReviewProvider.provider, FakeReviewProvider.model, 'synthetic'),

@@ -149,7 +149,7 @@ def generated(state):
     return info
 
 
-def migration(state, info):
+def migration(state, info, established):
     port, login, db = info['pg_port'], info['admin_login'], info['database']
     password = (state/'bootstrap.pw').read_text(encoding='ascii').strip()
     url = validate_test_database_target(f'postgresql+psycopg://{login}:{password}@127.0.0.1:{port}/{db}')
@@ -159,6 +159,8 @@ def migration(state, info):
         if not Path(directory).samefile(state/'pg') or address != '127.0.0.1':
             raise RuntimeError('PostgreSQL directory or bind address mismatch')
         if not control.execute('SELECT 1 FROM pg_database WHERE datname=%s', (db,)).fetchone():
+            if established:
+                raise RuntimeError('the database is missing from an established instance')
             control.execute(psycopg.sql.SQL('CREATE DATABASE {} TEMPLATE template0').format(psycopg.sql.Identifier(db)))
     engine = sa.create_engine(url, hide_parameters=True, poolclass=sa.pool.NullPool)
     config = json.loads((state/'runtime.json').read_text(encoding='utf8'))
@@ -171,6 +173,8 @@ def migration(state, info):
             command.upgrade(cfg, 'head')
         with engine.begin() as c:
             if not c.scalar(sa.text('SELECT EXISTS(SELECT FROM users WHERE id=:id)'), {'id': UUID(config['billing_actor'])}):
+                if established:
+                    raise RuntimeError('the accounts are missing from an established instance')
                 c.exec_driver_sql(candidate_ddl() + integration_ddl(), execution_options={'no_parameters': True})
                 for role in config['database']:
                     dsn = validate_test_database_target((state/config['database'][role]['file']).read_text(encoding='ascii'))

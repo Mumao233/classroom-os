@@ -72,6 +72,8 @@ class DeletionService:
         self.secret, self.policy, self.clock = confirmation_secret, policy or DeletionPolicy(), clock or SystemClock()
         # Closed until reconcile() has verified the ledger and found nothing unapplied.
         self._verified = False
+        # The last revocation accept_pending() tried, so that rows which keep failing do not hide the others.
+        self._tried = None
 
     def admission(self):
         """The verification that admits requests now, or None. A reply belongs to the one it entered under."""
@@ -367,9 +369,9 @@ class DeletionService:
         """Complete revocations made while the ledger was away, without a restart.
 
         Access is already refused; only the ledger position, and with it the physical
-        erasure, is missing. Returns how many were completed and how many remain.
+        erasure, is missing. Returns how many of this batch were completed and how many remain.
         """
-        rows = self.queue.unaccepted(limit)
+        rows = self.queue.unaccepted(limit, self._tried)
         if not rows:
             return 0, 0
         accepted = 0
@@ -378,6 +380,7 @@ class DeletionService:
             recorded = {entry.intent.intent_id: entry for entry in self.ledger.entries()}
             for row in rows:
                 entry = recorded.get(row['intent_id'])
+                self._tried = row['request_id']
                 try:
                     if entry is None:
                         self._accept(row)
@@ -509,7 +512,8 @@ class RestoreCoordinator:
         service = self.service
         service._close()
         revoked = list(revoked_owners)
-        ledger_witness = service._witness(ledger_witness)
+        # Validated first: None would fall back to what the restored copy itself remembers.
+        ledger_witness = service._witness(service.ledger.checked_witness(ledger_witness))
         report = {}
         # 1. The live ledger must be readable, intact and at least as long as its witness.
         report['ledger_head'] = len(service.ledger.verify_head(ledger_witness))

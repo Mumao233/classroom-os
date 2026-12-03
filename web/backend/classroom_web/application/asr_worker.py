@@ -104,6 +104,8 @@ class AsrWorker:
             current = repo.next_chunk(stream, epoch, cutoff)
             if current is None or current[0] != candidate:
                 raise AuthRejected('SOURCE_CHANGED', 409)
+            # Deletion admission may have closed while the audio was read.
+            self.service.require_enabled()
             attempt = tx.tasks.prepare_attempt(claim.id, claim.lease_token, self.worker_id)
             fees = tx.billing
             reservation = fees.for_task(claim.id)

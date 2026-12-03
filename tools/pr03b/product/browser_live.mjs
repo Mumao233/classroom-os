@@ -81,6 +81,17 @@ try {
     await otherTab.getByRole('heading',{name:'登录课间',exact:true}).waitFor();
     if((await context.cookies()).some(c=>c.name==='__Host-classroom_session'))throw new Error('second_tab_cookie_not_removed');
     await otherTab.close();
+    // The other tab announced the end of the session, so this one leaves the account without a write.
+    await page.getByRole('heading',{name:'登录课间',exact:true}).waitFor();mark('second_tab_logout_clears_first_tab');
+    await page.getByLabel('邮箱',{exact:true}).fill(cfg.email);await page.getByLabel('密码',{exact:true}).fill(cfg.password);
+    await page.getByRole('button',{name:'继续',exact:true}).click();
+    await page.getByRole('link',{name:'账号与安全',exact:true}).click();await page.getByRole('heading',{name:cfg.email,exact:true}).waitFor();
+    // Now the session ends behind the page's back: nothing is announced, and the next write is the first to know.
+    await page.evaluate(async()=>{
+      const session=await (await fetch('/api/web/v1/auth/session',{cache:'no-store'})).json();
+      const r=await fetch('/api/web/v1/auth/logout',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':session.csrf_token,'Idempotency-Key':crypto.randomUUID()},body:'{}'});
+      if(!r.ok)throw new Error('logout');
+    });
     let sensitiveWrites=0;
     page.on('request',r=>{if(r.method()==='POST'&&['/api/web/v1/auth/reauth','/api/web/v1/auth/password/change'].includes(new URL(r.url()).pathname))sensitiveWrites++;});
     await page.getByLabel('当前密码',{exact:true}).fill(cfg.password);
