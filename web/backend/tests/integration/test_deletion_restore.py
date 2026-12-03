@@ -14,7 +14,7 @@ import sqlalchemy as sa
 from deletion_support import *  # noqa: F401,F403  (fixtures and helpers)
 from deletion_support import POLICY, build, ledger_store
 from test_deletion_lifecycle import asset_state, delete, finished, preview, status, upload
-from test_private_media import headers
+from test_private_media import access, headers
 from classroom_web.application.auth import AuthService
 from classroom_web.application.deletion import DeletionWorker, RestoreCoordinator
 from classroom_web.domain.data import Gone, InactiveOwner, OwnerContext
