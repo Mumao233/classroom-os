@@ -213,7 +213,7 @@ class PgFiletransRepository(PgFiletransSources):
             parent_task_id=str(task.parent_task_id) if task.parent_task_id else None,
             completed_units=int(task.state == 'succeeded'), total_units=1, error_code=task.error_code,
             result_id=str(result) if result else None, source_snapshot_id=None,
-            provider_outcome=attempt.provider_outcome if attempt else 'not_submitted',
+            provider_outcome=self.tx.tasks.provider_outcome(task, attempt),
             maximum_cost_microyuan=str(reservation['reserved_microyuan']),
             settled_cost_microyuan=_decimal(reservation['settled_microyuan']), may_have_charged=task.may_have_charged)
 
@@ -232,6 +232,7 @@ class PgFiletransRepository(PgFiletransSources):
             learning.add_source(task.class_session_id, kind='transcript_segment', object_id=segment,
                 text=part['body'], start_ms=part['start_ms'], end_ms=part['end_ms'],
                 origin='retranscription', asr_identity=(segment, revision))
+        learning.refresh_statistics()
         return version
 
 

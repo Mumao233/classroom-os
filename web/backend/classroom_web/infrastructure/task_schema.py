@@ -74,7 +74,7 @@ tasks = sa.Table("tasks", metadata, *_base(owner=True),
     sa.CheckConstraint("revision >= 1 AND lease_token >= 0", name="counters"),
     sa.CheckConstraint("(schema_version='1' AND plan_id IS NULL) OR "
                        "(schema_version='pr07a-1' AND plan_id IS NOT NULL "
-                       "AND class_session_id IS NOT NULL AND kind='ai_question') OR "
+                       "AND class_session_id IS NOT NULL AND kind IN ('ai_question','ai_explanation')) OR "
                        "(schema_version IN ('pr07b-1','pr07b-batch-1') AND plan_id IS NOT NULL "
                         "AND class_session_id IS NOT NULL AND kind='review_summary') OR "
                        "(schema_version='pr08c-1' AND plan_id IS NULL AND class_session_id IS NULL "

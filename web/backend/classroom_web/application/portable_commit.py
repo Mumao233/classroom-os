@@ -114,6 +114,7 @@ class ImportCopy:
                     if member.get('archive_path') in assets else str(uuid4()),
                     version=member['version'], sha256=member['sha256'])
                 for member in media if member['kind'] == 'image'}
+            identities['native_slides'] = self._slides(life, classroom.id, session, media, assets)
             identities['segments'] = self._segments(tx, classroom.id, session)
             identities['review'] = self._review(tx, classroom.id, session)
             for kind in ('groups', 'questions', 'revisions'):
@@ -126,6 +127,52 @@ class ImportCopy:
                 snapshot=as_json(snapshot), ids=as_json(identities)).one()
             published.append(classroom.id)
         return published[0]
+
+    @staticmethod
+    def _slides(life, classroom, session, media, assets):
+        """Recreate native pages exported with their immutable version history.
+
+        An exported page carries its earlier versions. Its image must have been copied
+        and verified in this import; anything else keeps the legacy, archive-only behaviour.
+        """
+        archive = {member['original_path']: member.get('archive_path')
+                   for member in media if member['kind'] == 'image'}
+        mapped = {}
+        for page in session.get('slides', ()):
+            history = page.get('versions')
+            if not isinstance(history, list) or any(type(item.get('version')) is not int for item in history):
+                continue
+            # The reader checked each earlier version is distinct and older than the page.
+            versions = [*sorted(history, key=lambda item: item['version']), page]
+            paths = {archive.get(item.get('path')) for item in versions}
+            if len(paths) != 1 or None in paths or next(iter(paths)) not in assets:
+                continue
+            rows = []
+            for item in versions:
+                start, end, rotation = item.get('start'), item.get('end'), item.get('rotation')
+                # 90.0 is the same JSON number as 90; booleans are not rotations.
+                if type(rotation) is float and rotation.is_integer():
+                    rotation = int(rotation)
+                if (not isinstance(item.get('title'), str) or len(item['title']) > 160 or '\x00' in item['title']
+                        or type(rotation) is not int or rotation not in (0, 90, 180, 270) or type(item.get('removed')) is not bool
+                        or type(start) not in (int, float) or not 0 <= start <= 604800
+                        or (end is not None and (type(end) not in (int, float) or not start <= end <= 604800))):
+                    break
+                rows.append(dict(id=uuid4(), title=item['title'], rotation=str(rotation),
+                                 removed=item['removed'], start=round(start * 1000),
+                                 end=None if end is None else max(round(start * 1000), round(end * 1000))))
+            if len(rows) != len(versions) or [item.get('version') for item in versions] != list(range(1, len(rows) + 1)):
+                continue
+            slide = uuid4()
+            life.rows('''INSERT INTO slides(id,owner_id,class_session_id,asset_id,current_version_id)
+                VALUES(:id,:owner,:classroom,:asset,:version) RETURNING id''', id=slide, classroom=classroom,
+                asset=assets[next(iter(paths))][0]['id'], version=rows[-1]['id']).one()
+            for revision, row in enumerate(rows, 1):
+                life.rows('''INSERT INTO slide_versions(id,owner_id,slide_id,revision,title,start_ms,end_ms,rotation,removed)
+                    VALUES(:id,:owner,:slide,:revision,:title,:start,:end,:rotation,:removed) RETURNING id''',
+                    slide=slide, revision=revision, **row).one()
+            mapped[page['id']] = str(slide)
+        return mapped
 
     @staticmethod
     def _segments(tx, classroom, session):

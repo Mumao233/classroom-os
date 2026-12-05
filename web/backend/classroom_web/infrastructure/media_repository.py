@@ -61,8 +61,8 @@ class PgMediaRepository:
             raise AuthRejected('GONE', 410)
         return upload, asset
 
-    def receipt(self, operation, key, fingerprint):
-        return self.tx.receipts.lock_and_get(operation, key, fingerprint)
+    def receipt(self, operation, key, fingerprint, *, require_v4=True):
+        return self.tx.receipts.lock_and_get(operation, key, fingerprint, require_v4=require_v4)
 
     def remember(self, operation, key, fingerprint, resource_type, resource_id, body, status):
         import json

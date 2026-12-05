@@ -13,10 +13,11 @@ import json
 from uuid import UUID, uuid4
 
 from sqlalchemy import text as sql
+from sqlalchemy.exc import DBAPIError
 
 from ..domain.billing import ReservationRequest
-from ..domain.qa import Source, ContextEntry, ContextSelection, QaRejected, validate_reply
-from ..application.qa_context import select_context
+from ..domain.qa import Source, ContextEntry, ContextSelection, QaRejected, SlideEntry, validate_reply
+from ..application.qa_context import _scope_bounds, select_context
 from .task_sources import PgTaskSources
 
 
@@ -36,6 +37,8 @@ def _stamp(value):
 class PgQaRepository:
     task_kind = 'ai_question'
     schema_version = 'pr07a-1'
+    # Task kinds left out of question lists (explanations while the deletion gate is closed).
+    hidden_kinds = ()
     select_context = staticmethod(select_context)
 
     def __init__(self, tx):
@@ -54,8 +57,7 @@ class PgQaRepository:
         self._rows("SELECT pg_advisory_xact_lock(hashtextextended(CAST(:owner AS text)||'-qa',0))")
 
     def _class(self, identity):
-        PgTaskSources(self.connection, self.owner_id).authorize(identity, {'schema_version': 1})
-        return self.tx.catalog.get_class_session(identity)
+        return PgTaskSources(self.connection, self.owner_id).classroom(identity, self.tx.catalog.get_class_session)
 
     def _one(self, table, identity, *, lock=False):
         # Names originate exclusively from this module, never from requests.
@@ -65,12 +67,15 @@ class PgQaRepository:
             raise QaRejected('SOURCE_UNAVAILABLE', 404)
         return row
 
-    def _remember(self, operation, op_id, digest, kind, resource_id, status):
+    def _remember(self, operation, op_id, digest, kind, resource_id, status, *, execution_consent=None):
+        body = {'id': str(resource_id)}
+        if execution_consent is not None:
+            body['execution_consent'] = execution_consent
         self._rows('''INSERT INTO operation_receipts
             (id,owner_id,operation,op_id,request_hash,resource_type,resource_id,response_status,response_body)
             VALUES(:id,:owner,:operation,:op,:digest,:kind,:resource,:status,CAST(:body AS jsonb))''',
             id=uuid4(), operation=operation, op=op_id, digest=digest, kind=kind,
-            resource=resource_id, status=status, body=_json({'id': str(resource_id)}))
+            resource=resource_id, status=status, body=_json(body))
 
     @staticmethod
     def _config(config):
@@ -106,15 +111,56 @@ class PgQaRepository:
         return json.loads(_json(value))
 
     def _source(self, source_id, revision_id=None):
-        source = self._one('qa_sources', source_id)
-        version = self._one('qa_source_versions', revision_id or source['current_revision_id'])
-        if version['source_id'] != source_id or version['class_session_id'] != source['class_session_id']:
+        return self._sources([(source_id, revision_id)])[0]
+
+    def refresh_statistics(self):
+        """After a bulk publication: plan the next selections with these rows counted.
+
+        Runs in the publishing transaction, which counts its own new rows, so the
+        statistics are current when the segments become visible. Best effort: inside a
+        savepoint with a short lock wait, so a conflicting maintenance lock or any failure
+        here never undoes the publication (a later publication or autovacuum catches up).
+        """
+        previous = self.connection.scalar(sql("SELECT current_setting('lock_timeout')"))
+        try:
+            with self.connection.begin_nested():
+                self.connection.execute(sql("SELECT set_config('lock_timeout','200ms',true)"))
+                self._rows('SELECT classroom_web_analyze_transcript_sources()').all()
+        except DBAPIError:
+            pass
+        finally:
+            self.connection.execute(sql("SELECT set_config('lock_timeout',:value,true)"), dict(value=previous))
+
+    def _sources(self, references):
+        """Read (source, revision or None for the current one) together, in the given order.
+
+        The row policy of a version may check every segment of the owner for each statement,
+        so reading a selection one by one can outlast the request.
+        """
+        if not references:
+            return []
+        sources = {row['id']: row for row in self._rows(
+            'SELECT * FROM qa_sources WHERE owner_id=:owner AND id=ANY(:ids)',
+            ids=list({source_id for source_id, _ in references})).all()}
+        if any(source_id not in sources for source_id, _ in references):
             raise QaRejected('SOURCE_UNAVAILABLE', 404)
-        return Source(source_id=source_id, fragment_id=source_id, revision_id=version['id'],
-                      object_id=source['object_id'], class_session_id=source['class_session_id'],
-                      owner_id=self.owner_id, kind=source['kind'], text=version['text'],
-                      content_sha256=version['content_sha256'], start_ms=source['start_ms'],
-                      end_ms=source['end_ms'], visible_at=version['created_at'], origin=source['origin'])
+        wanted = [(source_id, revision_id or sources[source_id]['current_revision_id'])
+                  for source_id, revision_id in references]
+        versions = {row['id']: row for row in self._rows(
+            'SELECT * FROM qa_source_versions WHERE owner_id=:owner AND id=ANY(:ids)',
+            ids=list({revision_id for _, revision_id in wanted})).all()}
+        result = []
+        for source_id, revision_id in wanted:
+            source, version = sources[source_id], versions.get(revision_id)
+            if (version is None or version['source_id'] != source_id
+                    or version['class_session_id'] != source['class_session_id']):
+                raise QaRejected('SOURCE_UNAVAILABLE', 404)
+            result.append(Source(source_id=source_id, fragment_id=source_id, revision_id=version['id'],
+                object_id=source['object_id'], class_session_id=source['class_session_id'],
+                owner_id=self.owner_id, kind=source['kind'], text=version['text'],
+                content_sha256=version['content_sha256'], start_ms=source['start_ms'],
+                end_ms=source['end_ms'], visible_at=version['created_at'], origin=source['origin']))
+        return result
 
     @staticmethod
     def _validate_text(value):
@@ -190,29 +236,40 @@ class PgQaRepository:
         self._one('qa_sources', source_id, lock=True)
         self._rows('SELECT classroom_web_revoke_qa_source(:id)', id=source_id).one()
 
-    def _snapshot_row(self, snapshot_id):
+    def _snapshot_row(self, snapshot_id, *, load_slides=True):
         snapshot = self._one('source_snapshots', snapshot_id)
         classroom = self._class(snapshot['class_session_id'])
         if classroom.course_material_version_id != snapshot['course_material_version_id']:
             raise QaRejected('SOURCE_UNAVAILABLE', 409)
         # Shared locks serialize read/send/publication against source revoke/revision.
+        if snapshot['scope'].get('scope') == 'slides':
+            from .explanation_repository import frozen_slides
+            if load_slides:
+                frozen_slides(self.tx, snapshot)
+            return snapshot
         rows = self._rows('''SELECT id FROM qa_sources WHERE owner_id=:owner
             AND id=ANY(:ids) ORDER BY id FOR SHARE''', ids=snapshot['source_ids']).all()
         if {row['id'] for row in rows} != set(snapshot['source_ids']):
             raise QaRejected('SOURCE_UNAVAILABLE', 404)
         return snapshot
 
-    def _selection(self, snapshot_id):
-        snapshot = self._snapshot_row(snapshot_id)
+    def _selection(self, snapshot_id, snapshot=None):
+        if snapshot is None:
+            snapshot = self._snapshot_row(snapshot_id, load_slides=False)
+        coverage = snapshot['coverage']
+        if snapshot['scope'].get('scope') == 'slides':
+            from .explanation_repository import frozen_slides
+            return ContextSelection(entries=frozen_slides(self.tx, snapshot), token_bound=coverage['token_bound'],
+                                    scope_complete=coverage['scope_complete'], reasons=tuple(coverage['reasons']))
         rows = self._rows('''SELECT * FROM source_items WHERE owner_id=:owner AND snapshot_id=:id
             ORDER BY length(source_key),source_key''', id=snapshot_id).all()
         if not rows or {row['source_id'] for row in rows} != set(snapshot['source_ids']):
             raise QaRejected('SOURCE_UNAVAILABLE', 409)
-        entries = tuple(ContextEntry(alias=row['source_key'],
-                        source=self._source(row['source_id'], row['revision_id']),
+        sources = self._sources([(row['source_id'], row['revision_id']) for row in rows])
+        entries = tuple(ContextEntry(alias=row['source_key'], source=source,
                         excerpt=row['frozen_text'], excerpt_start=row['excerpt_start'],
-                        excerpt_end=row['excerpt_end'], token_bound=row['token_bound']) for row in rows)
-        coverage = snapshot['coverage']
+                        excerpt_end=row['excerpt_end'], token_bound=row['token_bound'])
+                        for row, source in zip(rows, sources, strict=True))
         return ContextSelection(entries=entries, token_bound=coverage['token_bound'],
                                 scope_complete=coverage['scope_complete'], reasons=tuple(coverage['reasons']))
 
@@ -224,9 +281,7 @@ class PgQaRepository:
         old = self.tx.receipts.lock_and_get('prepareGeneration', op_id, digest)
         if old:
             return self.plan(old['resource_id'])
-        if (request.get('kind') != self.task_kind or request.get('include_images') is not False
-                or request.get('scope') not in ('all', 'recent30', 'recent120', 'range')):
-            raise QaRejected('UNSUPPORTED_SCOPE', 422)
+        request = self.freeze_request(request, config)
         question = self.prompt(request)
         if not isinstance(question, str) or not question.strip() or len(question) > 12000:
             raise QaRejected('VALIDATION_FAILED', 422)
@@ -235,41 +290,19 @@ class PgQaRepository:
         if count >= 12:
             raise QaRejected('RATE_LIMITED', 429)
         asked_at = self._now()
-        transcript_filter = self.transcript_filter(classroom)
-        source_rows = self._rows(f'''SELECT s.id FROM qa_sources s
-            WHERE s.owner_id=:owner AND s.class_session_id=:classroom AND {transcript_filter}
-            ORDER BY s.id LIMIT 513 FOR SHARE''', classroom=class_session_id,
-            adopted=classroom.adopted_transcript_version_id).all()
-        sources = [self._source(row['id']) for row in source_rows]
-        if len(sources) > 512:
-            raise QaRejected('SOURCE_LIMIT', 429)
-        by_id = {str(source.source_id): source for source in sources}
-        seen = request.get('seen_sources', [])
-        if not isinstance(seen, list) or len(seen) > 512:
-            raise QaRejected('VALIDATION_FAILED', 422)
-        for reference in seen:
-            source = by_id.get(reference.get('id'))
-            if (source is None or reference.get('kind') != source.kind
-                    or reference.get('revision_id') != str(source.revision_id)
-                    or reference.get('content_sha256') != source.content_sha256):
-                raise QaRejected('SOURCE_CHANGED', 409)
-        # Empty seen_sources asks the server to choose from the authorized classroom.
-        # An explicit list further narrows authorization and cannot inject text.
-        if seen:
-            sources = [by_id[reference['id']] for reference in seen]
-        known_end = max((source.end_ms for source in sources if source.end_ms is not None), default=0)
-        anchor = request.get('anchor_ms', known_end)
         self.validate_target(class_session_id, request)
-        selection = self.select_context(sources, question=question, owner_id=self.owner_id,
-            class_session_id=class_session_id, asked_at=asked_at, scope=request['scope'],
-            anchor_ms=anchor, start_ms=request.get('start_ms'), end_ms=request.get('end_ms'),
-            input_token_budget=config['input_token_budget'], max_output_tokens=config['max_output_tokens'])
+        selection, anchor = self.prepare_selection(classroom, request, config, asked_at)
         if not selection.scope_complete and not request.get('accept_partial_scope', False):
             raise QaRejected('CONTEXT_INSUFFICIENT', 409)
         snapshot_id, plan_id = uuid4(), uuid4()
         entries = [self._item_dto(entry) for entry in selection.entries]
         scope = dict(scope=request['scope'], anchor_ms=anchor, start_ms=request.get('start_ms'),
                      end_ms=request.get('end_ms'), asked_at=asked_at.isoformat())
+        if request['scope'] == 'slides':
+            scope['slide_ids'] = [item['source_id'] for item in entries]
+            identities = [entry.revision_id for entry in selection.entries]
+        else:
+            identities = sorted({entry.source.source_id for entry in selection.entries})
         coverage = dict(token_bound=selection.token_bound, scope_complete=selection.scope_complete,
                         reasons=list(selection.reasons))
         snapshot_hash = _hash(dict(scope=scope, items=entries, coverage=coverage))
@@ -278,8 +311,10 @@ class PgQaRepository:
             CAST(:scope AS jsonb),:digest,CAST(:coverage AS jsonb),:sources)''', id=snapshot_id,
             classroom=class_session_id, material=classroom.course_material_version_id,
             scope=_json(scope), digest=snapshot_hash, coverage=_json(coverage),
-            sources=sorted({entry.source.source_id for entry in selection.entries}))
+            sources=identities)
         for entry in selection.entries:
+            if isinstance(entry, SlideEntry):
+                continue  # Immutable slide versions are referenced directly in alias order.
             self._rows('''INSERT INTO source_items(id,owner_id,snapshot_id,class_session_id,source_id,revision_id,
                 source_key,frozen_text,source_hash,excerpt_sha256,excerpt_start,excerpt_end,token_bound)
                 VALUES(:id,:owner,:snapshot,:classroom,:source,:version,:alias,:excerpt,:digest,:excerpt_hash,:start,:end,:tokens)''',
@@ -295,6 +330,61 @@ class PgQaRepository:
         self._remember('prepareGeneration', op_id, digest, 'generation_plan', plan_id, 201)
         self.prepared_plan(plan_id, selection, request, config)
         return self.plan(plan_id)
+
+    def freeze_request(self, request, config):
+        if (request.get('kind') != self.task_kind or request.get('include_images') is not False
+                or request.get('scope') not in ('all', 'recent30', 'recent120', 'range')):
+            raise QaRejected('UNSUPPORTED_SCOPE', 422)
+        return request
+
+    def prepare_selection(self, classroom, request, config, asked_at, *, timeline_end=0):
+        seen = request.get('seen_sources', [])
+        if not isinstance(seen, list) or len(seen) > 512:
+            raise QaRejected('VALIDATION_FAILED', 422)
+        transcript_filter = self.transcript_filter(classroom)
+        authorized = f'''FROM qa_sources s WHERE s.owner_id=:owner
+            AND s.class_session_id=:classroom AND {transcript_filter}'''
+        bound = dict(classroom=classroom.id, adopted=classroom.adopted_transcript_version_id)
+        explaining, anchor = self.task_kind == 'ai_explanation', request.get('anchor_ms')
+        if explaining:
+            # An explanation reads a few segments of a class of any length: limit those, not the class.
+            # The whole class still supplies the newest classroom time.
+            known = self._rows(f'SELECT count(*) AS n,max(s.end_ms) AS newest {authorized}', **bound).one()
+            if anchor is None:
+                anchor = max(timeline_end, known['newest'] or 0)
+            if seen:
+                authorized += ' AND s.id=ANY(:chosen)'
+                bound['chosen'] = [UUID(str(reference.get('id'))) for reference in seen]
+            else:
+                # A segment across the boundary stays, so the selection can report it as left out.
+                lower, upper = _scope_bounds(request['scope'], anchor, request.get('start_ms'), request.get('end_ms'))
+                authorized += ' AND s.start_ms<:upper AND s.end_ms>:lower'
+                bound.update(lower=lower, upper=upper)
+        rows = self._rows(f'SELECT s.id {authorized} ORDER BY s.id LIMIT 513 FOR SHARE', **bound).all()
+        if len(rows) > 512:
+            raise QaRejected('SOURCE_LIMIT', 429)
+        if explaining and not seen and known['n'] and not rows:
+            raise QaRejected('CONTEXT_INSUFFICIENT')
+        sources = self._sources([(row['id'], None) for row in rows])
+        by_id = {str(source.source_id): source for source in sources}
+        for reference in seen:
+            source = by_id.get(reference.get('id'))
+            if source is None and explaining:
+                raise QaRejected('SOURCE_UNAVAILABLE', 404)
+            if (source is None or reference.get('kind') != source.kind
+                    or reference.get('revision_id') != str(source.revision_id)
+                    or reference.get('content_sha256') != source.content_sha256):
+                raise QaRejected('SOURCE_CHANGED', 409)
+        if seen:
+            sources = [by_id[reference['id']] for reference in seen]
+        if anchor is None:
+            newest = max((source.end_ms for source in sources if source.end_ms is not None), default=0)
+            anchor = max(timeline_end, newest)
+        return self.select_context(sources, question=self.prompt(request), owner_id=self.owner_id,
+            class_session_id=classroom.id, asked_at=asked_at, scope=request['scope'], anchor_ms=anchor,
+            start_ms=request.get('start_ms'), end_ms=request.get('end_ms'),
+            input_token_budget=config['input_token_budget'], max_output_tokens=config['max_output_tokens'],
+            purpose=self.task_kind), anchor
 
     def prepared_plan(self, plan_id, selection, request, config):
         """Persist specialized execution units in the same preparation transaction."""
@@ -313,6 +403,8 @@ class PgQaRepository:
 
     @staticmethod
     def _item_dto(entry):
+        if isinstance(entry, SlideEntry):
+            return entry.item()
         source = entry.source
         return dict(alias=entry.alias, kind=source.kind, source_id=str(source.source_id),
                     fragment_id=str(source.fragment_id or source.source_id), object_id=str(source.object_id),
@@ -324,8 +416,8 @@ class PgQaRepository:
                     origin=source.origin)
 
     def snapshot(self, snapshot_id):
-        row = self._snapshot_row(snapshot_id)
-        selection = self._selection(snapshot_id)
+        row = self._snapshot_row(snapshot_id, load_slides=False)
+        selection = self._selection(snapshot_id, row)
         items = [self._item_dto(entry) for entry in selection.entries]
         if _hash(dict(scope=row['scope'], items=items, coverage=row['coverage'])) != row['snapshot_hash']:
             raise QaRejected('SOURCE_UNAVAILABLE', 409)
@@ -362,11 +454,11 @@ class PgQaRepository:
         changed = self.selection_changed(row['snapshot_id'], row['class_session_id'])
         return dict(id=str(plan_id), class_session_id=str(row['class_session_id']), kind=row['kind'],
             plan_sha256=row['plan_hash'], source_snapshot=snapshot, audio_manifest_sha256=None,
-            audio_chunk_ids=[], destination=config['destination'], prompt_version=self.schema_version,
+            audio_chunk_ids=[], destination=config['destination'], prompt_version=row['request'].get('prompt_version', self.schema_version),
             output_schema_version=self.schema_version, price_version=config['price_version'], estimated_batches=1,
             maximum_cost_microyuan=str(config['maximum_cost_microyuan']), quota_units=1,
             expires_at=_stamp(row['expires_at']), source_status='changed' if changed else 'unchanged',
-            contains_images=False)
+            contains_images=row['request']['include_images'])
 
     def execute(self, plan_id, body, op_id, config):
         config = self._config(config)
@@ -388,7 +480,7 @@ class PgQaRepository:
                 or body.get('confirmed_destination_revision') != config['destination']['configuration_revision']):
             raise QaRejected('PLAN_CHANGED', 409)
         plan = self.plan(plan_id)
-        if (body.get('confirm_send') is not True or body.get('confirm_images') is not False
+        if (body.get('confirm_send') is not True or body.get('confirm_images') is not plan['contains_images']
                 or (plan['source_status'] == 'changed' and body.get('confirm_original_snapshot') is not True)
                 or (not plan['source_snapshot']['scope_complete'] and body.get('confirm_partial_scope') is not True)):
             raise QaRejected('CONFIRMATION_REQUIRED', 409)
@@ -414,12 +506,14 @@ class PgQaRepository:
             task = self.tx.tasks.get(reservation['task_id'])
         else:
             task = self.tx.tasks.enqueue(self.task_kind, reference, op_id=plan_id,
-                operation='enqueueQuestion' if self.task_kind == 'ai_question' else 'enqueueReview',
+                operation='enqueueReview' if self.task_kind == 'review_summary' else 'enqueueQuestion',
                 class_session_id=classroom.id, schema_version=self.schema_version, plan_id=plan_id)
         self._rows('''UPDATE generation_plans SET consumed_task_id=:task,consumed_at=clock_timestamp()
             WHERE owner_id=:owner AND id=:id''', id=plan_id, task=task.id)
         self.created_task(task, row)
-        self._remember('executeGeneration', op_id, digest, 'task', task.id, 202)
+        self._remember('executeGeneration', op_id, digest, 'task', task.id, 202,
+            execution_consent={key: body.get(key) is True for key in
+                ('confirm_images', 'confirm_original_snapshot', 'confirm_partial_scope')})
         return task
 
     def created_task(self, task, plan):
@@ -483,7 +577,11 @@ class PgQaRepository:
         row = self._one('questions', question_id)
         published = task.state == 'succeeded'
         snapshot = self._snapshot_row(row['snapshot_id'])
-        if published:
+        if published and snapshot['scope'].get('scope') == 'slides':
+            # A slide snapshot cites its verified slide versions and has no text items.
+            if not set(row['cited_source_ids'] or ()) <= {f'S{n}' for n in range(1, len(snapshot['source_ids']) + 1)}:
+                raise QaRejected('SOURCE_UNAVAILABLE', 409)
+        elif published:
             # The frozen text itself is verified when the snapshot is opened; here its record must be whole.
             frozen = self._rows('''SELECT source_key,source_id FROM source_items
                 WHERE owner_id=:owner AND snapshot_id=:id''', id=row['snapshot_id']).all()
@@ -509,8 +607,11 @@ class PgQaRepository:
         rows = self._rows('''SELECT id,created_at FROM questions WHERE owner_id=:owner
             AND (CAST(:classroom AS uuid) IS NULL OR class_session_id=:classroom)
             AND (CAST(:created AS timestamptz) IS NULL OR (created_at,id)>(:created,CAST(:previous AS uuid)))
+            AND NOT EXISTS(SELECT FROM tasks t WHERE t.owner_id=questions.owner_id AND t.id=questions.task_id
+                           AND t.kind=ANY(CAST(:hidden AS text[])))
             ORDER BY created_at,id LIMIT :limit''',
-            classroom=class_id, previous=previous, created=created, limit=limit+1).all()
+            classroom=class_id, previous=previous, created=created, limit=limit+1,
+            hidden=list(self.hidden_kinds)).all()
         return dict(items=[self.question(row['id']) for row in rows[:limit]],
                     next_cursor=self._cursor(rows[limit-1], class_id) if len(rows)>limit else None)
 
@@ -567,7 +668,7 @@ class PgQaRepository:
             parent_task_id=str(task.parent_task_id) if task.parent_task_id else None,
             completed_units=1 if task.state=='succeeded' else 0, total_units=1, error_code=task.error_code,
             result_id=str(result_id) if result_id and task.state=='succeeded' else None,
-            source_snapshot_id=str(plan['snapshot_id']), provider_outcome=attempt.provider_outcome if attempt else 'not_submitted',
+            source_snapshot_id=str(plan['snapshot_id']), provider_outcome=self.tx.tasks.provider_outcome(task, attempt),
             maximum_cost_microyuan=str(plan['config']['maximum_cost_microyuan']), settled_cost_microyuan=settled,
             may_have_charged=task.may_have_charged)
 
