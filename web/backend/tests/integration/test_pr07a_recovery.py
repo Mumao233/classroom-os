@@ -70,9 +70,9 @@ def question_task(qa):
     return execute_question(qa, plan)
 
 
-def qa_worker(qa, provider=None, *, billing=None, enabled=True, worker_id='qa-test-worker'):
+def qa_worker(qa, provider=None, *, billing=None, enabled=True, worker_id='qa-test-worker', deletion=None):
     return QaWorker(qa.database, qa.scheduler, provider or FakeProvider(),
-                    worker_id=worker_id, enabled=enabled, billing=billing)
+                    worker_id=worker_id, enabled=enabled, billing=billing, deletion=deletion)
 
 
 def send_intent(qa, task, worker, *, save=False):

@@ -87,7 +87,12 @@ class ClassroomTaskReader:
         # A recognized schema whose reader this deployment omits or switches off is
         # unavailable (503); 404 stays for missing, unauthorized or unknown tasks.
         if task.schema_version in LEARNING_SCHEMAS:
-            return self.learning_repository(tx, 'getTask', task_id=task_id).task_view(task_id)
+            repo = self.learning_repository(tx, 'getTask', task_id=task_id)
+            # A QA-only composition answers review tasks with the question repository: the
+            # task exists and is authorized, its reader is what this deployment lacks.
+            if getattr(repo, 'schema_version', None) != task.schema_version:
+                raise ReaderDisabled()
+            return repo.task_view(task_id)
         if task.schema_version == 'pr06c-1':
             if not self.filetrans:
                 raise ReaderDisabled()

@@ -31,6 +31,14 @@ class LedgerConflict(Exception):
     """The same intent identity was recorded with different content."""
 
 
+class MovedListTooLong(Exception):
+    """More classrooms outside a course or semester use its material than one deletion
+    preview may list. The full impact cannot be shown, so the deletion is refused."""
+
+
+MOVED_CLASS_SESSIONS_LIMIT = 5000  # DeletionPreview.moved_class_sessions maxItems
+
+
 class ScopeExpanded(Exception):
     """This database holds descendants under a cascade's root that the accepted deletion
     did not cover. Applying it would delete more than the user confirmed. Stay closed."""

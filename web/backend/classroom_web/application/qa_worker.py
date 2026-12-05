@@ -23,12 +23,21 @@ class QaWorker(TaskWorker):
     repository_type = PgQaRepository
 
     def __init__(self, database, scheduler, provider, *, worker_id,
-                 billing=None, enabled=False, lease_seconds=30):
+                 billing=None, enabled=False, lease_seconds=30, deletion=None):
         super().__init__(database, scheduler, provider, worker_id=worker_id,
                          lease_seconds=lease_seconds, billing=billing)
         if type(enabled) is not bool:
             raise ValueError('question execution requires an explicit boolean gate')
         self.enabled = enabled
+        # The browser's deletion gate: explanation evidence is neither read, sent nor
+        # published while a restored copy may still hold content the ledger erased.
+        self.deletion = deletion
+
+    def explanations_ready(self):
+        return self.deletion is not None and self.deletion.ready
+
+    def _held(self, task):
+        return task.kind == 'ai_explanation' and not self.explanations_ready()
 
     def reconcile_saved(self):
         completed = 0
@@ -36,7 +45,7 @@ class QaWorker(TaskWorker):
             try:
                 with self.database.transaction(OwnerContext(claim.owner_id)) as tx:
                     task = tx.tasks.get(claim.id)
-                    if task.schema_version != self.schema_version:
+                    if task.schema_version != self.schema_version or self._held(task):
                         continue
                     result = tx.tasks.reconcile_result(task.id, uuid4())
                     completed += int(result.state in ('succeeded', 'failed'))
@@ -48,6 +57,9 @@ class QaWorker(TaskWorker):
         return completed
 
     def _send_intent(self, tx, task, attempt, claim):
+        if self._held(task):
+            # The gate closed after the claim: nothing is sent; the lapsed lease requeues it.
+            return None
         # This rechecks and locks all frozen sources before the send boundary.
         try:
             repository = PgExplanationRepository(tx) if task.kind == 'ai_explanation' else self.repository_type(tx)
@@ -98,6 +110,9 @@ class QaWorker(TaskWorker):
                 task = tx.tasks.get(claim.id)
                 if task.schema_version != self.schema_version:
                     raise UnsafeRetry('question worker requires a question generation plan')
+                if self._held(task):
+                    # Left claimed: the lease lapses and recovery requeues it once the gate is open.
+                    return True
                 attempt = tx.tasks.prepare_attempt(task.id, claim.lease_token, self.worker_id)
             if attempt.raw_output_ref is None:
                 with self.database.transaction(owner) as tx:
@@ -127,6 +142,9 @@ class QaWorker(TaskWorker):
                     return True
                 if result.conflict_sha256 is not None:
                     return True
+            if self._held(task):
+                # The saved reply waits for reconciliation once the gate is open again.
+                return True
             with self.database.transaction(owner) as tx:
                 tx.tasks.publish_result(task.id, attempt.id, claim.lease_token, self.worker_id)
         except (StaleFence, Gone, NotFound, InactiveOwner, UnsafeRetry,

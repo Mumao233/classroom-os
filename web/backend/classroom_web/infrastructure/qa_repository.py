@@ -13,6 +13,7 @@ import json
 from uuid import UUID, uuid4
 
 from sqlalchemy import text as sql
+from sqlalchemy.exc import DBAPIError
 
 from ..domain.billing import ReservationRequest
 from ..domain.qa import Source, ContextEntry, ContextSelection, QaRejected, SlideEntry, validate_reply
@@ -36,6 +37,8 @@ def _stamp(value):
 class PgQaRepository:
     task_kind = 'ai_question'
     schema_version = 'pr07a-1'
+    # Task kinds left out of question lists (explanations while the deletion gate is closed).
+    hidden_kinds = ()
     select_context = staticmethod(select_context)
 
     def __init__(self, tx):
@@ -114,9 +117,19 @@ class PgQaRepository:
         """After a bulk publication: plan the next selections with these rows counted.
 
         Runs in the publishing transaction, which counts its own new rows, so the
-        statistics are current when the segments become visible.
+        statistics are current when the segments become visible. Best effort: inside a
+        savepoint with a short lock wait, so a conflicting maintenance lock or any failure
+        here never undoes the publication (a later publication or autovacuum catches up).
         """
-        self._rows('SELECT classroom_web_analyze_transcript_sources()').all()
+        previous = self.connection.scalar(sql("SELECT current_setting('lock_timeout')"))
+        try:
+            with self.connection.begin_nested():
+                self.connection.execute(sql("SELECT set_config('lock_timeout','200ms',true)"))
+                self._rows('SELECT classroom_web_analyze_transcript_sources()').all()
+        except DBAPIError:
+            pass
+        finally:
+            self.connection.execute(sql("SELECT set_config('lock_timeout',:value,true)"), dict(value=previous))
 
     def _sources(self, references):
         """Read (source, revision or None for the current one) together, in the given order.
@@ -594,8 +607,11 @@ class PgQaRepository:
         rows = self._rows('''SELECT id,created_at FROM questions WHERE owner_id=:owner
             AND (CAST(:classroom AS uuid) IS NULL OR class_session_id=:classroom)
             AND (CAST(:created AS timestamptz) IS NULL OR (created_at,id)>(:created,CAST(:previous AS uuid)))
+            AND NOT EXISTS(SELECT FROM tasks t WHERE t.owner_id=questions.owner_id AND t.id=questions.task_id
+                           AND t.kind=ANY(CAST(:hidden AS text[])))
             ORDER BY created_at,id LIMIT :limit''',
-            classroom=class_id, previous=previous, created=created, limit=limit+1).all()
+            classroom=class_id, previous=previous, created=created, limit=limit+1,
+            hidden=list(self.hidden_kinds)).all()
         return dict(items=[self.question(row['id']) for row in rows[:limit]],
                     next_cursor=self._cursor(rows[limit-1], class_id) if len(rows)>limit else None)
 
