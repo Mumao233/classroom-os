@@ -95,8 +95,19 @@ export type RevocationLedger = {
   observeError(error: unknown): void;
 };
 
-/** What the deletion dialog submitted; the receipt is applied with exactly these values. */
-export type ScopeDeletionRequest = { kind: ScopeKind; id: string; mode: DeleteMode; destination: string; revision: number; token: string };
+/**
+ * What the deletion dialog submitted; the receipt is applied with exactly these values. `moved`: classrooms the
+ * confirmed preview listed as moved out of the scope but bound to its material (`moved_class_sessions`); the
+ * server closes them with the scope although their current course lies elsewhere.
+ */
+export type ScopeDeletionRequest = { kind: ScopeKind; id: string; mode: DeleteMode; destination: string; revision: number; token: string; moved?: readonly string[] };
+
+/** Moved-out classrooms join the deletion's membership: revoked by ID once confirmed, hidden while unknown. */
+function withMoved(prepared: PreparedDeletion | undefined, moved: readonly string[]): PreparedDeletion | undefined {
+  if (!prepared || !moved.length) return prepared;
+  if (prepared.members) return { ...prepared, members: { ...prepared.members, classes: [...new Set([...prepared.members.classes, ...moved])] } };
+  return { ...prepared, unresolved: [...new Set([...(prepared.unresolved ?? []), ...moved])] };
+}
 
 /**
  * Send a course or semester deletion and apply its receipt inside the request itself, with the
@@ -104,7 +115,9 @@ export type ScopeDeletionRequest = { kind: ScopeKind; id: string; mode: DeleteMo
  */
 export async function submitScopeDeletion(api: Pick<ApiClient, 'deleteCourse' | 'deleteSemester'>, revocation: RevocationLedger | undefined, submitted: ScopeDeletionRequest) {
   const scope: ScopeDeletion = { kind: submitted.kind, id: submitted.id, mode: submitted.mode, ...(submitted.mode === 'move_children' ? { destination: submitted.destination } : {}) };
-  const prepared = await revocation?.prepareScopeDeletion(scope);
+  // Only a cascade closes them (the server refuses any other mode).
+  const moved = submitted.mode === 'cascade' ? submitted.moved ?? [] : [];
+  const prepared = withMoved(await revocation?.prepareScopeDeletion(scope), moved);
   const body = { base_revision: submitted.revision, mode: submitted.mode, confirmation_token: submitted.token, ...(submitted.mode === 'move_children' ? { destination_id: submitted.destination } : {}) };
   let receipt: unknown;
   try {
@@ -123,6 +136,8 @@ export async function submitScopeDeletion(api: Pick<ApiClient, 'deleteCourse' | 
     throw new ApiClientError('invalid_response');
   }
   revocation?.applyScopeReceipt(scope, prepared);
+  // Without a listing they were only unresolved in `prepared`: the receipt confirms them.
+  if (!prepared?.members) for (const classId of moved) revocation?.revokeClass(classId);
   return receipt;
 }
 

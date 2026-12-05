@@ -1,5 +1,6 @@
 """Authenticated explanation plans, simulated dispatch and real fee reservations."""
 import hashlib
+import time
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -46,7 +47,55 @@ def request(scope='recent30', **options):
 
 def work(api, provider):
     return QaWorker(api.a.pg.db, api.scheduler, provider, worker_id='int5-explanation',
-                    enabled=True, billing=api.service.billing).run_once()
+                    enabled=True, billing=api.service.billing, deletion=api.service.deletion).run_once()
+
+
+def test_explanation_work_and_reads_follow_the_deletion_gate(explanation):
+    api = explanation
+    plan = prepare(api, body=request()).json()
+    task = execute(api, plan).json()
+    # Without a ready gate the worker neither reads nor sends the explanation; its lease lapses.
+    held = FakeProvider()
+    for deletion in (None, SimpleNamespace(ready=False)):
+        QaWorker(api.a.pg.db, api.scheduler, held, worker_id='int5-held', enabled=True,
+                 billing=api.service.billing, deletion=deletion, lease_seconds=1).run_once()
+    assert held.calls == 0
+    with api.a.pg.db.transaction(api.owner) as tx:
+        assert tx.connection.scalar(text('SELECT count(*) FROM task_attempts WHERE task_id=:task'),
+                                    {'task': UUID(task['id'])}) == 0
+    time.sleep(1.2)
+    provider = FakeProvider()
+    assert work(api, provider) and provider.calls == 1
+    result = api.client.get(BASE + '/tasks/' + task['id']).json()
+    assert result['state'] == 'succeeded'
+    listed = lambda: api.client.get(BASE + '/questions', params={'class_session_id': str(api.classroom.id)}).json()['items']
+    assert [item['id'] for item in listed()] == [result['result_id']]
+    # A closed gate hides the answer and its evidence on every read path, lists included.
+    api.service.deletion = SimpleNamespace(ready=False)
+    for path in ('/questions/' + result['result_id'], '/source-snapshots/' + result['source_snapshot_id']):
+        refused = api.client.get(BASE + path)
+        assert refused.status_code == 503 and refused.json()['error']['code'] == 'SERVICE_DISABLED', path
+    assert listed() == []
+    api.service.deletion = SimpleNamespace(ready=True)
+    assert [item['id'] for item in listed()] == [result['result_id']]
+
+
+def test_statistics_refresh_cannot_undo_the_publication_around_it(explanation):
+    api = explanation
+    with api.a.pg.admin.connect() as admin, admin.begin():
+        # A maintenance transaction holds the lock ANALYZE needs.
+        admin.execute(text('LOCK TABLE qa_sources IN SHARE UPDATE EXCLUSIVE MODE'))
+        with api.a.pg.db.transaction(api.owner) as tx:
+            repository = PgQaRepository(tx)
+            added = repository.add_source(api.classroom.id, kind='transcript_segment', object_id=uuid4(),
+                                          text='Synthetic published segment.', start_ms=90000, end_ms=93000)
+            before = tx.connection.scalar(text("SELECT current_setting('lock_timeout')"))
+            started = time.monotonic()
+            repository.refresh_statistics()
+            assert time.monotonic() - started < 3
+            assert tx.connection.scalar(text("SELECT current_setting('lock_timeout')")) == before
+    with api.a.pg.db.transaction(api.owner) as tx:
+        assert tx.connection.scalar(text('SELECT count(*) FROM qa_sources WHERE id=:id'), {'id': added.source_id}) == 1
 
 
 def test_recent_and_explicit_thought_group_use_current_formal_segments(explanation):

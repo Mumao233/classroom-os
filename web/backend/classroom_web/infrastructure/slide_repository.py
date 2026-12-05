@@ -35,6 +35,19 @@ def _source(row):
                 end_ms=row['end_ms'], title=row['title'], visible_at=row['updated_at'])
 
 
+def _integral_times(body):
+    """An OpenAPI integer may arrive as 1000.0 or 2e3: exact integral values become ints before
+    hashing and storage, fractional ones stay floats and are refused by ``_append``."""
+    if not isinstance(body, dict):
+        return body
+    out = dict(body)
+    for field in ('start_ms', 'end_ms'):
+        value = out.get(field)
+        if type(value) is float and value.is_integer() and abs(value) <= 2**53:
+            out[field] = int(value)
+    return out
+
+
 class PgSlideRepository:
     def __init__(self, tx):
         self.tx = tx
@@ -76,6 +89,7 @@ class PgSlideRepository:
             start=start, end=end, rotation=values['rotation'], removed=values['removed'])
 
     def create(self, classroom_id, body, key):
+        body = _integral_times(body)
         self._class(classroom_id)
         self._asset(classroom_id, UUID(body['asset_id']))
         digest = fingerprint({'class_session_id': str(classroom_id), 'body': body})
@@ -91,6 +105,7 @@ class PgSlideRepository:
         return _view(self._row(slide, version))
 
     def update(self, slide_id, body, key):
+        body = _integral_times(body)
         first = self._row(slide_id)
         self._class(first['class_session_id'])
         self._asset(first['class_session_id'], first['asset_id'])

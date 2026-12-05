@@ -149,13 +149,16 @@ class ImportCopy:
                 continue
             rows = []
             for item in versions:
-                start, end = item.get('start'), item.get('end')
+                start, end, rotation = item.get('start'), item.get('end'), item.get('rotation')
+                # 90.0 is the same JSON number as 90; booleans are not rotations.
+                if type(rotation) is float and rotation.is_integer():
+                    rotation = int(rotation)
                 if (not isinstance(item.get('title'), str) or len(item['title']) > 160 or '\x00' in item['title']
-                        or item.get('rotation') not in (0, 90, 180, 270) or type(item.get('removed')) is not bool
+                        or type(rotation) is not int or rotation not in (0, 90, 180, 270) or type(item.get('removed')) is not bool
                         or type(start) not in (int, float) or not 0 <= start <= 604800
                         or (end is not None and (type(end) not in (int, float) or not start <= end <= 604800))):
                     break
-                rows.append(dict(id=uuid4(), title=item['title'], rotation=str(item['rotation']),
+                rows.append(dict(id=uuid4(), title=item['title'], rotation=str(rotation),
                                  removed=item['removed'], start=round(start * 1000),
                                  end=None if end is None else max(round(start * 1000), round(end * 1000))))
             if len(rows) != len(versions) or [item.get('version') for item in versions] != list(range(1, len(rows) + 1)):

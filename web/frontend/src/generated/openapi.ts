@@ -2868,6 +2868,14 @@ export interface components {
             confirmation_token: string;
             /** Format: date-time */
             expires_at: string;
+            /** @description 仅课程和学期预览、且列表非空时返回。范围外仍可读、但绑定本范围教材的课堂（曾被移出），按 id 排序。删除后它们与教材一同关闭，不计入 class_session_count 与 media_bytes，文件保留到该课堂被单独删除。确认令牌绑定每条记录的 id、title 与 course_id，任一变化都须重新预览。超过 5000 条时预览和提交返回 422 CAPACITY_EXCEEDED，不截断。 */
+            moved_class_sessions?: {
+                /** Format: uuid */
+                id: string;
+                title: string;
+                /** Format: uuid */
+                course_id: string;
+            }[];
         };
         GlossaryTerm: {
             term: string;
