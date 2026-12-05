@@ -510,6 +510,9 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                 # DB calls recheck the same absolute budget before COMMIT.
                 def work():
                     remaining()
+                    # The gate admitted this request before its body arrived; a material
+                    # upload may take 30 seconds. Recheck after receiving and before any transaction.
+                    if deletion is not None and not deletion.ready:raise AuthRejected('SERVICE_DISABLED',503)
                     content=body if parse is None else parse()
                     if service is not None:
                         reply=service.dispatch(operation['operationId'], ctx, content, key, params)

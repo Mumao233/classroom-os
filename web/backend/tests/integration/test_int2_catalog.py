@@ -243,12 +243,49 @@ def test_material_upload_may_take_longer_than_an_ordinary_request(catalog):
     assert json.loads(body)['syllabus'] == '慢速上传'
 
 
+def test_material_upload_rechecks_the_deletion_gate_after_the_body_arrives(catalog, monkeypatch):
+    m = catalog
+    path = BASE + f'/courses/{m.course.id}/materials'
+    content = json.dumps(dict(base_revision=1, syllabus='门已关闭', glossary=[], language='auto')).encode()
+    request = m.client.build_request('POST', path, content=content,
+                                     headers={**headers(m), 'Content-Type': 'application/json'})
+    scope = dict(type='http', asgi={'version': '3.0'}, http_version='1.1', method='POST', scheme='https',
+                 path=path, raw_path=path.encode(), query_string=b'', root_path='', client=('127.0.0.1', 1),
+                 server=('testserver', 443), headers=[(name.lower(), value) for name, value in request.headers.raw])
+    parts, sent = [content[:20], content[20:]], []
+
+    async def receive():
+        if not parts:
+            await asyncio.Event().wait()
+        if len(parts) == 1:
+            # Admission closes while the upload is paused half way.
+            monkeypatch.setattr(m.deletion, 'ready', False)
+        part = parts.pop(0)
+        return dict(type='http.request', body=part, more_body=bool(parts))
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(m.client.app(scope, receive, send))
+    body = b''.join(message.get('body', b'') for message in sent)
+    assert sent[0]['status'] == 503, body
+    assert json.loads(body)['error']['code'] == 'SERVICE_DISABLED'
+    monkeypatch.setattr(m.deletion, 'ready', True)
+    assert get(m, f'/courses/{m.course.id}')['revision'] == 1
+    assert one(m, 'SELECT count(*) AS n FROM course_material_versions WHERE owner_id=:owner AND course_id=:course',
+               owner=m.uid, course=m.course.id)['n'] == 1
+
+
 def test_resource_ids_are_compared_as_uuids(catalog):
     m = catalog
     course = str(m.course.id)
     assert get(m, '/courses/' + course.upper()) == get(m, '/courses/' + course)
     listed = get(m, '/class-sessions?course_id=' + course)
     assert listed['items'] and get(m, '/class-sessions?course_id=' + course.upper())['items'] == listed['items']
+    # A retry that spells the path identifier differently settles the same write.
+    key, body = str(uuid4()), dict(base_revision=1, name='大小写重放')
+    first = result(patch(m, '/courses/' + course.upper(), body, key))
+    assert result(patch(m, '/courses/' + course, body, key)) == first
 
 
 def test_material_upload_admits_the_caller_before_reading_the_body(catalog):

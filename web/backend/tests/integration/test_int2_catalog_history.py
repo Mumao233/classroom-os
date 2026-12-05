@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from classroom_web.domain.auth import AuthRejected
 from classroom_web.domain.data import Resource, RevisionConflict
@@ -41,6 +42,12 @@ def test_prior_history_locks_language_without_a_capture_epoch(pg, owners, tree, 
         with pytest.raises(AuthRejected) as caught:
             tx.catalog.update_class_session(classroom, before.revision, title='Rejected title', language='en')
         assert (caught.value.code, caught.value.status) == ('CLASS_LANGUAGE_LOCKED', 409)
+        assert tx.catalog.get_class_session(classroom) == before
+        # A writer that bypasses the PATCH path meets the same rule in the database.
+        with pytest.raises(DBAPIError, match='classroom language is frozen'), tx.connection.begin_nested():
+            tx.connection.execute(text('''UPDATE class_sessions SET language=:language, revision=revision+1
+                WHERE owner_id=:owner AND id=:id'''), dict(language='zh' if before.language != 'zh' else 'en',
+                                                          owner=owners.a.owner_id, id=classroom))
         assert tx.catalog.get_class_session(classroom) == before
         accepted = tx.catalog.update_class_session(classroom, before.revision,
                                                   title='Synthetic title', language=before.language)
