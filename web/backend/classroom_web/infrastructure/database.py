@@ -53,7 +53,8 @@ class Database:
                 SELECT r.rolsuper OR r.rolbypassrls OR EXISTS (
                     SELECT 1 FROM pg_roles reader
                     WHERE reader.rolname IN ('classroom_web_feedback_admin','classroom_web_feedback_excerpt',
-                                             'classroom_web_profile_writer','classroom_web_catalog_history')
+                                             'classroom_web_profile_writer','classroom_web_catalog_history',
+                                             'classroom_web_statistics')
                       AND (pg_has_role(current_user, reader.oid, 'MEMBER')
                            OR pg_has_role(session_user, reader.oid, 'MEMBER'))
                 ) OR EXISTS (

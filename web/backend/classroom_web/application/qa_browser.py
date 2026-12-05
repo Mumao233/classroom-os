@@ -15,11 +15,13 @@ from ..infrastructure.explanation_repository import PgExplanationRepository
 
 
 class QaBrowser:
-    def __init__(self, *, auth, database, config, billing=None):
+    def __init__(self, *, auth, database, config, billing=None, deletion=None):
         self.auth = auth
         self.database = database
         self.config = deepcopy(config)
         self.billing = billing
+        # create_app() supplies the shared deletion service when one is mounted.
+        self.deletion = deletion
 
     def repository(self, tx, operation, body, params):
         shared = PgQaRepository(tx)
@@ -31,7 +33,13 @@ class QaBrowser:
             kind = tx.tasks.get(UUID(params['task_id'])).kind
         else:
             kind = None
-        return (PgExplanationRepository(tx) if kind == 'ai_explanation' else shared), self.config
+        if kind == 'ai_explanation':
+            # Explanations read transcript and slide evidence; a restored copy may still hold
+            # erased content until the independent deletion ledger has been replayed.
+            if self.deletion is None or not self.deletion.ready:
+                raise AuthRejected('SERVICE_DISABLED', 503)
+            return PgExplanationRepository(tx), self.config
+        return shared, self.config
 
     def billing_for(self, repository):
         return self.billing

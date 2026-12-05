@@ -19,9 +19,11 @@ def request_digest(params, body):
     """The receipt's request_sha256, reproducible by the client that sent the request.
 
     UTF-8 JSON of {"body": <body>, "target": <path parameters>} with sorted keys, no
-    whitespace and unescaped Unicode. Revisions stay JSON integers of any size.
+    whitespace and unescaped Unicode. Revisions stay JSON integers of any size. Path
+    identifiers are compared as UUIDs, so the target holds their lowercase hyphenated form.
     """
-    return sha256(json.dumps({"body": body, "target": params}, sort_keys=True, separators=(",", ":"),
+    target = {name: str(resource_id(value)) for name, value in params.items()}
+    return sha256(json.dumps({"body": body, "target": target}, sort_keys=True, separators=(",", ":"),
                              ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
 
