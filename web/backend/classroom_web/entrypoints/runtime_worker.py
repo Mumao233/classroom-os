@@ -42,8 +42,9 @@ def build_groups(config, shared, stack):
     db, scheduler, lifecycle = shared.database, shared.scheduler, shared.lifecycle
     legacy = TaskWorker(db, scheduler, MockProvider(), worker_id=worker_id,
                         billing=lifecycle, reconciler=PgLocalResultReconciler(db))
+    # Explanations need the same deletion gate the browser checks; without it they are held.
     qa = QaWorker(db, scheduler, FakeProvider(), worker_id=worker_id,
-                  enabled=config.features.qa, billing=lifecycle)
+                  enabled=config.features.qa, billing=lifecycle, deletion=shared.deletion)
     review = ReviewWorker(db, scheduler, FakeReviewProvider(), worker_id=worker_id,
                           enabled=config.features.review, billing=lifecycle)
     content_jobs = [('legacy', legacy.run_once), ('qa', qa.run_once), ('review', review.run_once)]
