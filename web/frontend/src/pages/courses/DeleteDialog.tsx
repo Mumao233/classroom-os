@@ -49,7 +49,7 @@ export function DeleteDialog({ open, onOpenChange, target, destinations, onDelet
         </dl>}
       {/* Moved elsewhere but bound to material deleted here: closed too, files kept until deleted on their own. */}
       {preview?.moved_class_sessions?.length ? <div role="note" className={styles.stack} data-testid="delete-moved">
-        <p>以下 {preview.moved_class_sessions.length} 节课堂已移到其他课程，但使用这里的教材，删除后将一并关闭。它们的录音和图片不会被清理，可在各自课堂中单独删除。</p>
+        <p>以下 {preview.moved_class_sessions.length} 节课堂已移到其他课程，但使用这里的教材，删除后将一并关闭，无法再打开。它们的录音和图片不会随本次删除清理，会继续保留；网页版暂时没有单独删除课堂的入口。</p>
         <ul>{preview.moved_class_sessions.map(room => <li key={room.id}>{room.title}</li>)}</ul>
       </div> : null}
       <fieldset className={styles.stack} style={{ border: 0, padding: 0, margin: 0 }}>
@@ -64,7 +64,7 @@ export function DeleteDialog({ open, onOpenChange, target, destinations, onDelet
       {remove.isError && <p role="alert" className={styles.error}>{describeError(remove.error)}</p>}
       {!online && <p className={styles.error}>离线时不能删除。</p>}
       <div className={styles.row}>
-        <button type="button" className={styles.buttonDanger} disabled={!preview || moveInvalid || remove.isPending || !online} onClick={() => preview && remove.mutate({ kind: target.kind, id: target.id, mode, destination, revision: preview.revision, token: preview.confirmation_token })}>{remove.isPending ? '正在删除…' : '确认删除'}</button>
+        <button type="button" className={styles.buttonDanger} disabled={!preview || moveInvalid || remove.isPending || !online} onClick={() => preview && remove.mutate({ kind: target.kind, id: target.id, mode, destination, revision: preview.revision, token: preview.confirmation_token, moved: preview.moved_class_sessions?.map(room => room.id) ?? [] })}>{remove.isPending ? '正在删除…' : '确认删除'}</button>
         <button type="button" className={styles.buttonSecondary} onClick={() => onOpenChange(false)}>取消</button>
       </div>
     </div>

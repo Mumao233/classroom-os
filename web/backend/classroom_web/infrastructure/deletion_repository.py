@@ -14,7 +14,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 
 from ..domain.data import Gone, NotFound, Resource
-from ..domain.deletion import CATALOG_SCOPES, DeletionIntent, ScopeExpanded, SettleWindowOpen, StaleDeletionFence
+from ..domain.deletion import (CATALOG_SCOPES, MOVED_CLASS_SESSIONS_LIMIT, DeletionIntent, MovedListTooLong, ScopeExpanded,
+                               SettleWindowOpen, StaleDeletionFence)
 
 _LIVE = "('staging','verified','committed')"
 _ROW = '''SELECT d.id,d.created_at,d.scope_type,d.scope_id,d.state,d.access_revoked_at,d.completed_at,d.last_error_code,
@@ -127,11 +128,16 @@ class PgDeletionRepository:
             owners, outside = f'm.course_id IN ({inner})', f's.course_id NOT IN ({inner})'
         else:
             return ()
-        return tuple(dict(id=row['id'], title=row['title'], course_id=row['course_id']) for row in self.execute(
+        # One past the contract limit: a longer list is refused, never cut short.
+        rows = self.execute(
             f'''SELECT s.id,s.title,s.course_id FROM class_sessions s JOIN course_material_versions m
                 ON (m.owner_id,m.id)=(s.owner_id,s.course_material_version_id)
             WHERE s.owner_id=:owner AND {owners} AND {outside} AND s.deleted_at IS NULL
-              AND classroom_web_qa_class_live(s.id) ORDER BY s.id''', scope=scope_id).mappings())
+              AND classroom_web_qa_class_live(s.id) ORDER BY s.id LIMIT :cap''',
+            scope=scope_id, cap=MOVED_CLASS_SESSIONS_LIMIT + 1).mappings().all()
+        if len(rows) > MOVED_CLASS_SESSIONS_LIMIT:
+            raise MovedListTooLong()
+        return tuple(dict(id=row['id'], title=row['title'], course_id=row['course_id']) for row in rows)
 
     def apply(self, intent: DeletionIntent, generation, settle_seconds):
         """Idempotently revoke access for one intent; all effects commit together.

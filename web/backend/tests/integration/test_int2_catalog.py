@@ -18,6 +18,7 @@ from classroom_web.application.operations import OperationsService
 from classroom_web.domain.data import OwnerContext, Resource
 from classroom_web.entrypoints.http import create_app
 from classroom_web.infrastructure.auth_crypto import digest
+from classroom_web.infrastructure import deletion_repository
 from classroom_web.infrastructure.repositories import PgCatalogRepository
 from classroom_web.infrastructure.sync_repository import PgSyncRepository
 from deletion_support import auth, as_user, contract, d, deploy, new_user, one, pg, services
@@ -179,7 +180,7 @@ def test_moved_class_content_closes_with_the_course_that_owns_its_material(captu
     delete(m, 'class_session', m.classroom.id)
 
 
-def test_deletion_previews_list_and_bind_classrooms_moved_out_of_the_scope(capture):
+def test_deletion_previews_list_and_bind_classrooms_moved_out_of_the_scope(capture, monkeypatch):
     m = capture
     with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
         nearby = tx.catalog.create_course(m.semester.id, 'Synthetic nearby course')
@@ -195,11 +196,22 @@ def test_deletion_previews_list_and_bind_classrooms_moved_out_of_the_scope(captu
     term = preview(m, 'semester', m.semester.id).json()
     assert [room['id'] for room in term['moved_class_sessions']] == [str(rooms[1].id)]
     assert 'moved_class_sessions' not in preview(m, 'class_session', m.classroom.id).json()
+    # A list longer than the contract allows is refused, never cut short.
+    with monkeypatch.context() as patch:
+        patch.setattr(deletion_repository, 'MOVED_CLASS_SESSIONS_LIMIT', 1)
+        error(preview(m, 'course', m.course.id), 422, 'CAPACITY_EXCEEDED')
+        assert preview(m, 'semester', m.semester.id).status_code == 200
     # The confirmation covers exactly the listed classrooms.
     delete(m, 'class_session', rooms[0].id)
     error(submit(m, 'course', m.course.id, shown), 422, 'VALIDATION_FAILED')
     fresh = preview(m, 'course', m.course.id).json()
     assert [room['id'] for room in fresh['moved_class_sessions']] == [str(rooms[1].id)]
+    # So does every shown record: a rename after the preview needs a fresh one.
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        tx.catalog.update_class_session(rooms[1].id, tx.catalog.get_class_session(rooms[1].id).revision, title='移出二改名')
+    error(submit(m, 'course', m.course.id, fresh), 422, 'VALIDATION_FAILED')
+    fresh = preview(m, 'course', m.course.id).json()
+    assert [room['title'] for room in fresh['moved_class_sessions']] == ['移出二改名']
     assert submit(m, 'course', m.course.id, fresh).status_code == 202
     # Closed with the material, as the preview said.
     room = f'/class-sessions/{rooms[1].id}'

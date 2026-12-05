@@ -29,6 +29,10 @@ from classroom_web.infrastructure.review_schema import REVIEW_TABLES
 from conftest import BACKEND, ROOT, migration_config
 
 
+# Stored generated columns created by SQL migrations, outside the contract and the SQLAlchemy metadata.
+SQL_GENERATED_COLUMNS = {("course_material_versions", "body_bytes")}
+
+
 def scoped(connection, owner):
     connection.execute(sa.text("SELECT set_config('app.owner_id', :owner, true)"),
                        {"owner": str(owner.owner_id)})
@@ -99,7 +103,8 @@ def test_only_required_tables_and_contract_columns_exist(pg):
     contract = json.loads((ROOT / "docs/web-alpha/architecture/contracts/domain-model.json").read_text("utf-8"))
     for table in contract["tables"]:
         if table["name"] in expected | capture_contract_tables:
-            actual = {column["name"]: column for column in inspector.get_columns(table["name"])}
+            actual = {column["name"]: column for column in inspector.get_columns(table["name"])
+                      if (table["name"], column["name"]) not in SQL_GENERATED_COLUMNS}
             assert set(actual) == {column["name"] for column in table["columns"]}
             for column in table["columns"]:
                 assert actual[column["name"]]["nullable"] == column["nullable"]
@@ -109,7 +114,17 @@ def test_only_required_tables_and_contract_columns_exist(pg):
         found_catalog_indexes = connection.scalars(sa.text("""SELECT indexname FROM pg_indexes
             WHERE schemaname='public' AND indexname=ANY(:names)"""), {'names': list(catalog_indexes)}).all()
         assert set(found_catalog_indexes) == catalog_indexes
-        differences = compare_metadata(MigrationContext.configure(connection,opts={'include_object':lambda obj,name,kind,reflected,compare_to:not(kind=='index' and name in operations_indexes|catalog_indexes) and not(kind=='table' and name in auth_tables|media_tables|deletion_tables|cache_tables|capture_tables|SYNC_TABLES|PORTABLE_TABLES|asr_tables|filetrans_tables|operations_tables)}), metadata)
+        # INT-2 0020: a stored generated column owned by SQL, checked exactly below; every other column still matches.
+        generated = connection.execute(sa.text("""SELECT c.relname,a.attname,a.attgenerated,a.attnotnull,
+                   format_type(a.atttypid,a.atttypmod) AS type,pg_get_expr(d.adbin,d.adrelid) AS expression
+            FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+            LEFT JOIN pg_attrdef d ON (d.adrelid,d.adnum)=(a.attrelid,a.attnum)
+            WHERE n.nspname='public' AND c.relname=ANY(:tables) AND a.attnum>0 AND NOT a.attisdropped
+              AND a.attgenerated<>''"""), {'tables': sorted({table for table, _ in SQL_GENERATED_COLUMNS})}).all()
+        assert {(row.relname, row.attname): (row.attgenerated, row.type, row.expression) for row in generated} == {
+            ('course_material_versions', 'body_bytes'):
+                ('s', 'bigint', '(octet_length(syllabus) + octet_length((glossary)::text))')}
+        differences = compare_metadata(MigrationContext.configure(connection,opts={'include_object':lambda obj,name,kind,reflected,compare_to:not(kind=='column' and (obj.table.name,name) in SQL_GENERATED_COLUMNS) and not(kind=='index' and name in operations_indexes|catalog_indexes) and not(kind=='table' and name in auth_tables|media_tables|deletion_tables|cache_tables|capture_tables|SYNC_TABLES|PORTABLE_TABLES|asr_tables|filetrans_tables|operations_tables)}), metadata)
     assert not differences, repr(differences)
 
 
