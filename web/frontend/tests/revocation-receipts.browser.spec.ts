@@ -12,6 +12,7 @@ const FALL = '11111111-1111-4111-8111-111111111111';
 const LA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
 const MP = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3';
 const ENDED = 'c0000000-0000-4000-8000-000000000001';
+const INDUCTION = 'c0000000-0000-4000-8000-000000000006';
 const SUMMARY = 'e0000000-0000-4000-8000-000000000001';
 const SUMMARY_TITLE = '特征值与特征向量 · 课堂总结';
 const shots = resolve(process.cwd(), '../../outputs/revocation/screenshots');
@@ -189,21 +190,43 @@ test.describe('merged-review regressions (round 3)', () => {
     await page.addInitScript(() => { for (const key of ['mock-test-offline-after', 'mock-test-delay-path', 'mock-test-fail-get', 'mock-test-delay-get']) localStorage.removeItem(key); });
   });
 
-  test('P1-1 · a classroom moved to another course on another device survives the old course\'s cascade, offline too', async ({ page }) => {
-    await ready(page, `/classrooms/${ENDED}/record`);
-    await expect(page.getByRole('heading', { name: '特征值与特征向量', level: 1 })).toBeVisible();
-    // Another device moves the classroom from 线性代数 to 大学物理 II; this page's cache still places it in 线性代数.
-    const status = await page.evaluate(async ({ id, course }) => {
-      const current = await (await fetch(`/api/web/v1/class-sessions/${id}`)).json() as { revision: number };
-      return (await fetch(`/api/web/v1/class-sessions/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({ base_revision: current.revision, course_id: course }) })).status;
-    }, { id: ENDED, course: MP });
-    expect(status).toBe(200);
+  /** Another device moves a classroom; this page's cache keeps where it saw it last. */
+  const moveElsewhere = (page: Page, id: string, course: string) => page.evaluate(async ({ id, course }) => {
+    const current = await (await fetch(`/api/web/v1/class-sessions/${id}`)).json() as { revision: number };
+    return (await fetch(`/api/web/v1/class-sessions/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({ base_revision: current.revision, course_id: course }) })).status;
+  }, { id, course });
+
+  test('P1-1 · a classroom moved in and back out on another device survives the cascade its stale cache places it in, offline too', async ({ page }) => {
+    // 电磁感应 belongs to 大学物理 II (and keeps its material). Seen inside 线性代数, then moved back on another device.
+    await ready(page);
+    expect(await moveElsewhere(page, INDUCTION, LA)).toBe(200);
+    await spa(page, `/classrooms/${INDUCTION}/record`);
+    await expect(page.getByRole('heading', { name: '电磁感应', level: 1 })).toBeVisible();
+    expect(await moveElsewhere(page, INDUCTION, MP)).toBe(200);
     await loseConnectionAfterDelete(page);
     await deleteCourse(page, LA);
-    await spa(page, `/classrooms/${ENDED}/record`);
-    await expect(page.getByRole('heading', { name: '特征值与特征向量', level: 1 })).toBeVisible();
+    await spa(page, `/classrooms/${INDUCTION}/record`);
+    await expect(page.getByRole('heading', { name: '电磁感应', level: 1 })).toBeVisible();
     await expect(page.getByRole('alert').filter({ hasText: '内容已被删除' })).toHaveCount(0);
     await shot(page, 'round3-moved-classroom-survives');
+  });
+
+  test('INT-2 B · a classroom moved out keeps the old course\'s material: the preview names it and it closes with that course, offline too', async ({ page }) => {
+    await ready(page, `/classrooms/${ENDED}/record`);
+    await expect(page.getByRole('heading', { name: '特征值与特征向量', level: 1 })).toBeVisible();
+    expect(await moveElsewhere(page, ENDED, MP)).toBe(200);
+    await loseConnectionAfterDelete(page);
+    await spa(page, `/courses/${LA}/overview`);
+    await page.getByRole('button', { name: '删除…', exact: true }).click();
+    const moved = page.getByTestId('delete-moved');
+    await expect(moved).toContainText('以下 1 节课堂已移到其他课程');
+    await expect(moved.getByRole('listitem')).toHaveText(['特征值与特征向量']);
+    await shot(page, 'int2-delete-preview-moved');
+    await page.getByRole('button', { name: '确认删除' }).click();
+    await expect(page).toHaveURL(/\/courses$/);
+    await spa(page, `/classrooms/${ENDED}/record`);
+    await expect(page.getByRole('alert').filter({ hasText: '内容已被删除' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '特征值与特征向量', level: 1 })).toHaveCount(0);
   });
 
   test('P1-4 · after the versions are refused, copied text stays hidden while the next versions read is pending', async ({ page }) => {

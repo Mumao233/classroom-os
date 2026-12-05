@@ -14,7 +14,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 
 from ..domain.data import Gone, NotFound, Resource
-from ..domain.deletion import CATALOG_SCOPES, DeletionIntent, ScopeExpanded, SettleWindowOpen, StaleDeletionFence
+from ..domain.deletion import (CATALOG_SCOPES, MOVED_CLASS_SESSIONS_LIMIT, DeletionIntent, MovedListTooLong, ScopeExpanded,
+                               SettleWindowOpen, StaleDeletionFence)
 
 _LIVE = "('staging','verified','committed')"
 _ROW = '''SELECT d.id,d.created_at,d.scope_type,d.scope_id,d.state,d.access_revoked_at,d.completed_at,d.last_error_code,
@@ -109,7 +110,34 @@ class PgDeletionRepository:
         size = self.execute(f'''SELECT coalesce(sum(a.size_bytes),0) FROM media_assets a
             WHERE a.owner_id=:owner AND a.status IN {_LIVE} {audio} AND a.class_session_id IN
               (SELECT s.id FROM class_sessions s WHERE s.owner_id=:owner AND {sessions})''', scope=scope_id).scalar_one()
-        return dict(revision=target.revision, class_session_count=count, media_bytes=int(size))
+        return dict(revision=target.revision, class_session_count=count, media_bytes=int(size),
+                    moved_class_sessions=self.moved(scope_type, scope_id))
+
+    def moved(self, scope_type, scope_id):
+        """Readable classrooms outside the scope that are bound to material inside it.
+
+        A move keeps a classroom's material binding, so deleting the material's course
+        closes it too; its files stay until the classroom itself is deleted. Moving a
+        classroom into or out of a course locks that course, and the material's course,
+        FOR SHARE. A locked deletion holds those FOR UPDATE, so this list cannot change.
+        """
+        if scope_type == 'course':
+            owners, outside = 'm.course_id=:scope', 's.course_id<>:scope'
+        elif scope_type == 'semester':
+            inner = 'SELECT c.id FROM courses c WHERE c.owner_id=:owner AND c.semester_id=:scope'
+            owners, outside = f'm.course_id IN ({inner})', f's.course_id NOT IN ({inner})'
+        else:
+            return ()
+        # One past the contract limit: a longer list is refused, never cut short.
+        rows = self.execute(
+            f'''SELECT s.id,s.title,s.course_id FROM class_sessions s JOIN course_material_versions m
+                ON (m.owner_id,m.id)=(s.owner_id,s.course_material_version_id)
+            WHERE s.owner_id=:owner AND {owners} AND {outside} AND s.deleted_at IS NULL
+              AND classroom_web_qa_class_live(s.id) ORDER BY s.id LIMIT :cap''',
+            scope=scope_id, cap=MOVED_CLASS_SESSIONS_LIMIT + 1).mappings().all()
+        if len(rows) > MOVED_CLASS_SESSIONS_LIMIT:
+            raise MovedListTooLong()
+        return tuple(dict(id=row['id'], title=row['title'], course_id=row['course_id']) for row in rows)
 
     def apply(self, intent: DeletionIntent, generation, settle_seconds):
         """Idempotently revoke access for one intent; all effects commit together.
