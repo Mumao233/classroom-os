@@ -13,12 +13,13 @@ import sqlalchemy as sa
 
 from classroom_web.domain.data import OwnerContext, Resource
 from classroom_web.infrastructure.database import Database
-from classroom_web.infrastructure.repositories import PgCatalogRepository, PgTombstoneRepository
+from classroom_web.infrastructure.repositories import PgTombstoneRepository
 from classroom_web.infrastructure.schema import tables as catalog_tables
 from classroom_web.infrastructure.task_schema import tables as task_tables
 from classroom_web.test_support import synthetic_connect_args, validate_test_database_target
 
 from conftest import BACKEND, ROOT, migration_config
+from historical_catalog import Pre0020Catalog, snapshot
 from test_persistent_tasks import task_db
 
 
@@ -47,12 +48,6 @@ def version(database):
         return connection.scalar(sa.text("SELECT version_num FROM alembic_version"))
 
 
-def snapshot(database, tables):
-    with database.engine.connect() as connection:
-        return {name: [dict(row) for row in connection.execute(sa.select(table).order_by(table.c.id)).mappings()]
-                for name, table in tables.items()}
-
-
 @pytest.fixture
 def previous_schema(pg):
     """Allocate one exact random database in the fixture's guarded cluster."""
@@ -78,7 +73,7 @@ def previous_schema(pg):
                 id=database.owner_id, role="student", state="active"))
             connection.execute(sa.text("SELECT set_config('app.owner_id', :owner, true)"),
                                {"owner": str(database.owner_id)})
-            catalog = PgCatalogRepository(connection, database.owner_id)
+            catalog = Pre0020Catalog(connection, database.owner_id)
             semester = catalog.create_semester("Accepted synthetic semester")
             course = catalog.create_course(semester.id, "Accepted synthetic course")
             classroom = catalog.create_class_session(course.id, "Accepted synthetic classroom")
@@ -149,7 +144,8 @@ def test_previous_schema_upgrades_with_all_seven_table_data_unchanged(previous_s
     runtime = Database(database.runtime_url.render_as_string(hide_password=False))
     try:
         with runtime.transaction(OwnerContext(database.owner_id)) as tx:
-            assert tx.catalog.get_class_session(database.classroom_id).course_id == database.course_id
+            catalog = Pre0020Catalog(tx.connection, database.owner_id)
+            assert catalog.get_class_session(database.classroom_id).course_id == database.course_id
             assert tx.catalog.get_course(database.course_id).semester_id == database.semester_id
     finally:
         runtime.dispose()

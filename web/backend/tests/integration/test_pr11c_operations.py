@@ -64,7 +64,7 @@ def browser(m, *, actor=None, deletion=None, db=None, live_readers=False, sync_r
     db.cursor_secret = b'pr11c-test-only-stable-cursor-secret'
     service = OperationsService(auth=actor.service, database=db)
     review = ReviewBrowser(auth=actor.service, database=db, config={'enabled': True})
-    readers = dict(capture=m.capture, asr=m.asr, filetrans=m.ftrans) if live_readers else {}
+    readers = dict(capture=m.capture, asr=m.asr, filetrans=m.ftrans, catalog=m.catalog) if live_readers else {}
     sync = SyncBrowser(auth=actor.service, database=db, enabled=True) if sync_reads else None
     app = create_app(auth=actor.service, contract=contract(), origin='https://testserver',
                      business=CourseReader(auth=actor.service, database=db), review=review,
@@ -423,6 +423,14 @@ def test_transcript_hit_is_formal_and_matches_the_authorized_segment(filetrans):
         assert selected['revision_id'] == segment['segment_revision_id']
         assert selected['locator'] == f"transcript/{m.classroom.id}/{version_info['id']}/{segment['id']}"
         assert billing_snapshot(m) == before
+    # Without classroom detail a transcript hit could not be opened, so none is offered.
+    catalog, m.catalog = m.catalog, None
+    try:
+        with browser(m, live_readers=True) as member:
+            hits = result(search(member, segment['text'][:16], class_session_id=m.classroom.id))['items']
+            assert all(hit['object_type'] != 'transcript_segment' for hit in hits)
+    finally:
+        m.catalog = catalog
 
 
 def test_restore_gate_replays_ledger_before_search_opens(d, tmp_path):

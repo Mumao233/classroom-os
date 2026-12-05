@@ -29,6 +29,10 @@ from classroom_web.infrastructure.review_schema import REVIEW_TABLES
 from conftest import BACKEND, ROOT, migration_config
 
 
+# Stored generated columns created by SQL migrations, outside the contract and the SQLAlchemy metadata.
+SQL_GENERATED_COLUMNS = {("course_material_versions", "body_bytes")}
+
+
 def scoped(connection, owner):
     connection.execute(sa.text("SELECT set_config('app.owner_id', :owner, true)"),
                        {"owner": str(owner.owner_id)})
@@ -47,6 +51,7 @@ def test_only_required_tables_and_contract_columns_exist(pg):
     cache_tables = {'cache_keys'}
     capture_contract_tables = {'consent_records', 'capture_epochs', 'capture_leases', 'capture_gaps', 'audio_chunks'}
     capture_internal = {
+        'capture_consent_texts': {'kind':False,'version':False,'body':False},
         'capture_policy': {'id':False,'enabled':False,'lease_seconds':True,'recovery_seconds':True,'max_epoch_samples':True,
             'max_chunks':True,'microphone_consent_version':True,'recovery_consent_version':True,'asr_consent_version':True,'retention_policy_version':True},
         'capture_epoch_state': {'epoch_id':False,'owner_id':False,'microphone_consent_id':False,'recovery_consent_id':False,
@@ -63,6 +68,8 @@ def test_only_required_tables_and_contract_columns_exist(pg):
     operations_tables = {'notifications', 'feedback_reports'}
     # PR-11c SQL-managed indexes on legacy tables; test_pr11c_operations checks their real definitions.
     operations_indexes = {'pr11c_course_name_trgm', 'pr11c_class_title_trgm', 'pr11c_feedback_rate'}
+    catalog_indexes = {'catalog_semester_page', 'catalog_course_name_page', 'catalog_course_updated',
+                       'catalog_course_english_name', 'catalog_class_by_course', 'catalog_class_first_epoch'}
     assert set(inspector.get_table_names()) == expected | set(task_tables) | set(identity_tables) | auth_tables | media_tables | set(QA_TABLES) | set(REVIEW_TABLES) | deletion_tables | cache_tables | capture_tables | set(SYNC_TABLES) | PORTABLE_TABLES | asr_tables | filetrans_tables | operations_tables | {"alembic_version"}
     assert {column['name'] for column in inspector.get_columns('asr_streams')} == {
         'id','owner_id','class_session_id','capture_epoch_id','task_id','attempt_id','originating_attempt_id',
@@ -94,19 +101,30 @@ def test_only_required_tables_and_contract_columns_exist(pg):
                 (('owner_id', 'device_id'), 'devices', ('owner_id', 'id')),
                 (('owner_id', 'class_session_id'), 'class_sessions', ('owner_id', 'id'))}
     contract = json.loads((ROOT / "docs/web-alpha/architecture/contracts/domain-model.json").read_text("utf-8"))
-    # In the HTTP 0.5.0 model, but not in the database before the INT-2 migration.
-    planned = {("class_sessions", "language")}
     for table in contract["tables"]:
         if table["name"] in expected | capture_contract_tables:
-            actual = {column["name"]: column for column in inspector.get_columns(table["name"])}
-            columns = [column for column in table["columns"] if (table["name"], column["name"]) not in planned]
-            assert set(actual) == {column["name"] for column in columns}
-            for column in columns:
+            actual = {column["name"]: column for column in inspector.get_columns(table["name"])
+                      if (table["name"], column["name"]) not in SQL_GENERATED_COLUMNS}
+            assert set(actual) == {column["name"] for column in table["columns"]}
+            for column in table["columns"]:
                 assert actual[column["name"]]["nullable"] == column["nullable"]
     with pg.admin.connect() as connection:
         # This original gate still compares every legacy metadata object.
         # SQL-managed objects have independent real-PG columns/constraints/ACL checks.
-        differences = compare_metadata(MigrationContext.configure(connection,opts={'include_object':lambda obj,name,kind,reflected,compare_to:not(kind=='index' and name in operations_indexes) and not(kind=='table' and name in auth_tables|media_tables|deletion_tables|cache_tables|capture_tables|SYNC_TABLES|PORTABLE_TABLES|asr_tables|filetrans_tables|operations_tables)}), metadata)
+        found_catalog_indexes = connection.scalars(sa.text("""SELECT indexname FROM pg_indexes
+            WHERE schemaname='public' AND indexname=ANY(:names)"""), {'names': list(catalog_indexes)}).all()
+        assert set(found_catalog_indexes) == catalog_indexes
+        # INT-2 0020: a stored generated column owned by SQL, checked exactly below; every other column still matches.
+        generated = connection.execute(sa.text("""SELECT c.relname,a.attname,a.attgenerated,a.attnotnull,
+                   format_type(a.atttypid,a.atttypmod) AS type,pg_get_expr(d.adbin,d.adrelid) AS expression
+            FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+            LEFT JOIN pg_attrdef d ON (d.adrelid,d.adnum)=(a.attrelid,a.attnum)
+            WHERE n.nspname='public' AND c.relname=ANY(:tables) AND a.attnum>0 AND NOT a.attisdropped
+              AND a.attgenerated<>''"""), {'tables': sorted({table for table, _ in SQL_GENERATED_COLUMNS})}).all()
+        assert {(row.relname, row.attname): (row.attgenerated, row.type, row.expression) for row in generated} == {
+            ('course_material_versions', 'body_bytes'):
+                ('s', 'bigint', '(octet_length(syllabus) + octet_length((glossary)::text))')}
+        differences = compare_metadata(MigrationContext.configure(connection,opts={'include_object':lambda obj,name,kind,reflected,compare_to:not(kind=='column' and (obj.table.name,name) in SQL_GENERATED_COLUMNS) and not(kind=='index' and name in operations_indexes|catalog_indexes) and not(kind=='table' and name in auth_tables|media_tables|deletion_tables|cache_tables|capture_tables|SYNC_TABLES|PORTABLE_TABLES|asr_tables|filetrans_tables|operations_tables)}), metadata)
     assert not differences, repr(differences)
 
 
@@ -310,7 +328,7 @@ def test_class_creation_rejects_material_from_other_course(pg, owners, tree):
             scoped(connection, owners.a)
             connection.execute(tables["class_sessions"].insert().values(
                 id=uuid4(), owner_id=owners.a.owner_id, course_id=other.id, title="Invalid snapshot",
-                course_material_version_id=tree.material.id, capture_status="idle"))
+                course_material_version_id=tree.material.id, language="auto", capture_status="idle"))
 
 
 def test_reassignment_preserves_ids_material_and_clock(pg, owners, tree):
@@ -562,7 +580,7 @@ def test_deleted_resource_cannot_be_resurrected_by_direct_sql(pg, owners, tree):
             scoped(connection, owners.a)
             connection.execute(tables["class_sessions"].insert().values(
                 id=uuid4(), owner_id=owners.a.owner_id, course_id=tree.course.id, title="Late direct child",
-                course_material_version_id=tree.material.id, capture_status="idle"))
+                course_material_version_id=tree.material.id, language="auto", capture_status="idle"))
 
 
 def test_delete_and_late_cas_are_serialized(pg, owners, tree):

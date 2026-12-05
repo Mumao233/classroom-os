@@ -702,6 +702,33 @@ describe('merged-review regressions (round 3)', () => {
     expect(ledger.isClassRevoked('c3')).toBe(false);
   });
 
+  // INT-2 decision B: a classroom moved out of kA keeps kA's material and closes with kA; the preview names it.
+  const moveOut = (client: QueryClient) => {
+    client.setQueryData(key('class-session', 'c7'), { id: 'c7', course_id: 'kB', revision: 2 });
+    client.setQueryData(key('class-sessions', null), page([{ id: 'c7', course_id: 'kB', revision: 2 }, { id: 'c8', course_id: 'kB', revision: 1 }]));
+    client.setQueryData(key('tasks', 'c7'), page([{ id: 't7' }]));
+  };
+  it.each([[{}], [{ fail: true }]] as const)('INT-2 B · a confirmed cascade revokes the moved-out classrooms its preview listed (%j)', async lists => {
+    const { client, ledger, revoked, api } = listed({ ...lists }, 'c7');
+    moveOut(client);
+    await submitScopeDeletion(api as never, ledger, { kind: 'course', id: 'kA', mode: 'cascade', destination: '', revision: 1, token: 't', moved: ['c7'] });
+    expect(ledger.isClassRevoked('c7')).toBe(true);
+    expect(revoked).toContain('c7');
+    expect(client.getQueryData(key('class-session', 'c7'))).toBeUndefined();
+    expect(client.getQueryData(key('tasks', 'c7'))).toBeUndefined();
+    expect(ledger.isClassRevoked('c8')).toBe(false);
+  });
+  it('INT-2 B · an unknown outcome hides the listed moved-out classrooms and revokes nothing', async () => {
+    const { client, ledger, revoked, api } = listed({});
+    api.deleteCourse.mockImplementation(() => Promise.reject(networkError()));
+    moveOut(client);
+    await expect(submitScopeDeletion(api as never, ledger, { kind: 'course', id: 'kA', mode: 'cascade', destination: '', revision: 1, token: 't', moved: ['c7'] })).rejects.toBeInstanceOf(ApiClientError);
+    expect(client.getQueryData(key('class-session', 'c7'))).toBeUndefined();
+    expect(client.getQueryData(key('tasks', 'c7'))).toBeUndefined();
+    expect(ledger.isClassRevoked('c7')).toBe(false);
+    expect(revoked).toEqual([]);
+  });
+
   it('P1-2 · cancelling a refresh for an unknown-outcome deletion keeps the filtered snapshot, not the pre-refresh one', async () => {
     const { client, ledger } = setup();
     client.setQueryData(key('class-sessions', null), page([{ id: 'c1', course_id: 'k1' }, { id: 'c2', course_id: 'k2' }]));

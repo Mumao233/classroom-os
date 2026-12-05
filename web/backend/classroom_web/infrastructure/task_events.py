@@ -18,8 +18,8 @@ class PgReceiptRepository:
     def __init__(self, connection, owner_id):
         self.connection, self.owner_id = connection, owner_id
 
-    def lock_and_get(self, operation: str, op_id: UUID, request_hash: str):
-        if (not isinstance(op_id, UUID) or op_id.version != 4
+    def lock_and_get(self, operation: str, op_id: UUID, request_hash: str, *, require_v4=True):
+        if (not isinstance(op_id, UUID) or (require_v4 and op_id.version != 4)
                 or not isinstance(operation, str) or not 1 <= len(operation) <= 100
                 or not operation.isascii() or not operation.replace('_', '').isalnum()):
             raise ValueError('invalid operation identity')

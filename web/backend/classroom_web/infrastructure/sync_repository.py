@@ -7,6 +7,7 @@ from sqlalchemy import text as sql
 from ..domain.data import Gone, NotFound, Resource, RevisionConflict
 from ..domain.qa import QaRejected
 from ..domain.policies import bounded_text, language_value
+from .catalog_projection import catalog_detail
 from .qa_repository import _hash, _json, _stamp
 from .review_repository import PgReviewRepository
 
@@ -44,15 +45,7 @@ class PgSyncRepository:
         return dict(value,revision=row['revision'])
 
     def course(self, identity):
-        course = self.tx.catalog.get_course(identity)
-        counts = self.rows('''SELECT count(*) AS count,max(started_at) AS last FROM class_sessions
-            WHERE owner_id=:owner AND course_id=:id AND deleted_at IS NULL''', id=identity).one()
-        return dict(id=str(course.id), revision=course.revision, created_at=_stamp(course.created_at),
-                    updated_at=_stamp(course.updated_at), semester_id=str(course.semester_id), name=course.name,
-                    english_name=course.english_name or '', language=course.language, teacher=course.teacher or '',
-                    room=course.room or '', color_token=course.color_token, icon_token=course.icon_key,
-                    archived=course.archived_at is not None, class_session_count=counts['count'],
-                    last_class_session_at=_stamp(counts['last']))
+        return catalog_detail(self.tx, 'course', identity)
 
     def mark(self, identity, *, lock=False):
         row = self.rows('SELECT * FROM sync_marks WHERE owner_id=:owner AND id=:id', id=identity).one_or_none()
@@ -184,13 +177,20 @@ class PgSyncRepository:
     def legacy_receipt(self, operation, key):
         row = self.rows('''SELECT * FROM operation_receipts WHERE owner_id=:owner
             AND operation=:operation AND op_id=:key''',operation=operation,key=key).one_or_none()
-        if row is None or row['resource_type'] not in ('review_document','review_revision','review_conflict','task','mark','sync_batch'):
+        catalog_write = operation in (
+            'updateProfile', 'createSemester', 'updateSemester', 'createCourse', 'updateCourse',
+            'writeCourseMaterial', 'createClassSession', 'updateClassSession')
+        if row is None or (not catalog_write and row['resource_type'] not in (
+                'review_document','review_revision','review_conflict','task','mark','sync_batch')):
             raise NotFound('operation unavailable')
         result = dict(op_id=str(key),operation=operation,request_sha256=row['request_hash'],status='applied',
                       object_id=None,revision=None,conflict_id=None,task_id=None,created_at=_stamp(row['created_at']))
         identity,kind = row['resource_id'],row['resource_type']
         try:
-            if kind=='review_document':
+            if catalog_write:
+                self.tx.catalog.authorize_catalog_receipt(row)
+                result.update(object_id=str(identity), revision=row['response_body']['revision'])
+            elif kind=='review_document':
                 self.review._document(identity)
                 result['object_id']=str(identity)
             elif kind=='review_revision':

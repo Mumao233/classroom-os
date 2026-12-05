@@ -4,6 +4,7 @@ from uuid import UUID
 from ..domain.auth import AuthRejected
 from ..domain.data import Resource, RevisionConflict
 from .asr_repository import PgAsrRepository
+from .catalog_projection import catalog_detail
 from .qa_repository import _hash, _stamp
 from .task_sources import PgTaskSources
 
@@ -78,36 +79,7 @@ class PgTranscriptRepository(PgAsrRepository):
         return dto
 
     def class_view(self, classroom):
-        policy = self.tx.catalog.get_material(classroom.course_material_version_id)
-        stats = self.execute("""SELECT min(e.wall_started_at) AS started,max(e.wall_ended_at) AS ended,
-                max(s.hard_expire_at) AS expiry,sum(coalesce(e.end_sample,s.last_sample)) AS samples,
-                bool_or(e.status='recording') AS recording,bool_or(e.status='paused') AS paused
-            FROM capture_epochs e JOIN capture_epoch_state s ON (s.owner_id,s.epoch_id)=(e.owner_id,e.id)
-            WHERE e.owner_id=:owner AND e.class_session_id=:id""", id=classroom.id).mappings().one()
-        gaps = self.execute("""SELECT count(*) FILTER(WHERE kind='known_missing') AS known,
-                    count(*) FILTER(WHERE kind='unknown') AS unknown
-                FROM capture_gaps WHERE owner_id=:owner AND class_session_id=:id""", id=classroom.id).mappings().one()
-        upload = self.execute("""SELECT CASE WHEN count(*)=0 THEN 'pending'
-                WHEN bool_and(a.status='committed') THEN 'durable'
-                WHEN bool_or(a.status IN ('staging','verified')) THEN 'uploading' ELSE 'failed' END
-            FROM audio_chunks c JOIN media_assets a ON (a.owner_id,a.id)=(c.owner_id,c.asset_id)
-            WHERE c.owner_id=:owner AND c.class_session_id=:id""", id=classroom.id).scalar_one()
-        stream = self.execute("""SELECT state FROM asr_streams WHERE owner_id=:owner AND class_session_id=:id
-                ORDER BY created_at DESC,id DESC LIMIT 1""", id=classroom.id).scalar_one_or_none()
-        ai = self.execute("""SELECT state FROM tasks WHERE owner_id=:owner AND class_session_id=:id
-                AND kind IN ('ai_question','ai_explanation','review_summary')
-                ORDER BY created_at DESC,id DESC LIMIT 1""", id=classroom.id).scalar_one_or_none()
-        capture = ('recording' if stats['recording'] else 'paused' if stats['paused']
-                   else 'ended' if stats['ended'] is not None else 'idle')
-        return dict(id=str(classroom.id), revision=classroom.revision, created_at=_stamp(classroom.created_at),
-            updated_at=_stamp(classroom.updated_at), course_id=str(classroom.course_id), title=classroom.title,
-            language=policy.language, started_at=_stamp(stats['started'] or classroom.started_at),
-            capture_ended_at=_stamp(stats['ended'] or classroom.ended_at) if capture == 'ended' else None,
-            audio_expires_at=_stamp(stats['expiry'] or classroom.audio_expires_at),
-            adopted_transcript_version_id=_id(classroom.adopted_transcript_version_id),
-            flows=dict(capture=capture, upload=upload, asr=stream or 'idle', ai=ai or 'idle', sync='synced'),
-            effective_capture_ms=int(stats['samples'] or 0)//16,
-            known_gap_count=gaps['known'], unknown_gap_count=gaps['unknown'], deleted_at=None)
+        return catalog_detail(self.tx, 'class_session', classroom.id)
 
 
 def _id(value):
