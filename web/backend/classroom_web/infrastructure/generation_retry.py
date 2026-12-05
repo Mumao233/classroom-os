@@ -17,6 +17,12 @@ def _original_attempt(repo, task, attempt_id, batches):
     if (selected.state not in ('failed', 'unknown') or attempt is None or attempt.id != attempt_id
             or (batches and repo._completed_batch(selected.id) is not None)):
         raise QaRejected('REVISION_CONFLICT', 409)
+    # A late reply that is saved but not yet validated may complete this attempt
+    # locally (reconcileTask) without another submission or reservation. Only a
+    # validated invalid or conflicting result leaves the attempt open to a retry.
+    _, saved = repo.tx.tasks._saved_result([attempt])
+    if saved is not None and saved['validation_status'] == 'pending' and saved['conflict_sha256'] is None:
+        raise QaRejected('REVISION_CONFLICT', 409)
     return selected, attempt
 
 
@@ -79,6 +85,8 @@ def _billing_risk(selected, attempt, original):
 def retry_generation(repo, task_id, body, op_id, config):
     """Return the single successor for an exact, explicitly confirmed attempt."""
     repo._serialize()
+    # One normalized configuration for comparison, price lookup and reservation.
+    config = repo._config(config)
     task = repo.tx.tasks.get(task_id)
     if task.schema_version not in ('pr07a-1', 'pr07b-1'):
         raise QaRejected('REVISION_CONFLICT', 409)

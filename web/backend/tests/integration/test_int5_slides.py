@@ -16,10 +16,11 @@ from classroom_web.domain.data import OwnerContext, RevisionConflict
 from classroom_web.entrypoints.http import create_app
 from classroom_web.infrastructure.operations_repository import PgOperationsRepository
 from classroom_web.infrastructure.slide_repository import PgSlideRepository
+from classroom_web.infrastructure.sync_repository import PgSyncRepository
 from deletion_support import BASE, auth, classroom, contract, d, deploy, login, new_user, pg, rows, services
 from test_deletion_lifecycle import delete
 from test_persistent_tasks import scheduler
-from test_pr08c_jobs import enabled, fetch_export, media_upload, response, write_headers
+from test_pr08c_jobs import enabled, enqueue_import, fetch_export, media_upload, response, write_headers
 from test_private_media import available, create
 
 
@@ -76,10 +77,19 @@ def test_http_slide_rotation_replay_returns_exact_version_and_reauthorizes(d, pa
     second = response(pages.post(path, headers=write_headers(d), json=body), 201)
     other_target = pages.patch(BASE+'/slides/'+second['id'], headers=write_headers(d,same_key), json=rotation)
     assert response(other_target, 409)['error']['code'] == 'IDEMPOTENCY_MISMATCH'
+    # A lost response is recovered through the operation lookup, without page content.
+    def lookup(operation, identity):
+        with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
+            return PgSyncRepository(tx).receipt(operation, identity)
+    created, turned = lookup('createSlide', key), lookup('updateSlide', same_key)
+    assert (created['status'], created['object_id'], created['revision']) == ('applied', first['id'], 1)
+    assert (turned['status'], turned['object_id'], turned['revision']) == ('applied', first['id'], 2)
+    assert 'title' not in created and 'title' not in turned
     with d.pg.admin.begin() as connection:
         connection.execute(text('UPDATE media_assets SET access_revoked_at=clock_timestamp() WHERE id=:id'),
                            dict(id=UUID(asset['id'])))
     assert response(pages.get(path), 200) == dict(items=[], next_cursor=None)
+    assert lookup('createSlide', key)['status'] == 'deleted' and lookup('createSlide', key)['object_id'] is None
     assert pages.post(path, headers=write_headers(d, key), json=body).status_code == 404
     assert patch(rotation, same_key).status_code == 404
     assert patch({'base_revision': 3, 'removed': False}).status_code == 404
@@ -158,7 +168,8 @@ def test_native_slide_zip_has_one_asset_for_two_immutable_versions(d, enabled, s
                 include_audio=False,confirmed_audio_privacy=False,allow_missing=False)
     task = response(client.post(BASE+'/exports', json=body, headers=write_headers(d)), 202)
     assert PortableTaskWorker(jobs,scheduler,worker_id='int5-export').run_once()
-    with ZipFile(io.BytesIO(fetch_export(d, client, task['id']))) as archive:
+    exported = fetch_export(d, client, task['id'])
+    with ZipFile(io.BytesIO(exported)) as archive:
         prefix = d.classroom.id.hex + '/'
         page, = json.loads(archive.read(prefix+'session.json'))['slides']
         assert (page['version'],page['rotation'],page['start']) == (2,90,2)
@@ -167,6 +178,19 @@ def test_native_slide_zip_has_one_asset_for_two_immutable_versions(d, enabled, s
         manifest = json.loads(archive.read(prefix+'manifest.json'))
         assert {entry['original_path'] for entry in manifest['media']} == {old['path'],page['path']}
         assert len({entry['archive_path'] for entry in manifest['media']}) == 1
+    # Importing the archive recreates the page with its history in an independent classroom.
+    imported, _, _ = enqueue_import(d, client, exported)
+    worker = PortableTaskWorker(jobs, scheduler, worker_id='int5-import')
+    while response(client.get(BASE+'/tasks/'+str(imported)), 200)['state'] == 'queued':
+        assert worker.run_once()
+    copy = response(client.get(BASE+'/tasks/'+str(imported)), 200)
+    assert copy['state'] == 'succeeded'
+    with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
+        restored, = PgSlideRepository(tx).list(UUID(copy['result_id']))['items']
+    assert (restored['revision'], restored['rotation'], restored['start_ms'], restored['title']) == (2, '90', 2000, 'Synthetic page')
+    assert restored['id'] != first['id'] and restored['asset_id'] != asset['id']
+    assert [row['revision'] for row in rows(d, 'SELECT revision FROM slide_versions WHERE slide_id=:id ORDER BY revision',
+                                            id=UUID(restored['id']))] == [1, 2]
     # A slide-only archive depends on the course that owns the bound material, not only on its media.
     result = response(client.get(BASE+'/tasks/'+task['id']), 200)['result_id']
     with d.pg.db.transaction(OwnerContext(d.uid)) as tx:

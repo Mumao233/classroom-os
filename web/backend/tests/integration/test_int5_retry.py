@@ -103,6 +103,23 @@ def test_unknown_race_retains_original_and_reserves_once(billed_qa, owners, same
         retry(context, task, body, key=key)
 
 
+def test_saved_late_reply_is_reconciled_before_a_retry_is_admitted(billed_qa):
+    context = billed_qa
+    task, body = unknown_question(context)
+    attempt_id = UUID(body['original_attempt_id'])
+    with context.database.transaction(context.owner) as tx:
+        tx.tasks.store_result(task.id, attempt_id, 'not a synthetic json answer')
+    with pytest.raises(QaRejected, match='REVISION_CONFLICT'):
+        retry(context, task, body)
+    assert persisted(context.pg, 'tasks', parent_task_id=task.id) == []
+    with context.database.transaction(context.owner) as tx:
+        assert tx.tasks.reconcile_result(task.id, uuid4()).state == 'failed'
+    # A validated invalid reply leaves the attempt open to an explicit retry, also when
+    # the deployment configures the price as a UUID object.
+    successor = retry(context, task, body, config=context.config | dict(price_id=UUID(str(context.config['price_id']))))
+    assert successor.parent_task_id == task.id
+
+
 def test_expiry_price_switch_and_quota_fail_before_successor(billed_qa, monkeypatch):
     context = billed_qa
     task, body = unknown_question(context)

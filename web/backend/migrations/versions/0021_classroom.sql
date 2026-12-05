@@ -94,3 +94,34 @@ ALTER TABLE operation_receipts ADD CONSTRAINT ck_operation_receipts_resource_typ
  CHECK(resource_type IN ('task','semester','course','class_session','course_material_version',
   'media_asset','media_upload','generation_plan','question','review_document','review_revision',
   'review_conflict','deletion_request','mark','sync_operation','sync_batch','notification','feedback_report','user','slide'));
+
+-- A retranscription publishes hundreds of segments in one transaction. Until autovacuum
+-- gathers statistics, the row policies of these tables can be planned against every
+-- segment, and an immediate explanation preview outlasts its deadline. The publishing
+-- transaction refreshes them itself, through an isolated owner that may only maintain them.
+DO $roles$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='classroom_web_statistics') THEN
+    CREATE ROLE classroom_web_statistics NOLOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
+  END IF;
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname='classroom_web_statistics' AND
+       (rolcanlogin OR rolinherit OR rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication))
+     OR EXISTS (SELECT FROM pg_roles g JOIN pg_auth_members m ON g.oid IN (m.roleid,m.member)
+                WHERE g.rolname='classroom_web_statistics') THEN
+    RAISE EXCEPTION 'statistics function owner must be an isolated NOLOGIN role';
+  END IF;
+END
+$roles$;
+GRANT USAGE ON SCHEMA public TO classroom_web_statistics;
+GRANT MAINTAIN ON public.qa_sources, public.qa_source_versions TO classroom_web_statistics;
+CREATE FUNCTION public.classroom_web_analyze_transcript_sources() RETURNS void
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $fn$
+BEGIN
+    ANALYZE public.qa_sources, public.qa_source_versions;
+END
+$fn$;
+GRANT CREATE ON SCHEMA public TO classroom_web_statistics;
+ALTER FUNCTION public.classroom_web_analyze_transcript_sources() OWNER TO classroom_web_statistics;
+REVOKE CREATE ON SCHEMA public FROM classroom_web_statistics;
+REVOKE ALL ON FUNCTION public.classroom_web_analyze_transcript_sources() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.classroom_web_analyze_transcript_sources() TO classroom_web_runtime;

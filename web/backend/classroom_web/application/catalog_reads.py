@@ -125,12 +125,13 @@ def read_catalog(operation, tx, params):
     if kind == 'class_session':
         selection = f'{class_rows(selection)} ORDER BY {ordering}'
     elif kind == 'course_material_version':
-        # Full versions can be very large. PostgreSQL measures the page, so bodies past the
-        # budget (and the lookahead row) never reach this process. One version always fits.
+        # Full versions can be very large. PostgreSQL measures the page from the size stored
+        # with each version, so bodies past the budget (and the lookahead row) are neither
+        # serialized nor sent to this process. One version always fits.
         bindings.update(page=limit, budget=MATERIAL_PAGE_BYTES)
         selection = f"""SELECT * FROM (
             SELECT q.*, row_number() OVER ordered AS place, count(*) OVER () AS found,
-                sum(octet_length(syllabus)+octet_length(glossary::text)) OVER ordered AS page_bytes
+                sum(body_bytes) OVER ordered AS page_bytes
             FROM ({selection}) q WINDOW ordered AS (ORDER BY {ordering} ROWS UNBOUNDED PRECEDING)) p
             WHERE place<=:page AND (place=1 OR page_bytes<=:budget) ORDER BY place"""
     rows = tx.connection.execute(text(selection), bindings).mappings().all()
