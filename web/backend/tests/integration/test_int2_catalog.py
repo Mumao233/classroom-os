@@ -23,7 +23,7 @@ from classroom_web.infrastructure.sync_repository import PgSyncRepository
 from deletion_support import auth, as_user, contract, d, deploy, new_user, one, pg, services
 from test_authentication import BASE, login
 from test_capture_recovery import acquire_body, capture, command_body, headers
-from test_deletion_lifecycle import delete
+from test_deletion_lifecycle import delete, preview, submit
 from test_private_media import access, available
 
 
@@ -162,6 +162,10 @@ def test_moved_class_content_closes_with_the_course_that_owns_its_material(captu
         destination = tx.catalog.create_course(m.semester.id, 'Synthetic destination')
         tx.catalog.move_class_session(m.classroom.id, 1, destination.id)
     assert media.client.get(path).status_code == 200
+    # The preview names the classroom that closes with the material (B, 2026-12-05).
+    shown = preview(m, 'course', m.course.id).json()
+    assert shown['moved_class_sessions'] == [dict(id=str(m.classroom.id), title=m.classroom.title,
+                                                  course_id=str(destination.id))]
     delete(m, 'course', m.course.id)
     assert media.client.get(path).status_code in (404, 410)
     error(media.client.post(BASE + f'/media/{asset["id"]}/access', json={}, headers=headers(m)), 410, 'GONE')
@@ -173,6 +177,33 @@ def test_moved_class_content_closes_with_the_course_that_owns_its_material(captu
     assert one(m, 'SELECT count(*) AS n FROM capture_leases WHERE owner_id=:owner', owner=m.uid)['n'] == 0
     # The owner can still erase what the moved classroom holds.
     delete(m, 'class_session', m.classroom.id)
+
+
+def test_deletion_previews_list_and_bind_classrooms_moved_out_of_the_scope(capture):
+    m = capture
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        nearby = tx.catalog.create_course(m.semester.id, 'Synthetic nearby course')
+        other_term = tx.catalog.create_semester('Synthetic other term')
+        far = tx.catalog.create_course(other_term.id, 'Synthetic far course')
+        rooms = [tx.catalog.create_class_session(m.course.id, title) for title in ('移出一', '移出二')]
+        tx.catalog.move_class_session(rooms[0].id, 1, nearby.id)
+        tx.catalog.move_class_session(rooms[1].id, 1, far.id)
+    shown = preview(m, 'course', m.course.id).json()
+    assert shown['moved_class_sessions'] == sorted([dict(id=str(rooms[0].id), title='移出一', course_id=str(nearby.id)),
+        dict(id=str(rooms[1].id), title='移出二', course_id=str(far.id))], key=lambda room: room['id'])
+    # Inside the semester only the classroom in the other term is outside the scope.
+    term = preview(m, 'semester', m.semester.id).json()
+    assert [room['id'] for room in term['moved_class_sessions']] == [str(rooms[1].id)]
+    assert 'moved_class_sessions' not in preview(m, 'class_session', m.classroom.id).json()
+    # The confirmation covers exactly the listed classrooms.
+    delete(m, 'class_session', rooms[0].id)
+    error(submit(m, 'course', m.course.id, shown), 422, 'VALIDATION_FAILED')
+    fresh = preview(m, 'course', m.course.id).json()
+    assert [room['id'] for room in fresh['moved_class_sessions']] == [str(rooms[1].id)]
+    assert submit(m, 'course', m.course.id, fresh).status_code == 202
+    # Closed with the material, as the preview said.
+    room = f'/class-sessions/{rooms[1].id}'
+    error(m.client.post(BASE + room + '/capture/acquire', json=acquire_body(m), headers=headers(m)), 410, 'GONE')
 
 
 def test_profile_functions_require_the_matching_live_session(catalog):

@@ -2868,6 +2868,14 @@ export interface components {
             confirmation_token: string;
             /** Format: date-time */
             expires_at: string;
+            /** @description 仅课程和学期预览返回。范围外仍可读、但绑定本范围教材的课堂（曾被移出）。删除后它们与教材一同关闭，不计入 class_session_count 与 media_bytes，文件保留到单独删除该课堂；确认令牌绑定此列表。 */
+            moved_class_sessions?: {
+                /** Format: uuid */
+                id: string;
+                title: string;
+                /** Format: uuid */
+                course_id: string;
+            }[];
         };
         GlossaryTerm: {
             term: string;

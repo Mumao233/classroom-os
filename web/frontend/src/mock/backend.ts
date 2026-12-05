@@ -375,7 +375,7 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
   /** The confirmation token is bound to the object's revision and its impact scope (04-CONTRACTS-FLOWS: 删除). */
   const previewImpact = new WeakMap<S['DeletionPreview'], string>();
   function issuePreview(store: Store, scope: 'semester' | 'course', id: string, revision: number, sessionCount: number): MockReply {
-    const preview: S['DeletionPreview'] = { scope_type: scope, scope_id: id, revision, class_session_count: sessionCount, media_bytes: sessionCount * 48000000, confirmation_token: `mock-confirm-${newId()}`, expires_at: new Date(Date.parse(now()) + 10 * 60000).toISOString().replace('.000Z', 'Z') };
+    const preview: S['DeletionPreview'] = { scope_type: scope, scope_id: id, revision, class_session_count: sessionCount, media_bytes: sessionCount * 48000000, confirmation_token: `mock-confirm-${newId()}`, expires_at: new Date(Date.parse(now()) + 10 * 60000).toISOString().replace('.000Z', 'Z'), moved_class_sessions: [] };
     store.previews.set(`${scope}:${id}`, preview);
     previewImpact.set(preview, impactOf(store, scope, id));
     return ok(preview);

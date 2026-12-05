@@ -11872,6 +11872,34 @@
           "expires_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "moved_class_sessions": {
+            "type": "array",
+            "maxItems": 5000,
+            "description": "仅课程和学期预览返回。范围外仍可读、但绑定本范围教材的课堂（曾被移出）。删除后它们与教材一同关闭，不计入 class_session_count 与 media_bytes，文件保留到单独删除该课堂；确认令牌绑定此列表。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "title": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "course_id": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "course_id"
+              ],
+              "additionalProperties": false
+            }
           }
         },
         "required": [

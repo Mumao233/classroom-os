@@ -10,6 +10,7 @@
 - 四项 D4 操作保留路径并标注 `x-alpha-enabled: false`。事件 v1 的认证及续传命令按实际 WS 入口校正，Alpha 以整段结果显示 AI 输出。严格消费者需更新 HTTP/WS 类型、Mock 和页面，与服务成对升级或回退。
 
 - 合并前复审补登 `SOURCE_LIMIT`（429）：课堂可引用来源超过 512 项时准备请求被拒绝。已发布的问答随完整冻结来源读取，来源项缺失时 `getQuestion` 返回 409 `SOURCE_UNAVAILABLE`。
+- INT-2 合并前补登：课程与学期的 `DeletionPreview` 增加可选只读字段 `moved_class_sessions`，列出范围外、绑定本范围教材的课堂。删除后它们与教材一同关闭，文件保留，确认令牌绑定该列表。旧消费者忽略该字段即可，服务与客户端不必成对升级。
 - `CoursePatch` 由 PATCH 与同步批次共用。课程名的非空白要求写在说明中，由服务端逐项判定，单条无效的离线修改只影响自身回执。
 
 [逐项裁决、生产与消费交接、待确认项](../../coordination/INT1-CONTRACT-DECISION-20261202.md)

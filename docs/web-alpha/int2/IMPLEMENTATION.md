@@ -54,6 +54,16 @@ app = create_app(auth=auth, contract=contract, origin=origin, deletion=deletion,
 - `class_sessions.language` 增加 `BEFORE UPDATE OF language` 触发器，对所有数据库写入者执行与 PATCH 相同的历史检查。
 - 教材版本增加生成列 `body_bytes`（存储时计算），历史分页按它计算字节预算，不再为候选行序列化术语表。
 
+## 移出课堂随教材关闭（负责人 2026-12-05 选 B）
+
+课堂从课程 A 移到 B 后再删除 A：课堂仍绑定 A 的教材，沿用 PR-02a 起的存活规则，目录、媒体、采集、问答和导出一起关闭（410）。录音和图片不做物理删除，用户可在该课堂单独删除。
+
+- 课程和学期的删除预览新增可选只读字段 `moved_class_sessions`（契约 0.5.0 合并前补登），按 ID 排序列出范围外、绑定范围内教材、仍可读的课堂，不计入课堂数和媒体字节。单节课堂和录音预览没有该字段。
+- 确认令牌覆盖该名单。预览后名单变化（例如先单独删掉其中一节）时提交返回 422 `VALIDATION_FAILED`，需重新预览。
+- 移课锁旧课程、目标课程和教材所属课程（FOR SHARE），删除提交锁范围内课程（FOR UPDATE），名单在提交事务内不会变化；不对名单中的课堂加行锁，保持祖先优先的锁序。
+- 删除对话框在影响统计下方列出这些课堂，并说明其录音和图片不会被清理。
+- PR-04b 的已有行为随之改变：此前问答和文字会关闭，录音和图片仍可读。`test_deletion_restore.py::test_restore_stops_when_the_copy_would_widen_an_accepted_cascade` 现断言 HTTP 返回 410、记录仍为 `committed`、对象字节不变。
+
 ## 迁移与回退
 
 `web/backend/migrations/versions/0020_catalog.{py,sql}` 接 `0019_search_operations`。在隔离来宾用项目已有 Alembic 配置升级到 `0020_catalog`。迁移身份需能覆盖所有 RLS 行、修改触发器及创建受限角色；PostgreSQL 需支持 ICU 的 `zh-CN` 排序。
@@ -77,7 +87,7 @@ app = create_app(auth=auth, contract=contract, origin=origin, deletion=deletion,
 | `test_int2_catalog_migration.py`、`test_data_foundation.py` | 旧库回填、已撤销及已移课行、同一修订重复升级、既有行和 outbox 保持、索引与约束 |
 | `test_int2_catalog_pages.py` | 默认 20、中文排序、同序 UUID、字面过滤、过期与错用游标、归档及绑定材料祖先撤权 |
 | `test_int2_catalog_history.py`、`test_material_revocation_race.py` | 已撤销的导入转写、历史计划、起止时间、CAS 优先级、材料撤权竞争与列权限 |
-| `test_int2_catalog.py` | 两账号完整来宾样例、独立设备并发本人资料 CAS、幂等、撤权、PATCH 与首次 acquire 两种顺序、Meta 整组发布及轮换 |
+| `test_int2_catalog.py` | 两账号完整来宾样例、独立设备并发本人资料 CAS、幂等、撤权、PATCH 与首次 acquire 两种顺序、Meta 整组发布及轮换、删除预览列出并绑定移出课堂 |
 | `test_filetrans.py::test_range_uses_durable_pcm_and_explicit_cas_adoption`、`test_realtime_asr.py` | 模拟实时及 Filetrans 收到 mixed，既有任务与采用继续工作 |
 | `test_pr11c_operations.py`、`test_task_migrations.py`、`test_migration_remediation.py`、`test_pr07a_sources.py`、`test_pr11c_migrations.py`、`test_trusted_device_guard.py` | 搜索可达性、既有历史修订迁移、可信设备门禁回归 |
 
@@ -89,15 +99,12 @@ app = create_app(auth=auth, contract=contract, origin=origin, deletion=deletion,
 |---|---|
 | `python -m py_compile` | 42 个新增或修改的 Python 文件编译通过，字节码在 `work/int2/` |
 | `git diff HEAD --check` | 无差异格式错误 |
-| `tools/overnight/check_contracts.py` | 9 项通过，报告 `work/int2/overnight.json` |
-| `tools/pr07b/check_contract.py` | 正式契约及 billing 组合各通过 118 个正例、164 个反例，报告 `work/int2/compositions.json` |
+| `tools/overnight/check_contracts.py` | 9 项通过，报告 `work/int2/overnight-b.json` |
+| `tools/pr07b/check_contract.py` | 正式契约及 billing 组合各通过 119 个正例、164 个反例（选 B 后重生成 `docs/web-alpha/pr11a/CONTRACT-CANDIDATE.json` 的基线摘要），报告 `work/int2/compositions-b.json` |
 
 两个契约脚本只读使用 INT-1 的 `work/int1/validation-deps`。PATH 上的 `python3.12` 启动器找不到子进程，改用本机已有 3.12.14 解释器执行。宿主未执行 pytest、SQL 或迁移。
 
 ## 待负责人确认
-
-- 课堂从课程 A 移到 B 后再删除 A：课堂绑定的教材属于 A，现在目录、媒体、采集、问答和导出都会一起关闭（410），删除预览只统计仍在 A 中的课堂，移走课堂的录音和图片不会被物理删除，用户仍可单独删除该课堂。可选做法是让移走的课堂继续可用，或把它计入删除预览并一并擦除。擦除不可恢复，所以先保留数据。
-  这改变了 PR-04b 的已有行为：此前问答和文字会关闭，录音和图片仍可读。`test_deletion_restore.py::test_restore_stops_when_the_copy_would_widen_an_accepted_cascade` 原先断言移走课堂的媒体可下载，现改为断言 HTTP 返回 410、记录仍为 `committed`、对象字节不变。若选择让移走的课堂继续可用，这条断言须一并改回。
 
 - 三项真实采集授权原文、各自版本号及首次生效时间由负责人审定。INT-3 先提供合成文案与实际部署参数。
 - 裁决第 7 节要求验证旧课堂的材料绑定。0.5.0 的 `ClassSession` 提供语言，没有材料版本 ID。本次在 HTTP 验证语言，并在同一用例查询数据库核对不可变 ID。若验收要求客户端直接从课堂详情取到该 ID，最小契约增量是在下一版 `ClassSession` 添加只读 UUID `course_material_version_id`，同步示例和消费端类型。

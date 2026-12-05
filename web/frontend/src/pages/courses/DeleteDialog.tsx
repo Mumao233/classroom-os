@@ -47,6 +47,11 @@ export function DeleteDialog({ open, onOpenChange, target, destinations, onDelet
           <dt>关联媒体</dt><dd>{(preview.media_bytes / 1_000_000).toFixed(1)} MB（原音、图片等）</dd>
           <dt>确认有效至</dt><dd>{new Date(preview.expires_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}</dd>
         </dl>}
+      {/* Moved elsewhere but bound to material deleted here: closed too, files kept until deleted on their own. */}
+      {preview?.moved_class_sessions?.length ? <div role="note" className={styles.stack} data-testid="delete-moved">
+        <p>以下 {preview.moved_class_sessions.length} 节课堂已移到其他课程，但使用这里的教材，删除后将一并关闭。它们的录音和图片不会被清理，可在各自课堂中单独删除。</p>
+        <ul>{preview.moved_class_sessions.map(room => <li key={room.id}>{room.title}</li>)}</ul>
+      </div> : null}
       <fieldset className={styles.stack} style={{ border: 0, padding: 0, margin: 0 }}>
         <legend className={styles.fieldLegend}>处理方式</legend>
         <label className={styles.choice}><input type="radio" name="delete-mode" checked={mode === 'cascade'} disabled={locked} onChange={() => setMode('cascade')} /> <span>连同其中的{childName}一并删除</span></label>

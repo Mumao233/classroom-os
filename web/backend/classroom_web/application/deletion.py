@@ -105,7 +105,8 @@ class DeletionService:
     def _signature(self, principal, scope_type, scope_id, impact, expires):
         message = canonical(dict(owner=str(principal.user_id), session=str(principal.session_id), scope_type=scope_type,
                                  scope_id=str(scope_id), revision=impact['revision'], sessions=impact['class_session_count'],
-                                 bytes=impact['media_bytes'], expires=expires))
+                                 bytes=impact['media_bytes'], expires=expires,
+                                 moved=[str(room['id']) for room in impact['moved_class_sessions']]))
         return base64.urlsafe_b64encode(hmac.digest(self.secret, message, 'sha256')).decode('ascii').rstrip('=')
 
     def _confirm(self, principal, scope_type, scope_id, impact, token):
@@ -127,10 +128,15 @@ class DeletionService:
             impact = repo.impact(scope_type, scope)
             expires_at = self.clock.now() + self.policy.confirmation_lifetime
             expires = int(expires_at.timestamp())
-            return dict(scope_type=scope_type, scope_id=str(scope), revision=impact['revision'],
-                        class_session_count=impact['class_session_count'], media_bytes=impact['media_bytes'],
-                        confirmation_token=f'{expires}.{self._signature(principal, scope_type, scope, impact, expires)}',
-                        expires_at=expires_at.replace(microsecond=0).isoformat())
+            value = dict(scope_type=scope_type, scope_id=str(scope), revision=impact['revision'],
+                         class_session_count=impact['class_session_count'], media_bytes=impact['media_bytes'],
+                         confirmation_token=f'{expires}.{self._signature(principal, scope_type, scope, impact, expires)}',
+                         expires_at=expires_at.replace(microsecond=0).isoformat())
+            if scope_type in ('course', 'semester'):
+                # Closed with the material they are bound to; not counted or erased here.
+                value['moved_class_sessions'] = [dict(id=str(room['id']), title=room['title'],
+                    course_id=str(room['course_id'])) for room in impact['moved_class_sessions']]
+            return value
 
     def submit(self, ctx, key, scope_type, scope_id, body):
         if not self.ready:
