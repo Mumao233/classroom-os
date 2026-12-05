@@ -68,7 +68,9 @@ class OperationsRoutes:
         readers = {
             'courses': self.catalog is not None or self.business is not None,
             'classrooms': self.catalog is not None,
-            'transcripts': file_reads if self.filetrans is not None else self.asr is not None,
+            # A hit is opened through classroom detail, so it needs the catalog as well.
+            'transcripts': self.catalog is not None and (
+                file_reads if self.filetrans is not None else self.asr is not None),
             'reviews': self.review is not None and self.review.config.get('enabled', False),
         }
         return self.service.dispatch(operation, ctx, body, key, params, readers)
