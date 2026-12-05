@@ -1,13 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { NavLink, Navigate, Route, useLocation, useNavigate } from 'react-router';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
-import { IconBell, IconBook2, IconBooks, IconCards, IconChalkboard, IconChevronRight, IconCircleDot, IconHeadphones, IconLayoutDashboard, IconMessageReport, IconPlayerStop, IconSearch, IconSettings, IconShieldCheck, IconWaveSine } from '@tabler/icons-react';
-import { Dashboard } from '../pages/Dashboard';
-import { Placeholder } from '../pages/Placeholder';
-import { CourseList } from '../pages/courses/CourseList';
-import { CourseFormPage, SemesterFormPage } from '../pages/courses/CourseForms';
-import { CourseDetail } from '../pages/courses/CourseDetail';
-import { Settings, type Effects, type Theme } from '../pages/settings/Settings';
+import { IconChevronRight, IconCircleDot, IconPlayerStop, IconWaveSine } from '@tabler/icons-react';
 import { AppDataProvider, describeError, type AppData } from '../features/data';
 import type { LocalRisk } from '../domain/dashboard';
 import { Catalog } from '../ui';
@@ -17,47 +11,23 @@ import { createTranscriptFeed } from '../mock/classroom-feed';
 import { advanceMockTask, finishMockAsr, persistMockFinal, projectMockTask, releaseMockAccountLeases, releaseMockLease, revokeMockAudio, revokeMockClassroom, setMockDurable, setMockRetranscribe } from '../mock/start';
 import { formatClock } from '../domain/classroom';
 import { stopCapture } from '../features/classroom';
-import { ClassroomEntry } from '../pages/classroom/ClassroomEntry';
-import { ClassroomLive } from '../pages/classroom/ClassroomLive';
-import { ClassroomProcessing } from '../pages/classroom/ClassroomProcessing';
-import { ClassroomRecord } from '../pages/classroom/ClassroomRecord';
-import { ReviewHub } from '../pages/review/ReviewHub';
 import { createRevocationLedger, type RevocationLedger } from '../features/revocation';
-import { ReviewReader } from '../pages/review/ReviewReader';
-import { ClassReview } from '../pages/review/ClassReview';
 import type { ClassroomOSWebV1EventEnvelope } from '../generated/events';
 import { isMockOffline, setMockAccount, setMockDataset, setMockOffline } from '../mock/start';
 import { eventScripts, type EventScriptName } from '../mock/event-scripts';
 import { createApiClient } from '../api/client';
 import { createHttpAdminReauth } from '../features/admin';
 import { mockAsrAdmits, mockCsrfToken, setMockAdminHealth, setMockAdminMfa } from '../mock/start';
-import { AdminUsers } from '../pages/admin/AdminUsers';
-import { AdminInvites } from '../pages/admin/AdminInvites';
-import { AdminUsage } from '../pages/admin/AdminUsage';
-import { AdminRuntime } from '../pages/admin/AdminRuntime';
-import { SearchRoute } from '../pages/search/SearchRoute';
-import { NotificationsRoute } from '../pages/notifications/NotificationsRoute';
-import { FeedbackPage } from '../pages/feedback/FeedbackPage';
 import { ShellSearchPalette } from '../pages/search/ShellSearchPalette';
 import { forgetFeedbackContexts } from '../features/feedback/context';
 import { noticeMockLeaseLost, subscribeMockCreatedNotifications } from '../mock/start';
+import { ShellHeader, ShellMobileNav, ShellRoutes, SkipLink, navigation, useAppearance, useSearchPalette } from './shell';
 import styles from './Shell.module.css';
 
-const baseNav = [
-  { to: '/dashboard', text: '首页', Icon: IconLayoutDashboard, DesktopIcon: IconLayoutDashboard },
-  { to: '/courses', text: '课程', Icon: IconBook2, DesktopIcon: IconBooks },
-  { to: '/classrooms', text: '课堂', Icon: IconHeadphones, DesktopIcon: IconChalkboard },
-  { to: '/review', text: '复习', Icon: IconCards, DesktopIcon: IconCards },
-  { to: '/settings/appearance', text: '设置', Icon: IconSettings, DesktopIcon: IconSettings },
-];
-/** Shown only when the server says the signed-in user is an administrator (AUTH-07, FE-13). */
-const adminNav = { to: '/admin/users', text: '运营', Icon: IconShieldCheck, DesktopIcon: IconShieldCheck };
 const scenarioNames = ['首次使用 · 空课程', '合成的最近记录', '模拟课堂跨页面', '模拟上传失败', '离线与暂存状态', 'AI 结果未知', '候选与个人稿', '版本冲突', '来源不可用', '额度限制', '账号切换', '组件状态'];
 
 /** Fixed synthetic clock so mock dates, weeks and expiry warnings are reproducible. */
 const MOCK_NOW = Date.parse('2026-10-28T08:00:00Z');
-function CourseRedirect() { const { courseId } = useParams(); return <Navigate to={`/courses/${courseId}/overview`} replace />; }
-function ClassroomRedirect() { const { classId } = useParams(); return <Navigate to={`/classrooms/${classId}/live`} replace />; }
 
 export default function MockWorkbench() {
   const runtime = useMockRuntime();
@@ -80,9 +50,7 @@ export default function MockWorkbench() {
 function MockWorkbenchContent({ runtime }: { runtime: ReturnType<typeof useMockRuntime> }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const [theme, setTheme] = useState<Theme>(() => { const stored = localStorage.getItem('aurora-theme'); return stored === 'day' || stored === 'night' ? stored : 'system'; });
-  const [effects, setEffects] = useState<Effects>(() => localStorage.getItem('aurora-effects') === 'reduced' ? 'reduced' : 'normal');
-  const [systemNight, setSystemNight] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches);
+  const appearance = useAppearance();
   const [eventScript, setEventScript] = useState<EventScriptName>('transcript');
   const [eventStep, setEventStep] = useState(0);
   // Seeded from the transport so an account-epoch remount never shows online while requests fail.
@@ -135,9 +103,6 @@ function MockWorkbenchContent({ runtime }: { runtime: ReturnType<typeof useMockR
     enabled: active && account !== null && boundClassId !== null,
     queryFn: ({ signal }) => api.classSession(boundClassId ?? '', signal),
   });
-  useEffect(() => { const media = matchMedia('(prefers-color-scheme: dark)'); const update = () => setSystemNight(media.matches); media.addEventListener('change', update); return () => media.removeEventListener('change', update); }, []);
-  useEffect(() => { document.documentElement.dataset.theme = theme === 'system' ? (systemNight ? 'night' : 'day') : theme; localStorage.setItem('aurora-theme', theme); }, [theme, systemNight]);
-  useEffect(() => { document.documentElement.dataset.effects = effects; localStorage.setItem('aurora-effects', effects); }, [effects]);
   // An unsolicited revocation also clears the mock transport and query cache.
   useEffect(() => { if (!account) { setMockAccount(null); void queryClient.cancelQueries(); queryClient.clear(); } }, [account, epoch, queryClient]);
   const coursesQuery = useQuery({
@@ -153,7 +118,7 @@ function MockWorkbenchContent({ runtime }: { runtime: ReturnType<typeof useMockR
   });
   // Same cache entry as the pages' useMe: the role decides whether the operations entry exists at all.
   const me = useQuery({ queryKey: ['account', `${account}:${epoch}`, 'me'], enabled: account !== null, queryFn: ({ signal }) => api.me(signal) });
-  const nav = me.data?.role === 'admin' && !me.isError ? [...baseNav, adminNav] : baseNav;
+  const nav = navigation(me.data?.role === 'admin' && !me.isError);
   const adminId = me.data?.role === 'admin' && !me.isError ? me.data.id : null;
   const adminIdRef = useRef(adminId);
   adminIdRef.current = adminId;
@@ -346,32 +311,19 @@ function MockWorkbenchContent({ runtime }: { runtime: ReturnType<typeof useMockR
   useEffect(() => revocation.subscribe(() => queueMicrotask(() => {
     void queryClient.resetQueries({ queryKey: ['account', `${account}:${epoch}`, 'notifications'] });
   })), [revocation, queryClient, account, epoch]);
-  // PR-11c: Ctrl/⌘K opens the keyword search palette from anywhere in a signed-in account.
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  useEffect(() => {
-    if (!account) return;
-    const open = (event: KeyboardEvent) => {
-      if (event.isComposing || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return;
-      event.preventDefault();
-      setPaletteOpen(true);
-    };
-    window.addEventListener('keydown', open);
-    return () => window.removeEventListener('keydown', open);
-  }, [account]);
-  const closePalette = useCallback(() => setPaletteOpen(false), []);
+  const palette = useSearchPalette(account !== null);
   const devAsr = (state: 'succeeded' | 'failed') => { if (routeClassId && finishMockAsr(routeClassId, state)) void queryClient.invalidateQueries(); };
   const failure = flows.upload === 'failed';
   const unknownRiskCount = Object.values(runtime.state.tasks).filter(task => task.mayHaveCharged).length;
   const syncLabel = flows.sync === 'local_only' ? '仅模拟本地保存' : flows.sync === 'failed' ? '未安全保存' : flows.sync === 'synced' ? '已同步' : flows.sync;
   return <div className={styles.app}>
-    <a className={styles.skipLink} href="#main-content">跳至主要内容</a>
-    <header className={styles.header}><NavLink to="/dashboard" className={styles.brand} data-testid="brand" aria-label="Classroom OS 首页"><span className={styles.brandMark}/></NavLink>
-      <nav className={styles.desktopNav} data-testid="desktop-nav" aria-label="主导航">{nav.map(({to,text,DesktopIcon}) => <NavLink key={to} to={to === '/classrooms' ? liveTarget : to} aria-label={text} title={text} className={({isActive}: {isActive: boolean}) => `${styles.navItem} ${isActive ? styles.navActive : ''}`}><DesktopIcon size={18}/></NavLink>)}</nav>
-      <div className={styles.headerActions} data-testid="header-actions"><LinkWithIcon to="/search" label="搜索"><IconSearch size={20}/></LinkWithIcon><LinkWithIcon to="/notifications" label="通知"><IconBell size={20}/></LinkWithIcon><LinkWithIcon to="/feedback" label="问题反馈"><IconMessageReport size={20}/></LinkWithIcon><NavLink className={styles.avatar} aria-label="外观设置" to="/settings/appearance">{account === 'A' ? '林' : account === 'B' ? '陈' : account === 'C' ? '管' : '·'}</NavLink></div>
-    </header>
+    <SkipLink/>
+    <ShellHeader nav={nav} liveTarget={liveTarget} account={{ to: '/settings/appearance', label: '外观设置', initial: account === 'A' ? '林' : account === 'B' ? '陈' : account === 'C' ? '管' : '·' }}/>
     <div className={styles.devBanner}><span className={styles.devDot}/> 开发预览 · 合成数据 <span className={styles.devDivider}>/</span> <span>{apiStatus === 'ready' ? 'Mock API 已连接' : apiStatus === 'loading' ? 'Mock API 连接中' : apiStatus === 'revoked' ? '模拟会话已撤销' : 'Mock API 不可用'}</span><NavLink to="/__dev/catalog">组件目录 ↗</NavLink></div>
     {!account ? <main id="main-content" className={styles.page}><section className={`${styles.panel} ${styles.empty}`}><h1>模拟会话已撤销</h1><p>已清除模拟账号内容、事件订阅和采集状态。</p><button type="button" className={styles.primaryButton} onClick={() => loginAccount('A')}>进入模拟账号 A</button><button type="button" className={styles.secondaryButton} onClick={() => loginAccount('B')}>进入模拟账号 B</button><button type="button" className={styles.secondaryButton} onClick={() => loginAccount('C')}>进入模拟管理员 C</button></section></main> :
-    <AppDataProvider value={appData}><Routes><Route path="/" element={<Navigate to="/dashboard" replace/>}/><Route path="/dashboard" element={<Dashboard/>}/><Route path="/__dev/catalog" element={<main id="main-content" className={styles.page}><Catalog theme={theme === 'system' ? (systemNight ? 'night' : 'day') : theme} onThemeChange={setTheme} onStopCapture={active ? stopFromShell : undefined}/></main>}/><Route path="/settings" element={<Navigate to="/settings/appearance" replace/>}/><Route path="/settings/:section" element={<Settings theme={theme} setTheme={setTheme} effects={effects} setEffects={setEffects}/>}/><Route path="/courses" element={<CourseList/>}/><Route path="/courses/new" element={<CourseFormPage/>}/><Route path="/courses/:courseId/edit" element={<CourseFormPage/>}/><Route path="/courses/:courseId" element={<CourseRedirect/>}/><Route path="/courses/:courseId/:tab" element={<CourseDetail/>}/><Route path="/semesters/new" element={<SemesterFormPage/>}/><Route path="/semesters/:semesterId/edit" element={<SemesterFormPage/>}/><Route path="/classrooms" element={<ClassroomEntry/>}/><Route path="/classrooms/mock/live" element={<Navigate to={liveTarget} replace/>}/><Route path="/classrooms/:classId" element={<ClassroomRedirect/>}/><Route path="/classrooms/:classId/live" element={<PerClassroom page={ClassroomLive}/>}/><Route path="/classrooms/:classId/processing" element={<PerClassroom page={ClassroomProcessing}/>}/><Route path="/classrooms/:classId/record" element={<PerClassroom page={ClassroomRecord}/>}/><Route path="/classrooms/:classId/review" element={<PerClassroom page={ClassReview}/>}/><Route path="/review/items/:documentId" element={<PerDocument/>}/><Route path="/review/*" element={<ReviewHub notice={scenario === '10' ? <section className={styles.panel}><h2>模拟只读资料</h2><p>合成的学习资料示例：额度限制时，已有资料仍可阅读。</p><p>下方资料库照常可用。</p><p>只有需要新额度的操作（生成、重新转写）会被拒绝；阅读和标记理解状态不调用模型，也不会发起收费请求。</p></section> : undefined}/>}/><Route path="/admin" element={<Navigate to="/admin/users" replace/>}/><Route path="/admin/users" element={<AdminUsers/>}/><Route path="/admin/invites" element={<AdminInvites/>}/><Route path="/admin/usage" element={<AdminUsage/>}/><Route path="/admin/runtime" element={<AdminRuntime/>}/><Route path="/tasks" element={<Placeholder title="待处理" detail="查看需要关注的任务。"/>}/><Route path="/notifications" element={<NotificationsRoute refreshToken={noticeToken}/>}/><Route path="/search" element={<SearchRoute/>}/><Route path="/feedback" element={<FeedbackPage/>}/><Route path="*" element={<Placeholder title="页面不可用" detail="该页面不存在或尚未开放。"/>}/></Routes></AppDataProvider>}
+    <AppDataProvider value={appData}><ShellRoutes appearance={appearance} noticeToken={noticeToken}
+      reviewNotice={scenario === '10' ? <section className={styles.panel}><h2>模拟只读资料</h2><p>合成的学习资料示例：额度限制时，已有资料仍可阅读。</p><p>下方资料库照常可用。</p><p>只有需要新额度的操作（生成、重新转写）会被拒绝；阅读和标记理解状态不调用模型，也不会发起收费请求。</p></section> : undefined}
+      extra={<><Route path="/__dev/catalog" element={<main id="main-content" className={styles.page}><Catalog theme={appearance.resolved} onThemeChange={appearance.setTheme} onStopCapture={active ? stopFromShell : undefined}/></main>}/><Route path="/classrooms/mock/live" element={<Navigate to={liveTarget} replace/>}/></>}/></AppDataProvider>}
     {account && <aside className={styles.scenarioPanel} aria-label="开发模拟控制"><label htmlFor="scenario">模拟场景</label><select id="scenario" value={scenario} onChange={event => chooseScenario(event.target.value)}>{scenarioNames.map((name,index) => { const number = String(index + 1).padStart(2,'0'); return <option key={number} value={number}>MOCK-{number} · {name}</option>; })}</select><button onClick={switchAccount} type="button">切换模拟账号 {account} <IconChevronRight size={14}/></button><button onClick={revokeAccount} type="button">撤销模拟会话</button><label><input type="checkbox" checked={mockOffline} onChange={event => toggleOffline(event.target.checked)}/> 模拟离线</label><ScenarioNotice scenario={scenario}/><ScenarioView key={scenario} scenario={scenario} localWrite={runtime.state.localWriteResult} localRecord={runtime.state.mockLocalRecord} vaultLocked={runtime.state.vaultLocked} localHistory={runtime.state.localRecordHistory} writeLocal={runtime.simulateLocalWrite} reconcileLocal={runtime.reconcileLocalWrite} lockVault={runtime.lockMockVault} unlockVault={runtime.unlockMockVault} stopCapture={stopFromShell} checkRetry={runtime.requestAiRetry}/>
       <div className={styles.scenarioDetail}><label htmlFor="event-script">模拟事件脚本</label>{' '}<select id="event-script" value={eventScript} onChange={event => { setEventScript(event.target.value as EventScriptName); setEventStep(0); }}><option value="transcript">临时与正式转写</option><option value="upload">帧确认与持久上传</option><option value="taskUnknown">AI 结果未知</option><option value="deletion">原音撤权</option><option value="classroomDeletion">课堂撤权</option><option value="leaseLoss">采集租约失效</option><option value="revocation">会话撤销</option></select>{' '}<button type="button" onClick={runEventScript}>运行模拟事件</button>{' '}<button type="button" onClick={runEventStep}>模拟下一步事件</button>{runtime.state.eventProjection.leaseLost && !runtime.state.eventProjection.classroomDeleted && <button type="button" onClick={() => runtime.acquireMockLease()}>重新获取模拟租约</button>}<div role="region" aria-label="模拟事件结果" data-port-capture={runtime.state.eventProjection.portCaptureState} data-port-upload-pending={String(runtime.state.eventProjection.uploadPending)}><p>正式片段：{runtime.state.eventProjection.finalText ?? '无'}；临时片段：{runtime.state.eventProjection.partial ?? '无'}</p><p>帧确认：{runtime.state.eventProjection.frameReceived ? '已收到' : '未收到'}；持久上传：{runtime.state.eventProjection.chunkDurable ? '已确认' : '未确认'}</p><p>当前课堂 AI 结果：{flows.ai === 'unknown' ? '未知，可能已收费' : flows.ai}；原音撤权：{runtime.state.eventProjection.audioDeleted ? '已撤权' : '无'}；课堂撤权：{runtime.state.eventProjection.classroomDeleted ? '已撤权' : '无'}；采集租约：{runtime.state.eventProjection.leaseLost ? '已失效' : '正常'}</p><p>全部课堂的未知收费风险：{unknownRiskCount} 项{unknownRiskCount > 0 ? '，请先核对，不能自动重试' : ''}</p></div></div>
       <section className={styles.scenarioDetail} aria-label="课堂模拟控制"><strong>课堂模拟（PR-10a）</strong>
@@ -389,16 +341,11 @@ function MockWorkbenchContent({ runtime }: { runtime: ReturnType<typeof useMockR
       <section className={styles.scenarioDetail} aria-label="模拟上传历史"><strong>模拟上传历史</strong>{runtime.state.uploadHistory.length === 0 ? <p>暂无模拟分片。</p> : <ol>{runtime.state.uploadHistory.map(item => <li key={`${item.captureEpochId}:${item.chunkId}:${item.seq}`} data-chunk-id={item.chunkId} data-capture-epoch={item.captureEpochId} data-status={item.status}><span>分片 {item.seq} · {item.status === 'durable' ? '已持久确认' : item.canAccept ? '待持久确认' : '已失效，无法确认'} · 帧确认{item.frameReceived ? '已收到' : '未收到'}{item.chunkId === runtime.state.captureScope?.chunkId ? ' · 当前采集' : ' · 历史采集'}</span>{item.status === 'pending' && item.canAccept && item.chunkId !== runtime.state.captureScope?.chunkId && <> <button type="button" onClick={() => runtime.runHistoricalDurable(item.chunkId)}>模拟迟到持久回执</button></>}</li>)}</ol>}</section>
     </aside>}
     {active && <div className={styles.captureBar} role="region" aria-label="模拟课堂状态"><button type="button" onClick={() => navigate(liveTarget)} className={styles.captureTitle}><span className={styles.recordDot}/><span><strong>{flows.capture === 'paused' ? '模拟采集已暂停' : '模拟录音中'}</strong><small>{boundSession.data?.title || (account === 'A' ? '模拟课堂 · 线性代数' : '模拟课堂 B')}</small></span><IconWaveSine className={styles.wave} size={24}/><strong aria-label="采集时长">{formatClock(boundClassId ? classroomShell.capture.positionMs(boundClassId) : null)}</strong></button><div className={styles.flowList} aria-label="五流独立状态"><span>● 采集 · {flows.capture === 'recording' ? '录音中' : flows.capture === 'paused' ? '已暂停' : flows.capture}</span><span className={failure ? styles.flowWarning : ''}>{failure ? '！上传 · 失败' : flows.upload === 'durable' ? '✓ 上传 · 已确认' : '◌ 上传 · 待处理'}</span><span>◌ 转写 · {flows.asr === 'streaming' ? '进行中' : flows.asr === 'idle' ? '未开始' : flows.asr}</span><span>– AI · {aiFlow === 'idle' ? '无任务' : aiFlow === 'unknown' ? '结果未知' : aiFlow}</span><span className={flows.sync !== 'synced' ? styles.flowWarning : ''}>同步 · {syncLabel}</span></div><button type="button" className={styles.stopButton} onClick={stopFromShell}><IconPlayerStop size={17}/> 停止</button></div>}
-    {account && <AppDataProvider value={appData}><ShellSearchPalette open={paletteOpen} onClose={closePalette} onStopCapture={active ? stopFromShell : undefined}/></AppDataProvider>}
-    <nav className={styles.mobileNav} data-testid="mobile-nav" aria-label="移动主导航"><span className={styles.mobileIndicator} data-testid="mobile-indicator" aria-hidden="true"/>{nav.slice(0,4).map(({to,text,Icon}) => <NavLink key={to} to={to === '/classrooms' ? liveTarget : to} className={({isActive}: {isActive: boolean}) => `${styles.mobileItem} ${isActive ? styles.mobileActive : ''}`}><Icon size={23}/><span>{text}</span></NavLink>)}</nav>
+    {account && <AppDataProvider value={appData}><ShellSearchPalette open={palette.open} onClose={palette.close} onStopCapture={active ? stopFromShell : undefined}/></AppDataProvider>}
+    <ShellMobileNav nav={nav} liveTarget={liveTarget}/>
   </div>;
 }
 
-/** Remount a classroom page per classroom: prepared plans, dialogs and notices never carry over. */
-function PerClassroom({ page: Page }: { page: React.ComponentType }) { const { classId } = useParams(); return <Page key={classId} />; }
-/** Each review document mounts its own reader (selection, drafts and scroll restore never leak across documents). */
-function PerDocument() { const { documentId } = useParams(); return <ReviewReader key={documentId} />; }
-function LinkWithIcon({to,label,children}: {to:string; label:string; children:React.ReactNode}) { return <NavLink className={styles.headerIcon} to={to} aria-label={label}>{children}</NavLink>; }
 function ScenarioNotice({scenario}: {scenario:string}) {
   const notices: Record<string,string> = {'04':'上传失败；其余状态独立显示。','05':'这是模拟暂存状态，不代表真实持久化。','06':'模拟结果未知，可能产生费用；应先核对，不自动重试。','07':'模拟候选尚未采用，个人稿保留。','08':'模拟冲突：两个版本均应保留。','09':'模拟原音已删除或图片缺失，不能播放。','10':'模拟额度受限，阅读入口仍可访问。','11':'切换模拟账号后，当前状态清除。','12':'请在组件目录查看状态示例。'};
   return notices[scenario] ? <p className={styles.scenarioNotice}><IconCircleDot size={15}/> {notices[scenario]}</p> : null;
