@@ -111,6 +111,14 @@ class ExportSnapshot:
             session = history['snapshot']['session']
             media = history['snapshot']['media']
             mappings = history['id_map']
+            native = set(mappings.get('native_slides', {}))
+            if native:
+                # Pages the import restored as native slides are exported from their live versions
+                # below; the archived copy would repeat them and outlive an edit or a revocation.
+                pages = [page for page in session.get('slides', ()) if page.get('id') in native]
+                paths = {item.get('path') for page in pages for item in (*page.get('versions', ()), page)}
+                session['slides'] = [page for page in session.get('slides', ()) if page.get('id') not in native]
+                media = [item for item in media if not (item['kind'] == 'image' and item.get('original_path') in paths)]
         session.update(id=clazz.id.hex, title=clazz.title)
         session.setdefault('created_at', clazz.created_at.isoformat())
         self._refresh_segments(session, mappings.get('segments', {}), sources)

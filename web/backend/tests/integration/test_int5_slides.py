@@ -155,6 +155,19 @@ def test_concurrent_patch_has_one_successful_revision(d, pages, same_key):
     assert len(rows(d, 'SELECT id FROM slide_versions WHERE slide_id=:id', id=identity)) == 2
 
 
+def test_slide_times_accept_integral_json_numbers_only(d, pages):
+    _, asset = available(d)
+    path = BASE + f'/class-sessions/{d.classroom.id}/slides'
+    made = response(pages.post(path, headers=write_headers(d), json=slide_body(asset['id'], start_ms=1000.0, end_ms=2e3)), 201)
+    assert (made['start_ms'], made['end_ms']) == (1000, 2000)
+    # The integer spelling of the same request replays it under the same key.
+    detail, key = BASE + '/slides/' + made['id'], uuid4()
+    moved = response(pages.patch(detail, headers=write_headers(d, key), json={'base_revision': 1, 'start_ms': 1500.0}), 200)
+    assert response(pages.patch(detail, headers=write_headers(d, key), json={'base_revision': 1, 'start_ms': 1500}), 200) == moved
+    refused = pages.patch(detail, headers=write_headers(d), json={'base_revision': 2, 'start_ms': 1500.5})
+    assert refused.status_code == 422, refused.text
+
+
 def test_native_slide_zip_has_one_asset_for_two_immutable_versions(d, enabled, scheduler):
     jobs, client = enabled
     image = io.BytesIO()
@@ -191,6 +204,19 @@ def test_native_slide_zip_has_one_asset_for_two_immutable_versions(d, enabled, s
     assert restored['id'] != first['id'] and restored['asset_id'] != asset['id']
     assert [row['revision'] for row in rows(d, 'SELECT revision FROM slide_versions WHERE slide_id=:id ORDER BY revision',
                                             id=UUID(restored['id']))] == [1, 2]
+    # Exporting the copy after an edit carries the page once, at its live version, with its whole history.
+    with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
+        PgSlideRepository(tx).update(UUID(restored['id']), {'base_revision': 2, 'title': 'Edited synthetic page'}, uuid4())
+    again = response(client.post(BASE+'/exports', json=dict(body, scope_id=copy['result_id']), headers=write_headers(d)), 202)
+    assert PortableTaskWorker(jobs, scheduler, worker_id='int5-reexport').run_once()
+    with ZipFile(io.BytesIO(fetch_export(d, client, again['id']))) as archive:
+        prefix = UUID(copy['result_id']).hex + '/'
+        page, = json.loads(archive.read(prefix+'session.json'))['slides']
+        assert (page['version'], page['title'], page['rotation']) == (3, 'Edited synthetic page', 90)
+        assert [item['version'] for item in page['versions']] == [1, 2]
+        media = json.loads(archive.read(prefix+'manifest.json'))['media']
+        assert sorted(entry['version'] for entry in media) == [1, 2, 3]
+        assert len({entry['archive_path'] for entry in media}) == 1
     # A slide-only archive depends on the course that owns the bound material, not only on its media.
     result = response(client.get(BASE+'/tasks/'+task['id']), 200)['result_id']
     with d.pg.db.transaction(OwnerContext(d.uid)) as tx:

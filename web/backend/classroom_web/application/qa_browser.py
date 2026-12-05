@@ -23,6 +23,19 @@ class QaBrowser:
         # create_app() supplies the shared deletion service when one is mounted.
         self.deletion = deletion
 
+    def explanations_ready(self):
+        # Explanations read transcript and slide evidence; a restored copy may still hold
+        # erased content until the independent deletion ledger has been replayed.
+        return self.deletion is not None and self.deletion.ready
+
+    @staticmethod
+    def explanation_snapshot(shared, snapshot_id):
+        """A snapshot an explanation plan froze (slide scopes exist only for explanations)."""
+        return shared._rows('''SELECT 1 FROM source_snapshots s WHERE s.owner_id=:owner AND s.id=:id
+            AND (s.scope->>'scope'='slides' OR EXISTS(SELECT FROM generation_plans p
+                 WHERE p.owner_id=s.owner_id AND p.snapshot_id=s.id AND p.kind='ai_explanation'))''',
+            id=snapshot_id).first() is not None
+
     def repository(self, tx, operation, body, params):
         shared = PgQaRepository(tx)
         if operation == 'prepareGeneration':
@@ -31,12 +44,24 @@ class QaBrowser:
             kind = shared._one('generation_plans', UUID(params['plan_id']))['kind']
         elif 'task_id' in params:
             kind = tx.tasks.get(UUID(params['task_id'])).kind
+        elif operation == 'getQuestion':
+            # Explanation answers are questions too: their reads need the same gate as their tasks.
+            if (tx.tasks.get(shared._one('questions', UUID(params['question_id']))['task_id']).kind
+                    == 'ai_explanation' and not self.explanations_ready()):
+                raise AuthRejected('SERVICE_DISABLED', 503)
+            return shared, self.config
+        elif operation == 'getSourceSnapshot':
+            if self.explanation_snapshot(shared, UUID(params['snapshot_id'])) and not self.explanations_ready():
+                raise AuthRejected('SERVICE_DISABLED', 503)
+            return shared, self.config
+        elif operation == 'listQuestions':
+            if not self.explanations_ready():
+                shared.hidden_kinds = ('ai_explanation',)
+            return shared, self.config
         else:
             kind = None
         if kind == 'ai_explanation':
-            # Explanations read transcript and slide evidence; a restored copy may still hold
-            # erased content until the independent deletion ledger has been replayed.
-            if self.deletion is None or not self.deletion.ready:
+            if not self.explanations_ready():
                 raise AuthRejected('SERVICE_DISABLED', 503)
             return PgExplanationRepository(tx), self.config
         return shared, self.config

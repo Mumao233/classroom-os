@@ -46,6 +46,10 @@ class ReviewBrowser(QaBrowser):
             kind = task.kind
         elif operation in ('getQuestion', 'listQuestions'):
             kind = 'ai_question'
+        elif operation == 'getSourceSnapshot' and self.explanation_snapshot(shared, UUID(params['snapshot_id'])):
+            # An explanation's frozen evidence is read under the QA service and its deletion gate
+            # (the QA branch below refuses when that service is absent).
+            kind = 'ai_explanation'
         else:
             kind = 'review_summary'
         if kind == 'review_summary':
