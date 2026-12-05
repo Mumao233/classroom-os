@@ -410,10 +410,10 @@ def test_object_success_database_rollback_survives_service_restart(capture):
 
 def test_deletion_restore_gate_and_audio_revocation_block_all_paths(capture):
     m=capture;lease=acquire(m);pending=prepare(m,lease);assert put(m,pending).status_code==200
-    m.deletion.ready=False
+    m.deletion.reconcile(admit=False)
     with pytest.raises(AuthRejected) as error:m.capture.manifest(m.ctx,str(m.classroom.id),lease['capture_epoch_id'])
     assert error.value.code=='SERVICE_DISABLED'
-    m.deletion.ready=True
+    m.deletion.reconcile()
     delete(m,'audio',m.classroom.id)
     assert put(m,pending).status_code==410
     with pytest.raises(AuthRejected) as error:m.capture.acquire(m.ctx,str(m.classroom.id),str(uuid4()),acquire_body(m,confirm_takeover=True,expected_lease_id=lease['id']))

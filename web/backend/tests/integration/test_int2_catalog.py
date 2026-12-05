@@ -301,8 +301,8 @@ def test_material_upload_rechecks_the_deletion_gate_after_the_body_arrives(catal
         if not parts:
             await asyncio.Event().wait()
         if len(parts) == 1:
-            # Admission closes while the upload is paused half way.
-            monkeypatch.setattr(m.deletion, 'ready', False)
+            # Admission closes while the upload is paused half way (``ready`` reads the shared admission).
+            monkeypatch.setattr(m.deletion, 'admission', lambda: None)
         part = parts.pop(0)
         return dict(type='http.request', body=part, more_body=bool(parts))
 
@@ -312,8 +312,10 @@ def test_material_upload_rechecks_the_deletion_gate_after_the_body_arrives(catal
     asyncio.run(m.client.app(scope, receive, send))
     body = b''.join(message.get('body', b'') for message in sent)
     assert sent[0]['status'] == 503, body
-    assert json.loads(body)['error']['code'] == 'SERVICE_DISABLED'
-    monkeypatch.setattr(m.deletion, 'ready', True)
+    # The shared gate (INT-3) sees admission withdrawn before the reply and cannot tell whether a
+    # write committed, so the client gets RESULT_UNKNOWN; the rows below show none did.
+    assert json.loads(body)['error']['code'] == 'RESULT_UNKNOWN'
+    monkeypatch.undo()
     assert get(m, f'/courses/{m.course.id}')['revision'] == 1
     assert one(m, 'SELECT count(*) AS n FROM course_material_versions WHERE owner_id=:owner AND course_id=:course',
                owner=m.uid, course=m.course.id)['n'] == 1
@@ -532,11 +534,11 @@ def test_anonymous_meta_publishes_one_immutable_policy_and_old_consent_is_reject
             conn.exec_driver_sql(statement)
 
 
-def test_catalog_read_and_write_obey_restore_gate_and_strict_queries(catalog, monkeypatch):
+def test_catalog_read_and_write_obey_restore_gate_and_strict_queries(catalog):
     m = catalog
     error(m.client.get(BASE + '/courses', params=[('limit', '1'), ('limit', '2')]), 422, 'VALIDATION_FAILED')
     error(m.client.get(BASE + '/courses', params={'limit': 101}), 422, 'VALIDATION_FAILED')
     error(m.client.get(BASE + '/me', params={'owner_id': str(m.uid)}), 422, 'VALIDATION_FAILED')
-    monkeypatch.setattr(m.deletion, 'ready', False)
+    m.deletion.reconcile(admit=False)
     error(m.client.get(BASE + '/courses'), 503, 'SERVICE_DISABLED')
     error(patch(m, '/me', dict(base_revision=1, nickname='Synthetic')), 503, 'SERVICE_DISABLED')

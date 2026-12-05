@@ -13,6 +13,18 @@ def token_digest(token: str) -> bytes:
     return hashlib.sha256(token.encode("utf-8")).digest()
 
 
+def dispatch_verification(repository: IdentityRepository, adapter: VerificationMail) -> bool:
+    token = secrets.token_urlsafe(32)
+    digest = token_digest(token)
+    claim = repository.claim_mail(digest)
+    if claim is None:
+        return False
+    # Commit the lease before delivery, finish only after the adapter accepts it.
+    adapter.send_verification(claim["normalized_email"], token)
+    repository.complete_mail(claim, digest)
+    return True
+
+
 class IdentityService:
     def __init__(self, repository: IdentityRepository, hasher: PasswordHasher, *,
                  admin_reauthentication_window: timedelta,
@@ -71,16 +83,7 @@ class IdentityService:
         self.repository.record_receipt(receipt)
 
     def dispatch_mail(self, adapter: VerificationMail) -> bool:
-        token = secrets.token_urlsafe(32)
-        digest = token_digest(token)
-        claim = self.repository.claim_mail(digest)
-        if claim is None:
-            return False
-        # The committed reference/lease is recoverable. Secrets exist only in
-        # worker memory and the explicit capture adapter, never durable outbox.
-        adapter.send_verification(claim["normalized_email"], token)
-        self.repository.complete_mail(claim, digest)
-        return True
+        return dispatch_verification(self.repository, adapter)
 
     def activate(self, token, *, receipt=None):
         return self.repository.activate(token_digest(token), **({} if receipt is None else {"receipt": receipt}))

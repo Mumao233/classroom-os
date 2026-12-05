@@ -274,11 +274,6 @@ class _SystemIdentity:
     def audit(self):
         return self._call('SELECT classroom_web_deletion_audit() AS audit')[0]['audit']
 
-    @staticmethod
-    def _feedback_admission(connection, ready):
-        if connection.scalar(text("SELECT to_regprocedure('public.classroom_web_feedback_admit(boolean)')")) is not None:
-            connection.execute(text('SELECT public.classroom_web_feedback_admit(:ready)'), {'ready': ready})
-
     def dispose(self):
         self.engine.dispose()
 
@@ -287,9 +282,34 @@ class PgDeletionQueue(_SystemIdentity):
     """Lease-fenced physical deletion queue; sees identifiers and object keys only."""
     GROUP = 'classroom_web_deletion_worker'
 
-    def publish_feedback_admission(self, ready):
+    def close_admission(self):
         with self._session() as connection:
-            self._feedback_admission(connection, ready)
+            return connection.scalar(text('SELECT public.classroom_web_close_deletion_gate()::text'))
+
+    def open_admission(self, verification):
+        with self._session() as connection:
+            return connection.scalar(text('SELECT public.classroom_web_open_deletion_gate(CAST(:id AS xid8))'),
+                                     {'id': verification}) is True
+
+    def admission(self):
+        """The verification that is open now, or None; a reopened gate has another one."""
+        with self._session() as connection:
+            return connection.scalar(text('SELECT public.classroom_web_deletion_admission()'))
+
+    def witness(self, stated=None):
+        """Record the head an operator states, or return the last one they stated."""
+        if stated is not None:
+            self._call('SELECT public.classroom_web_state_ledger_witness(:generation,:hash)',
+                       generation=stated[0], hash=stated[1])
+            return stated
+        rows = self._call('SELECT * FROM public.classroom_web_ledger_witness()')
+        return (rows[0]['generation'], rows[0]['entry_hash']) if rows else None
+
+    def unaccepted(self, limit=50, after=None):
+        """Local revocations that the ledger has not recorded yet, in a circle that starts behind ``after``."""
+        return self._call('''SELECT * FROM classroom_web_deletion_ledger_state() WHERE ledger_generation IS NULL
+                             ORDER BY request_id <= CAST(:after AS uuid), request_id LIMIT :limit''',
+                          limit=limit, after=after)
 
     def portable_maintenance(self):
         return dict(self._call('SELECT * FROM classroom_web_portable_gate()')[0])
@@ -367,7 +387,7 @@ class PgRestoreOperator(_SystemIdentity):
 
     def seal(self):
         with self._session() as connection:
-            self._feedback_admission(connection, False)
+            connection.execute(text('SELECT public.classroom_web_close_deletion_gate()::text'))
             return connection.scalar(text('SELECT classroom_web_restore_seal()'))
 
     def block(self, owners):
