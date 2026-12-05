@@ -4,6 +4,7 @@ import { useMutation } from '@tanstack/react-query';
 import type { components } from '../../generated/openapi';
 import { describeError, isConflict, useAppData, useDevices, useDeviceSessions, useInvalidateAccount, useMe, useMeta, usePreferences, useQuota } from '../../features/data';
 import { formatDateTime } from '../../domain/dashboard';
+import { DataExport } from './DataExport';
 import { Badge, DataSourceNote, Empty, Loading, OfflineBanner, PageHeading, QueryError } from '../common';
 import shell from '../../app/Shell.module.css';
 import styles from '../pages.module.css';
@@ -37,7 +38,7 @@ export function Settings({ theme, setTheme, effects, setEffects }: { theme: Them
         {section === 'ai' && <AiPreferences />}
         {section === 'usage' && <Usage />}
         {section === 'storage' && <NotYet title="数据与缓存" pr="PR-08a" text="学习缓存、未同步草稿和待上传音频将分三类显示字节数、最早风险和清理影响。可信设备加密缓存尚未启用，本设备当前不保存任何私人学习缓存。" />}
-        {section === 'data' && <NotYet title="导入导出" pr="PR-11b" text="课堂包导入、导出由服务端任务执行，尚未开放。不会在浏览器中执行包内内容。" />}
+        {section === 'data' && <><DataExport /><NotYet title="导入课堂包" pr="PR-12a" text="课堂包导入由服务端任务执行，尚未在本页开放。不会在浏览器中执行包内内容。" /></>}
         {section === 'privacy' && <NotYet title="删除与隐私" pr="PR-11b" text="账号删除需先查看服务端计算的影响范围并重新验证身份，尚未在本页开放。课程与学期的删除在课程页中进行。" />}
         {section === 'about' && <About />}
       </div>

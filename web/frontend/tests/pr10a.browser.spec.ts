@@ -242,12 +242,12 @@ test.describe('PR-10a classroom', () => {
     await expect(page.getByRole('link', { name: '查看课堂记录' })).toBeVisible();
   });
 
-  test('an unknown result can only be reconciled, never retried (UI-CLASS-10)', async ({ page }) => {
+  test('an unknown result is reconciled without sending, and never retried before the billing risk is accepted', async ({ page }) => {
     await ready(page);
     await spa(page, `/classrooms/${UNKNOWN_AI_CLASS}/processing`);
     const unknown = page.getByTestId('task-list').locator('li[data-task-state="unknown"]');
     await expect(unknown).toContainText('结果未知，可能已计费');
-    await expect(page.getByRole('button', { name: /重试/ })).toHaveCount(0);
+    await expect(unknown.getByRole('button', { name: '重试' })).toBeDisabled();
     await unknown.getByRole('button', { name: '核对结果' }).click();
     await expect(unknown.getByRole('status')).toContainText('没有重新发送请求');
     await expect(unknown).toHaveAttribute('data-task-state', 'unknown');

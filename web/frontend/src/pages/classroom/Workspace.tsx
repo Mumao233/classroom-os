@@ -61,39 +61,36 @@ export function Workspace({ panels, focus }: { panels: Record<PanelKey, ReactNod
       {panels[key]}
     </section>;
 
-  let body: ReactNode;
+  // Every layout is the same list in the same element, so a panel keeps its dialog, request and open source when the layout changes.
+  const tabs = <T extends PanelKey>(keys: readonly T[], current: T, select: (key: T) => void, label: string, style?: CSSProperties) =>
+    <div key="tabs" className={styles.tabs} style={style} role="tablist" aria-label={label}>{keys.map(key => <button key={key} type="button" role="tab" aria-selected={current === key} className={`${styles.tab} ${current === key ? styles.tabActive : ''}`} onClick={() => select(key)}>{TITLES[key]}</button>)}</div>;
+  const items: ReactNode[] = [];
+  let columnStyle: CSSProperties | undefined;
+  const hidden = mode === 'three' ? (['explanation', 'qa'] as const).filter(key => prefs.collapsed[key]) : [];
   if (mode === 'three' && widths) {
-    const { collapsed } = prefs;
-    const visible = (['transcript', 'explanation', 'qa'] as const).filter(key => key === 'transcript' || !collapsed[key]);
-    const columns: ReactNode[] = [];
+    const visible = (['transcript', 'explanation', 'qa'] as const).filter(key => key === 'transcript' || !prefs.collapsed[key]);
     visible.forEach((key, index) => {
-      if (index > 0) columns.push(<span key={`sep-${key}`} className={styles.row}>{separator(visible[index - 1]!, key)}</span>);
-      columns.push(section(key, true, { flex: `0 0 ${widths[key]}px`, width: widths[key] }, key !== 'transcript' && <button type="button" className={styles.buttonGhost} onClick={() => collapse(key, true)}>折叠</button>));
+      if (index > 0) items.push(<span key={`sep-${key}`} className={styles.row}>{separator(visible[index - 1]!, key)}</span>);
+      items.push(section(key, true, { flex: `0 0 ${widths[key]}px`, width: widths[key] }, key !== 'transcript' && <button type="button" className={styles.buttonGhost} onClick={() => collapse(key, true)}>折叠</button>));
     });
-    const hidden = (['explanation', 'qa'] as const).filter(key => collapsed[key]);
-    body = <>
-      <div className={styles.columns} data-testid="classroom-columns">{columns}{hidden.map(key => section(key, false))}</div>
-      <div className={styles.row} style={{ marginTop: '.5rem' }}>
-        {hidden.map(key => <button key={key} type="button" className={styles.buttonSecondary} onClick={() => collapse(key, false)}>展开{TITLES[key]}</button>)}
-        <button type="button" className={styles.buttonGhost} onClick={() => setPrefs(defaultLayout())}>重置布局</button>
-      </div>
-    </>;
+    items.push(...hidden.map(key => section(key, false)));
   } else if (mode === 'two') {
-    body = <div className={styles.columns} data-testid="classroom-columns" style={{ gap: 12 }}>
-      {section('transcript', true, { flex: '1 1 58%', minWidth: MIN_WIDTH.transcript })}
-      <div className={styles.column} style={{ flex: '1 1 42%', minWidth: Math.max(MIN_WIDTH.explanation, MIN_WIDTH.qa) }}>
-        <div className={styles.tabs} role="tablist" aria-label="辅助面板">{(['explanation', 'qa'] as const).map(key => <button key={key} type="button" role="tab" aria-selected={auxTab === key} className={`${styles.tab} ${auxTab === key ? styles.tabActive : ''}`} onClick={() => setAuxTab(key)}>{TITLES[key]}</button>)}</div>
-        {section('explanation', auxTab === 'explanation')}
-        {section('qa', auxTab === 'qa')}
-      </div>
-    </div>;
+    columnStyle = { display: 'grid', gridTemplateColumns: `minmax(${MIN_WIDTH.transcript}px, 58fr) minmax(${Math.max(MIN_WIDTH.explanation, MIN_WIDTH.qa)}px, 42fr)`, gridTemplateRows: 'auto 1fr', columnGap: 12, rowGap: 0 };
+    const side: CSSProperties = { gridColumn: 2, gridRow: 2 };
+    items.push(section('transcript', true, { gridColumn: 1, gridRow: '1 / span 2' }), tabs(['explanation', 'qa'], auxTab, setAuxTab, '辅助面板', { gridColumn: 2, gridRow: 1 }),
+      section('explanation', auxTab === 'explanation', side), section('qa', auxTab === 'qa', side));
   } else {
     // Focus mode keeps only the transcript visible; the other panels stay mounted but hidden.
     const current = focus ? 'transcript' : tab;
-    body = <div data-testid="classroom-columns">
-      {!focus && <div className={styles.tabs} role="tablist" aria-label="课堂面板">{(['transcript', 'explanation', 'qa'] as const).map(key => <button key={key} type="button" role="tab" aria-selected={tab === key} className={`${styles.tab} ${tab === key ? styles.tabActive : ''}`} onClick={() => setTab(key)}>{TITLES[key]}</button>)}</div>}
-      {(['transcript', 'explanation', 'qa'] as const).map(key => section(key, current === key))}
-    </div>;
+    if (!focus) items.push(tabs(['transcript', 'explanation', 'qa'], tab, setTab, '课堂面板'));
+    items.push(...(['transcript', 'explanation', 'qa'] as const).map(key => section(key, current === key)));
   }
+  const body = <>
+    <div className={mode === 'one' ? undefined : styles.columns} style={columnStyle} data-testid="classroom-columns">{items}</div>
+    {mode === 'three' && <div className={styles.row} style={{ marginTop: '.5rem' }}>
+      {hidden.map(key => <button key={key} type="button" className={styles.buttonSecondary} onClick={() => collapse(key, false)}>展开{TITLES[key]}</button>)}
+      <button type="button" className={styles.buttonGhost} onClick={() => setPrefs(defaultLayout())}>重置布局</button>
+    </div>}
+  </>;
   return <div ref={ref} className={`${styles.workspace} ${focus ? styles.focusTranscript : ''}`} data-layout={mode} data-container-width={width}>{body}</div>;
 }

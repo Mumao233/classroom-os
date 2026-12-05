@@ -1,4 +1,4 @@
-import { CaptureError, matchesReceipt, sha256 } from './ports';
+import { CaptureError, manifestSha256, matchesReceipt, sha256 } from './ports';
 import type { Ancestry, CaptureSchemas, CaptureTransport, Lease, PendingChunk, Receipt, RecordingCachePort } from './ports';
 
 export interface CaptureState {
@@ -18,6 +18,7 @@ export interface CaptureState {
 export class CaptureRuntime {
   private state: CaptureState | null = null;
   private tail = Promise.resolve();
+  private uploads = Promise.resolve();
   private recoveryToken: string | undefined;
   private queuedBytes = 0;
   private readonly ancestry: Ancestry;
@@ -112,23 +113,31 @@ export class CaptureRuntime {
     }).finally(() => { this.queuedBytes -= copy.length; });
   }
 
-  uploadPending(): Promise<void> {
-    return this.serial(async () => {
-      const initial = this.current();
-      await this.cleanup();
-      if (['recovery', 'stopped'].includes(initial.phase) && !this.recoveryToken) throw new CaptureError('RECOVERY_AUTHORIZATION_REQUIRED');
-      for (const chunk of [...initial.pending]) {
-        const bytes = await this.cache.readRecording(chunk.descriptor);
-        if (!bytes) throw new CaptureError('LOCAL_CHUNK_MISSING');
-        if (bytes.length !== chunk.descriptor.byte_length || await sha256(bytes) !== chunk.descriptor.sha256) throw new CaptureError('LOCAL_CHUNK_CORRUPT');
-        const receipt = await this.transport.upload(chunk, bytes, this.current().lease, this.recoveryToken);
+  /** At most `limit` chunks per call. One upload runs at a time, and recording goes on while the network is slow. */
+  uploadPending(limit = Infinity): Promise<void> {
+    const result = this.uploads.then(async () => {
+      const batch = await this.serial(async () => { await this.cleanup(); return this.current().pending.slice(0, limit); });
+      for (const chunk of batch) {
+        const { bytes, lease, token } = await this.serial(async () => {
+          const state = this.current();
+          if (['recovery', 'stopped'].includes(state.phase) && !this.recoveryToken) throw new CaptureError('RECOVERY_AUTHORIZATION_REQUIRED');
+          const stored = await this.cache.readRecording(chunk.descriptor);
+          if (!stored) throw new CaptureError('LOCAL_CHUNK_MISSING');
+          if (stored.length !== chunk.descriptor.byte_length || await sha256(stored) !== chunk.descriptor.sha256) throw new CaptureError('LOCAL_CHUNK_CORRUPT');
+          return { bytes: stored, lease: state.lease, token: this.recoveryToken };
+        });
+        const receipt = await this.transport.upload(chunk, bytes, lease, token);
         if (!matchesReceipt(chunk.descriptor, receipt)) throw new CaptureError('INVALID_DURABLE_ACK');
-        // First persist the authoritative receipt progress, then let the cache remove confirmed bytes.
-        await this.persist({ ...this.current(), pending: this.current().pending.filter(item => item.descriptor.seq !== chunk.descriptor.seq),
-          cleanup: [...this.current().cleanup, receipt] });
-        await this.cleanup();
+        await this.serial(async () => {
+          // First persist the authoritative receipt progress, then let the cache remove confirmed bytes.
+          await this.persist({ ...this.current(), pending: this.current().pending.filter(item => item.descriptor.seq !== chunk.descriptor.seq),
+            cleanup: [...this.current().cleanup, receipt] });
+          await this.cleanup();
+        });
       }
     });
+    this.uploads = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   private async cleanup(): Promise<void> {
@@ -154,6 +163,11 @@ export class CaptureRuntime {
   private async halt(phase: 'paused' | 'stopped'): Promise<void> {
     this.state = { ...this.current(), phase };
     await this.persist(this.state);
+  }
+
+  /** Stop recording locally only; the caller sends the server command itself (features/classroom.ts). */
+  suspend(phase: 'paused' | 'stopped'): Promise<void> {
+    return this.serial(async () => { if (this.current().phase !== 'stopped') await this.halt(phase); });
   }
 
   private commandBody(): CaptureSchemas['CaptureCommand'] {
@@ -206,8 +220,7 @@ export class CaptureRuntime {
 
   private async manifestHash(): Promise<string> {
     const state = this.current();
-    return sha256(new TextEncoder().encode(JSON.stringify({ epoch: state.lease.capture_epoch_id,
-      lastSeq: Math.max(0, state.nextSeq - 1), lastSample: state.nextSample })));
+    return manifestSha256(state.lease.capture_epoch_id, Math.max(0, state.nextSeq - 1), state.nextSample);
   }
 
   stop(): Promise<CaptureSchemas['AudioManifest']> {

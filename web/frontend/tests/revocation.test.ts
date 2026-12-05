@@ -226,6 +226,8 @@ describe('scenario 5 · one mechanism covers 09b, 10a and 10b projections', () =
       client.setQueryData(key(kind, 'c2'), page([{ id: `${kind}-2`, class_session_id: 'c2' }]));
     }
     client.setQueryData(key('transcript', 'c1'), { segments: [] });
+    client.setQueryData(key('question', 'c1', 'q1'), { id: 'q1', answer_markdown: 'private' });
+    client.setQueryData(key('question', 'c2', 'q2'), { id: 'q2', answer_markdown: 'kept' });
     client.setQueryData(key('class-segments', 'c1'), []);
     // 10b: review library, documents, revisions, snapshots, segments
     client.setQueryData(key('review-library', {}), page([{ id: 'd1', class_session_id: 'c1' }, { id: 'd2', class_session_id: 'c2' }]));
@@ -243,7 +245,8 @@ describe('scenario 5 · one mechanism covers 09b, 10a and 10b projections', () =
     expect(ids(client, 'semesters')).toEqual(['s2']);
     expect(ids(client, 'courses', {})).toEqual(['k2']);
     expect((client.getQueryData(['account', 'A', 'courses', 1]) as { items: Array<{ id: string }> }).items.map(item => item.id)).toEqual(['k2']);
-    for (const parts of [['course', 'k1'], ['materials', 'k1'], ['class-session', 'c1'], ['transcript', 'c1'], ['class-segments', 'c1'], ['review-document', 'd1'], ['review-revisions', 'd1'], ['source-snapshot', 'p1'], ['transcript-segments', 'transcript-versions-1']]) {
+    expect(client.getQueryData(key('question', 'c2', 'q2'))).toBeDefined();
+    for (const parts of [['course', 'k1'], ['materials', 'k1'], ['class-session', 'c1'], ['transcript', 'c1'], ['question', 'c1', 'q1'], ['class-segments', 'c1'], ['review-document', 'd1'], ['review-revisions', 'd1'], ['source-snapshot', 'p1'], ['transcript-segments', 'transcript-versions-1']]) {
       expect(client.getQueryData(key(...parts)), parts.join('/')).toBeUndefined();
     }
     for (const kind of ['marks', 'tasks', 'questions', 'slides', 'audio-manifests', 'transcript-versions']) {

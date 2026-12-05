@@ -7,8 +7,10 @@ import {
   audioState, formatMs, kindLabel, lineDiff, markdownBlocks, newestFirst, readingRevision, resolveSource, revisionRole, revisionText, roleLabel, sourceStatusText,
   type Block, type Doc, type Revision,
 } from '../../domain/review';
+import { coverageNotes } from '../../domain/classroom';
 import { describeError, isConflict, readableCache, ReadOnlyWhile, useAppData, useCourse, useInvalidateAccount, usePreferences } from '../../features/data';
 import { personalEditorAccess } from '../../features/revocation';
+import { Citations } from '../Citations';
 import { isDefinitiveRejection, useClassSession, useClassroomShell, useDraft, useMarks, useSlides } from '../../features/classroom';
 import { useClassSegments, useReadingMemory, useReviewDocument, useReviewRevisions, useSourceSnapshot } from '../../features/review';
 import { DataSourceNote, OfflineBanner } from '../common';
@@ -204,7 +206,7 @@ function ReadingArea({ area, doc, revision, role, showSources, setShowSources, m
       <div ref={reader} className={styles.reader} style={{ fontSize: font }} tabIndex={0} role="region" aria-label="正文" onScroll={onScroll} data-testid="reader">
         {sections.length > 0 ? sections.map((section, index) => <section key={index} id={`section-${index}`}>
           <h2>{section.title}</h2><p>{section.body}</p>{section.supplement && <p className={pages.muted}>{section.supplement}</p>}
-          <SourceLabels ids={section.source_ids} missing={section.missing} />
+          <SourceLabels revision={revision} ids={section.source_ids} missing={section.missing} />
         </section>) : <Markdown blocks={markdownBlocks(revision.body_markdown)} />}
         {revision.personal_note && <p className={pages.muted}>备注：{revision.personal_note}</p>}
       </div>
@@ -220,13 +222,11 @@ function Markdown({ blocks }: { blocks: Block[] }) {
     : block.type === 'list' ? <ul key={index}>{block.items.map((item, i) => <li key={i}>{item}</li>)}</ul> : <p key={index}>{block.text}</p>)}</>;
 }
 
-/** Labels are shown verbatim: 0.3.0 does not map S/P labels to snapshot refs (gap §3.1). */
-function SourceLabels({ ids, missing }: { ids: readonly string[]; missing: readonly string[] }) {
-  if (!ids.length && !missing.length) return null;
-  return <p className={pages.small}>
-    {ids.length > 0 && <>来源标签：{ids.map(id => <span key={id} className={styles.sourceTag}>{id}</span>)}</>}
-    {missing.length > 0 && <span className={pages.warning}> 缺失：{missing.join('；')}</span>}
-  </p>;
+function SourceLabels({ revision, ids, missing }: { revision: Revision; ids: readonly string[]; missing: readonly string[] }) {
+  return <>
+    <Citations snapshotId={revision.source_snapshot_id} aliases={ids} label="来源标签" />
+    {missing.length > 0 && <p className={`${pages.small} ${pages.warning}`}>缺失：{missing.join('；')}</p>}
+  </>;
 }
 
 /** UI-REVIEW-05: one card at a time; reveal, previous/next, sources, "没懂" mark; never padded. */
@@ -265,7 +265,7 @@ function CardDeck({ doc, revision, cards }: { doc: Doc; revision: Revision; card
       {revealed ? <div className={styles.cardBack} data-testid="card-back"><p style={{ margin: 0 }}>{card.back}</p>{card.supplement && <p className={pages.muted}>{card.supplement}</p>}
         {card.english && <p className={pages.small}>{card.english}{card.english_meaning ? ` · ${card.english_meaning}` : ''}</p>}</div>
         : <button type="button" className={pages.button} onClick={() => setRevealed(true)}>揭晓答案</button>}
-      <SourceLabels ids={card.source_ids} missing={card.missing} />
+      <SourceLabels key={position} revision={revision} ids={card.source_ids} missing={card.missing} />
     </article>
     <div className={pages.row} style={{ marginTop: 10 }}>
       <button type="button" className={pages.buttonSecondary} disabled={index === 0} onClick={() => go(index - 1)}>上一张</button>
@@ -294,8 +294,8 @@ function SourcePanel({ revision, session, classId }: { revision: Revision; sessi
         : snapshot.isPending || segments.isPending ? <p role="status" className={pages.muted}>正在读取来源…</p>
           : <>
             <p className={pages.small}>冻结于 {snapshot.data.created_at.slice(0, 16).replace('T', ' ')} · 范围 {formatMs(snapshot.data.start_ms)}–{formatMs(snapshot.data.end_ms)}{snapshot.data.scope_complete ? '' : ' · 部分范围'}</p>
-            {snapshot.data.missing_reasons.length > 0 && <p className={`${pages.small} ${pages.warning}`}>未纳入：{snapshot.data.missing_reasons.join('；')}</p>}
-            <p className={`${pages.small} ${pages.muted}`}>正文里的来源标签（S…/P…）与下面的引用还没有正式对应关系，这里列出整份快照。</p>
+            {coverageNotes(snapshot.data.missing_reasons).length > 0 && <p className={`${pages.small} ${pages.warning}`}>范围说明：{coverageNotes(snapshot.data.missing_reasons).join('；')}</p>}
+            <p className={`${pages.small} ${pages.muted}`}>这里列出生成时冻结的全部来源；正文里的来源标签可以直接点开。</p>
             {snapshot.data.source_refs.map((ref, index) => {
               const resolved = resolveSource(ref, { segments: segments.data ?? [], slides: slides.data?.items ?? [], marks: marks.data?.items ?? [] }, snapshot.data.created_at);
               return <div key={`${ref.kind}-${ref.id}-${index}`} className={`${styles.sourceItem} ${resolved.state !== 'current' ? styles.changed : ''}`} data-source-state={resolved.state} data-testid="source-item">

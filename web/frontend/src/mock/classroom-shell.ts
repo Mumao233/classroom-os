@@ -1,9 +1,11 @@
 import { createDraftStore } from '../domain/classroom';
+import type { components } from '../generated/openapi';
 import type { BoundCapture, ClassroomShell, PendingCommand, PendingStop } from '../features/classroom';
-import { meta } from './fixtures';
 import type { createMockRuntime } from './runtime';
 import { ensureMockDemoClassroom, mockCaptureAdmits, setMockDurable } from './start';
 
+type Lease = components['schemas']['CaptureLease'];
+const binding = (lease: Lease) => ({ captureEpochId: lease.capture_epoch_id, fenceToken: lease.fence_token });
 type MockRuntime = ReturnType<typeof createMockRuntime>;
 /** The PR-09a runtime numbers its synthetic chunks from 1; the contract's chunk sequence starts at 0. */
 const serverSeq = (runtimeSeq: number) => Math.max(0, runtimeSeq - 1);
@@ -45,15 +47,13 @@ export function createMockClassroomShell(runtime: MockRuntime, now: () => number
   const epochsOf = (classId: string) => [...new Set(runtime.getState().durableUploads.filter(item => item.classSessionId === classId).map(item => item.captureEpochId))];
   return {
     deviceId: DEVICE[runtime.getState().account ?? 'A'],
-    consent: { microphone: meta.capture_consents.microphone.version, recovery: meta.capture_consents.recovery.version, asr: meta.capture_consents.asr.version },
     drafts,
     now,
     capture: {
       bound,
-      start: (classId, lease) => { offsets.set(lease.captureEpochId, lease.timelineOffsetMs); return runtime.acquireMockLease(classId, lease) && runtime.start(); },
+      start: (classId, lease) => { offsets.set(lease.capture_epoch_id, lease.timeline_offset_ms); return runtime.acquireMockLease(classId, binding(lease)) && runtime.start(); },
       pause: () => runtime.pause(),
-      rebind: lease => { offsets.set(lease.captureEpochId, lease.timelineOffsetMs); return runtime.rebindMockLease(lease); },
-      resume: lease => { offsets.set(lease.captureEpochId, lease.timelineOffsetMs); return runtime.rebindMockLease(lease) && runtime.resume(); },
+      resume: lease => { offsets.set(lease.capture_epoch_id, lease.timeline_offset_ms); return runtime.rebindMockLease(binding(lease)) && runtime.resume(); },
       // Capture clock: the epoch's timeline offset plus the samples captured in it (16 kHz).
       positionMs: classId => { const capture = bound(); return capture && capture.classId === classId ? (offsets.get(capture.captureEpochId) ?? 0) + Math.floor(capture.lastSample / 16) : null; },
       stopLocal: () => { const capture = bound(); if (capture) stopped.add(capture.classId); runtime.stop(); changed(); },

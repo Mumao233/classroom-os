@@ -1,0 +1,6 @@
+.citations { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 6px; font-size: 13px; color: var(--color-text-secondary); }
+.tag { min-width: 32px; min-height: 28px; padding: 0 8px; border: 1px solid var(--color-control-border); border-radius: 999px; background: transparent; color: var(--color-text-secondary); font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
+.tag[aria-expanded='true'] { border-color: var(--color-primary); color: var(--color-primary); }
+.source { flex-basis: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--color-border); border-radius: 12px; overflow-wrap: anywhere; }
+.source p { margin: 0; }
+.source blockquote { margin: 4px 0 0; color: var(--color-text); }

@@ -138,7 +138,7 @@ export function seedClassroom(sessionIds: { ended: string; uploadFailed: string;
     anchor: { kind: 'source', source_ref: { kind: 'transcript_segment', id: uuid('73000000', 3), revision_id: uuid('73100000', 3), content_sha256: hex(3) } } });
   store.assets.push({ id: uuid('77000000', 1), revision: 1, created_at: created, updated_at: created, class_session_id: sessionIds.ended, kind: 'slide', sha256: MOCK_SLIDE_SHA256, byte_length: 10, mime_type: 'image/png', state: 'available', expires_at: null });
   store.slides.push({ id: uuid('76000000', 1), revision: 1, created_at: created, updated_at: created, class_session_id: sessionIds.ended, asset_id: uuid('77000000', 1), version_id: uuid('76100000', 1), title: '板书：特征多项式（合成）', start_ms: 40_000, end_ms: null, rotation: '0', removed: false });
-  store.tasks.push(task({ id: uuid('78000000', 1), classId: sessionIds.unknownAi, kind: 'review_summary', state: 'unknown', created: '2026-10-24T03:00:00Z', mayHaveCharged: true, providerOutcome: 'unknown', snapshotId: uuid('79000000', 1) }));
+  store.tasks.push(task({ id: uuid('78000000', 1), classId: sessionIds.unknownAi, kind: 'review_summary', state: 'unknown', created: '2026-10-24T03:00:00Z', mayHaveCharged: true, providerOutcome: 'unknown', snapshotId: uuid('79000000', 1), attemptId: uuid('78100000', 1) }));
   // Its frozen plan, so the snapshot resolves (a completion notice stays visible while its sources do). It froze
   // no segment or slide of the synthetic classroom; its task link stays unset so retries and results are unchanged.
   const frozen: S['SourceSnapshot'] = { id: uuid('79000000', 1), class_session_id: sessionIds.unknownAi, snapshot_sha256: hex(4095), source_refs: [], items: [], start_ms: null, end_ms: null, scope_complete: true, missing_reasons: [], created_at: '2026-10-24T03:00:00Z' };
@@ -656,6 +656,23 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
       if (!found) return h.error(404, 'NOT_FOUND', '任务不存在');
       if (!only(body, ['reason', 'confirm_duplicate_billing', 'original_attempt_id']) || typeof body.reason !== 'string' || body.reason.trim().length === 0 || body.reason.length > 500
         || typeof body.confirm_duplicate_billing !== 'boolean' || !isUuid(body.original_attempt_id)) return h.error(400, 'VALIDATION_FAILED', '重试请求无效');
+      if (found.kind === 'ai_question' || found.kind === 'ai_explanation' || found.kind === 'review_summary') {
+        // Failed or unknown, once per attempt, and only with the billing risk accepted when there is one.
+        if ((found.state !== 'failed' && found.state !== 'unknown') || found.attempt_id !== body.original_attempt_id || store.tasks.some(item => item.parent_task_id === found.id))
+          return h.error(409, 'REVISION_CONFLICT', '这次尝试不能再重试', found.revision);
+        if ((found.may_have_charged || found.state === 'unknown') && body.confirm_duplicate_billing !== true) return h.error(422, 'VALIDATION_FAILED', '原请求可能已收费，重试需要确认可能重复计费');
+        const bucket = found.kind === 'review_summary' ? undefined : host.quota().buckets.find(item => item.kind === 'interactive_month_count');
+        const units = originPlan(store, found)?.plan.quota_units ?? 1;
+        if (bucket && bucket.remaining < units) return h.error(409, 'QUOTA_EXCEEDED', '本月额度已用完');
+        const created = h.now();
+        const next: S['Task'] = { ...task({ id: h.newId(), classId: found.class_session_id!, kind: found.kind, state: 'queued', created, snapshotId: found.source_snapshot_id, attemptId: h.newId(), maximum: found.maximum_cost_microyuan }), parent_task_id: found.id };
+        store.tasks.push(next);
+        if (bucket) { bucket.remaining -= units; bucket.reserved += units; store.reservations.set(next.id, { bucket: bucket.kind, units, phase: 'reserved' }); }
+        const asked = host.questionOf(found.id);
+        if (asked) host.addQuestion({ ...asked, id: h.newId(), revision: 1, created_at: created, updated_at: created, task_id: next.id, answer_markdown: null, state: 'queued', understood: false, cited_source_ids: [] });
+        syncAi(store, host, h, found.class_session_id!);
+        return ok(next, 202);
+      }
       if (found.kind !== 'asr_retranscribe' || found.state !== 'unknown' || found.provider_outcome !== 'unknown') return h.error(409, 'VALIDATION_FAILED', '只有结果未知的重新转写可以重试');
       if (store.tasks.some(item => item.parent_task_id === found.id)) return h.error(409, 'VALIDATION_FAILED', '这次尝试已经有重试任务');
       if (found.attempt_id !== body.original_attempt_id) return h.error(409, 'VALIDATION_FAILED', '重试必须指明原尝试');
@@ -684,6 +701,16 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
       host.saveSession(next);
       return ok(next);
     });
+    case 'POST /exports': return h.idempotent(key, 'exports', body, () => {
+      if (!only(body, ['scope', 'scope_id', 'format', 'include_audio', 'allow_missing', 'confirmed_audio_privacy']) || !['account', 'course', 'class_session'].includes(String(body.scope)) || !isUuid(body.scope_id)
+        || !['json', 'markdown', 'zip'].includes(String(body.format)) || body.include_audio !== false || body.confirmed_audio_privacy !== false || typeof body.allow_missing !== 'boolean') return h.error(422, 'VALIDATION_FAILED', '导出请求无效');
+      if (body.scope === 'class_session' ? !findSession(body.scope_id) : body.scope === 'course' && !host.courseExists(body.scope_id)) return notFound();
+      const next: S['Task'] = { ...task({ id: h.newId(), classId: '', kind: 'export', state: 'succeeded', created: h.now(), snapshotId: null, maximum: '0' }), class_session_id: null, completed_units: 1, result_id: h.newId(), settled_cost_microyuan: '0' };
+      store.tasks.push(next);
+      return ok(next, 202);
+    });
+    // The preview makes no file.
+    case 'POST /media/:id/access': return store.tasks.some(item => item.kind === 'export' && item.result_id === id) ? h.error(503, 'SERVICE_DISABLED', '开发预览不生成导出文件') : h.error(404, 'NOT_FOUND', '文件不存在');
     case 'GET /tasks': {
       const classId = query.get('class_session_id');
       const state = query.get('state');
@@ -921,6 +948,8 @@ function planFor(store: ClassroomStore, host: ClassroomHost, h: ClassroomHelpers
   if (kind === 'ai_question' && (typeof body.question !== 'string' || body.question.trim().length === 0 || body.question.length > 2000)) return h.error(400, 'VALIDATION_FAILED', '请输入问题');
   // An explanation covers one of four selections; only the slides one sends images, and the server words the prompt.
   if (kind === 'ai_explanation' && (!['recent30', 'recent120', 'thought_group', 'slides'].includes(String(body.scope)) || 'question' in body || (body.include_images === true && body.scope !== 'slides'))) return h.error(400, 'VALIDATION_FAILED', '解释范围无效');
+  // A thought group is the named segments. Nothing in the transcript tells the server where one begins.
+  if (body.scope === 'thought_group' && !body.seen_sources.length) return h.error(409, 'SOURCE_UNAVAILABLE', '请先选定意群的字幕');
   if (body.scope === 'range' && !(nonNegative(body.start_ms) && nonNegative(body.end_ms) && (body.end_ms as number) > (body.start_ms as number))) return h.error(400, 'VALIDATION_FAILED', '范围需要起止时间');
   const quota = host.quota();
   const bucketKind = kind === 'review_summary' ? 'summary_month_count' : 'interactive_month_count';
@@ -934,7 +963,7 @@ function planFor(store: ClassroomStore, host: ClassroomHost, h: ClassroomHelpers
   const allFinals = store.segments.filter(item => item.class_session_id === classId && item.kind === 'machine' && item.status === 'final' && active.has(item.transcript_version_id));
   const finals = allFinals.filter(item => item.start_ms !== null);
   const latestEnd = Math.max(0, ...finals.map(item => item.end_ms ?? item.start_ms ?? 0));
-  const window = body.scope === 'recent30' ? 30_000 : body.scope === 'recent120' ? 120_000 : body.scope === 'thought_group' ? 45_000 : null;
+  const window = body.scope === 'recent30' ? 30_000 : body.scope === 'recent120' ? 120_000 : null;
   const anchor = nonNegative(body.anchor_ms) ? body.anchor_ms as number : latestEnd;
   let slides = store.slides.filter(item => item.class_session_id === classId && !item.removed);
   if (body.scope === 'slides') {
@@ -976,7 +1005,7 @@ function planFor(store: ClassroomStore, host: ClassroomHost, h: ClassroomHelpers
     // Interactive requests cite at most twelve sources. Images are never dropped silently.
     if (images > 12 || !body.accept_partial_scope) return h.error(409, 'CONTEXT_INSUFFICIENT', '所选范围超过 12 段来源，可以缩小范围，或明确选择只用最近的部分');
     selected = images === 12 ? [] : selected.slice(images - 12);
-    missing.push('只包含所选范围内最近的部分来源');
+    missing.push('entry_limit', 'partial_source_coverage');
   }
   if (missing.length && !body.accept_partial_scope) return h.error(409, 'SOURCE_UNAVAILABLE', `材料尚未齐全：${missing.join('；')}。可以等待，或明确选择按部分范围生成。`);
 
