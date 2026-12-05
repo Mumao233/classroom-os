@@ -46,6 +46,14 @@ app = create_app(auth=auth, contract=contract, origin=origin, deletion=deletion,
 - 列表排除撤权对象和祖先；移动后的课堂也检查原材料的归属链。每次续页重新校验账号、操作、父级、过滤和排序。15 分钟过期返回 409，签名或作用域错用返回 422。长中文名用名称摘要及最后一项 ID 续页，名称锚点已不可用时要求重读首页。
 - 回执的 `request_sha256` 是客户端可自行复算的普通 SHA-256，输入为 UTF-8 JSON `{"body":请求体,"target":路径参数}`，路径参数按 UUID 比较，写成小写带连字符的标准形式，键排序、无空白、Unicode 不转义、修订号保持任意大小的整数。回执只保存资源引用、父级 ID 和已应用修订。同键同体重放重新鉴权后读取该引用当前可读的结果。中途再编辑过的可变对象可返回新修订，材料仍返回当次不可变版本。同键异体返回 409。三个目录详情仅提供当前可用修订，陈旧修订返回 `REVISION_CONFLICT`。
 
+## 第 2 轮复审后的修改
+
+- 删除门在请求进入时检查一次；教材上传最长 30 秒，收完正文、开事务前再检查一次，已关闭则 503 `SERVICE_DISABLED`，不写入。
+- 回执摘要中的路径参数按 UUID 规范化，同键同体、仅大小写不同的重试得到原结果。
+- 搜索只在课堂详情也挂载时提供转写命中，避免命中后打不开。
+- `class_sessions.language` 增加 `BEFORE UPDATE OF language` 触发器，对所有数据库写入者执行与 PATCH 相同的历史检查。
+- 教材版本增加生成列 `body_bytes`（存储时计算），历史分页按它计算字节预算，不再为候选行序列化术语表。
+
 ## 迁移与回退
 
 `web/backend/migrations/versions/0020_catalog.{py,sql}` 接 `0019_search_operations`。在隔离来宾用项目已有 Alembic 配置升级到 `0020_catalog`。迁移身份需能覆盖所有 RLS 行、修改触发器及创建受限角色；PostgreSQL 需支持 ICU 的 `zh-CN` 排序。
