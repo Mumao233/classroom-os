@@ -312,7 +312,9 @@ def test_material_upload_rechecks_the_deletion_gate_after_the_body_arrives(catal
     asyncio.run(m.client.app(scope, receive, send))
     body = b''.join(message.get('body', b'') for message in sent)
     assert sent[0]['status'] == 503, body
-    assert json.loads(body)['error']['code'] == 'SERVICE_DISABLED'
+    # The shared gate (INT-3) sees admission withdrawn before the reply and cannot tell whether a
+    # write committed, so the client gets RESULT_UNKNOWN; the rows below show none did.
+    assert json.loads(body)['error']['code'] == 'RESULT_UNKNOWN'
     monkeypatch.undo()
     assert get(m, f'/courses/{m.course.id}')['revision'] == 1
     assert one(m, 'SELECT count(*) AS n FROM course_material_versions WHERE owner_id=:owner AND course_id=:course',
