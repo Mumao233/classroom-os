@@ -37,6 +37,10 @@ ALTER TABLE public.class_sessions ENABLE TRIGGER guard_class;
 ALTER TABLE public.class_sessions ALTER COLUMN language SET NOT NULL;
 ALTER TABLE public.class_sessions ADD CONSTRAINT ck_class_sessions_language CHECK (language IN ('auto','en','zh','mixed'));
 
+-- Material versions are immutable; their page cost is computed once, when stored.
+ALTER TABLE public.course_material_versions ADD COLUMN body_bytes bigint
+    GENERATED ALWAYS AS (octet_length(syllabus)+octet_length(glossary::text)) STORED;
+
 CREATE COLLATION public.catalog_zh_cn (provider=icu, locale='zh-CN');
 CREATE INDEX catalog_semester_page ON public.semesters(owner_id,created_at DESC,id) WHERE deleted_at IS NULL;
 CREATE INDEX catalog_course_name_page ON public.courses(owner_id,(archived_at IS NOT NULL),name COLLATE public.catalog_zh_cn,id)
@@ -186,3 +190,24 @@ $history$;
 ALTER FUNCTION public.classroom_web_catalog_has_history(uuid) OWNER TO classroom_web_catalog_history;
 REVOKE ALL ON FUNCTION public.classroom_web_catalog_has_history(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.classroom_web_catalog_has_history(uuid) TO classroom_web_runtime;
+
+-- The PATCH path checks history in Python; this applies the same rule to every
+-- database writer. A BEFORE UPDATE trigger runs while the classroom row is locked.
+CREATE FUNCTION public.classroom_web_guard_class_language() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $language$
+BEGIN
+  IF NEW.language IS DISTINCT FROM OLD.language THEN
+    IF OLD.started_at IS NOT NULL OR OLD.ended_at IS NOT NULL OR OLD.adopted_transcript_version_id IS NOT NULL
+        OR OLD.capture_status NOT IN ('not_started','idle') THEN
+      RAISE EXCEPTION 'classroom language is frozen' USING ERRCODE='23514';
+    END IF;
+    IF public.classroom_web_catalog_has_history(OLD.id) THEN
+      RAISE EXCEPTION 'classroom language is frozen' USING ERRCODE='23514';
+    END IF;
+  END IF;
+  RETURN NEW;
+END
+$language$;
+REVOKE ALL ON FUNCTION public.classroom_web_guard_class_language() FROM PUBLIC;
+CREATE TRIGGER guard_class_language BEFORE UPDATE OF language ON public.class_sessions
+  FOR EACH ROW EXECUTE FUNCTION public.classroom_web_guard_class_language();

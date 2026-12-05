@@ -85,7 +85,15 @@ review_worker = ReviewWorker(db, scheduler, FakeReviewProvider(), worker_id="int
 | 130 至 730 段，统计信息落后 70 至 130 行 | 0.6 至 1.1 秒 |
 | 515 段一次写入后立即请求，表从未 ANALYZE | 超过 5 秒，返回 503 `RESULT_UNKNOWN` |
 
-最后一种情况出现在一个事务内写入几百段（整段重转写）而 autovacuum 尚未处理时，autovacuum 默认每分钟检查一次。表已有统计信息、但一次落后几百段的情形没有测。长课用例因此在批量写入后先执行 ANALYZE。部署须保持 autovacuum 开启；若要消除这一窗口，可在重转写发布后执行 ANALYZE，或调整行级策略，本包未做。
+最后一种情况出现在一个事务内写入几百段（整段重转写）而 autovacuum 尚未处理时。现在重转写发布在同一事务末尾调用 `classroom_web_analyze_transcript_sources()`，刷新 `qa_sources`、`qa_source_versions` 的统计信息；ANALYZE 计入本事务新写的行，片段可见时统计已是新的。该函数由只有这两张表 MAINTAIN 权限的隔离角色 `classroom_web_statistics` 拥有，运行身份只能执行它。长课用例改为在写入事务中调用同一函数，不再用管理员 ANALYZE。部署仍须保持 autovacuum 开启。
+
+## 第 2 轮复审后的修改
+
+- AI 讲解要求删除服务已挂载且就绪，否则 503 `SERVICE_DISABLED`；`create_app()` 把共享删除服务交给问答服务。
+- 重试锁定任务与尝试后，若该尝试有已保存、未校验且无冲突的迟到回复，返回 409 `REVISION_CONFLICT`，须先 `reconcileTask` 在本地完成；校验为无效后可显式重试。重试入口统一规范化配置，价格 ID 可为 UUID 对象。
+- `GET /operations/{op_id}` 可查 `createSlide`、`updateSlide`、`updateQuestion` 的回执：重新授权课件版本及其图片、问题快照，只返回对象 ID 与当次修订。
+- ZIP 导入在发布时按导出的版本历史重建原生课件页，图片须是本次已校验的副本；没有版本证据的旧图片保持原样。
+- 任务列表先按本部署已挂载并开启的任务类型过滤候选行，学习类任务直接用对应仓库读取；每页做逐项授权的时间超过 150 毫秒即提前结束，游标指向最后检查的行，前端的逐页读取继续。这样一页持有会话行的时间受限，同账号其他请求不再等满 500 毫秒。未挂载的已知类型单项读取返回 503，缺失或无权仍为 404。
 
 ## 迁移与回退
 

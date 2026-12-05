@@ -24,7 +24,19 @@ def explanation(qa_api, billed_qa):
     api.service.config = billed_qa.config
     api.service.billing = billed_qa.billing
     api.fee_control = billed_qa.fee_control
+    # A ready deletion service, as create_app() supplies one when it is mounted.
+    api.service.deletion = SimpleNamespace(ready=True)
     return api
+
+
+def test_explanations_require_a_ready_deletion_service(explanation):
+    api = explanation
+    for deletion in (None, SimpleNamespace(ready=False)):
+        api.service.deletion = deletion
+        refused = prepare(api, body=request())
+        assert refused.status_code == 503 and refused.json()['error']['code'] == 'SERVICE_DISABLED'
+    api.service.deletion = SimpleNamespace(ready=True)
+    assert prepare(api, body=request()).status_code == 201
 
 
 def request(scope='recent30', **options):
@@ -71,10 +83,10 @@ def test_explanation_limits_the_chosen_segments_and_not_the_whole_class(explanat
             start = 200_000 + index*1_000
             last = repository.add_source(api.classroom.id, kind='transcript_segment', object_id=uuid4(),
                 text=f'Synthetic segment number {index}.', start_ms=start, end_ms=start+1_000)
-    # In operation autovacuum gathers these statistics within about a minute. Without any, the row policy of
-    # the source versions is planned as a check of every segment, and 500 of them exceed the request deadline.
-    with api.a.pg.admin.begin() as connection:
-        connection.execute(text('ANALYZE qa_sources, qa_source_versions'))
+        # As a retranscription publication does, in the same transaction and with the runtime's rights.
+        # Without statistics the row policy of the source versions is planned as a check of every
+        # segment, and 500 of them exceed the request deadline.
+        repository.refresh_statistics()
     chosen = prepare(api, body=request('thought_group', seen_sources=[ref]))
     assert chosen.status_code == 201 and chosen.json()['source_snapshot']['source_refs'] == [ref]
     # Thirty one-second segments exceed the twelve excerpts of one answer, which is a partial scope.

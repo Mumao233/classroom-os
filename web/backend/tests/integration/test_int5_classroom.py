@@ -31,6 +31,13 @@ from test_pr08c_jobs import PortableTaskWorker, enabled, enqueue_import, pack, r
 from test_realtime_asr import create, finish, live, run
 
 
+@pytest.fixture(autouse=True)
+def whole_pages(monkeypatch):
+    """Page contents in these tests do not depend on how fast the guest runs."""
+    from classroom_web.infrastructure import classroom_repository
+    monkeypatch.setattr(classroom_repository, 'PAGE_WORK_SECONDS', 60)
+
+
 @contextmanager
 def browser(m, **components):
     db = m.pg.db
@@ -108,6 +115,10 @@ def test_task_and_question_authority_replay_pagination_and_cas(d):
         assert conflict['code'] == 'REVISION_CONFLICT' and conflict['current_revision'] == winner['revision']
         assert response(patch(body), 200) == updated
         assert response(client.get(path), 200) == winner
+        with d.pg.db.transaction(owner) as tx:
+            from classroom_web.infrastructure.sync_repository import PgSyncRepository
+            recorded = PgSyncRepository(tx).receipt('updateQuestion', key)
+        assert (recorded['status'], recorded['object_id'], recorded['revision']) == ('applied', q['id'], updated['revision'])
         # The other account must fail even when it holds an authentic cursor/target.
         account_filter = {'state':'queued', 'limit':1}
         account_page = response(client.get(url, params=account_filter), 200)
@@ -239,6 +250,33 @@ def test_a_disabled_reader_hides_only_its_own_tasks_and_a_page_authorizes_a_clas
         assert response(refused, 503)['error']['code'] == 'SERVICE_DISABLED'
         with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
             assert PgQaRepository(tx).question(target)['understood'] is not True
+    # A reader this deployment does not mount is unavailable, not missing.
+    with browser(d) as client:
+        assert response(client.get(BASE+'/tasks/'+export['id']), 503)['error']['code'] == 'SERVICE_DISABLED'
+        assert response(client.get(BASE+'/tasks'), 200) == {'items': [], 'next_cursor': None}
+        assert response(client.get(BASE+'/tasks/'+str(uuid4())), 404)['error']['code'] == 'NOT_FOUND'
+
+
+def test_a_page_past_its_work_budget_ends_early_and_the_cursor_continues(d, monkeypatch):
+    from classroom_web.infrastructure import classroom_repository
+    seeded(d.pg, OwnerContext(d.uid), d)
+    tasks = [question(d)[0] for _ in range(3)]
+    with browser(d) as client:
+        url = BASE+'/tasks'
+        whole = response(client.get(url), 200)
+        assert [item['id'] for item in whole['items']] == [str(t.id) for t in reversed(tasks)]
+        monkeypatch.setattr(classroom_repository, 'PAGE_WORK_SECONDS', 0)
+        items, params, pages = [], {}, 0
+        while True:
+            page = response(client.get(url, params=params), 200)
+            pages += 1
+            # Each page stops after the first row it examines.
+            assert len(page['items']) <= 1
+            items.extend(page['items'])
+            if page['next_cursor'] is None:
+                break
+            params['cursor'] = page['next_cursor']
+        assert items == whole['items'] and pages >= 3
 
 
 def test_export_task_disappears_with_source(d, enabled):
