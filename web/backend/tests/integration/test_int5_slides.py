@@ -15,6 +15,7 @@ from classroom_web.application.portable_jobs import PortableTaskWorker
 from classroom_web.domain.data import OwnerContext, RevisionConflict
 from classroom_web.entrypoints.http import create_app
 from classroom_web.infrastructure.operations_repository import PgOperationsRepository
+from classroom_web.infrastructure.portable_lifecycle import PortableLifecycle
 from classroom_web.infrastructure.slide_repository import PgSlideRepository
 from classroom_web.infrastructure.sync_repository import PgSyncRepository
 from deletion_support import BASE, auth, classroom, contract, d, deploy, login, new_user, pg, rows, services
@@ -155,6 +156,46 @@ def test_concurrent_patch_has_one_successful_revision(d, pages, same_key):
     assert len(rows(d, 'SELECT id FROM slide_versions WHERE slide_id=:id', id=identity)) == 2
 
 
+def test_reexporting_an_imported_classroom_carries_each_restored_slide_once(d, enabled, scheduler):
+    jobs, client = enabled
+    image = io.BytesIO()
+    Image.new('RGB', (2, 3), 'blue').save(image, 'PNG')
+    _, asset = media_upload(d, client, image.getvalue(), mime='image/png', purpose='slide', classroom=str(d.classroom.id))
+    with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
+        repo = PgSlideRepository(tx)
+        first = repo.create(d.classroom.id, slide_body(asset['id']), uuid4())
+        repo.update(UUID(first['id']), {'base_revision': 1, 'rotate': 'right', 'start_ms': 2000}, uuid4())
+    body = dict(scope='class_session', scope_id=str(d.classroom.id), format='zip',
+                include_audio=False, confirmed_audio_privacy=False, allow_missing=False)
+    task = response(client.post(BASE+'/exports', json=body, headers=write_headers(d)), 202)
+    assert PortableTaskWorker(jobs, scheduler, worker_id='int5-export-a').run_once()
+    imported, _, _ = enqueue_import(d, client, fetch_export(d, client, task['id']))
+    worker = PortableTaskWorker(jobs, scheduler, worker_id='int5-import-a')
+    while response(client.get(BASE+'/tasks/'+str(imported)), 200)['state'] == 'queued':
+        assert worker.run_once()
+    copy = response(client.get(BASE+'/tasks/'+str(imported)), 200)
+    with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
+        restored, = PgSlideRepository(tx).list(UUID(copy['result_id']))['items']
+        # One open export per account: the first one is done with.
+        life = PortableLifecycle(tx)
+        for row in life.rows("""SELECT id FROM portable_transfers WHERE owner_id=:owner AND kind='export'
+                                AND state<>'closed'""").all():
+            life.close(row['id'])
+    # Exporting the copy after an edit carries the page once, at its live version, with its whole history.
+    with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
+        PgSlideRepository(tx).update(UUID(restored['id']), {'base_revision': 2, 'title': 'Edited synthetic page'}, uuid4())
+    again = response(client.post(BASE+'/exports', json=dict(body, scope_id=copy['result_id']), headers=write_headers(d)), 202)
+    assert PortableTaskWorker(jobs, scheduler, worker_id='int5-reexport').run_once()
+    with ZipFile(io.BytesIO(fetch_export(d, client, again['id']))) as archive:
+        prefix = UUID(copy['result_id']).hex + '/'
+        page, = json.loads(archive.read(prefix+'session.json'))['slides']
+        assert (page['version'], page['title'], page['rotation']) == (3, 'Edited synthetic page', 90)
+        assert [item['version'] for item in page['versions']] == [1, 2]
+        media = json.loads(archive.read(prefix+'manifest.json'))['media']
+        assert sorted(entry['version'] for entry in media) == [1, 2, 3]
+        assert len({entry['archive_path'] for entry in media}) == 1
+
+
 def test_slide_times_accept_integral_json_numbers_only(d, pages):
     _, asset = available(d)
     path = BASE + f'/class-sessions/{d.classroom.id}/slides'
@@ -204,19 +245,6 @@ def test_native_slide_zip_has_one_asset_for_two_immutable_versions(d, enabled, s
     assert restored['id'] != first['id'] and restored['asset_id'] != asset['id']
     assert [row['revision'] for row in rows(d, 'SELECT revision FROM slide_versions WHERE slide_id=:id ORDER BY revision',
                                             id=UUID(restored['id']))] == [1, 2]
-    # Exporting the copy after an edit carries the page once, at its live version, with its whole history.
-    with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
-        PgSlideRepository(tx).update(UUID(restored['id']), {'base_revision': 2, 'title': 'Edited synthetic page'}, uuid4())
-    again = response(client.post(BASE+'/exports', json=dict(body, scope_id=copy['result_id']), headers=write_headers(d)), 202)
-    assert PortableTaskWorker(jobs, scheduler, worker_id='int5-reexport').run_once()
-    with ZipFile(io.BytesIO(fetch_export(d, client, again['id']))) as archive:
-        prefix = UUID(copy['result_id']).hex + '/'
-        page, = json.loads(archive.read(prefix+'session.json'))['slides']
-        assert (page['version'], page['title'], page['rotation']) == (3, 'Edited synthetic page', 90)
-        assert [item['version'] for item in page['versions']] == [1, 2]
-        media = json.loads(archive.read(prefix+'manifest.json'))['media']
-        assert sorted(entry['version'] for entry in media) == [1, 2, 3]
-        assert len({entry['archive_path'] for entry in media}) == 1
     # A slide-only archive depends on the course that owns the bound material, not only on its media.
     result = response(client.get(BASE+'/tasks/'+task['id']), 200)['result_id']
     with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
