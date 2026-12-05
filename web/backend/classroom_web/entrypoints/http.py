@@ -112,6 +112,9 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
     from .operations_http import OperationsRoutes, SearchQueryRedaction
     from .asgi_paths import route_path
     from .classroom_http import ClassroomRoutes, ROUTES as classroom_operations
+    for generation in (qa, getattr(review, 'qa', None)):
+        if generation is not None and deletion is not None and getattr(generation, 'deletion', None) is None:
+            generation.deletion = deletion
     classroom_routes = ClassroomRoutes(auth, deletion, qa, review, asr, filetrans, portable_jobs) if classroom else None
     operation_routes = OperationsRoutes(operations, auth, contract, deletion, business, asr, filetrans, review, catalog)
     if asr is not None and (asr.capture is not capture or asr.auth is not auth):

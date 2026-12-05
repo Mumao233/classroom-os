@@ -232,6 +232,7 @@ class PgFiletransRepository(PgFiletransSources):
             learning.add_source(task.class_session_id, kind='transcript_segment', object_id=segment,
                 text=part['body'], start_ms=part['start_ms'], end_ms=part['end_ms'],
                 origin='retranscription', asr_identity=(segment, revision))
+        learning.refresh_statistics()
         return version
 
 

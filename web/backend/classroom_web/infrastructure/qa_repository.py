@@ -110,6 +110,14 @@ class PgQaRepository:
     def _source(self, source_id, revision_id=None):
         return self._sources([(source_id, revision_id)])[0]
 
+    def refresh_statistics(self):
+        """After a bulk publication: plan the next selections with these rows counted.
+
+        Runs in the publishing transaction, which counts its own new rows, so the
+        statistics are current when the segments become visible.
+        """
+        self._rows('SELECT classroom_web_analyze_transcript_sources()').all()
+
     def _sources(self, references):
         """Read (source, revision or None for the current one) together, in the given order.
 

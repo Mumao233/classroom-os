@@ -1,5 +1,6 @@
 """INT-5 owner-scoped reads and writes inside an authenticated transaction."""
 from datetime import datetime
+import time
 from uuid import UUID, uuid4
 
 from sqlalchemy import text
@@ -8,11 +9,13 @@ from ..domain.auth import AuthRejected
 from ..domain.data import Gone, NotFound, RevisionConflict
 from ..domain.qa import QaRejected
 from .asr_repository import PgAsrRepository
+from .auth_deadlines import remaining
 from .filetrans_repository import OtherGeneration, PgFiletransRepository
 from .media_repository import PgMediaRepository
 from .operations_repository import PgOperationsRepository
 from .portable_lifecycle import PortableLifecycle
 from .qa_repository import PgQaRepository, _hash, _json
+from .review_generation import PgReviewBatchRepository
 from .task_sources import authorized_once
 
 
@@ -47,6 +50,12 @@ def update_question(tx, question_id, body, key):
     return value
 
 
+LEARNING_SCHEMAS = ('pr07a-1', 'pr07b-1', 'pr07b-batch-1')
+# Item work one task page may do while holding the caller's session row. Identity
+# calls of the same session wait at most 500 ms for that row.
+PAGE_WORK_SECONDS = 0.15
+
+
 class ReaderDisabled(AuthRejected):
     """This deployment has the task's reader switched off; its other tasks stay readable."""
 
@@ -75,9 +84,13 @@ class ClassroomTaskReader:
 
     def detail(self, tx, task_id):
         task = tx.tasks.get(task_id)
-        if task.schema_version in ('pr07a-1', 'pr07b-1', 'pr07b-batch-1') and self.learning:
+        # A recognized schema whose reader this deployment omits or switches off is
+        # unavailable (503); 404 stays for missing, unauthorized or unknown tasks.
+        if task.schema_version in LEARNING_SCHEMAS:
             return self.learning_repository(tx, 'getTask', task_id=task_id).task_view(task_id)
-        if task.schema_version == 'pr06c-1' and self.filetrans:
+        if task.schema_version == 'pr06c-1':
+            if not self.filetrans:
+                raise ReaderDisabled()
             repo = PgFiletransRepository(tx)
             repo.run(task_id)
             try:
@@ -85,11 +98,15 @@ class ClassroomTaskReader:
             except AuthRejected:
                 raise ReaderDisabled() from None
             return repo.task_view(task_id)
-        if task.schema_version == 'pr06b-1' and self.asr:
+        if task.schema_version == 'pr06b-1':
+            if not self.asr:
+                raise ReaderDisabled()
             repo = PgAsrRepository(tx, tx.catalog.owner_id)
             repo.window(task=task_id, lock=False)
             return self.asr.task_view(repo, task_id)
-        if task.schema_version == 'pr08c-1' and self.portable:
+        if task.schema_version == 'pr08c-1':
+            if not self.portable:
+                raise ReaderDisabled()
             life = PortableLifecycle(tx)
             binding = self.portable._binding(life, task_id)
             if binding is None:
@@ -129,30 +146,79 @@ class ClassroomTaskReader:
         with authorized_once(tx.connection):
             return self._page(tx, pages, scope, classroom, state, limit, before, identity)
 
-    def _page(self, tx, pages, scope, classroom, state, limit, before, identity):
-        items = []
-        while True:
-            rows = pages._execute('''SELECT id,created_at FROM tasks WHERE owner_id=:owner
-                AND (CAST(:classroom AS uuid) IS NULL OR class_session_id=:classroom)
-                AND (CAST(:state AS text) IS NULL OR state=:state)
-                AND (CAST(:before AS timestamptz) IS NULL OR (created_at,id)<(:before,:id))
-                ORDER BY created_at DESC,id DESC LIMIT :count''', classroom=classroom, state=state,
-                before=before, id=identity, count=limit+1).mappings().all()
-            for row in rows:
-                before, identity = row['created_at'], row['id']
+    def _families(self, tx):
+        """Schemas readable as a whole, and the learning (schema, kind) pairs readable here.
+
+        Computed once per page without reading a task, so the candidate query never
+        returns rows that every reader would reject.
+        """
+        schemas = ['1']
+        if self.filetrans:
+            try:
+                self.filetrans.require_ready()
+                schemas.append('pr06c-1')
+            except AuthRejected:
+                pass
+        if self.asr:
+            schemas.append('pr06b-1')
+        if self.portable:
+            schemas.append('pr08c-1')
+        learning = {}
+        if self.learning is not None:
+            for kind in ('ai_question', 'ai_explanation', 'review_summary'):
                 try:
-                    item = self.detail(tx, identity)
-                except (NotFound, Gone, OtherGeneration, ReaderDisabled):
-                    continue
-                except (AuthRejected, QaRejected) as error:
-                    if error.status in (404, 410):
+                    repo, config = self.learning.repository(tx, 'prepareGeneration', {'kind': kind}, {})
+                except AuthRejected as error:
+                    if error.code == 'SERVICE_DISABLED':
                         continue
                     raise
-                if state and item['state'] != state:
+                if not config.get('enabled'):
                     continue
+                if repo.schema_version == 'pr07b-1':
+                    learning['pr07b-1:' + kind] = repo
+                    learning['pr07b-batch-1:' + kind] = PgReviewBatchRepository(tx)
+                elif repo.schema_version == 'pr07a-1' and kind != 'review_summary':
+                    learning['pr07a-1:' + kind] = repo
+        return schemas, learning
+
+    def _page(self, tx, pages, scope, classroom, state, limit, before, identity):
+        """At most ``limit`` items, built within a short work budget.
+
+        Every item needs its own authorization queries while this transaction holds the
+        caller's session row. Past the budget the page ends early with a cursor after the
+        last row examined, and the client's next request continues from there.
+        """
+        schemas, learning = self._families(tx)
+        started, items = time.monotonic(), []
+        while True:
+            rows = pages._execute('''SELECT id,created_at,schema_version,kind FROM tasks WHERE owner_id=:owner
+                AND (CAST(:classroom AS uuid) IS NULL OR class_session_id=:classroom)
+                AND (CAST(:state AS text) IS NULL OR state=:state)
+                AND (schema_version=ANY(CAST(:schemas AS text[])) OR schema_version||':'||kind=ANY(CAST(:learning AS text[])))
+                AND NOT (schema_version='1' AND kind='ai_explanation')
+                AND (CAST(:before AS timestamptz) IS NULL OR (created_at,id)<(:before,:id))
+                ORDER BY created_at DESC,id DESC LIMIT :count''', classroom=classroom, state=state,
+                schemas=schemas, learning=list(learning), before=before, id=identity,
+                count=limit+1).mappings().all()
+            for row in rows:
                 if len(items) == limit:
                     last = items[-1]
                     return dict(items=items, next_cursor=pages.page_cursor(scope, last['created_at'], last['id']))
-                items.append(item)
+                remaining()
+                before, identity = row['created_at'], row['id']
+                try:
+                    repo = learning.get(row['schema_version'] + ':' + row['kind'])
+                    item = repo.task_view(identity) if repo is not None else self.detail(tx, identity)
+                except (NotFound, Gone, OtherGeneration, ReaderDisabled):
+                    item = None
+                except (AuthRejected, QaRejected) as error:
+                    if error.status not in (404, 410):
+                        raise
+                    item = None
+                if item is not None and not (state and item['state'] != state):
+                    items.append(item)
+                if time.monotonic() - started >= PAGE_WORK_SECONDS:
+                    # Possibly more rows: continue after the last one examined.
+                    return dict(items=items, next_cursor=pages.page_cursor(scope, before.isoformat(), str(identity)))
             if len(rows) < limit+1:
                 return dict(items=items, next_cursor=None)
