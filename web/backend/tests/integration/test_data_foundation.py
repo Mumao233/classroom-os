@@ -47,7 +47,8 @@ def test_only_required_tables_and_contract_columns_exist(pg):
     auth_tables={'devices','auth_sessions','auth_challenges','reauth_proofs','mfa_credentials','recovery_code_groups','mfa_recovery_codes','email_actions','preauth_receipts'}
     media_tables={'media_assets','media_uploads','media_tickets'}
     # PR-04b SQL tables have their own real-PG column, constraint and ACL checks.
-    deletion_tables={'deletion_assets','deletion_executions','retention_policies','restore_task_quarantine'}
+    deletion_tables={'deletion_assets','deletion_executions','retention_policies','restore_task_quarantine',
+                     'deletion_moved_snapshots'}  # INT fix A1
     cache_tables = {'cache_keys'}
     capture_contract_tables = {'consent_records', 'capture_epochs', 'capture_leases', 'capture_gaps', 'audio_chunks'}
     capture_internal = {

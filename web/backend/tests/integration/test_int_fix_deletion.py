@@ -1,0 +1,154 @@
+"""INT fix A1/A2 and C1 on a real migrated database and the synthetic S3 ledger.
+
+A course or semester deletion keeps the moved-out classrooms it closed as they were when it
+was first accepted. Receipts, retries, recovery and other devices all get that one list.
+"""
+from uuid import UUID, uuid4
+
+import pytest
+import sqlalchemy as sa
+
+from classroom_web.domain.data import OwnerContext
+from classroom_web.domain.deletion import DeletionIntent
+from classroom_web.infrastructure.deletion_repository import PgDeletionRepository
+from deletion_support import auth, d, deploy, ledger_store, one, pg, rows, services  # noqa: F401  (fixtures)
+from test_authentication import BASE
+from test_deletion_lifecycle import preview, status, submit
+
+
+def _moved_out(m, count=2):
+    """Classrooms created in m.course and moved to another course: bound to m.course's material."""
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        nearby = tx.catalog.create_course(m.semester.id, 'Synthetic nearby course')
+        rooms = [tx.catalog.create_class_session(m.course.id, f'Synthetic moved {n}') for n in range(count)]
+        for room in rooms:
+            tx.catalog.move_class_session(room.id, 1, nearby.id)
+    return sorted((str(room.id) for room in rooms))
+
+
+def _snapshot(m, request_id):
+    found = rows(m, 'SELECT class_session_ids FROM deletion_moved_snapshots WHERE request_id=:r', r=request_id)
+    return None if not found else sorted(str(room) for room in found[0]['class_session_ids'])
+
+
+def _entry(m, scope_id):
+    return next(e for e in m.deploy.ledger.entries() if e.intent.scope_id == UUID(str(scope_id)))
+
+
+def test_receipt_detail_and_new_keys_return_the_first_accepted_list(d):
+    m = d
+    moved = _moved_out(m)
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        elsewhere = tx.catalog.create_class_session(tx.catalog.create_course(m.semester.id, 'Synthetic elsewhere').id, 'Synthetic solo')
+    # Every other scope names none.
+    solo = submit(m, 'class_session', elsewhere.id, preview(m, 'class_session', elsewhere.id).json())
+    assert solo.status_code == 202 and solo.json()['moved_class_session_ids'] == []
+    shown = preview(m, 'course', m.course.id).json()
+    assert [room['id'] for room in shown['moved_class_sessions']] == moved
+    receipt = submit(m, 'course', m.course.id, shown)
+    assert receipt.status_code == 202, receipt.text
+    deletion = receipt.json()
+    assert deletion['moved_class_session_ids'] == moved
+    assert status(m, deletion['id'])['moved_class_session_ids'] == moved
+    # The independent ledger holds the same list, apart from the physical members.
+    entry = _entry(m, m.course.id)
+    assert [str(room) for room in entry.intent.moved] == moved and not set(entry.intent.moved) & set(entry.intent.members)
+    assert _snapshot(m, deletion['id']) == moved
+    # Another key meets the existing deletion and its first list.
+    again = submit(m, 'course', m.course.id, shown, str(uuid4()))
+    assert again.status_code == 202 and again.json()['moved_class_session_ids'] == moved
+
+
+def test_a_deletion_without_a_kept_list_stays_revoked_and_its_detail_is_refused(d):
+    m = d
+    _moved_out(m, 1)
+    shown = preview(m, 'course', m.course.id).json()
+    deletion = submit(m, 'course', m.course.id, shown).json()
+    # As if accepted before 0024 kept the list: nothing proves what it closed.
+    with m.pg.admin.begin() as sql:
+        sql.execute(sa.text('DELETE FROM deletion_moved_snapshots WHERE request_id=:r'), dict(r=deletion['id']))
+    refused = m.client.get(BASE + f'/deletions/{deletion["id"]}')
+    assert refused.status_code == 503 and refused.json()['error']['code'] == 'STORAGE_UNAVAILABLE'
+    again = submit(m, 'course', m.course.id, shown, str(uuid4()))
+    assert again.status_code == 503 and again.json()['error']['code'] == 'STORAGE_UNAVAILABLE'
+    assert m.client.get(BASE + f'/courses/{m.course.id}').status_code in (404, 410)
+
+
+def test_a_local_revocation_keeps_its_list_while_the_ledger_is_away(d):
+    m = d
+    moved = _moved_out(m)
+    shown = preview(m, 'course', m.course.id).json()
+    key = str(uuid4())
+    m.deploy.services.ledger.stop()
+    try:
+        assert submit(m, 'course', m.course.id, shown, key).status_code == 503
+        request = one(m, 'SELECT id FROM deletion_requests WHERE owner_id=:o AND scope_id=:s', o=m.uid, s=m.course.id)['id']
+        assert _snapshot(m, request) == moved
+        # One of them is deleted on its own meanwhile; a recomputed list would now omit it.
+        room = preview(m, 'class_session', moved[0]).json()
+        assert submit(m, 'class_session', moved[0], room).status_code == 503
+        assert submit(m, 'course', m.course.id, shown, key).status_code == 503
+    finally:
+        m.deploy.services.ledger.start()
+    report = m.deletion.reconcile()
+    assert report['unresolved'] == [] and m.deletion.ready
+    assert [str(room) for room in _entry(m, m.course.id).intent.moved] == moved
+    retried = submit(m, 'course', m.course.id, shown, key)
+    assert retried.status_code == 202, retried.text
+    assert retried.json()['moved_class_session_ids'] == moved
+    assert status(m, retried.json()['id'])['moved_class_session_ids'] == moved
+
+
+def test_a_crash_after_the_ledger_append_is_replayed_with_the_ledger_list(d, monkeypatch):
+    m = d
+    moved = _moved_out(m)
+    shown = preview(m, 'course', m.course.id).json()
+    original = PgDeletionRepository.apply
+    monkeypatch.setattr(PgDeletionRepository, 'apply', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('synthetic crash before commit')))
+    assert submit(m, 'course', m.course.id, shown).status_code == 503
+    monkeypatch.setattr(PgDeletionRepository, 'apply', original)
+    assert rows(m, 'SELECT 1 FROM deletion_requests WHERE owner_id=:o', o=m.uid) == []
+    report = m.deletion.reconcile()
+    assert report['unresolved'] == [] and report['applied']
+    request = one(m, 'SELECT id FROM deletion_requests WHERE owner_id=:o AND scope_id=:s', o=m.uid, s=m.course.id)['id']
+    assert _snapshot(m, request) == moved
+    assert status(m, request)['moved_class_session_ids'] == moved
+
+
+def test_the_kept_list_cannot_be_changed(d):
+    m = d
+    _moved_out(m, 1)
+    deletion = submit(m, 'course', m.course.id, preview(m, 'course', m.course.id).json()).json()
+    for statement in ('UPDATE deletion_moved_snapshots SET class_session_ids=ARRAY[]::uuid[]',
+                      'DELETE FROM deletion_moved_snapshots'):
+        with pytest.raises(sa.exc.DBAPIError):
+            with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+                tx.connection.execute(sa.text(statement))
+    # A second, different list for the same request is refused.
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        repo = PgDeletionRepository(tx, m.uid)
+        repo.keep_moved(UUID(deletion['id']), tuple(UUID(room) for room in deletion['moved_class_session_ids']))
+        with pytest.raises(Exception, match='another moved list'):
+            repo.keep_moved(UUID(deletion['id']), ())
+
+
+def test_the_ledger_holds_the_largest_cascade_entry(deploy):
+    bucket = 'int-fix-large-' + uuid4().hex
+    deploy.services.ledger.client().create_bucket(Bucket=bucket)
+    owner = uuid4()
+    largest = DeletionIntent.for_scope(owner, 'semester', uuid4(), members=[uuid4() for _ in range(4999)],
+                                       courses=[uuid4()], moved=[uuid4() for _ in range(5000)])
+    entry = ledger_store(deploy.services, bucket).append(largest)
+    assert entry.intent == largest
+    raw = deploy.services.ledger.client().get_object(Bucket=bucket, Key=f'ledger/v1/{entry.generation:020d}.json')['Body'].read()
+    assert len(raw) > 262144
+    assert ledger_store(deploy.services, bucket).entries()[-1].intent == largest
+
+
+def test_stating_a_witness_voids_a_closure_taken_before_it(d):
+    queue = d.deploy.queue
+    earlier = queue.close_admission()
+    queue.witness(d.deploy.ledger.head())
+    # A verifier that closed before the statement may have read the previous witness.
+    assert not queue.open_admission(earlier) and not d.deletion.ready
+    assert not d.deletion.reconcile(witness=d.deploy.ledger.head())['unresolved'] and d.deletion.ready

@@ -37,7 +37,7 @@ describe('scenario 1 · the receipt uses the submitted scope and mode', () => {
     const pending = submitScopeDeletion(api, ledger, { kind: 'course', id: 'k1', mode: dialog.mode, destination: '', revision: 3, token: 't' });
     dialog.mode = 'move_children'; // the user flips the choice while the request is in flight
     await Promise.resolve();
-    reply.resolve({ scope_type: 'course', scope_id: 'k1', state: 'access_revoked' });
+    reply.resolve({ scope_type: 'course', scope_id: 'k1', state: 'access_revoked', moved_class_session_ids: [] });
     await pending;
     expect(sent).toEqual([{ base_revision: 3, mode: 'cascade', confirmation_token: 't' }]);
     expect(ids(client, 'class-sessions', null)).toEqual([]);
@@ -49,12 +49,40 @@ describe('scenario 1 · the receipt uses the submitted scope and mode', () => {
     client.setQueryData(key('course', 'k1'), { id: 'k1', semester_id: 's1' });
     client.setQueryData(key('class-session', 'c1'), { id: 'c1', course_id: 'k1' });
     client.setQueryData(key('marks', 'c1'), page([{ id: 'm1' }]));
-    await submitScopeDeletion({ deleteCourse: () => Promise.resolve({ scope_type: 'course', scope_id: 'k1', state: 'access_revoked' } as never), deleteSemester: () => Promise.reject(new Error('unused')) }, ledger, { kind: 'course', id: 'k1', mode: 'move_children', destination: 'k2', revision: 1, token: 't' });
+    await submitScopeDeletion({ deleteCourse: () => Promise.resolve({ scope_type: 'course', scope_id: 'k1', state: 'access_revoked', moved_class_session_ids: [] } as never), deleteSemester: () => Promise.reject(new Error('unused')) }, ledger, { kind: 'course', id: 'k1', mode: 'move_children', destination: 'k2', revision: 1, token: 't' });
     expect(ids(client, 'courses', {})).toEqual(['k2']);
     expect(client.getQueryState(key('course', 'k1'))?.status).toBe('error');
     expect(client.getQueryData(key('class-session', 'c1'))).toBeDefined();
     expect(ids(client, 'marks', 'c1')).toEqual(['m1']);
     expect(revoked).toEqual([]);
+  });
+  it('INT fix A2: the accepted moved list in the receipt is revoked, never the list in the preview', async () => {
+    const [m1, m2] = ['00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000a2'];
+    const { client, ledger, revoked } = setup();
+    for (const room of [m1, m2]) {
+      client.setQueryData(key('class-session', room), { id: room, course_id: 'k2' });
+      client.setQueryData(key('marks', room), page([{ id: 'm-' + room }]));
+    }
+    // The preview listed both; the deletion already existed and the server accepted only m1 back then.
+    const receipt = { scope_type: 'course', scope_id: 'k1', state: 'access_revoked', moved_class_session_ids: [m1] };
+    await submitScopeDeletion({ deleteCourse: () => Promise.resolve(receipt as never), deleteSemester: () => Promise.reject(new Error('unused')) }, ledger,
+      { kind: 'course', id: 'k1', mode: 'cascade', destination: '', revision: 1, token: 't', moved: [m1, m2] });
+    expect(revoked).toEqual([m1]);
+    expect(ledger.isClassRevoked(m1)).toBe(true);
+    expect(ledger.isClassRevoked(m2)).toBe(false);
+    expect(ids(client, 'marks', m2)).toEqual(['m-' + m2]);
+  });
+  it('INT fix A2: a receipt without a valid accepted list is an unknown outcome: the preview list is hidden, nothing revoked', async () => {
+    const m1 = '00000000-0000-4000-8000-0000000000a1';
+    for (const moved of [undefined, ['not-a-uuid'], [m1, m1]]) {
+      const { client, ledger, revoked } = setup();
+      client.setQueryData(key('class-session', m1), { id: m1, course_id: 'k2' });
+      const receipt = { scope_type: 'course', scope_id: 'k1', state: 'access_revoked', ...(moved ? { moved_class_session_ids: moved } : {}) };
+      await expect(submitScopeDeletion({ deleteCourse: () => Promise.resolve(receipt as never), deleteSemester: () => Promise.reject(new Error('unused')) }, ledger,
+        { kind: 'course', id: 'k1', mode: 'cascade', destination: '', revision: 1, token: 't', moved: [m1] })).rejects.toBeInstanceOf(ApiClientError);
+      expect(client.getQueryData(key('class-session', m1))).toBeUndefined();
+      expect(revoked).toEqual([]);
+    }
   });
   it('a lost deletion reply hides what it may have removed, but keeps nothing revoked once the server answers', async () => {
     const { client, ledger, revoked } = setup('c1');
@@ -613,7 +641,7 @@ describe('round-2 review regressions', () => {
 });
 
 describe('merged-review regressions (round 3)', () => {
-  const receipt = (scope: 'course' | 'semester', id: string) => ({ id: 'del-1', revision: 1, created_at: '2026-11-20T00:00:00Z', updated_at: '2026-11-20T00:00:00Z', scope_type: scope, scope_id: id, state: 'access_revoked', access_revoked_at: '2026-11-20T00:00:00Z', physical_completed_at: null, failure_code: null });
+  const receipt = (scope: 'course' | 'semester', id: string) => ({ id: 'del-1', revision: 1, created_at: '2026-11-20T00:00:00Z', updated_at: '2026-11-20T00:00:00Z', scope_type: scope, scope_id: id, state: 'access_revoked', access_revoked_at: '2026-11-20T00:00:00Z', physical_completed_at: null, failure_code: null, moved_class_session_ids: [] });
   function listed(lists: { classes?: Record<string, Array<{ id: string; course_id: string }>>; courses?: Record<string, Array<{ id: string; semester_id: string }>>; fail?: boolean | ApiClientError; details?: Record<string, unknown> }, bound: string | null = null) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     const revoked: string[] = [];

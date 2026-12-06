@@ -16031,6 +16031,16 @@
                 "type": "null"
               }
             ]
+          },
+          "moved_class_session_ids": {
+            "type": "array",
+            "maxItems": 5000,
+            "uniqueItems": true,
+            "description": "服务端第一次接受这次删除时一并关闭的移出课堂（范围外、绑定本范围教材），按 ID 升序。课程和学期级联删除时，追认、重试和详情都返回这同一份名单；其他范围和没有移出课堂时为空数组。这些课堂只关闭访问，不计入物理清理。",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         },
         "required": [
@@ -16043,7 +16053,8 @@
           "state",
           "access_revoked_at",
           "physical_completed_at",
-          "failure_code"
+          "failure_code",
+          "moved_class_session_ids"
         ],
         "additionalProperties": false
       },

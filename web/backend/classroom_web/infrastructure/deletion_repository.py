@@ -14,19 +14,22 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 
 from ..domain.data import Gone, NotFound, Resource
-from ..domain.deletion import (CATALOG_SCOPES, MOVED_CLASS_SESSIONS_LIMIT, DeletionIntent, MovedListTooLong, ScopeExpanded,
-                               SettleWindowOpen, StaleDeletionFence)
+from ..domain.deletion import (CATALOG_SCOPES, MOVED_CLASS_SESSIONS_LIMIT, MOVED_SCOPES, DeletionIntent, LedgerConflict,
+                               MovedListTooLong, ScopeExpanded, SettleWindowOpen, StaleDeletionFence)
 
 _LIVE = "('staging','verified','committed')"
 _ROW = '''SELECT d.id,d.created_at,d.scope_type,d.scope_id,d.state,d.access_revoked_at,d.completed_at,d.last_error_code,
-    coalesce(x.revision,1) AS revision,coalesce(x.updated_at,d.created_at) AS updated_at,x.ledger_generation,x.intent_id
+    coalesce(x.revision,1) AS revision,coalesce(x.updated_at,d.created_at) AS updated_at,x.ledger_generation,x.intent_id,
+    m.class_session_ids AS moved
   FROM deletion_requests d LEFT JOIN deletion_executions x ON x.owner_id=d.owner_id AND x.request_id=d.id
+  LEFT JOIN deletion_moved_snapshots m ON m.owner_id=d.owner_id AND m.request_id=d.id
   WHERE d.owner_id=:owner AND d.id=:id'''
 
 
 def _payload(intent: DeletionIntent, generation, settle_seconds):
     record = intent.record()
     del record['members'], record['courses']  # ledger evidence; apply() checks them against the rows
+    record.pop('moved', None)  # kept by apply() as the request's snapshot
     return json.dumps(dict(record, generation=generation, settle_seconds=settle_seconds))
 
 
@@ -181,6 +184,8 @@ class PgDeletionRepository:
                                               request_id=intent.request_id)
         self.execute('SELECT classroom_web_owner_revoke_media(CAST(:intent AS jsonb))',
                      intent=_payload(intent, generation, settle_seconds))
+        if intent.scope_type in MOVED_SCOPES and intent.moved is not None:
+            self.keep_moved(intent.request_id, intent.moved)
         if fresh:
             # A course or classroom the accepted cascade covered but this copy holds outside
             # the tombstoned root (restored from before a move, or the root is not in the
@@ -195,7 +200,12 @@ class PgDeletionRepository:
                 rooms = self.descendants('course', course)[1]
                 if set(rooms) - set(intent.members):
                     raise ScopeExpanded()
-                self.apply(DeletionIntent.for_scope(self.owner_id, 'course', course, members=rooms), None, settle_seconds)
+                try:
+                    moved = tuple(room['id'] for room in self.moved('course', course))
+                except MovedListTooLong:
+                    moved = None  # revoked all the same; its list stays unknown
+                self.apply(DeletionIntent.for_scope(self.owner_id, 'course', course, members=rooms, moved=moved),
+                           None, settle_seconds)
             for member in intent.members:
                 try:
                     self.tx.catalog._load(Resource.CLASS_SESSION, member, write=True)
@@ -207,6 +217,17 @@ class PgDeletionRepository:
             # Last statement: the owner context loses all access from here on.
             self.execute('SELECT classroom_web_seal_account(:request)', request=intent.request_id)
         return row
+
+    def keep_moved(self, request_id, moved):
+        """Keep the first moved list accepted with this request; a different one is refused."""
+        kept = self.execute('''INSERT INTO deletion_moved_snapshots(owner_id,request_id,class_session_ids)
+            VALUES(:owner,:request,CAST(:ids AS uuid[])) ON CONFLICT (owner_id,request_id) DO NOTHING
+            RETURNING request_id''', request=request_id, ids=[str(room) for room in moved]).scalar_one_or_none()
+        if kept is None:
+            first = self.execute('''SELECT class_session_ids FROM deletion_moved_snapshots
+                WHERE owner_id=:owner AND request_id=:request''', request=request_id).scalar_one()
+            if sorted(first, key=str) != list(moved):
+                raise LedgerConflict('deletion recorded with another moved list')
 
     def remember(self, operation, key, fingerprint, request_id, status=202):
         """Bind the idempotency key to this request. 503 marks a binding made while the

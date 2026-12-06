@@ -91,3 +91,39 @@ def test_database_states_project_to_the_frozen_dto():
     assert dto['state'] == 'pending_delete' and dto['physical_completed_at'] is None
     assert [deletion_dto({**row, 'state': state})['state'] for state in ('access_revoked', 'failed', 'complete')] \
         == ['access_revoked', 'delete_failed', 'deleted']
+
+
+def test_int_fix_moved_list_is_evidence_known_or_unknown_and_old_records_still_read():
+    owner, scope = uuid4(), uuid4()
+    rooms = sorted((uuid4() for _ in range(3)), key=str)
+    # A course or semester without a list (a record from before it was kept) stays unknown.
+    old = DeletionIntent.for_scope(owner, 'course', scope)
+    assert old.moved is None and 'moved' not in old.record() and DeletionIntent.from_record(old.record()) == old
+    listed = DeletionIntent.for_scope(owner, 'course', scope, moved=[rooms[2], rooms[0], rooms[1], rooms[0]])
+    assert listed.moved == tuple(rooms) and listed.record()['moved'] == [str(room) for room in rooms]
+    assert DeletionIntent.from_record(listed.record()) == listed and listed.identity() == old.identity()
+    empty = DeletionIntent.for_scope(owner, 'semester', scope, moved=())
+    assert empty.record()['moved'] == [] and DeletionIntent.from_record(empty.record()).moved == ()
+    # Every other scope keeps the older record format and names none.
+    assert DeletionIntent.for_scope(owner, 'class_session', scope).moved == ()
+    for bad in (lambda: DeletionIntent.for_scope(owner, 'class_session', scope, moved=rooms),
+                lambda: DeletionIntent.for_scope(owner, 'course', scope, members=[rooms[0]], moved=rooms),
+                lambda: DeletionIntent.for_scope(owner, 'course', scope, moved=[uuid4() for _ in range(5001)]),
+                lambda: DeletionIntent.from_record({**DeletionIntent.for_scope(owner, 'audio', scope).record(), 'moved': []}),
+                lambda: DeletionIntent.from_record({**listed.record(), 'moved': [str(rooms[1]), str(rooms[0])]}),
+                lambda: DeletionIntent.from_record({**listed.record(), 'moved': None})):
+        with pytest.raises(ValueError):
+            bad()
+
+
+def test_int_fix_dto_names_the_kept_list_and_refuses_an_unknown_one():
+    from classroom_web.domain.deletion import MovedListUnknown
+    now = datetime(2026, 12, 5, tzinfo=timezone.utc)
+    rooms = [uuid4(), uuid4()]
+    row = dict(id=uuid4(), revision=1, created_at=now, updated_at=now, scope_type='course', scope_id=uuid4(),
+               state='access_revoked', access_revoked_at=now, completed_at=None, last_error_code=None, moved=rooms)
+    assert deletion_dto(row)['moved_class_session_ids'] == sorted(str(room) for room in rooms)
+    assert deletion_dto({**row, 'moved': []})['moved_class_session_ids'] == []
+    with pytest.raises(MovedListUnknown):
+        deletion_dto({**row, 'moved': None})
+    assert deletion_dto({**row, 'scope_type': 'class_session', 'moved': None})['moved_class_session_ids'] == []

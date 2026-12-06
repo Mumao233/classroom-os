@@ -48,7 +48,8 @@ class S3DeletionLedger:
     call_seconds = CONNECT_SECONDS + READ_SECONDS
 
     def __init__(self, *, endpoint: str, bucket: str, region: str, access_key: str,
-                 secret_key: str, synthetic_loopback=False, max_entry_bytes=262144):
+                 secret_key: str, synthetic_loopback=False, max_entry_bytes=524288):
+        # The largest intent (5000 descendants and 5000 moved classrooms) is about 390 KB.
         parsed = urlsplit(endpoint)
         local = synthetic_loopback and parsed.scheme == 'http' and parsed.hostname == '127.0.0.1'
         if (not (local or parsed.scheme == 'https') or not parsed.netloc

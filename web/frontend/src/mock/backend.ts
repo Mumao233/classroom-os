@@ -373,10 +373,13 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
     return liveSessions(store).filter(item => !inside.has(item.course_id) && live.has(item.course_id) && inside.has(boundCourse(store, item)))
       .map(item => ({ id: item.id, title: item.title, course_id: item.course_id })).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   }
-  function closeMovedOut(store: Store, scope: 'semester' | 'course', id: string) {
+  /** Closes them and returns their IDs: the list the deletion receipt names (INT fix A1/A2). */
+  function closeMovedOut(store: Store, scope: 'semester' | 'course', id: string): string[] {
     const closed = closedSessions.get(store) ?? new Set<string>();
     closedSessions.set(store, closed);
-    for (const room of movedOut(store, scope, id)) closed.add(room.id);
+    const moved = movedOut(store, scope, id).map(room => room.id);
+    for (const room of moved) closed.add(room);
+    return moved;
   }
   /**
    * Moves into or out of a scope since its preview, counted per course and semester: a classroom that moved in and
@@ -399,8 +402,8 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
     previewImpact.set(preview, impactOf(store, scope, id));
     return ok(preview);
   }
-  function deletion(scope: 'semester' | 'course', id: string): S['Deletion'] {
-    return { ...base(newId(), now()), scope_type: scope, scope_id: id, state: 'access_revoked', access_revoked_at: now(), physical_completed_at: null, failure_code: null };
+  function deletion(scope: 'semester' | 'course', id: string, moved: string[] = []): S['Deletion'] {
+    return { ...base(newId(), now()), scope_type: scope, scope_id: id, state: 'access_revoked', access_revoked_at: now(), physical_completed_at: null, failure_code: null, moved_class_session_ids: moved };
   }
   function checkDeleteBody(store: Store, scope: 'semester' | 'course', id: string, current: { revision: number }, body: Record<string, unknown>): MockReply | null {
     const preview = store.previews.get(`${scope}:${id}`);
@@ -559,20 +562,21 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
         const found = findSemester(store, id); if (!found) return error(404, 'NOT_FOUND', '学期不存在');
         return idempotent(store, key, `semester-delete:${id}`, body, () => {
           const bad = checkDeleteBody(store, 'semester', id, found, body); if (bad) return bad;
+          let moved: string[] = [];
           const children = liveCourses(store).filter(course => course.semester_id === id);
           if (body.mode === 'move_children') {
             const target = typeof body.destination_id === 'string' ? findSemester(store, body.destination_id) : undefined;
             if (!target || target.id === id) return error(400, 'VALIDATION_FAILED', '请选择另一个学期接收课程');
             store.courses = store.courses.map(course => course.semester_id === id ? touch({ ...course, semester_id: target.id }) : course);
           } else {
-            closeMovedOut(store, 'semester', id);
+            moved = closeMovedOut(store, 'semester', id);
             for (const course of children) store.deletedCourses.add(course.id);
             const removed = new Set(children.map(course => course.id));
             store.sessions = store.sessions.map(item => removed.has(item.course_id) && item.deleted_at === null ? { ...item, deleted_at: now() } : item);
           }
           store.deletedSemesters.add(id);
           store.previews.delete(`semester:${id}`);
-          return ok(deletion('semester', id), 202);
+          return ok(deletion('semester', id, moved), 202);
         });
       }
 
@@ -625,18 +629,19 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
         const found = findCourse(store, id); if (!found) return error(404, 'NOT_FOUND', '课程不存在');
         return idempotent(store, key, `course-delete:${id}`, body, () => {
           const bad = checkDeleteBody(store, 'course', id, found, body); if (bad) return bad;
+          let moved: string[] = [];
           if (body.mode === 'move_children') {
             const target = typeof body.destination_id === 'string' ? findCourse(store, body.destination_id) : undefined;
             if (!target || target.id === id) return error(400, 'VALIDATION_FAILED', '请选择另一门课程接收课堂');
             // Moving keeps the original start/capture times and history; only ownership changes.
             store.sessions = store.sessions.map(item => item.course_id === id && item.deleted_at === null ? touch({ ...item, course_id: target.id }) : item);
           } else {
-            closeMovedOut(store, 'course', id);
+            moved = closeMovedOut(store, 'course', id);
             store.sessions = store.sessions.map(item => item.course_id === id && item.deleted_at === null ? { ...item, deleted_at: now() } : item);
           }
           store.deletedCourses.add(id);
           store.previews.delete(`course:${id}`);
-          return ok(deletion('course', id), 202);
+          return ok(deletion('course', id, moved), 202);
         });
       }
       case 'GET /courses/:id/materials': {
