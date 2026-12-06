@@ -56,11 +56,17 @@ class SyntheticMailbox:
 class SyntheticAsrPeer(FakeTransport):
     """Respond to the established offline wire protocol, one peer per stream."""
 
+    # A real provider keeps sending partial results while audio arrives. The adapter treats
+    # 15 seconds without an inbound event as a lost connection, so the peer does the same
+    # every 3 seconds of audio (well under the wire event limit for a 20-second window).
+    PROGRESS_SAMPLES = 3 * 16000
+
     def __init__(self, stream):
         super().__init__()
         self.task_id = str(stream['provider_task_id'])
         self.request_id = 'synthetic-' + self.task_id
         self.samples = 0
+        self.reported = 0
 
     def event(self, name, **payload):
         self.feed_json({'header': {'event': name, 'task_id': self.task_id}, 'payload': payload})
@@ -74,7 +80,8 @@ class SyntheticAsrPeer(FakeTransport):
         await super().send_binary(frame)
         first = self.samples == 0
         self.samples += len(frame) // 2
-        if first:
+        if first or self.samples - self.reported >= self.PROGRESS_SAMPLES:
+            self.reported = self.samples
             self.sentence(final=False)
 
     async def send_json(self, message, *, on_dispatched=None):

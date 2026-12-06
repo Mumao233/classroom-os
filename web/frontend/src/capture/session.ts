@@ -269,9 +269,14 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     /** Confirmed audio of one class, or of all, whose transcription this page still has to ask for. */
     transcriptionWaiting: (classroom?: string) => epochs.some(item => !item.abandoned && (classroom === undefined || item.classId === classroom) && item.transcription.waiting()),
     /** Why confirmed audio of this class is not transcribed and will not be until the user decides, or null. */
-    transcriptionBlocked: (classroom: string) => epochs.flatMap(item => item.classId === classroom ? item.transcription.blocked() ?? [] : [])[0] ?? null,
-    retryTranscription(classroom: string) {
-      for (const item of epochs) if (item.classId === classroom && !item.abandoned && item.transcription.blocked()) item.transcription.retry();
+    transcriptionBlocked: (classroom: string) => {
+      // A retry that would resend an unknown request shows its duplicate-billing warning first.
+      if (epochs.some(item => item.classId === classroom && !item.abandoned && item.transcription.blocked() === 'RESULT_UNKNOWN')) return 'RESULT_UNKNOWN';
+      return epochs.flatMap(item => item.classId === classroom ? item.transcription.blocked() ?? [] : [])[0] ?? null;
+    },
+    /** Continue only the epochs stopped for the reason the user saw and confirmed. */
+    retryTranscription(classroom: string, reason: string) {
+      for (const item of epochs) if (item.classId === classroom && !item.abandoned && item.transcription.blocked() === reason) item.transcription.retry();
       changed(); schedule();
     },
     /** Chunks uploaded by recovery. They are stored; transcribing them is a separate decision. */

@@ -162,7 +162,7 @@ describe('INT-6 capture session', () => {
     r.state.withdrawn = true; r.state.time = 16_000;
     await until(() => r.session.snapshot()!.consentWithdrawn, 'withdrawn');
     expect(r.session.transcriptionBlocked(CLASS)).toBe('CONSENT_REQUIRED');
-    r.session.retryTranscription(CLASS);
+    r.session.retryTranscription(CLASS, 'CONSENT_REQUIRED');
     expect(r.session.transcriptionBlocked(CLASS)).toBe('CONSENT_REQUIRED');
   });
 
@@ -395,6 +395,25 @@ describe('INT-6 transcription windows', () => {
     expect([driver.waiting(), driver.done()]).toEqual([false, false]);
     driver.retry();
     expect(driver.blocked()).toBeNull();
+    await driver.step(false);
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('INT fix E1: approving recovered audio does not resend a window whose result is unknown', async () => {
+    let time = 0;
+    const create = vi.fn(async () => stream({ state: 'unknown', submitted_end_sample: 0 }));
+    const driver = createTranscription({ create, read: vi.fn() }, scope, () => time);
+    driver.durable(chunk(0));
+    for (let n = 0; n < 4; n++) { time += 5000; await driver.step(n < 2); }
+    expect(driver.blocked()).toBe('RESULT_UNKNOWN');
+    driver.recovered(chunk(1));
+    driver.submitRecovered();
+    expect([driver.recoveredCount(), driver.blocked()]).toEqual([0, 'RESULT_UNKNOWN']);
+    time += 5000;
+    await driver.step(false);
+    expect(create).toHaveBeenCalledTimes(1);
+    // The duplicate-billing decision is still the user's, and then covers the recovered audio too.
+    driver.retry();
     await driver.step(false);
     expect(create).toHaveBeenCalledTimes(2);
   });

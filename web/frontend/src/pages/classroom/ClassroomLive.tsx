@@ -14,6 +14,7 @@ import { Workspace } from './Workspace';
 import { ExplanationPanel, QaPanel } from './AiPanels';
 import { SlidesPanel } from './SlidesPanel';
 import styles from './classroom.module.css';
+import { TranscriptionRetry } from './TranscriptionRetry';
 
 type S = components['schemas'];
 type Phase = 'prep' | 'live' | 'stopped_here' | 'ended' | 'elsewhere';
@@ -167,7 +168,7 @@ export function ClassroomLive() {
     {otherActive && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="other-capture"><div>另一节课堂正在采集。同一时间只能采集一节课堂。<Link to={`/classrooms/${otherActive.classId}/live`}>返回正在采集的课堂</Link></div></div>}
     {bound?.classId === classId && bound.consentWithdrawn && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert" data-testid="consent-withdrawn"><div><strong>采集授权说明已更新</strong>：本机已停止采集，原授权下还没有上传的录音不再发送。继续采集需要重新阅读并同意。</div></div>}
     {lostHere && !revoked && !bound.consentWithdrawn && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div><strong>采集租约已失效</strong>：本机已停止采集。已采集的音频仍会尝试上传，重新开始需要明确操作。</div></div>}
-    {transcriptionBlocked !== null && transcriptionBlocked !== 'CONSENT_REQUIRED' && !revoked && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="transcription-blocked"><div><strong>转写已停止</strong>：{transcriptionStopText(transcriptionBlocked)}录音仍会保存。<button type="button" className={styles.buttonSecondary} disabled={!app.online} onClick={() => shell.capture.transcription!.retry(classId)}>继续转写</button></div></div>}
+    {transcriptionBlocked !== null && transcriptionBlocked !== 'CONSENT_REQUIRED' && !revoked && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="transcription-blocked"><div><strong>转写已停止</strong>：{transcriptionStopText(transcriptionBlocked)}录音仍会保存。<TranscriptionRetry reason={transcriptionBlocked} disabled={!app.online} onRetry={reason => shell.capture.transcription!.retry(classId, reason)}/></div></div>}
     {revoked && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div><strong>该课堂已被删除或撤权</strong>：不能继续采集或上传，课堂内容已从本页移除。<Link to="/classrooms">返回课堂入口</Link></div></div>}
     {phase === 'elsewhere' && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div>这节课堂正在其他设备或页面采集，或上次采集没有正常结束。本页只读。{!reopened && <button type="button" className={styles.buttonSecondary} onClick={() => setReopened(true)}>在本页继续采集…</button>}</div></div>}
     {phase === 'ended' && <div className={`${styles.banner} ${styles.bannerSuccess}`} role="status"><div>采集已结束。<Link to={`/classrooms/${classId}/processing`}>查看课后处理</Link> · <Link to={`/classrooms/${classId}/record`}>查看课堂记录</Link></div></div>}

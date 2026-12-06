@@ -73,7 +73,12 @@ export function createTranscription(port: TranscriptionPort, scope: { classroom:
     recovered(chunk: DurableChunk) { recovered.set(chunk.id, chunk); },
     recoveredCount: () => recovered.size,
     /** The user's explicit decision to transcribe what was recovered. */
-    submitRecovered() { for (const [id, chunk] of recovered) chunks.set(id, chunk); recovered.clear(); retry(); },
+    submitRecovered() {
+      for (const [id, chunk] of recovered) chunks.set(id, chunk);
+      recovered.clear();
+      // Approving recovered audio is not approving a retry: a stop (an unknown result above all) keeps its own decision.
+      if (stopped === null) retry();
+    },
     /** Why durable audio is left that nothing submits any more, or null. Only the user's decision goes on with it. */
     blocked: () => stopped !== null && remaining().length > 0 ? stopped : null,
     retry,

@@ -68,6 +68,8 @@ export class AuthClient {
   }
   createTrustedCache(options: CacheOptions = {}) { return new AuthenticatedCache(this, options); }
   createOfflineSync(options: OfflineSyncOptions = {}) { return new AuthenticatedOfflineSync(this, options); }
+  /** Answers to requests already sent no longer reach this page (another account took the cookie). */
+  abandonPending() { this.generation++; }
   clear() { this.generation++; this.csrf = ''; this.receiver = undefined; this.recovery = undefined; this.orphanedRecovery = false; this.publishSession(null); }
   private async checkRejectedContext(generation: number, sentCsrf: string) {
     // Probe the cookie/CSRF context only; matching CSRF does not establish that

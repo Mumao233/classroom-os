@@ -10,6 +10,7 @@ import { PlanDialog } from './PlanDialog';
 import { TaskList } from './AiPanels';
 import { FlowStrip } from './ClassroomLive';
 import styles from './classroom.module.css';
+import { TranscriptionRetry } from './TranscriptionRetry';
 
 type S = components['schemas'];
 const toneClass = { success: styles.toneSuccess, info: styles.toneInfo, warning: styles.toneWarning, danger: styles.toneDanger } as const;
@@ -96,7 +97,7 @@ export function ClassroomProcessing() {
           <strong className={toneClass[item.tone]}>{item.tone === 'success' ? '✓ ' : item.tone === 'danger' ? '! ' : item.tone === 'warning' ? '! ' : '◌ '}{item.title}</strong>
           <p className={`${styles.small} ${styles.muted}`}>{item.detail}</p>
           {item.key === 'recovered' && transcription && <div className={styles.row}><button type="button" className={styles.buttonSecondary} disabled={!app.online} onClick={() => transcription.submitRecovered(classId)}>转写这部分录音</button></div>}
-          {item.key === 'blocked' && transcription && localTranscription?.blocked !== 'CONSENT_REQUIRED' && <div className={styles.row}><button type="button" className={styles.buttonSecondary} disabled={!app.online} onClick={() => transcription.retry(classId)}>继续转写</button></div>}
+          {item.key === 'blocked' && transcription && localTranscription?.blocked !== 'CONSENT_REQUIRED' && <div className={styles.row}><TranscriptionRetry reason={localTranscription?.blocked ?? ''} disabled={!app.online} onRetry={reason => transcription.retry(classId, reason)}/></div>}
           {item.key === 'stop' && pendingStop && <div className={styles.row}><button type="button" className={styles.button} disabled={retrying || !app.online} onClick={() => void retryStop()}>{retrying ? '正在确认…' : '重试确认停止范围'}</button>{stopError && <span className={styles.error} role="alert">{stopError}</span>}</div>}
         </div></li>)}</ul>
         <h3 style={{ marginTop: '1rem' }}>任务</h3>
