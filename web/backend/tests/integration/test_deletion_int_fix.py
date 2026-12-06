@@ -131,6 +131,14 @@ def test_a_classroom_moved_out_before_the_replay_leaves_the_replay_unresolved(d,
     assert not m.deletion.ready
     # Nothing was revoked on the strength of the accepted list.
     assert rows(m, 'SELECT 1 FROM deletion_requests WHERE owner_id=:o', o=m.uid) == []
+    # An operator retires the late classroom; the replay then completes with the accepted list
+    # and the shared service opens again for the tests that follow.
+    with m.pg.admin.begin() as sql:
+        sql.execute(sa.text('UPDATE class_sessions SET deleted_at=clock_timestamp() WHERE id=:id'), dict(id=late[0]))
+    report = m.deletion.reconcile()
+    assert report['unresolved'] == [] and report['applied'] and m.deletion.ready
+    request = one(m, 'SELECT id FROM deletion_requests WHERE owner_id=:o AND scope_id=:s', o=m.uid, s=m.course.id)['id']
+    assert status(m, request)['moved_class_session_ids'] == moved
 
 def test_the_kept_list_cannot_be_changed(d):
     m = d
