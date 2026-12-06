@@ -131,15 +131,16 @@ def test_a_classroom_moved_out_before_the_replay_leaves_the_replay_unresolved(d,
     assert not m.deletion.ready
     # Nothing was revoked on the strength of the accepted list.
     assert rows(m, 'SELECT 1 FROM deletion_requests WHERE owner_id=:o', o=m.uid) == []
-    # An operator retires the late classroom; the replay then completes with the accepted list
+    # An operator revokes the late classroom on its own (a local revocation that the next
+    # reconciliation records in the ledger). The replay then completes with the accepted list
     # and the shared service opens again for the tests that follow.
     with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
-        tx.connection.execute(sa.text('UPDATE class_sessions SET deleted_at=clock_timestamp(),updated_at=clock_timestamp(),'
-                                      'revision=revision+1 WHERE owner_id=:o AND id=:id'), dict(o=m.uid, id=late[0]))
+        PgDeletionRepository(tx, m.uid).apply(DeletionIntent.for_scope(m.uid, 'class_session', UUID(late[0])), None, 0)
     report = m.deletion.reconcile()
-    assert report['unresolved'] == [] and report['applied'] and m.deletion.ready
+    assert report['unresolved'] == [] and report['applied'] and len(report['accepted']) == 1 and m.deletion.ready
     request = one(m, 'SELECT id FROM deletion_requests WHERE owner_id=:o AND scope_id=:s', o=m.uid, s=m.course.id)['id']
     assert status(m, request)['moved_class_session_ids'] == moved
+
 
 def test_the_kept_list_cannot_be_changed(d):
     m = d
