@@ -12,8 +12,9 @@
 | E2 | 继续转写会一并重发结果未知的窗口，绕过重复计费确认 | 按原因分别继续。结果未知时要先勾选可能重复计费，每次继续都重新确认 | `capture/session.ts`、`pages/classroom/TranscriptionRetry.tsx` |
 | A1 | 其他设备只按范围清理缓存，移出课堂留在缓存里 | 详情带上服务端接受的移出课堂。先写各课堂的墓碑，最后处理范围并解除持久屏障，中途失败时下次整份重做 | `sync/runtime.ts` |
 | A2 | 发起端按提交时的预览名单撤销 | 成功时按回执的名单撤销，预览名单只在结果不明时用于暂时隐藏 | `features/revocation.ts` |
-| C1 | 关门令牌和账本见证分两次提交 | 写入见证时一并关门；`reconcile` 在写入见证之后重新取关门令牌 | `0024_deletion_followups.sql`、`application/deletion.py` |
+| C1 | 关门令牌和账本见证分两次提交 | 写入见证时一并关门；`reconcile` 在写入见证之后重新取关门令牌，再读取库里此时的见证来核对 | `0024_deletion_followups.sql`、`application/deletion.py` |
 | D1–D5 | 同一浏览器切换账号时的旧答复、旧命令、旧工作区和搜索面板 | 见下文 | `app/AuthWorkbench.tsx`、`app/Workspace.tsx`、`api/auth-client.ts` |
+| 测试工具 | INT-6 改为以 `?url&no-inline` 引入采集工作线程后，两个浏览器测试工具的打包规则没有跟上，把工作线程代码打进了页面。页面一加载就抛错，真实 Chromium 采集用例因此超时 | 打包规则同时匹配 `?url` 和 `?url&no-inline` | 仓库根目录 `tools/pr05b/build_browser.mjs`、`tools/pr08c/v21-quota-browser.mjs` |
 
 后端路径相对 `web/backend/classroom_web/`，前端路径相对 `web/frontend/src/`。
 
