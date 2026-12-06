@@ -115,6 +115,23 @@ def test_a_crash_after_the_ledger_append_is_replayed_with_the_ledger_list(d, mon
     assert status(m, request)['moved_class_session_ids'] == moved
 
 
+def test_a_classroom_moved_out_before_the_replay_leaves_the_replay_unresolved(d, monkeypatch):
+    m = d
+    moved = _moved_out(m)
+    shown = preview(m, 'course', m.course.id).json()
+    original = PgDeletionRepository.apply
+    monkeypatch.setattr(PgDeletionRepository, 'apply', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('synthetic crash before commit')))
+    assert submit(m, 'course', m.course.id, shown).status_code == 503
+    monkeypatch.setattr(PgDeletionRepository, 'apply', original)
+    # Meanwhile another classroom of the course moves out, keeping the course's material.
+    late = _moved_out(m, 1)
+    assert set(late).isdisjoint(moved)
+    report = m.deletion.reconcile()
+    assert [entry['reason'] for entry in report['unresolved']] == ['ScopeExpanded'] and not report['applied']
+    assert not m.deletion.ready
+    # Nothing was revoked on the strength of the accepted list.
+    assert rows(m, 'SELECT 1 FROM deletion_requests WHERE owner_id=:o', o=m.uid) == []
+
 def test_the_kept_list_cannot_be_changed(d):
     m = d
     _moved_out(m, 1)

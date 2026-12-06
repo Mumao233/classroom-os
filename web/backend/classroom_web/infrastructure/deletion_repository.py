@@ -164,6 +164,16 @@ class PgDeletionRepository:
             courses, rooms = self.descendants(intent.scope_type, intent.scope_id)
             if set(courses) - set(intent.courses) or set(rooms) - set(intent.members):
                 raise ScopeExpanded()
+            if intent.moved is not None:
+                # The same holds for classrooms that moved out but still use material under
+                # this root: one that moved after acceptance would lose access here without
+                # being named in the receipt, so other devices would keep it cached.
+                try:
+                    moved = {room['id'] for room in self.moved(intent.scope_type, intent.scope_id)}
+                except MovedListTooLong:
+                    raise ScopeExpanded() from None
+                if moved - set(intent.moved):
+                    raise ScopeExpanded()
         if fresh and (account or intent.scope_type in CATALOG_SCOPES):
             sequence = self.execute('SELECT coalesce(max(ledger_sequence),0)+1 FROM deletion_tombstones WHERE owner_id=:owner').scalar_one()
             if account:

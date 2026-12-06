@@ -330,13 +330,14 @@ def test_course_read_uses_current_session_and_touches_only_success(auth):
     before=idle()
     for _ in range(2):assert a.client.get(BASE+'/auth/session').status_code==200
     assert idle()==before
-    assert a.client.get(BASE+'/courses/'+str(uuid4())).status_code==404
-    assert a.client.get(BASE+'/courses/'+str(course.id)+'?revision=2').status_code==409
-    assert idle()==before
     # INT fix F: activity renews at most once a minute; login just renewed it.
     r=a.client.get(BASE+'/courses/'+str(course.id));assert r.status_code==200,r.text
     assert idle()==before
     with a.pg.admin.begin() as sql:sql.execute(sa.text("UPDATE auth_sessions SET updated_at=updated_at-interval '2 minutes' WHERE owner_id=:u"),dict(u=a.uid))
+    # A renewal is due now: failed reads still leave the session as it was (their transaction rolls back).
+    assert a.client.get(BASE+'/courses/'+str(uuid4())).status_code==404
+    assert a.client.get(BASE+'/courses/'+str(course.id)+'?revision=2').status_code==409
+    assert idle()==before
     r=a.client.get(BASE+'/courses/'+str(course.id));assert r.status_code==200,r.text
     assert r.json()['id']==str(course.id) and r.json()['class_session_count']==0 and idle()>before
     renewed=idle();assert a.client.get(BASE+'/courses/'+str(course.id)).status_code==200 and idle()==renewed

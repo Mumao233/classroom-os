@@ -222,5 +222,10 @@ export class AuthClient {
     const method = purpose === 'adminUpdateUser' || purpose === 'adminUpdateSwitches' ? 'PATCH' : 'POST';
     return this.request<unknown>(path,writeBody,{key,reauth:proof.reauth_token,method});
   }
-  async logout() { this.publishSession(null); try { await this.request('/auth/logout',{}); } finally { this.clear(); } }
+  async logout() {
+    const generation = this.generation;
+    this.publishSession(null);
+    // Abandoned meanwhile (another account took the cookie): the page may already hold that account's session.
+    try { await this.request('/auth/logout',{}); } finally { if (generation === this.generation) this.clear(); }
+  }
 }

@@ -3,7 +3,9 @@ import type { CacheMetadata, CipherRecord } from './types';
 
 export const DATABASE_NAME = 'classroom-os-trusted-cache';
 export const STORES = ['records', 'metadata', 'nonces', 'namespaces', 'tombstones'] as const;
-const DATABASE_VERSION = 4;
+// v5 adds no stores. It fences pages from before the moved-classroom list (contract 0.5.0, INT fix A1):
+// they would lift a course or semester fence before its moved-out classrooms were closed.
+export const DATABASE_VERSION = 5;
 
 export function metadataOf(record: CipherRecord): CacheMetadata {
   return { id: record.id, namespace: record.namespace, header: record.header,
@@ -20,7 +22,7 @@ export function deleteCacheRecord(tx: IDBTransaction, id: IDBValidKey) {
   tx.objectStore('metadata').delete(id);
 }
 
-/** v4 fences older readers that ignore pending deletions. Only the v3 metadata backfill writes records. */
+/** v4 fences older readers that ignore pending deletions, v5 those that ignore moved classrooms. Only the v3 metadata backfill writes records. */
 export function openCacheDatabase(name = DATABASE_NAME): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(name, DATABASE_VERSION);

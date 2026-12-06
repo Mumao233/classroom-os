@@ -105,8 +105,10 @@ export type ScopeDeletionRequest = { kind: ScopeKind; id: string; mode: DeleteMo
 
 /** Moved-out classrooms join the deletion's membership: revoked by ID once confirmed, hidden while unknown. */
 /** The receipt's accepted moved list, or null when it is missing or malformed (the outcome is then unknown). */
+const UUID = /^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 export function acceptedMoved(value: unknown): string[] | null {
-  if (!Array.isArray(value) || value.length > 5000 || !value.every(item => typeof item === 'string' && item.length > 0 && item.length <= 64)) return null;
+  // The same rule as the sync consumer: UUIDs, at most 5000, no repeats. Anything else is an unknown outcome.
+  if (!Array.isArray(value) || value.length > 5000 || !value.every(item => typeof item === 'string' && UUID.test(item))) return null;
   return new Set(value).size === value.length ? [...value] as string[] : null;
 }
 function withMoved(prepared: PreparedDeletion | undefined, moved: readonly string[]): PreparedDeletion | undefined {

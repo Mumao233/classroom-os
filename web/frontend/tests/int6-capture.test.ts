@@ -166,6 +166,33 @@ describe('INT-6 capture session', () => {
     expect(r.session.transcriptionBlocked(CLASS)).toBe('CONSENT_REQUIRED');
   });
 
+  it('INT fix: a live epoch stopped for another reason is the one offered for retry, not the abandoned one', async () => {
+    const r = rig(() => 1);
+    const create = vi.spyOn(r.transcription, 'create').mockRejectedValue(new CaptureError('RESULT_UNKNOWN'));
+    r.session.start(CLASS, r.grant(), 'asr-1');
+    await until(() => r.input.opened === 1, 'input');
+    await r.input.deliver(second());
+    await until(() => create.mock.calls.length > 0, 'transcription asked for');
+    r.state.withdrawn = true; r.state.time = 16_000;
+    await until(() => r.session.snapshot()!.consentWithdrawn, 'withdrawn');
+    expect(r.session.transcriptionBlocked(CLASS)).toBe('CONSENT_REQUIRED');
+    // Started again under a new consent; this epoch's transcription is refused for its quota.
+    r.state.withdrawn = false;
+    create.mockRejectedValue(new CaptureError('QUOTA_EXCEEDED'));
+    const asked = create.mock.calls.length;
+    expect(r.session.start(CLASS, r.grant(), 'asr-2')).toBe(true);
+    await until(() => r.input.opened === 2, 'second input');
+    await r.input.deliver(second());
+    await until(() => r.session.transcriptionBlocked(CLASS) === 'QUOTA_EXCEEDED', 'the live reason');
+    create.mockResolvedValue({ id: 's', state: 'succeeded', submitted_end_sample: 1e9 } as S['AsrStream']);
+    const before = create.mock.calls.length;
+    expect(before).toBeGreaterThan(asked);
+    r.session.retryTranscription(CLASS, 'QUOTA_EXCEEDED');
+    await until(() => create.mock.calls.length > before, 'retried');
+    // The abandoned epoch's audio still explains itself once nothing live is stopped.
+    await until(() => r.session.transcriptionBlocked(CLASS) === 'CONSENT_REQUIRED', 'abandoned reason again');
+  });
+
   it('a renewal, too, ends capture when it is the first to hear that the consent is gone', async () => {
     const r = rig(() => 1);
     r.session.start(CLASS, r.grant(), 'asr-1');

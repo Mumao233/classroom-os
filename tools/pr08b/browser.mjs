@@ -1311,6 +1311,7 @@ try {
       await other.close();
     }
   });
+  // Named for v4; the current version (v5, INT fix A1) must also fence every older opener.
   await test('v4-preserves-v3-ciphertext-and-excludes-stale-cache-openers', async () => {
     const oldPage = await context.newPage();
     const name = 'pr08b-v3-to-v4-deletion-boundary';
@@ -1371,21 +1372,25 @@ try {
           return { sealed, version: db.version, plaintext: new TextDecoder().decode(await ordinary.read(reference)) };
         } finally { ordinary.close(); }
       }, legacy);
-      assert.deepEqual(upgraded, { sealed: legacy.sealed, version: 4, plaintext: legacy.plaintext });
+      assert.equal(await page.evaluate(() => lib.DATABASE_VERSION), 5);
+      assert.deepEqual(upgraded, { sealed: legacy.sealed, version: 5, plaintext: legacy.plaintext });
       const closed = await oldPage.evaluate(async ({ options, reference }) => {
         let oldTransaction;
         try { v3Connection.transaction('records', 'readonly'); } catch (error) { oldTransaction = error.name; }
         await expectCode(v3Cache.read(reference), 'STORAGE_UNAVAILABLE');
-        const reopenError = await new Promise(resolve => {
-          const request = indexedDB.open(options.databaseName, 3);
+        const reopen = version => new Promise(resolve => {
+          const request = indexedDB.open(options.databaseName, version);
           request.onerror = () => resolve(request.error.name);
           request.onsuccess = () => { request.result.close(); resolve(null); };
         });
+        const reopenError = await reopen(3);
+        // A v4 page completes a cascade fence without its moved classrooms: it is fenced too.
+        const v4Error = await reopen(4);
         window.legacyFenceLocked = false;
         v3Cache.addEventListener('locked', () => { legacyFenceLocked = true; });
-        return { oldTransaction, reopenError, versionchange: v3Upgrade };
+        return { oldTransaction, reopenError, v4Error, versionchange: v3Upgrade };
       }, legacy);
-      assert.deepEqual(closed, { oldTransaction: 'InvalidStateError', reopenError: 'VersionError', versionchange: [3, 4] });
+      assert.deepEqual(closed, { oldTransaction: 'InvalidStateError', reopenError: 'VersionError', v4Error: 'VersionError', versionchange: [3, 5] });
 
       await page.evaluate(async name => {
         await create(name, {}, {}, null);

@@ -104,9 +104,10 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
         if(now.session_id!==before.session_id)return;
         setVerified(value=>value+1);
       } while(verifyAgain.current);
-    } catch(error) {
-      // A question dropped because another account took the cookie is asked again, not reported as offline.
-      if(error instanceof AuthError&&error.code==='STALE_ACCOUNT'&&verifyAgain.current)again=true;
+    } catch {
+      // A check asked for meanwhile is still owed (another account may have taken the cookie), whatever
+      // happened to the older question: it is asked, and only its own failure is reported as offline.
+      if(verifyAgain.current&&api.current===current&&held.current?.session_id===before.session_id)again=true;
       // Unreachable: nothing changes, and the workspace shows that it is offline. A session in doubt stays hidden.
       else setDoubt(value=>value&&{...value,failed:true});
     }
@@ -161,9 +162,12 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     const probe=++codesProbe.current;
     setCodesHeld(true);
     try{
-      const now=await current.request<S['SessionContext']>('/auth/session');
+      const now:unknown=await current.request('/auth/session');
       if(probe!==codesProbe.current)return;
-      if(now?.user?.id!==last.current?.user)setCodes([]);
+      // Only a readable answer naming another account discards the codes; anything else keeps them hidden.
+      const user=typeof now==='object'&&now!==null&&'user' in now&&typeof now.user==='object'&&now.user!==null&&'id' in now.user?now.user.id:undefined;
+      if(typeof user!=='string'||!user)return;
+      if(user!==last.current?.user)setCodes([]);
       setCodesHeld(false);
     }catch(error){
       // Nobody is signed in: the codes are still their owner's. Any other failure keeps them hidden, not lost.

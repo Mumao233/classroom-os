@@ -74,7 +74,7 @@ describe('scenario 1 · the receipt uses the submitted scope and mode', () => {
   });
   it('INT fix A2: a receipt without a valid accepted list is an unknown outcome: the preview list is hidden, nothing revoked', async () => {
     const m1 = '00000000-0000-4000-8000-0000000000a1';
-    for (const moved of [undefined, [''], [m1, m1], 'x']) {
+    for (const moved of [undefined, [''], ['c7'], [m1, m1], 'x']) {
       const { client, ledger, revoked } = setup();
       client.setQueryData(key('class-session', m1), { id: m1, course_id: 'k2' });
       const receipt = { scope_type: 'course', scope_id: 'k1', state: 'access_revoked', ...(moved ? { moved_class_session_ids: moved } : {}) };
@@ -734,31 +734,32 @@ describe('merged-review regressions (round 3)', () => {
   });
 
   // INT-2 decision B: a classroom moved out of kA keeps kA's material and closes with kA; the preview names it.
+  const C7 = '00000000-0000-4000-8000-0000000000c7'; // receipts name classrooms by UUID
   const moveOut = (client: QueryClient) => {
-    client.setQueryData(key('class-session', 'c7'), { id: 'c7', course_id: 'kB', revision: 2 });
-    client.setQueryData(key('class-sessions', null), page([{ id: 'c7', course_id: 'kB', revision: 2 }, { id: 'c8', course_id: 'kB', revision: 1 }]));
-    client.setQueryData(key('tasks', 'c7'), page([{ id: 't7' }]));
+    client.setQueryData(key('class-session', C7), { id: C7, course_id: 'kB', revision: 2 });
+    client.setQueryData(key('class-sessions', null), page([{ id: C7, course_id: 'kB', revision: 2 }, { id: 'c8', course_id: 'kB', revision: 1 }]));
+    client.setQueryData(key('tasks', C7), page([{ id: 't7' }]));
   };
   it.each([[{}], [{ fail: true }]] as const)('INT-2 B · a confirmed cascade revokes the moved-out classrooms its receipt names (%j)', async lists => {
-    const { client, ledger, revoked, api } = listed({ ...lists }, 'c7');
+    const { client, ledger, revoked, api } = listed({ ...lists }, C7);
     // INT fix A2: the receipt's accepted list decides, not the preview's.
-    api.deleteCourse.mockImplementation((id: string) => Promise.resolve({ ...receipt('course', id), moved_class_session_ids: ['c7'] }));
+    api.deleteCourse.mockImplementation((id: string) => Promise.resolve({ ...receipt('course', id), moved_class_session_ids: [C7] }));
     moveOut(client);
-    await submitScopeDeletion(api as never, ledger, { kind: 'course', id: 'kA', mode: 'cascade', destination: '', revision: 1, token: 't', moved: ['c7'] });
-    expect(ledger.isClassRevoked('c7')).toBe(true);
-    expect(revoked).toContain('c7');
-    expect(client.getQueryData(key('class-session', 'c7'))).toBeUndefined();
-    expect(client.getQueryData(key('tasks', 'c7'))).toBeUndefined();
+    await submitScopeDeletion(api as never, ledger, { kind: 'course', id: 'kA', mode: 'cascade', destination: '', revision: 1, token: 't', moved: [C7] });
+    expect(ledger.isClassRevoked(C7)).toBe(true);
+    expect(revoked).toContain(C7);
+    expect(client.getQueryData(key('class-session', C7))).toBeUndefined();
+    expect(client.getQueryData(key('tasks', C7))).toBeUndefined();
     expect(ledger.isClassRevoked('c8')).toBe(false);
   });
   it('INT-2 B · an unknown outcome hides the listed moved-out classrooms and revokes nothing', async () => {
     const { client, ledger, revoked, api } = listed({});
     api.deleteCourse.mockImplementation(() => Promise.reject(networkError()));
     moveOut(client);
-    await expect(submitScopeDeletion(api as never, ledger, { kind: 'course', id: 'kA', mode: 'cascade', destination: '', revision: 1, token: 't', moved: ['c7'] })).rejects.toBeInstanceOf(ApiClientError);
-    expect(client.getQueryData(key('class-session', 'c7'))).toBeUndefined();
-    expect(client.getQueryData(key('tasks', 'c7'))).toBeUndefined();
-    expect(ledger.isClassRevoked('c7')).toBe(false);
+    await expect(submitScopeDeletion(api as never, ledger, { kind: 'course', id: 'kA', mode: 'cascade', destination: '', revision: 1, token: 't', moved: [C7] })).rejects.toBeInstanceOf(ApiClientError);
+    expect(client.getQueryData(key('class-session', C7))).toBeUndefined();
+    expect(client.getQueryData(key('tasks', C7))).toBeUndefined();
+    expect(ledger.isClassRevoked(C7)).toBe(false);
     expect(revoked).toEqual([]);
   });
 
