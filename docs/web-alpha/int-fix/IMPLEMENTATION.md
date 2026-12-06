@@ -64,4 +64,14 @@ C3（中途中断的音频被记为成功）不成立，理由见 [DESIGN.md](DE
 
 ## 验证
 
-<!-- filled after guest runs -->
+全部为合成数据，在 VMware 来宾执行，不调用真实服务商。
+
+| 运行 | 提交 | 结果 |
+|---|---|---|
+| 宿主静态检查 | `20534c5` | tsc、ESLint 通过；生成类型和 `CONTRACT-CANDIDATE` 无差异 |
+| 来宾 r1 `b11b-r1-17bf745eae` | `de71887`（源码与 `20534c5` 相同，后者只改文档） | 前端全部 1027 项通过。后端 admin 139、identity 187、media 152、asr 147、learning 230、portable 18 项全部通过，含 F 的 4 个真实 PostgreSQL 用例、A1/A2 与 C1 的删除集成用例和真实 Chromium 采集用例。foundation 批 184 项通过，1 个错误：`test_int3_composition.py` 需要 INT-3 运行器提供的 `INT3_RUNTIME_CONFIG`，r1 逐个点名传入集成测试文件，绕过了收集开关。该模块在下面的全栈验收中运行 |
+| 来宾 r1 `b11b-r1-ccb0353ae8` | `d7d0301` | 真实 Chromium 采集用例超时，`-x` 使 media 批停在这里，其后批次未运行。原因是上表“测试工具”一行，修复后见上一行 |
+| INT-6 全栈验收 `int3-20261206T081519Z-d182f00c` | `20534c5` | 通过。TLS 冒烟、认证 WSS、重启后会话、Chromium 登录刷新、组合测试 19 项、INT-6 验收脚本 19 步全部通过，`problems` 为空。此前 #50 的验收都停在验收脚本这一步（会话行锁导致 503） |
+| INT-6 全栈验收 `int3-20261206T081126Z-4c39cefd` | `20534c5` | 失败于 TLS 冒烟的认证 WSS：连接已建立，10 秒内没有收到 `replay.complete`（客户端 `TimeoutError`，不是连接被关闭）。立即重跑（上一行）通过。来宾不保留服务日志，原因未查明，记为一次性超时 |
+
+`int3-20261206T081054Z-ac4f78cf` 因从 Git Bash 传入的共享目录路径少了一个反斜杠，没有装上离线依赖，未进入测试。
