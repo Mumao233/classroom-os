@@ -192,7 +192,7 @@ def test_catalog_and_classroom_routes_serve_the_deployed_configuration(runtime, 
     marker = 'INT3 ' + uuid4().hex
     with httpx.Client(base_url=runtime.origin, verify=tls, trust_env=False, timeout=15) as student:
         meta = student.get(PREFIX + '/meta').json()
-        assert meta['schema_revision'] == '0022_deletion_admission'
+        assert meta['schema_revision'] == '0023_session_touch'
         assert meta['minimum_client_build'] == runtime.minimum_client_build
         assert meta['features'] == dict(registration=True, asr=True, ai=True, persistent_recovery=False, trusted_cache=False)
         assert meta['limits'] == dict(max_upload_bytes=16_000_000, max_archive_entries=PackageLimits().files, max_audio_chunk_bytes=32_000,
