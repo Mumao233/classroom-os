@@ -29,6 +29,7 @@ if os.environ.get("PR04B_DELETION_INTEGRATION") != "1":
     collect_ignore.append("test_deletion_lifecycle.py")
     collect_ignore.append("test_deletion_restore.py")
     collect_ignore.append("test_int3_deletion_admission.py")
+    collect_ignore.append("test_deletion_int_fix.py")
     collect_ignore.append("test_pr08c_v21.py")
     collect_ignore.append("test_pr08c_jobs.py")
     collect_ignore.append("test_pr08c_pool.py")

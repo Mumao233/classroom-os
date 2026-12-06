@@ -411,6 +411,61 @@ describe('INT-4 end and change of a session', () => {
     await other.say(ended(one));
     await screen.findByRole('heading', { name: '合成新昵称' });
   });
+
+  it('INT fix: hides the old workspace as soon as a check finds another account, while a newer check is still out', async () => {
+    const one = account('a'), two = account('b');
+    const state = server(one);
+    open('/courses');
+    await screen.findAllByText(`课程-${one.user.nickname}`);
+    const answers: ((response: Response) => void)[] = [];
+    state.overrides['GET /auth/session'] = () => new Promise<Response>(resolve => { answers.push(resolve); });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); window.dispatchEvent(new Event('focus')); });
+    expect(answers).toHaveLength(1);
+    // A second return while the first question is out asks again; only the newer answer may be adopted.
+    await act(async () => { window.dispatchEvent(new Event('focus')); await vi.advanceTimersByTimeAsync(5000); });
+    vi.useRealTimers();
+    expect(answers).toHaveLength(1);
+    state.current = two;
+    await act(async () => { answers[0]!(Response.json(two)); });
+    await screen.findByRole('heading', { name: '正在核对当前账号' });
+    expect(document.body.textContent).not.toContain(one.user.nickname);
+    await waitFor(() => expect(answers).toHaveLength(2));
+    await act(async () => { answers[1]!(Response.json(two)); });
+    await waitFor(() => expect(location.pathname).toBe('/dashboard'));
+    expect(document.body.textContent).not.toContain(one.user.nickname);
+  });
+
+  it('INT fix: an older check of the codes never shows them while a newer one is still out', async () => {
+    const one = account('m', 'admin');
+    const state = server(one), other = tabs();
+    const codes = ['k'.repeat(43), 'n'.repeat(43)];
+    state.overrides['POST /auth/reauth'] = proof;
+    state.overrides['POST /auth/mfa/enroll'] = () => Response.json({ enrollment_id: crypto.randomUUID(), expires_at: at, otpauth_uri: 'otpauth://totp/synthetic' });
+    state.overrides['POST /auth/mfa/confirm'] = () => { state.current = null; return Response.json({ codes, shown_once: true }); };
+    open('/account/security');
+    await screen.findByRole('heading', { name: one.user.nickname });
+    type('当前密码', 'synthetic-password');
+    fireEvent.click(screen.getByRole('button', { name: '更换验证器' }));
+    await screen.findByText('otpauth://totp/synthetic');
+    type('当前密码', 'synthetic-password');
+    type('新验证器验证码', '123456');
+    fireEvent.click(screen.getByRole('button', { name: '确认新验证器' }));
+    await screen.findByRole('heading', { name: '登录课间' });
+    await screen.findByText(codes[0]!);
+    expect(other.told.length).toBeGreaterThan(0);
+    const answers: ((response: Response) => void)[] = [];
+    state.overrides['GET /auth/session'] = () => new Promise<Response>(resolve => { answers.push(resolve); });
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await screen.findByRole('heading', { name: '恢复码已暂时隐藏' });
+    fireEvent.click(screen.getByRole('button', { name: '核对后显示' }));
+    await waitFor(() => expect(answers).toHaveLength(2));
+    // The first answer may predate a sign-in that the second one will report: it shows nothing.
+    await act(async () => { answers[0]!(unauthenticated()); });
+    expect(document.body.textContent).not.toContain(codes[0]);
+    await act(async () => { answers[1]!(unauthenticated()); });
+    await screen.findByText(codes[0]!);
+  });
 });
 
 describe('INT-4 connectivity', () => {

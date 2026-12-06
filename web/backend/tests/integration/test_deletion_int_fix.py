@@ -152,3 +152,24 @@ def test_stating_a_witness_voids_a_closure_taken_before_it(d):
     # A verifier that closed before the statement may have read the previous witness.
     assert not queue.open_admission(earlier) and not d.deletion.ready
     assert not d.deletion.reconcile(witness=d.deploy.ledger.head())['unresolved'] and d.deletion.ready
+
+
+def test_a_witness_stated_by_another_verifier_meanwhile_is_the_one_verified(d, monkeypatch):
+    from classroom_web.domain.deletion import LedgerCorrupt
+    queue, head = d.deploy.queue, d.deploy.ledger.head()
+    close, calls = queue.close_admission, []
+
+    def close_after_another_statement():
+        calls.append(1)
+        if len(calls) == 2:
+            # Between this verifier's statement and its final closure, another one states a
+            # head the ledger does not reach (it lost its newest entries).
+            queue.witness((head[0] + 1, '0' * 64))
+        return close()
+
+    monkeypatch.setattr(queue, 'close_admission', close_after_another_statement)
+    with pytest.raises(LedgerCorrupt):
+        d.deletion.reconcile(witness=head)
+    assert not d.deletion.ready and queue.admission() is None
+    monkeypatch.undo()
+    assert not d.deletion.reconcile(witness=head)['unresolved'] and d.deletion.ready

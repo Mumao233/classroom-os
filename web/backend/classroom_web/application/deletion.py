@@ -312,15 +312,15 @@ class DeletionService:
         """
         verification = self._close()
         try:
-            stated = witness is not None
-            witness = self._witness(witness)
-            if stated:
-                # Stating a witness closes the gate in the same commit, so a verification that
-                # read the previous witness can no longer open it. Verify from a closure taken
-                # after the statement. A witness that is only read is read after the closure:
-                # one stated later closes again, and this verification cannot open.
+            if witness is not None:
+                # Stating a witness closes the gate in the same commit: a verification that
+                # read the previous witness can no longer open it.
+                self._witness(witness)
                 verification = self._close()
-            report = self._replay(witness)
+            # Verify the witness stored after the closure this verification opens with, which
+            # may be one another process stated meanwhile. Any statement after that closure
+            # closes the gate again, so this verification can no longer open it.
+            report = self._replay(self._witness(None))
         except Exception:
             # Another verifier could have completed while this one was reading the ledger.
             self._close()

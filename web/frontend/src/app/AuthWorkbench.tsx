@@ -95,6 +95,9 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
         if(api.current!==current||held.current?.session_id!==before.session_id)return;
         if(now===undefined){waiting.current??='verify';return;}
         if(!now){sessionEnded();return;}
+        // Another account owns the cookie now: the old workspace is hidden at once, whatever comes next,
+        // until an answer is adopted (or stays hidden as failed if the next question cannot be answered).
+        if(now.user?.id!==before.user?.id)setDoubt({session:before.session_id,failed:false});
         // Asked again meanwhile (another tab may have changed the account): only the newer answer counts.
         if(verifyAgain.current)continue;
         adopt(now);setDoubt(null);
@@ -150,16 +153,21 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     return ()=>channel.close();
   },[shared,signedIn,issued]);
   const [codesHeld,setCodesHeld]=useState(false);
+  // Only the latest check for the codes on screen may show them again: an older answer may predate a sign-in.
+  const codesProbe=useRef(0);
+  useEffect(()=>{codesProbe.current++;},[codes]);
   const checkCodes=useCallback(async()=>{
     const current=api.current;if(!current)return;
+    const probe=++codesProbe.current;
     setCodesHeld(true);
     try{
       const now=await current.request<S['SessionContext']>('/auth/session');
+      if(probe!==codesProbe.current)return;
       if(now?.user?.id!==last.current?.user)setCodes([]);
       setCodesHeld(false);
     }catch(error){
       // Nobody is signed in: the codes are still their owner's. Any other failure keeps them hidden, not lost.
-      if(error instanceof AuthError&&error.status===401)setCodesHeld(false);
+      if(probe===codesProbe.current&&error instanceof AuthError&&error.status===401)setCodesHeld(false);
     }
   },[]);
   useEffect(()=>{

@@ -104,10 +104,9 @@ export type RevocationLedger = {
 export type ScopeDeletionRequest = { kind: ScopeKind; id: string; mode: DeleteMode; destination: string; revision: number; token: string; moved?: readonly string[] };
 
 /** Moved-out classrooms join the deletion's membership: revoked by ID once confirmed, hidden while unknown. */
-const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** The receipt's accepted moved list, or null when it is missing or malformed (the outcome is then unknown). */
 export function acceptedMoved(value: unknown): string[] | null {
-  if (!Array.isArray(value) || value.length > 5000 || !value.every(item => typeof item === 'string' && UUID_TEXT.test(item))) return null;
+  if (!Array.isArray(value) || value.length > 5000 || !value.every(item => typeof item === 'string' && item.length > 0 && item.length <= 64)) return null;
   return new Set(value).size === value.length ? [...value] as string[] : null;
 }
 function withMoved(prepared: PreparedDeletion | undefined, moved: readonly string[]): PreparedDeletion | undefined {
