@@ -85,10 +85,16 @@ C3（中途中断的音频被记为成功）不成立，理由见 [DESIGN.md](DE
 
 | 运行 | 提交 | 结果 |
 |---|---|---|
+| 宿主静态检查（轮 1 修复后） | `11da77c` | tsc、ESLint 通过；前端全量 1031 项通过；轮 1 新增的 6 个前端回归用例逐个确认去掉修复会失败 |
+| 来宾 r1 `b11b-r1-f3c8afbee6` | `26d62f4`（源码与 `11da77c` 相同，后者只改 PR-08b 测试工具） | 前端 1031 项通过。后端 admin 139、identity 187、media 153、asr 147、learning 230、portable 18 项全部通过，含 P1 重放检查和 P3 续期用例。foundation 批 184 项通过，1 个错误同下文 `INT3_RUNTIME_CONFIG`。因此 pool 批（`test_pr08c_pool`，本包未改动）未运行 |
+| PR-08b 浏览器门禁 `pr08b-20261209-050828-8a8821be` | `11da77c` | 真实 Chromium：sync-browser 56/56（含缓存库 v3→v5 升级，v3、v4 打开请求都被拒绝）、cache-browser、capture-cache-browser 通过；前端类型、lint、单测、构建通过。门禁里的后端 pytest 53 个错误都是 `No module named 'PIL'`：该门禁沿用的离线依赖目录早于 Pillow 依赖，与本包无关，这些模块已在上面的 r1 中通过 |
+| INT-6 全栈验收 `int3-20261206T084508Z-cb8b5c87` | `aa80034`（轮 1 修复） | 通过。组合测试 19 项、INT-6 验收脚本 19 步通过，`problems` 为空 |
 | 宿主静态检查 | `20534c5` | tsc、ESLint 通过；生成类型和 `CONTRACT-CANDIDATE` 无差异 |
 | 来宾 r1 `b11b-r1-17bf745eae` | `de71887`（源码与 `20534c5` 相同，后者只改文档） | 前端全部 1027 项通过。后端 admin 139、identity 187、media 152、asr 147、learning 230、portable 18 项全部通过，含 F 的 4 个真实 PostgreSQL 用例、A1/A2 与 C1 的删除集成用例和真实 Chromium 采集用例。foundation 批 184 项通过，1 个错误：`test_int3_composition.py` 需要 INT-3 运行器提供的 `INT3_RUNTIME_CONFIG`，r1 逐个点名传入集成测试文件，绕过了收集开关。该模块在下面的全栈验收中运行 |
 | 来宾 r1 `b11b-r1-ccb0353ae8` | `d7d0301` | 真实 Chromium 采集用例超时，`-x` 使 media 批停在这里，其后批次未运行。原因是上表“测试工具”一行，修复后见上一行 |
 | INT-6 全栈验收 `int3-20261206T081519Z-d182f00c` | `20534c5` | 通过。TLS 冒烟、认证 WSS、重启后会话、Chromium 登录刷新、组合测试 19 项、INT-6 验收脚本 19 步全部通过，`problems` 为空。此前 #50 的验收都停在验收脚本这一步（会话行锁导致 503） |
 | INT-6 全栈验收 `int3-20261206T081126Z-4c39cefd` | `20534c5` | 失败于 TLS 冒烟的认证 WSS：连接已建立，10 秒内没有收到 `replay.complete`（客户端 `TimeoutError`，不是连接被关闭）。立即重跑（上一行）通过。来宾不保留服务日志，原因未查明，记为一次性超时 |
+
+之后的提交 `2e16946`、`3376855`、`26d62f4` 只改 P1 重放用例的收尾，它们之间的来宾 r1（`b11b-r1-50a94dc590`、`b11b-r1-c0b928cf89`、`b11b-r1-b96c7dc3d6`）都停在这个用例的收尾上：先是共享的删除服务没有重新开放，然后两次直接改库被资源守卫拒绝。产品代码没有改动。`pr08b-20261209-050455-97322173` 的 2 个 sync-browser 失败来自测试工具的合成删除详情缺少新字段，已在 `11da77c` 补上。
 
 `int3-20261206T081054Z-ac4f78cf` 因从 Git Bash 传入的共享目录路径少了一个反斜杠，没有装上离线依赖，未进入测试。
