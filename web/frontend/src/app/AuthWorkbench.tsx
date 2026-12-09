@@ -212,8 +212,12 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     else if(value.state==='mfa_required'){setChallenge(value);setScreen('mfa');}
     else {setChallenge(null);setScreen('recovery');}
   }
-  /** True unless another account now owns the cookie (then its session was adopted and this page's codes dropped). */
-  async function loggedOut(issued:string[]=[]):Promise<boolean> {
+  /**
+   * Who holds the browser's session once this page's session has ended: 'none' (the sign-in form is
+   * shown), 'same' (this account signed in again elsewhere; adopted, its codes kept) or 'other'
+   * (another account; adopted, this page's codes dropped).
+   */
+  async function loggedOut(issued:string[]=[]):Promise<'none'|'same'|'other'> {
     const owner=last.current?.user;
     // Nothing other requests learned about this session concerns the page any more.
     held.current=null;waiting.current=null;
@@ -225,8 +229,17 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     // tab signed in. Ask whose it is: another account is adopted (its CSRF would refuse a sign-in here)
     // and this account's codes are dropped by adopt(); a pending recovery flow gets its own screen; only
     // a jar with neither shows the sign-in form.
-    let same=true;
-    try{const current=await client().settle();if(current){same=current.user.id===owner;adopt(current);setScreen('account');}else setScreen(client().orphanedRecovery?'orphan':'login');}
+    let holder:'none'|'same'|'other'='none';
+    // This page no longer listens for sign-in announcements (its session is gone), so collect the
+    // sessions other tabs report ended while reading: one of them is never adopted.
+    const ended=new Set<string>();
+    const listen=shared&&typeof BroadcastChannel!=='undefined'?new BroadcastChannel(SIGN_IN_CHANNEL):null;
+    if(listen)listen.onmessage=(event:MessageEvent<Announcement>)=>{if(event.data?.ended)ended.add(event.data.session);};
+    try{
+      let current=await client().settle();
+      if(current&&ended.has(current.session_id))current=await client().settle();
+      if(current){holder=current.user.id===owner?'same':'other';adopt(current);setScreen('account');}else setScreen(client().orphanedRecovery?'orphan':'login');
+    }
     catch(error){
       // The session is gone from this page either way: offer to reconnect rather than an account
       // screen without an account. Once-only recovery codes were already received and the server
@@ -234,8 +247,9 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
       setScreen('unavailable');
       if(!issued.length)throw error;
     }
+    finally{listen?.close();}
     if(hold)void checkCodes();
-    return same;
+    return holder;
   }
   async function restartLogin() {
     if(screen==='recovery'||screen==='orphan') {
@@ -260,13 +274,18 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
           const path={register:'/auth/register',forgot:'/auth/password/forgot',reset:'/auth/password/reset',verify:'/auth/verify-email',confirm_email:'/auth/email/confirm'}[mode];
           const body=mode==='register'?{email,password,invitation_token:linkToken}:mode==='forgot'?{email}:mode==='reset'?{token:linkToken,new_password:password}:{token:linkToken};
           await client().request(path,body);setMailIntent(null);setLinkToken('');setMode('login');setMessage('请求已接收。如需邮件验证，请查看对应邮箱后完成验证。');
+          // The answer leaves the browser's session alone: another tab may have signed in meanwhile,
+          // and the action may have used up this page's pre-authentication context. Read both again;
+          // the action itself is never repeated.
+          try{const current=await client().settle();if(current){adopt(current);setScreen('account');}else if(client().orphanedRecovery)setScreen('orphan');}
+          catch{/* the action succeeded; the next request reconciles the context */}
         }
       } else if(screen==='mfa'&&challenge) {
         await accept(recoveryCode?await client().recover(challenge,code):await client().totp(challenge.challenge_id,code));
       } else if(screen==='recovery') {
         const value=await client().recoveryAction(seed?'confirm':'enroll',password,seed?.enrollment_id,newCode);
         if('otpauth_uri' in value)setSeed(value);
-        else {if(await loggedOut())setMessage('验证器已更换。请使用密码和新的验证码完整登录，再明确生成新的恢复码。');}
+        else {const holder=await loggedOut();if(holder==='none')setMessage('验证器已更换。请使用密码和新的验证码完整登录，再明确生成新的恢复码。');else if(holder==='same')setMessage('验证器已更换。请明确生成新的恢复码。');}
       }
     });
   }
@@ -292,14 +311,14 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
         {!!devices.length&&more.devices&&<Button disabled={busy} variant="ghost" onClick={()=>void run(async()=>{const page=await client().request<S['TrustedDevicePage']>('/me/devices?cursor='+encodeURIComponent(more.devices??''));setDevices(v=>[...v,...page.items.filter(i=>!v.some(o=>o.id===i.id))]);setMore(m=>({...m,devices:page.next_cursor}));})}>加载更多设备</Button>}
         <div className={styles.section}><h2>验证敏感操作</h2><p>每次操作都绑定本次提交内容。已使用的验证码不能重复用于下一项操作。</p>{controls}
           <Input label="新密码" type="password" autoComplete="new-password" value={newPassword} onChange={e=>setNewPassword(e.target.value)} maxLength={2048}/>
-          <div className={styles.actions}><Button disabled={busy||!password||!newPassword} onClick={()=>void run(async()=>{await sensitive('changePassword',{new_password:newPassword},'/auth/password/change');if(await loggedOut())setMessage('密码已更改，请重新登录。');})}>更改密码</Button>
+          <div className={styles.actions}><Button disabled={busy||!password||!newPassword} onClick={()=>void run(async()=>{await sensitive('changePassword',{new_password:newPassword},'/auth/password/change');const holder=await loggedOut();if(holder==='none')setMessage('密码已更改，请重新登录。');else if(holder==='same')setMessage('密码已更改。');})}>更改密码</Button>
             <Button disabled={busy||!password} variant="secondary" onClick={()=>void run(async()=>{await sensitive('logoutAll',{},'/auth/logout-all');await loggedOut();})}>退出全部会话</Button></div>
           <Input label="新邮箱" type="email" autoComplete="email" value={newEmail} onChange={e=>setNewEmail(e.target.value)} maxLength={254}/>
           <Button disabled={busy||!password||!newEmail} variant="secondary" onClick={()=>void run(async()=>{await sensitive('requestEmailChange',{new_email:newEmail},'/auth/email/change');setNewEmail('');setMessage('更改请求已接收，请在新邮箱完成确认。');})}>请求更改邮箱</Button>
         </div>
         <div className={styles.section}><h2>验证器与恢复码</h2>{seed?<><p>将以下地址导入你自己的验证器，确认前原验证器仍有效。</p><code className={styles.secret}>{seed.otpauth_uri}</code>
           <Input label="新验证器验证码" autoComplete="one-time-code" inputMode="numeric" value={newCode} onChange={e=>setNewCode(e.target.value)} maxLength={6}/>
-          <Button disabled={busy||!password||newCode.length!==6} onClick={()=>void run(async()=>{const value=await sensitive('confirmMfa',{enrollment_id:seed.enrollment_id,code:newCode},'/auth/mfa/confirm',seed.enrollment_id) as S['RecoveryCodes'];if(await loggedOut(value.codes))setMessage('验证器已启用。请保存下列恢复码，然后重新登录。');})}>确认新验证器</Button></>:
+          <Button disabled={busy||!password||newCode.length!==6} onClick={()=>void run(async()=>{const value=await sensitive('confirmMfa',{enrollment_id:seed.enrollment_id,code:newCode},'/auth/mfa/confirm',seed.enrollment_id) as S['RecoveryCodes'];const holder=await loggedOut(value.codes);if(holder==='none')setMessage('验证器已启用。请保存下列恢复码，然后重新登录。');else if(holder==='same')setMessage('验证器已启用。请保存下列恢复码。');})}>确认新验证器</Button></>:
           <div className={styles.actions}><Button disabled={busy||!password} variant="secondary" onClick={()=>void run(async()=>setSeed(await sensitive('enrollMfa',{},'/auth/mfa/enroll') as S['MfaEnrollment']))}>{session.user.mfa_enabled?'更换验证器':'启用验证器'}</Button>
             {session.user.mfa_enabled&&<Button disabled={busy||!password} variant="secondary" onClick={()=>void run(async()=>{const value=await sensitive('rotateRecoveryCodes',{},'/auth/mfa/recovery-codes') as S['RecoveryCodes'];setCodes(value.codes);})}>生成或轮换恢复码</Button>}
             {session.user.mfa_enabled&&session.user.role==='student'&&<Button disabled={busy||!password} variant="danger" onClick={()=>void run(async()=>{await sensitive('disableMfa',{},'/auth/mfa/disable');await loggedOut();})}>关闭双重验证</Button>}</div>}

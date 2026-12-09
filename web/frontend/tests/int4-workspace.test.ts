@@ -224,6 +224,30 @@ describe('INT-4 end and change of a session', () => {
     await waitFor(() => expect(other.told).toEqual([active(one), ended(one)]));
   });
 
+  it('does not adopt a session another tab reported ended while this tab was signing out', async () => {
+    const one = account('a'), two = account('b');
+    const state = server(one), other = tabs();
+    open('/account/security');
+    await screen.findByRole('heading', { name: one.user.nickname });
+    let answer: ((response: Response) => void) | undefined;
+    state.overrides['POST /auth/logout'] = () => {
+      // Another tab signed in account b; this tab's next session read is held.
+      state.current = two;
+      state.overrides['GET /auth/session'] = () => new Promise<Response>(resolve => { answer = resolve; });
+      return new Response('{}', { status: 200 });
+    };
+    fireEvent.click(screen.getByRole('button', { name: '退出当前会话' }));
+    await waitFor(() => expect(answer).toBeDefined());
+    // b signs out and says so before the held read answers with b.
+    state.current = null; delete state.overrides['GET /auth/session'];
+    await other.say(ended(two));
+    answer!(Response.json(two));
+    await screen.findByRole('heading', { name: '登录课间' });
+    expect(screen.queryByRole('heading', { name: two.user.nickname })).toBeNull();
+    // Never announced as in use again after its end was reported.
+    expect(other.told).not.toContainEqual(active(two));
+  });
+
   it('leaves the private page at once when the server ended the session, even if nothing else answers', async () => {
     const one = account('a');
     const state = server(one), other = tabs();

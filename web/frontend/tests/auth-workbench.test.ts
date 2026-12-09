@@ -157,6 +157,56 @@ describe('authentication UI outcomes that must not be lost or misreported',()=>{
     await screen.findByRole('heading',{name:other.user.email});
     expect(screen.queryByRole('heading',{name:'登录课间'})).toBeNull();expect(logins).toEqual([]);
   });
+  it('reads the CSRF context again when a session seen after a sign-out has ended before the session read',async()=>{
+    // First read: another tab's session (its token). It signs out before the session read, which answers 401.
+    let out=false,csrfReads=0;const sent:string[]=[];
+    vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL,options?:RequestInit)=>{
+      const path=String(url);
+      if(path.endsWith('/auth/session'))return out?unauthenticated():Response.json(session);
+      if(path.endsWith('/auth/csrf'))return bootstrap(out&&++csrfReads===1?'o'.repeat(43):anonymous);
+      if(path.endsWith('/auth/logout')){out=true;return Response.json({});}
+      if(path.endsWith('/auth/login')){sent.push(new Headers(options?.headers).get('X-CSRF-Token')??'');return Response.json({error:{code:'FORBIDDEN'}},{status:403});}
+      throw new Error('unexpected route');
+    }));
+    render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
+    fireEvent.click(screen.getByRole('button',{name:'退出当前会话'}));
+    await screen.findByRole('heading',{name:'登录课间'});
+    enter('邮箱',user.email);enter('密码','synthetic-password');fireEvent.click(screen.getByRole('button',{name:'继续',exact:true}));
+    await waitFor(()=>expect(sent.length).toBe(1));
+    expect(sent).toEqual([anonymous]);
+  });
+  it('does not ask to sign in again when the same account signed in elsewhere before the password change answered',async()=>{
+    let changed=false;const again={...session,session_id:crypto.randomUUID(),csrf_token:'s'.repeat(43)};
+    vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
+      const path=String(url);
+      if(path.endsWith('/auth/session'))return Response.json(changed?again:session);
+      if(path.endsWith('/auth/csrf'))return bootstrap(changed?again.csrf_token:csrf);
+      if(path.endsWith('/auth/reauth'))return reauth();
+      if(path.endsWith('/auth/password/change')){changed=true;return Response.json({});}
+      throw new Error('unexpected route');
+    }));
+    render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
+    enter('当前密码','synthetic-password');enter('新密码','synthetic-new-password');
+    fireEvent.click(screen.getByRole('button',{name:'更改密码',exact:true}));
+    await screen.findByText('密码已更改。');
+    expect(screen.queryByText(/请重新登录/)).toBeNull();expect(screen.getByRole('heading',{name:user.email})).toBeDefined();
+  });
+  it('adopts a session another tab signed in while an email-link action was answered',async()=>{
+    const link='t'.repeat(43);let reset=false;
+    const other={...session,user:{...user,id:crypto.randomUUID(),email:'other@example.test'},session_id:crypto.randomUUID(),csrf_token:'o'.repeat(43)};
+    history.replaceState(null,'','/reset-password#token='+link);
+    vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
+      const path=String(url);
+      if(path.endsWith('/auth/session'))return reset?Response.json(other):unauthenticated();
+      if(path.endsWith('/auth/csrf'))return bootstrap(reset?other.csrf_token:anonymous);
+      if(path.endsWith('/auth/password/reset')){reset=true;return Response.json({accepted:true,request_id:crypto.randomUUID()},{status:202});}
+      throw new Error('unexpected route');
+    }));
+    render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:'重置密码'});
+    enter('新密码','synthetic-new-password');fireEvent.click(screen.getByRole('button',{name:'继续',exact:true}));
+    await screen.findByRole('heading',{name:other.user.email});
+    expect(screen.queryByRole('heading',{name:'登录课间'})).toBeNull();
+  });
   it('shows the pending recovery flow, not the sign-in form, when one is still in the jar after a sign-out',async()=>{
     let out=false;
     vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
