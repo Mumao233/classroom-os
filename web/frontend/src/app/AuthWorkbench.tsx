@@ -212,14 +212,20 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     else if(value.state==='mfa_required'){setChallenge(value);setScreen('mfa');}
     else {setChallenge(null);setScreen('recovery');}
   }
-  async function loggedOut(issued:string[]=[]) {
+  /** True unless another account now owns the cookie (then its session was adopted and this page's codes dropped). */
+  async function loggedOut(issued:string[]=[]):Promise<boolean> {
+    const owner=last.current?.user;
     // Nothing other requests learned about this session concerns the page any more.
     held.current=null;waiting.current=null;
     // Another tab may have signed in another account while the answer was on its way: codes
     // issued with the end of the session stay hidden until a check finds no other account.
     const hold=shared&&issued.length>0;
     client().clear();setSession(null);setChallenge(null);setSeed(null);setCodes(issued);setCodesHeld(hold);setSessions([]);setDevices([]);
-    try{await client().refreshCsrf();setScreen('login');}
+    // The server never expires the cookie in an answer, so the jar may already hold a session another
+    // tab signed in. Ask whose it is: another account is adopted (its CSRF would refuse a sign-in here)
+    // and this account's codes are dropped by adopt(); only a jar without a session shows the sign-in form.
+    let same=true;
+    try{const current=await client().bootstrap();if(current){same=current.user.id===owner;adopt(current);setScreen('account');}else setScreen('login');}
     catch(error){
       // Once-only recovery codes were already received and the server keeps only their hashes.
       // A failed follow-up request must not discard them: keep them and offer to reconnect.
@@ -227,6 +233,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
       setScreen('unavailable');
     }
     if(hold)void checkCodes();
+    return same;
   }
   async function restartLogin() {
     if(screen==='recovery'||screen==='orphan') {
@@ -257,7 +264,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
       } else if(screen==='recovery') {
         const value=await client().recoveryAction(seed?'confirm':'enroll',password,seed?.enrollment_id,newCode);
         if('otpauth_uri' in value)setSeed(value);
-        else {await loggedOut();setMessage('验证器已更换。请使用密码和新的验证码完整登录，再明确生成新的恢复码。');}
+        else {if(await loggedOut())setMessage('验证器已更换。请使用密码和新的验证码完整登录，再明确生成新的恢复码。');}
       }
     });
   }
@@ -283,14 +290,14 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
         {!!devices.length&&more.devices&&<Button disabled={busy} variant="ghost" onClick={()=>void run(async()=>{const page=await client().request<S['TrustedDevicePage']>('/me/devices?cursor='+encodeURIComponent(more.devices??''));setDevices(v=>[...v,...page.items.filter(i=>!v.some(o=>o.id===i.id))]);setMore(m=>({...m,devices:page.next_cursor}));})}>加载更多设备</Button>}
         <div className={styles.section}><h2>验证敏感操作</h2><p>每次操作都绑定本次提交内容。已使用的验证码不能重复用于下一项操作。</p>{controls}
           <Input label="新密码" type="password" autoComplete="new-password" value={newPassword} onChange={e=>setNewPassword(e.target.value)} maxLength={2048}/>
-          <div className={styles.actions}><Button disabled={busy||!password||!newPassword} onClick={()=>void run(async()=>{await sensitive('changePassword',{new_password:newPassword},'/auth/password/change');await loggedOut();setMessage('密码已更改，请重新登录。');})}>更改密码</Button>
+          <div className={styles.actions}><Button disabled={busy||!password||!newPassword} onClick={()=>void run(async()=>{await sensitive('changePassword',{new_password:newPassword},'/auth/password/change');if(await loggedOut())setMessage('密码已更改，请重新登录。');})}>更改密码</Button>
             <Button disabled={busy||!password} variant="secondary" onClick={()=>void run(async()=>{await sensitive('logoutAll',{},'/auth/logout-all');await loggedOut();})}>退出全部会话</Button></div>
           <Input label="新邮箱" type="email" autoComplete="email" value={newEmail} onChange={e=>setNewEmail(e.target.value)} maxLength={254}/>
           <Button disabled={busy||!password||!newEmail} variant="secondary" onClick={()=>void run(async()=>{await sensitive('requestEmailChange',{new_email:newEmail},'/auth/email/change');setNewEmail('');setMessage('更改请求已接收，请在新邮箱完成确认。');})}>请求更改邮箱</Button>
         </div>
         <div className={styles.section}><h2>验证器与恢复码</h2>{seed?<><p>将以下地址导入你自己的验证器，确认前原验证器仍有效。</p><code className={styles.secret}>{seed.otpauth_uri}</code>
           <Input label="新验证器验证码" autoComplete="one-time-code" inputMode="numeric" value={newCode} onChange={e=>setNewCode(e.target.value)} maxLength={6}/>
-          <Button disabled={busy||!password||newCode.length!==6} onClick={()=>void run(async()=>{const value=await sensitive('confirmMfa',{enrollment_id:seed.enrollment_id,code:newCode},'/auth/mfa/confirm',seed.enrollment_id) as S['RecoveryCodes'];await loggedOut(value.codes);setMessage('验证器已启用。请保存下列恢复码，然后重新登录。');})}>确认新验证器</Button></>:
+          <Button disabled={busy||!password||newCode.length!==6} onClick={()=>void run(async()=>{const value=await sensitive('confirmMfa',{enrollment_id:seed.enrollment_id,code:newCode},'/auth/mfa/confirm',seed.enrollment_id) as S['RecoveryCodes'];if(await loggedOut(value.codes))setMessage('验证器已启用。请保存下列恢复码，然后重新登录。');})}>确认新验证器</Button></>:
           <div className={styles.actions}><Button disabled={busy||!password} variant="secondary" onClick={()=>void run(async()=>setSeed(await sensitive('enrollMfa',{},'/auth/mfa/enroll') as S['MfaEnrollment']))}>{session.user.mfa_enabled?'更换验证器':'启用验证器'}</Button>
             {session.user.mfa_enabled&&<Button disabled={busy||!password} variant="secondary" onClick={()=>void run(async()=>{const value=await sensitive('rotateRecoveryCodes',{},'/auth/mfa/recovery-codes') as S['RecoveryCodes'];setCodes(value.codes);})}>生成或轮换恢复码</Button>}
             {session.user.mfa_enabled&&session.user.role==='student'&&<Button disabled={busy||!password} variant="danger" onClick={()=>void run(async()=>{await sensitive('disableMfa',{},'/auth/mfa/disable');await loggedOut();})}>关闭双重验证</Button>}</div>}

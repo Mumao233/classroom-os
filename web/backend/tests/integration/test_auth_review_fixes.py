@@ -112,8 +112,10 @@ def test_pending_automatic_recovery_can_be_abandoned_so_login_can_restart(auth):
     a.client.cookies.set('__Host-classroom_session',random_token())
     assert a.client.get(BASE+'/auth/csrf').json()['csrf_token']==flow['csrf_token']
     r=post(a,'/auth/logout',{},flow['csrf_token']);assert r.status_code==200,r.text
-    assert not a.client.cookies.get('__Host-classroom_recovery')
-    a.client.cookies.delete('__Host-classroom_session')
+    # Auth answers never expire a cookie: the abandoned recovery cookie and the unknown session
+    # cookie both stay in the jar, inert, and bootstrap falls through them to a pre-auth context.
+    assert a.client.cookies.get('__Host-classroom_recovery') and a.client.cookies.get('__Host-classroom_session')
+    assert a.client.get(BASE+'/auth/session').status_code==401
     fresh=a.client.get(BASE+'/auth/csrf').json()['csrf_token'];assert fresh!=flow['csrf_token']
     r=post(a,'/auth/login',credentials,fresh);assert r.status_code==200 and r.json()['state']=='mfa_required',r.text
     with a.pg.admin.connect() as c:

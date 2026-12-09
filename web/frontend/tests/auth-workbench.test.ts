@@ -93,15 +93,15 @@ describe('authentication UI context recovery',()=>{
 describe('authentication UI outcomes that must not be lost or misreported',()=>{
   const reauth=()=>Response.json({reauth_token:'p'.repeat(43),expires_at:'2026-11-12T00:00:00Z'});
   it('keeps once-only recovery codes on screen when the follow-up bootstrap fails',async()=>{
-    const codes=['k'.repeat(43),'m'.repeat(43)];const enrollment=crypto.randomUUID();
+    const codes=['k'.repeat(43),'m'.repeat(43)];const enrollment=crypto.randomUUID();let confirmed=false;
     vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
       const path=String(url);
+      // The server has committed and ended the session; the next request never arrives.
+      if(confirmed&&(path.endsWith('/auth/session')||path.endsWith('/auth/csrf')))throw new TypeError('synthetic network failure');
       if(path.endsWith('/auth/session'))return Response.json(session);
       if(path.endsWith('/auth/reauth'))return reauth();
       if(path.endsWith('/auth/mfa/enroll'))return Response.json({enrollment_id:enrollment,expires_at:'2026-11-12T00:00:00Z',otpauth_uri:'otpauth://totp/synthetic'});
-      if(path.endsWith('/auth/mfa/confirm'))return Response.json({codes,shown_once:true});
-      // The server has committed and cleared the session; the next request never arrives.
-      if(path.endsWith('/auth/csrf'))throw new TypeError('synthetic network failure');
+      if(path.endsWith('/auth/mfa/confirm')){confirmed=true;return Response.json({codes,shown_once:true});}
       throw new Error('unexpected route');
     }));
     render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
@@ -113,6 +113,32 @@ describe('authentication UI outcomes that must not be lost or misreported',()=>{
     for(const value of codes)expect(screen.getByText(value)).toBeDefined();
     expect(screen.getByRole('heading',{name:'恢复码只展示这一次'})).toBeDefined();
     expect(screen.getByRole('button',{name:'重新连接'})).toBeDefined();
+  });
+  it('adopts the account another tab signed in before a session-ending answer arrived, without the codes of the account before it',async()=>{
+    // The server no longer expires the cookie in that answer, so the jar keeps the newer session.
+    const codes=['k'.repeat(43),'m'.repeat(43)];const enrollment=crypto.randomUUID();let confirmed=false;const logins:string[]=[];
+    const other={...session,user:{...user,id:crypto.randomUUID(),email:'other@example.test'},session_id:crypto.randomUUID(),csrf_token:'o'.repeat(43)};
+    vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
+      const path=String(url);
+      if(path.endsWith('/auth/session'))return Response.json(confirmed?other:session);
+      if(path.endsWith('/auth/csrf'))return bootstrap(confirmed?other.csrf_token:csrf);
+      if(path.endsWith('/auth/reauth'))return reauth();
+      if(path.endsWith('/auth/mfa/enroll'))return Response.json({enrollment_id:enrollment,expires_at:'2026-11-12T00:00:00Z',otpauth_uri:'otpauth://totp/synthetic'});
+      if(path.endsWith('/auth/mfa/confirm')){confirmed=true;return Response.json({codes,shown_once:true});}
+      if(path.endsWith('/auth/login')){logins.push(path);return Response.json({error:{code:'FORBIDDEN'}},{status:403});}
+      throw new Error('unexpected route');
+    }));
+    render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
+    enter('当前密码','synthetic-password');fireEvent.click(screen.getByRole('button',{name:'启用验证器'}));
+    await screen.findByLabelText('新验证器验证码');
+    enter('当前密码','synthetic-password');enter('新验证器验证码','123456');
+    fireEvent.click(screen.getByRole('button',{name:'确认新验证器'}));
+    await screen.findByRole('heading',{name:other.user.email});
+    for(const value of codes)expect(screen.queryByText(value)).toBeNull();
+    expect(screen.queryByRole('heading',{name:'恢复码只展示这一次'})).toBeNull();
+    expect(screen.queryByText(/验证器已启用/)).toBeNull();
+    // Not stranded on a sign-in form that would send the other session's CSRF token to /auth/login.
+    expect(screen.queryByRole('heading',{name:'登录课间'})).toBeNull();expect(logins).toEqual([]);
   });
   it.each(['lost','truncated'] as const)('reports a %s write response as an unknown outcome, not a retry',async(kind)=>{
     let changes=0;

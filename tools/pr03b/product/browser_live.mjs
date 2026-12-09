@@ -59,6 +59,12 @@ try {
   const cookie=(await context.cookies()).find(c=>c.name==='__Host-classroom_session');
   if(!cookie?.secure||!cookie.httpOnly||cookie.sameSite!=='Lax'||cookie.expires!==-1)throw new Error('cookie_policy');
   await page.screenshot({path:cfg.screenshot,fullPage:true});mark('secure_httponly_nonpersistent_cookie');
+  // Auth answers never expire the session cookie: after a sign-out it stays in the jar, and the server refuses it.
+  const inert=async(where,code)=>{
+    if(!(await context.cookies()).some(c=>c.name==='__Host-classroom_session'))throw new Error(code+'_cookie_missing');
+    const status=await where.evaluate(async()=>(await fetch('/api/web/v1/auth/session',{cache:'no-store'})).status);
+    if(status!==401)throw new Error(code);
+  };
   const ticket=await page.evaluate(async()=>{
     const session=await (await fetch('/api/web/v1/auth/session',{cache:'no-store'})).json();
     const r=await fetch('/api/web/v1/ws-tickets',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':session.csrf_token,'Idempotency-Key':crypto.randomUUID()},
@@ -79,7 +85,7 @@ try {
     await otherTab.getByRole('heading',{name:cfg.email,exact:true}).waitFor();
     await otherTab.getByRole('button',{name:'退出当前会话',exact:true}).click();
     await otherTab.getByRole('heading',{name:'登录课间',exact:true}).waitFor();
-    if((await context.cookies()).some(c=>c.name==='__Host-classroom_session'))throw new Error('second_tab_cookie_not_removed');
+    await inert(otherTab,'second_tab_cookie_not_inert');
     await otherTab.close();
     // The other tab announced the end of the session, so this one leaves the account without a write.
     await page.getByRole('heading',{name:'登录课间',exact:true}).waitFor();mark('second_tab_logout_clears_first_tab');
@@ -106,7 +112,7 @@ try {
   }
   const closeCode=await page.evaluate(()=>Promise.race([window.__authTestClosed,new Promise((_,reject)=>setTimeout(()=>reject(new Error('revocation_timeout')),3000))]));
   if(closeCode!==1008)throw new Error('WS_revocation_code');mark('real_WSS_revocation_after_logout');
-  if((await context.cookies()).some(c=>c.name==='__Host-classroom_session'))throw new Error('cookie_not_cleared');
+  await inert(page,'cookie_not_inert');mark('revoked_cookie_kept_inert');
   await context.close();console.log(JSON.stringify({passed:true,steps,secret_values_exported:false,external_web_requests_allowed:false}));
 }catch(error){if(page)await page.screenshot({path:cfg.screenshot.replace('.png','-failure.png'),fullPage:true}).catch(()=>{});console.log(JSON.stringify({passed:false,stage,steps,error_kind:error.name,error_code:['unexpected_certificate_chain','certificate_hostname_must_be_rejected'].includes(error.message)?error.message:null,tlsDetails,launch_diagnostics:['launch','browser_launched','TLS_invalid_hostname_rejected'].includes(stage)?error.message.slice(0,4000):null,responses,pageErrors,secret_values_exported:false}));process.exitCode=1;}
 finally{if(browser)await browser.close();}

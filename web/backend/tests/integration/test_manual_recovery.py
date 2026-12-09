@@ -22,7 +22,7 @@ from classroom_web.infrastructure.recovery_transport_windows import PipeListener
 from classroom_web.infrastructure.recovery_repository import PgRecoveryRepository,CONTROL_FUNCTIONS
 from classroom_web.domain.auth import AuthRejected
 from classroom_web.test_support import SYNTHETIC_PASSWORD
-from test_authentication import auth,install_factor,PASSWORD,post,BASE
+from test_authentication import auth,install_factor,PASSWORD,post,BASE,login
 
 
 @contextmanager
@@ -394,4 +394,27 @@ def test_receiver_gateway_rejects_control_messages_and_cross_origin_before_datab
         forged=message('recovery.complete.request',proof_id=str(uuid4()),case_id=str(uuid4()),op_id=str(uuid4()))
         result=receiver.post('/identity-receiver',json=forged,headers={**headers,'X-CSRF-Token':result.headers['x-receiver-csrf']})
         assert result.status_code==403 and result.json()['code']=='denied'
+
+
+def test_receiver_registers_from_a_signed_out_browser_that_keeps_its_revoked_session_cookie(control):
+    """Sign-out answers leave the session cookie in the jar. The receiver must then pick the
+    pre-authentication CSRF context, as bootstrap does, rather than the revoked session's."""
+    from fastapi.testclient import TestClient
+    from classroom_web.entrypoints.recovery_receiver import create_receiver_app
+    c=control;a=c.a;session=login(a)
+    assert post(a,'/auth/logout',{},session['csrf_token']).status_code==200
+    revoked=a.client.cookies.get('__Host-classroom_session');assert revoked
+    r=a.client.get(BASE+'/auth/csrf');assert r.status_code==200 and r.json()['csrf_token']!=session['csrf_token'],r.text
+    csrf=r.json()['csrf_token'];preauth=a.client.cookies.get('__Host-classroom_preauth');assert preauth
+    private=ec.generate_private_key(ec.SECP256R1());point=private.public_key().public_numbers()
+    jwk=dict(kty='EC',crv='P-256',x=b64(point.x.to_bytes(32)),y=b64(point.y.to_bytes(32)))
+    app=create_receiver_app(broker=c.broker,origin='https://testserver')
+    with TestClient(app,base_url='https://testserver') as receiver:
+        receiver.cookies.set('__Host-classroom_session',revoked);receiver.cookies.set('__Host-classroom_preauth',preauth)
+        body=message('receiver.register.request',public_key=jwk,client_nonce=random_token())
+        headers={'Origin':'https://testserver','Sec-Fetch-Site':'same-origin'}
+        # The revoked session's own token is refused; the pre-authentication token registers.
+        assert receiver.post('/identity-receiver',json=body,headers={**headers,'X-CSRF-Token':session['csrf_token']}).status_code==403
+        result=receiver.post('/identity-receiver',json=body,headers={**headers,'X-CSRF-Token':csrf})
+        assert result.status_code==200 and result.json()['kind']=='receiver.register.response',result.text
 

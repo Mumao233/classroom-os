@@ -49,8 +49,6 @@ class AuthReply:
     preauth: str|None=field(default=None,repr=False)
     recovery: str|None=field(default=None,repr=False)
     persistent_seconds: int|None=None
-    clear_session: bool=False
-    clear_recovery: bool=False
 
 
 class AuthRepository(Protocol):

@@ -6,7 +6,7 @@ import pytest,sqlalchemy as sa
 from classroom_web.infrastructure.auth_mail import AuthMailCipher,PgAuthMailRepository,AuthMailDispatcher,SMTPActionTransport
 from classroom_web.infrastructure.auth_crypto import LocalPasswordPolicy
 from classroom_web.test_support import SYNTHETIC_PASSWORD
-from test_authentication import auth,post,BASE,install_factor
+from test_authentication import auth,post,BASE,install_factor,other_session,signed_in_as,assert_no_auth_cookie_write
 
 
 @pytest.fixture
@@ -89,7 +89,10 @@ def test_real_SMTP_reset_is_once_only_policy_guarded_and_preserves_MFA(mail):
     a.service.password_policy=LocalPasswordPolicy()
     assert post(a,'/auth/password/reset',dict(token=token,new_password=new_password),csrf).status_code==503
     a.service.password_policy=original
-    assert post(a,'/auth/password/reset',dict(token=token,new_password=new_password),csrf).status_code==200
+    # Another account is signed in in this browser: resetting this one must not sign it out.
+    other,other_email=other_session(a);a.client.cookies.set('__Host-classroom_session',other)
+    r=post(a,'/auth/password/reset',dict(token=token,new_password=new_password),csrf);assert r.status_code==200,r.text
+    assert_no_auth_cookie_write(r);assert signed_in_as(a)==other_email
     assert post(a,'/auth/password/reset',dict(token=token,new_password=new_password),csrf).status_code==401
     with a.pg.admin.connect() as sql:
         assert sql.scalar(sa.text('SELECT state FROM mfa_credentials WHERE id=:id'),dict(id=factor))=='active'
@@ -98,7 +101,8 @@ def test_real_SMTP_reset_is_once_only_policy_guarded_and_preserves_MFA(mail):
         password_hash=sql.scalar(sa.text('SELECT password_hash FROM users WHERE id=:id'),dict(id=a.uid))
     verified=a.crypto.verify(password_hash,new_password);assert verified
     login=post(a,'/auth/login',dict(email=a.email,password=new_password,remember_me=False,device_name='After reset'),csrf)
-    assert login.status_code==200 and login.json()['state']=='mfa_required' and not a.client.cookies.get('__Host-classroom_session')
+    assert login.status_code==200 and login.json()['state']=='mfa_required',login.text
+    assert_no_auth_cookie_write(login);assert signed_in_as(a)==other_email
 
 
 def test_email_change_commits_only_after_real_mail_token_and_revokes_old_session(mail):
@@ -118,7 +122,11 @@ def test_email_change_commits_only_after_real_mail_token_and_revokes_old_session
     token=re.search(r'#token=([A-Za-z0-9_-]{43})',message.get_content()).group(1)
     assert post(a,'/auth/logout',{},session['csrf_token']).status_code==200
     csrf=a.client.get(BASE+'/auth/csrf').json()['csrf_token']
-    assert post(a,'/auth/email/confirm',dict(token=token),csrf).status_code==200
+    # Another account signed in in this browser meanwhile: confirming this one's email must not sign it out.
+    other,other_email=other_session(a)
+    a.client.cookies.delete('__Host-classroom_session');a.client.cookies.set('__Host-classroom_session',other)
+    r=post(a,'/auth/email/confirm',dict(token=token),csrf);assert r.status_code==200,r.text
+    assert_no_auth_cookie_write(r);assert signed_in_as(a)==other_email
     assert post(a,'/auth/email/confirm',dict(token=token),csrf).status_code==401
     with a.pg.admin.connect() as sql:
         assert sql.scalar(sa.text('SELECT normalized_email FROM users WHERE id=:id'),dict(id=a.uid))==new_email

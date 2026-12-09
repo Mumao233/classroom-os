@@ -76,11 +76,13 @@ class ClassroomRoutes:
             if key:
                 self.auth.require_csrf(ctx, 'session')
             admin = operation in ('adminListAudit', 'adminGetHealth')
-            if admin and not ctx.session and ctx.preauth:
+            if admin and ctx.preauth:
                 with self.database._runtime_connection() as connection:
                     pending = connection.scalar(text('SELECT public.classroom_web_admin_awaits_totp(:hash)'),
                                                 {'hash': digest('preauth', ctx.preauth)})
-                if pending:
+                # A session cookie may outlive its session (answers never expire it), so only a
+                # session the server still accepts takes precedence over the pending sign-in.
+                if pending and self.auth.signed_in_scope(ctx) == 'preauth':
                     raise AuthRejected('FORBIDDEN', 403)
             principal = self.auth.principal(ctx)
             if admin:

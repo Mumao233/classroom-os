@@ -83,6 +83,19 @@ class AuthService:
 
     def ws_current(self,ctx):return self.context(ctx,touch=False)
 
+    def signed_in_scope(self,ctx):
+        """'session' only for a session the server still accepts, else 'preauth'.
+
+        Answers never expire the session cookie, so its presence proves nothing: a revoked one
+        stays in the jar until the next sign-in overwrites it. Failures other than 401 propagate.
+        """
+        if ctx.session is None:return 'preauth'
+        try:self.context(ctx)
+        except AuthRejected as error:
+            if error.status!=401:raise
+            return 'preauth'
+        return 'session'
+
     def principal(self,ctx):
         s=self.context(ctx,touch=False)
         return Principal(user_id=UUID(s['owner_id']),role=s['role'],security_epoch=s['epoch'],session_id=UUID(s['session_id']),
@@ -100,30 +113,31 @@ class AuthService:
                     commitment=self.crypto.commitment('operation',dict(purpose=operation,body=body)))
 
     def csrf(self,ctx):
-        clear_session=False;clear_recovery=False
+        # A stale session or recovery cookie is left in place: an answer never expires an
+        # authentication cookie (it would apply to whatever the jar holds when it arrives).
         if ctx.recovery:
             try:
                 c=self._need(self._call('protocol_context',dict(action='read',kind='auto_recovery',token_hash=digest('recovery',ctx.recovery))))
                 return AuthReply(dict(csrf_token=self.crypto.csrf('recovery',ctx.recovery),expires_at=c['expires_at'],receiver_challenge=c['scope']['nonce']))
             except AuthRejected as error:
                 if error.status!=401:raise
-                clear_recovery=True;ctx=replace(ctx,recovery=None)
+                ctx=replace(ctx,recovery=None)
         if ctx.session:
             try:
                 s=self.context(ctx)
-                return AuthReply(dict(csrf_token=self.crypto.csrf('session',ctx.session),expires_at=s['expires_at']),clear_recovery=clear_recovery)
+                return AuthReply(dict(csrf_token=self.crypto.csrf('session',ctx.session),expires_at=s['expires_at']))
             except AuthRejected as error:
                 if error.status!=401:raise
-                clear_session=True;ctx=replace(ctx,session=None)
+                ctx=replace(ctx,session=None)
         if ctx.preauth:
             try:c=self._call('protocol_context',dict(action='read',kind='preauth',token_hash=digest('preauth',ctx.preauth)))
             except AuthRejected as error:
                 if error.status!=401:raise
                 c=None
-            if c:return AuthReply(dict(csrf_token=self.crypto.csrf('preauth',ctx.preauth),expires_at=c['expires_at']),clear_session=clear_session,clear_recovery=clear_recovery)
+            if c:return AuthReply(dict(csrf_token=self.crypto.csrf('preauth',ctx.preauth),expires_at=c['expires_at']))
         self.budget('preauth_source',ctx.source,True);self.budget('preauth_global','deployment',True)
         token=random_token();c=self._need(self._call('protocol_context',dict(action='create',id=str(uuid4()),token_hash=digest('preauth',token))))
-        return AuthReply(dict(csrf_token=self.crypto.csrf('preauth',token),expires_at=c['expires_at']),preauth=token,clear_session=clear_session,clear_recovery=clear_recovery)
+        return AuthReply(dict(csrf_token=self.crypto.csrf('preauth',token),expires_at=c['expires_at']),preauth=token)
 
     def _attest(self,row,mode,*,binding=None,code=None):
         payload=dict(owner_id=row['owner_id'],epoch=row['epoch'],password_hash=row['password_hash'],mode=mode,
@@ -187,10 +201,10 @@ class AuthService:
             # cookie keeps the browser in recovery scope until the flow expires.
             self.require_csrf(ctx,'recovery')
             self._need(self._call('protocol_context',dict(action='abandon',kind='auto_recovery',token_hash=digest('recovery',ctx.recovery))))
-            return AuthReply({},clear_recovery=True)
+            return AuthReply({})
         self.require_csrf(ctx,'session')
         self._need(self._call('revoke_session',dict(token_hash=digest('session',ctx.session),audit_id=str(uuid4()))))
-        return AuthReply({},clear_session=True)
+        return AuthReply({})
 
     def reauthenticate(self,ctx,body,*,admin_reauth=_CONFIGURED_ADMIN_REAUTH):
         s=self.require_csrf(ctx,'session');operation=body['operation'];purpose=operation['purpose']
@@ -248,8 +262,8 @@ class AuthService:
         value=self._need(self._call('apply_account_change',payload,before_commit=(lambda:self.password_policy.current(approval)) if approval else None))
         if purpose=='enrollMfa':
             return AuthReply(dict(enrollment_id=value['enrollment_id'],expires_at=value['expires_at'],otpauth_uri=pyotp.TOTP(seed).provisioning_uri(s['user']['email'],issuer_name='Classroom OS')))
-        if secret_codes:return AuthReply(dict(codes=secret_codes,shown_once=True),clear_session=purpose=='confirmMfa')
-        return AuthReply({},clear_session=purpose in ('changePassword','logoutAll','disableMfa') or (purpose=='revokeDevice' and target_id==s['device_id']))
+        if secret_codes:return AuthReply(dict(codes=secret_codes,shown_once=True))
+        return AuthReply({})
 
     def email_action(self,ctx,body,action,key=None):
         self.require_csrf(ctx,'preauth');approval=None
@@ -269,7 +283,7 @@ class AuthService:
             row=self._need(self._call('locate_auth',dict(lookup='reset',token_hash=payload['action_hash']),verifier=True))
             approval=self.password_policy.validate(body['new_password'],row['role']);payload['new_hash']=self._hash(body['new_password'])
         self._need(self._call('manage_email_action',payload,before_commit=(lambda:self.password_policy.current(approval)) if approval else None))
-        return AuthReply({},clear_session=True)
+        return AuthReply({})
 
     def automatic(self,ctx,body,key,action):
         c=self.require_csrf(ctx,'recovery')
@@ -288,7 +302,7 @@ class AuthService:
             seed=self.crypto.open(row['owner_id'],row['factor_id'],row['encrypted_seed'])
             payload.update(factor_id=body['enrollment_id'],encrypted_seed=row['encrypted_seed'],step=self.crypto.totp_step(seed,body['code'],stamp(row['now'])))
         value=self._need(self._call('redeem_auto_recovery',payload))
-        if action=='confirm':return AuthReply(value,clear_recovery=True,clear_session=True)
+        if action=='confirm':return AuthReply(value)
         return AuthReply(dict(flow_id=body['flow_id'],enrollment_id=value['enrollment_id'],expires_at=value['expires_at'],receiver_challenge=nonce,
                               otpauth_uri=pyotp.TOTP(seed).provisioning_uri('Account',issuer_name='Classroom OS')))
 
