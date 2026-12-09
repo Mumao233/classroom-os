@@ -47,7 +47,8 @@ def test_only_required_tables_and_contract_columns_exist(pg):
     auth_tables={'devices','auth_sessions','auth_challenges','reauth_proofs','mfa_credentials','recovery_code_groups','mfa_recovery_codes','email_actions','preauth_receipts'}
     media_tables={'media_assets','media_uploads','media_tickets'}
     # PR-04b SQL tables have their own real-PG column, constraint and ACL checks.
-    deletion_tables={'deletion_assets','deletion_executions','retention_policies','restore_task_quarantine'}
+    deletion_tables={'deletion_assets','deletion_executions','retention_policies','restore_task_quarantine',
+                     'deletion_moved_snapshots'}  # INT fix A1
     cache_tables = {'cache_keys'}
     capture_contract_tables = {'consent_records', 'capture_epochs', 'capture_leases', 'capture_gaps', 'audio_chunks'}
     capture_internal = {
@@ -166,9 +167,10 @@ def test_runtime_role_is_restricted_and_force_rls_is_enabled(pg):
                    pg_get_userbyid(c.relowner)=current_user AS owns
             FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
             WHERE n.nspname='public' AND c.relname IN
-              ('semesters','courses','course_material_versions','class_sessions','deletion_requests','deletion_tombstones','cache_keys')
+              ('semesters','courses','course_material_versions','class_sessions','deletion_requests','deletion_tombstones',
+               'deletion_moved_snapshots','cache_keys')
         """)).all()
-        assert len(private) == 7
+        assert len(private) == 8
         assert all(row.relrowsecurity and row.relforcerowsecurity and not row.owns for row in private)
         assert not connection.execute(sa.text("SELECT has_table_privilege(current_user,'users','SELECT')")).scalar_one()
     with pytest.raises(sa.exc.DBAPIError):
@@ -184,6 +186,21 @@ def test_privileged_migration_connection_cannot_be_used_for_application_uow(pg, 
                 pytest.fail("migration identity entered runtime UoW")
     finally:
         unsafe.dispose()
+
+
+def test_runtime_login_owning_only_moved_snapshots_is_refused(pg, owners):
+    with pg.db.transaction(owners.a):
+        pass
+    with pg.admin.begin() as connection:
+        original = connection.scalar(sa.text("SELECT quote_ident(pg_get_userbyid(relowner)) FROM pg_class "
+                                             "WHERE oid='public.deletion_moved_snapshots'::regclass"))
+        connection.exec_driver_sql(f'ALTER TABLE public.deletion_moved_snapshots OWNER TO "{pg.login}"')
+    try:
+        with pytest.raises(PermissionError, match='table owner'), pg.db.transaction(owners.a):
+            pytest.fail('snapshot owner entered runtime UoW')
+    finally:
+        with pg.admin.begin() as connection:
+            connection.exec_driver_sql(f'ALTER TABLE public.deletion_moved_snapshots OWNER TO {original}')
 
 
 def test_empty_owner_denies_reads_and_writes(pg, owners, tree):

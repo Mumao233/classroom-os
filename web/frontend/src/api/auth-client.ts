@@ -20,6 +20,11 @@ const exact = (v: Record<string, unknown>, keys: string[]) => Object.keys(v).len
 const user = (v: unknown) => object(v) && exact(v,['id','revision','created_at','updated_at','email','nickname','school','major','role','status','mfa_enabled'])
   && uuid(v.id) && Number.isInteger(v.revision) && Number(v.revision)>=1 && ['created_at','updated_at'].every(k=>typeof v[k]==='string'&&Number.isFinite(Date.parse(v[k] as string)))
   && ['email','nickname','school','major'].every(k=>typeof v[k]==='string') && ['student','admin'].includes(String(v.role)) && v.status==='active' && typeof v.mfa_enabled==='boolean';
+/** A complete session answer, or null. Reading it changes nothing. */
+export function sessionContext(v: unknown): S['SessionContext'] | null {
+  return object(v) && exact(v,['user','device_id','session_id','csrf_token']) && user(v.user) && uuid(v.device_id) && uuid(v.session_id) && token(v.csrf_token)
+    ? v as S['SessionContext'] : null;
+}
 
 export function parseLogin(value: unknown): Login {
   if (!object(value)) throw new AuthError('INCOMPATIBLE_CLIENT');
@@ -68,6 +73,8 @@ export class AuthClient {
   }
   createTrustedCache(options: CacheOptions = {}) { return new AuthenticatedCache(this, options); }
   createOfflineSync(options: OfflineSyncOptions = {}) { return new AuthenticatedOfflineSync(this, options); }
+  /** Answers to requests already sent no longer reach this page (another account took the cookie). */
+  abandonPending() { this.generation++; }
   clear() { this.generation++; this.csrf = ''; this.receiver = undefined; this.recovery = undefined; this.orphanedRecovery = false; this.publishSession(null); }
   private async checkRejectedContext(generation: number, sentCsrf: string) {
     // Probe the cookie/CSRF context only; matching CSRF does not establish that
@@ -132,7 +139,7 @@ export class AuthClient {
     try {
       const session = await this.request<S['SessionContext']>('/auth/session');
       if (!wanted()) return undefined;
-      if (!object(session) || !exact(session,['user','device_id','session_id','csrf_token']) || !user(session.user) || !uuid(session.device_id) || !uuid(session.session_id) || !token(session.csrf_token)) throw new AuthError('OUTPUT_INVALID');
+      if (!sessionContext(session)) throw new AuthError('OUTPUT_INVALID');
       // An answer to the previous session's request never reaches the next one.
       if (this.lastSessionId !== null && this.lastSessionId !== session.session_id) this.generation++;
       this.lastSessionId = session.session_id;
@@ -220,5 +227,10 @@ export class AuthClient {
     const method = purpose === 'adminUpdateUser' || purpose === 'adminUpdateSwitches' ? 'PATCH' : 'POST';
     return this.request<unknown>(path,writeBody,{key,reauth:proof.reauth_token,method});
   }
-  async logout() { this.publishSession(null); try { await this.request('/auth/logout',{}); } finally { this.clear(); } }
+  async logout() {
+    const generation = this.generation;
+    this.publishSession(null);
+    // Abandoned meanwhile (another account took the cookie): the page may already hold that account's session.
+    try { await this.request('/auth/logout',{}); } finally { if (generation === this.generation) this.clear(); }
+  }
 }

@@ -14,19 +14,22 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 
 from ..domain.data import Gone, NotFound, Resource
-from ..domain.deletion import (CATALOG_SCOPES, MOVED_CLASS_SESSIONS_LIMIT, DeletionIntent, MovedListTooLong, ScopeExpanded,
-                               SettleWindowOpen, StaleDeletionFence)
+from ..domain.deletion import (CATALOG_SCOPES, MOVED_CLASS_SESSIONS_LIMIT, MOVED_SCOPES, DeletionIntent, LedgerConflict,
+                               MovedListTooLong, ScopeExpanded, SettleWindowOpen, StaleDeletionFence)
 
 _LIVE = "('staging','verified','committed')"
 _ROW = '''SELECT d.id,d.created_at,d.scope_type,d.scope_id,d.state,d.access_revoked_at,d.completed_at,d.last_error_code,
-    coalesce(x.revision,1) AS revision,coalesce(x.updated_at,d.created_at) AS updated_at,x.ledger_generation,x.intent_id
+    coalesce(x.revision,1) AS revision,coalesce(x.updated_at,d.created_at) AS updated_at,x.ledger_generation,x.intent_id,
+    m.class_session_ids AS moved
   FROM deletion_requests d LEFT JOIN deletion_executions x ON x.owner_id=d.owner_id AND x.request_id=d.id
+  LEFT JOIN deletion_moved_snapshots m ON m.owner_id=d.owner_id AND m.request_id=d.id
   WHERE d.owner_id=:owner AND d.id=:id'''
 
 
 def _payload(intent: DeletionIntent, generation, settle_seconds):
     record = intent.record()
     del record['members'], record['courses']  # ledger evidence; apply() checks them against the rows
+    record.pop('moved', None)  # kept by apply() as the request's snapshot
     return json.dumps(dict(record, generation=generation, settle_seconds=settle_seconds))
 
 
@@ -113,6 +116,24 @@ class PgDeletionRepository:
         return dict(revision=target.revision, class_session_count=count, media_bytes=int(size),
                     moved_class_sessions=self.moved(scope_type, scope_id))
 
+    def _moved_from(self, scope_type):
+        if scope_type == 'course':
+            owners, outside = 'm.course_id=:scope', 's.course_id<>:scope'
+        elif scope_type == 'semester':
+            inner = 'SELECT c.id FROM courses c WHERE c.owner_id=:owner AND c.semester_id=:scope'
+            owners, outside = f'm.course_id IN ({inner})', f's.course_id NOT IN ({inner})'
+        else:
+            raise ValueError('scope has no moved classrooms')
+        return f'''FROM class_sessions s JOIN course_material_versions m
+                ON (m.owner_id,m.id)=(s.owner_id,s.course_material_version_id)
+            WHERE s.owner_id=:owner AND {owners} AND {outside} AND s.deleted_at IS NULL
+              AND classroom_web_qa_class_live(s.id)'''
+
+    def _has_unexpected_moved(self, scope_type, scope_id, intent):
+        return self.execute(f'''SELECT 1 {self._moved_from(scope_type)}
+            AND NOT (s.id = ANY(CAST(:authorized AS uuid[]))) LIMIT 1''',
+            scope=scope_id, authorized=[str(room) for room in intent.moved + intent.members]).scalar() is not None
+
     def moved(self, scope_type, scope_id):
         """Readable classrooms outside the scope that are bound to material inside it.
 
@@ -121,19 +142,11 @@ class PgDeletionRepository:
         classroom into or out of a course locks that course, and the material's course,
         FOR SHARE. A locked deletion holds those FOR UPDATE, so this list cannot change.
         """
-        if scope_type == 'course':
-            owners, outside = 'm.course_id=:scope', 's.course_id<>:scope'
-        elif scope_type == 'semester':
-            inner = 'SELECT c.id FROM courses c WHERE c.owner_id=:owner AND c.semester_id=:scope'
-            owners, outside = f'm.course_id IN ({inner})', f's.course_id NOT IN ({inner})'
-        else:
+        if scope_type not in MOVED_SCOPES:
             return ()
         # One past the contract limit: a longer list is refused, never cut short.
         rows = self.execute(
-            f'''SELECT s.id,s.title,s.course_id FROM class_sessions s JOIN course_material_versions m
-                ON (m.owner_id,m.id)=(s.owner_id,s.course_material_version_id)
-            WHERE s.owner_id=:owner AND {owners} AND {outside} AND s.deleted_at IS NULL
-              AND classroom_web_qa_class_live(s.id) ORDER BY s.id LIMIT :cap''',
+            f'SELECT s.id,s.title,s.course_id {self._moved_from(scope_type)} ORDER BY s.id LIMIT :cap',
             scope=scope_id, cap=MOVED_CLASS_SESSIONS_LIMIT + 1).mappings().all()
         if len(rows) > MOVED_CLASS_SESSIONS_LIMIT:
             raise MovedListTooLong()
@@ -161,6 +174,8 @@ class PgDeletionRepository:
             courses, rooms = self.descendants(intent.scope_type, intent.scope_id)
             if set(courses) - set(intent.courses) or set(rooms) - set(intent.members):
                 raise ScopeExpanded()
+            if intent.moved is not None and self._has_unexpected_moved(intent.scope_type, intent.scope_id, intent):
+                raise ScopeExpanded()
         if fresh and (account or intent.scope_type in CATALOG_SCOPES):
             sequence = self.execute('SELECT coalesce(max(ledger_sequence),0)+1 FROM deletion_tombstones WHERE owner_id=:owner').scalar_one()
             if account:
@@ -181,6 +196,8 @@ class PgDeletionRepository:
                                               request_id=intent.request_id)
         self.execute('SELECT classroom_web_owner_revoke_media(CAST(:intent AS jsonb))',
                      intent=_payload(intent, generation, settle_seconds))
+        if intent.scope_type in MOVED_SCOPES and intent.moved is not None:
+            self.keep_moved(intent.request_id, intent.moved)
         if fresh:
             # A course or classroom the accepted cascade covered but this copy holds outside
             # the tombstoned root (restored from before a move, or the root is not in the
@@ -195,7 +212,15 @@ class PgDeletionRepository:
                 rooms = self.descendants('course', course)[1]
                 if set(rooms) - set(intent.members):
                     raise ScopeExpanded()
-                self.apply(DeletionIntent.for_scope(self.owner_id, 'course', course, members=rooms), None, settle_seconds)
+                if intent.moved is not None and self._has_unexpected_moved('course', course, intent):
+                    raise ScopeExpanded()
+                try:
+                    moved = tuple(room['id'] for room in self.moved('course', course))
+                except MovedListTooLong:
+                    # An authorized cascade can exceed the child receipt limit; never store a partial list.
+                    moved = None
+                self.apply(DeletionIntent.for_scope(self.owner_id, 'course', course, members=rooms, moved=moved),
+                           None, settle_seconds)
             for member in intent.members:
                 try:
                     self.tx.catalog._load(Resource.CLASS_SESSION, member, write=True)
@@ -207,6 +232,17 @@ class PgDeletionRepository:
             # Last statement: the owner context loses all access from here on.
             self.execute('SELECT classroom_web_seal_account(:request)', request=intent.request_id)
         return row
+
+    def keep_moved(self, request_id, moved):
+        """Keep the first moved list accepted with this request; a different one is refused."""
+        kept = self.execute('''INSERT INTO deletion_moved_snapshots(owner_id,request_id,class_session_ids)
+            VALUES(:owner,:request,CAST(:ids AS uuid[])) ON CONFLICT (owner_id,request_id) DO NOTHING
+            RETURNING request_id''', request=request_id, ids=[str(room) for room in moved]).scalar_one_or_none()
+        if kept is None:
+            first = self.execute('''SELECT class_session_ids FROM deletion_moved_snapshots
+                WHERE owner_id=:owner AND request_id=:request''', request=request_id).scalar_one()
+            if sorted(first, key=str) != list(moved):
+                raise LedgerConflict('deletion recorded with another moved list')
 
     def remember(self, operation, key, fingerprint, request_id, status=202):
         """Bind the idempotency key to this request. 503 marks a binding made while the

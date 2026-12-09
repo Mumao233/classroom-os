@@ -13,7 +13,7 @@ await build({
   stdin: {
     contents: `export { AuthClient } from './src/api/auth-client';
 export { TrustedCache } from './src/cache/trusted-cache';
-export { openCacheDatabase } from './src/cache/indexed-db';
+export { openCacheDatabase, DATABASE_VERSION } from './src/cache/indexed-db';
 export { OfflineSyncRuntime } from './src/sync/runtime';
 export { AuthenticatedSyncClient, syncFingerprint } from './src/sync/client';
 export { ConflictPanel, ConflictRecoveryList } from './src/sync/ConflictPanel';

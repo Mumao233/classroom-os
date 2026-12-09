@@ -51,7 +51,8 @@ export interface ClassroomCapturePort {
     submitRecovered(classId: string): void;
     /** Why confirmed audio is not transcribed and stays so until the user decides (an error code), or null. */
     blocked(classId: string): string | null;
-    retry(classId: string): void;
+    /** Continue the epochs stopped for this reason only (the one `blocked` returned and the user confirmed). */
+    retry(classId: string, reason: string): void;
   };
 }
 

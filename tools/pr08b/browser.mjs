@@ -71,7 +71,7 @@ async function install(target = page) {
       }
       async bootstrap() { return { projection_complete: true, maximum_projection_count: 10000, projections: structuredClone(this.projections), watermark: 'watermark-0' }; }
       async changes(after) { return this.pages.shift() ?? { items: [], next_cursor: after, has_more: false }; }
-      async deletion(id) { return { id, scope_id: ids.classroom, scope_type: 'class_session', state: 'access_revoked', revision: 1 }; }
+      async deletion(id) { return { id, scope_id: ids.classroom, scope_type: 'class_session', state: 'access_revoked', revision: 1, moved_class_session_ids: [] }; }
       async document(id) {
         const projection = this.projections.find(value => value.object_id === id && value.object_type === 'review_document');
         if (!projection) throw Object.assign(new Error('Document missing'), { code: 'NOT_FOUND' });
@@ -1311,6 +1311,7 @@ try {
       await other.close();
     }
   });
+  // Named for v4; the current version (v5, INT fix A1) must also fence every older opener.
   await test('v4-preserves-v3-ciphertext-and-excludes-stale-cache-openers', async () => {
     const oldPage = await context.newPage();
     const name = 'pr08b-v3-to-v4-deletion-boundary';
@@ -1371,21 +1372,25 @@ try {
           return { sealed, version: db.version, plaintext: new TextDecoder().decode(await ordinary.read(reference)) };
         } finally { ordinary.close(); }
       }, legacy);
-      assert.deepEqual(upgraded, { sealed: legacy.sealed, version: 4, plaintext: legacy.plaintext });
+      assert.equal(await page.evaluate(() => lib.DATABASE_VERSION), 5);
+      assert.deepEqual(upgraded, { sealed: legacy.sealed, version: 5, plaintext: legacy.plaintext });
       const closed = await oldPage.evaluate(async ({ options, reference }) => {
         let oldTransaction;
         try { v3Connection.transaction('records', 'readonly'); } catch (error) { oldTransaction = error.name; }
         await expectCode(v3Cache.read(reference), 'STORAGE_UNAVAILABLE');
-        const reopenError = await new Promise(resolve => {
-          const request = indexedDB.open(options.databaseName, 3);
+        const reopen = version => new Promise(resolve => {
+          const request = indexedDB.open(options.databaseName, version);
           request.onerror = () => resolve(request.error.name);
           request.onsuccess = () => { request.result.close(); resolve(null); };
         });
+        const reopenError = await reopen(3);
+        // A v4 page completes a cascade fence without its moved classrooms: it is fenced too.
+        const v4Error = await reopen(4);
         window.legacyFenceLocked = false;
         v3Cache.addEventListener('locked', () => { legacyFenceLocked = true; });
-        return { oldTransaction, reopenError, versionchange: v3Upgrade };
+        return { oldTransaction, reopenError, v4Error, versionchange: v3Upgrade };
       }, legacy);
-      assert.deepEqual(closed, { oldTransaction: 'InvalidStateError', reopenError: 'VersionError', versionchange: [3, 4] });
+      assert.deepEqual(closed, { oldTransaction: 'InvalidStateError', reopenError: 'VersionError', v4Error: 'VersionError', versionchange: [3, 5] });
 
       await page.evaluate(async name => {
         await create(name, {}, {}, null);
@@ -1403,6 +1408,68 @@ try {
       }).catch(() => {});
       await oldPage.close();
     }
+  });
+  await test('v5-reopens-course-and-semester-fences-a-v4-page-completed', async () => {
+    const v4Page = await context.newPage();
+    const name = 'pr08b-v4-to-v5-cascade-fences';
+    try {
+      await install(v4Page);
+      const result = await v4Page.evaluate(async name => {
+        const nativeOpen = IDBFactory.prototype.open;
+        IDBFactory.prototype.open = function(nameToOpen, version) {
+          return nativeOpen.call(this, nameToOpen, nameToOpen === name ? 4 : version);
+        };
+        const write = (db, run) => new Promise((resolve, reject) => {
+          const tx = db.transaction(['namespaces', 'tombstones'], 'readwrite');
+          run(tx.objectStore('namespaces'), tx.objectStore('tombstones'));
+          tx.oncomplete = () => resolve(); tx.onabort = () => reject(tx.error);
+        });
+        const read = db => new Promise((resolve, reject) => {
+          const tx = db.transaction(['namespaces', 'tombstones', 'records', 'metadata'], 'readonly');
+          const states = tx.objectStore('namespaces').getAll(), stones = tx.objectStore('tombstones').getAll();
+          const records = tx.objectStore('records').getAllKeys(), metadata = tx.objectStore('metadata').getAllKeys();
+          tx.oncomplete = () => resolve({ states: states.result, tombstones: stones.result.sort((a, b) => a.id < b.id ? -1 : 1),
+            records: records.result, metadata: metadata.result });
+          tx.onabort = () => reject(tx.error);
+        });
+        let v4;
+        try {
+          v4 = await lib.openCacheDatabase(name);
+          // What a v4 page leaves after completing a course and a semester deletion.
+          await write(v4, (states, stones) => {
+            states.put({ id: 'ns-a', generation: 7, pendingDeletionIds: ['d-open'] });
+            stones.put({ id: 'a-course', namespace: 'ns-a', kind: 'course', objectId: 'c1', retainDrafts: true, deletionIds: ['d-course'] });
+            stones.put({ id: 'a-room', namespace: 'ns-a', kind: 'class_session', objectId: 'r1', deletionIds: ['d-room'] });
+            stones.put({ id: 'b-semester', namespace: 'ns-b', kind: 'semester', objectId: 's1', deletionIds: ['d-semester'] });
+            // A v3 cascade tombstone names no deletion; a moved classroom's learning copy and a draft remain.
+            stones.put({ id: 'c-course', namespace: 'ns-c', kind: 'course', objectId: 'c2' });
+          });
+          await new Promise((resolve, reject) => {
+            const tx = v4.transaction(['records', 'metadata'], 'readwrite');
+            for (const [id, scope] of [['c-learning', 'learning'], ['c-draft', 'drafts']]) {
+              const record = { id, namespace: 'ns-c', header: { scope, objectId: id, revision: 1, generation: 1 }, bytes: 1, accessedAt: 1 };
+              tx.objectStore('records').put(record);
+              tx.objectStore('metadata').put({ id, namespace: 'ns-c', header: record.header, bytes: 1, accessedAt: 1 });
+            }
+            tx.oncomplete = () => resolve(); tx.onabort = () => reject(tx.error);
+          });
+        } finally { v4?.close(); IDBFactory.prototype.open = nativeOpen; }
+        const v5 = await lib.openCacheDatabase(name);
+        try { return { version: v5.version, ...await read(v5) }; } finally { v5.close(); }
+      }, name);
+      assert.equal(result.version, 5);
+      assert.deepEqual(result.states, [
+        { id: 'ns-a', generation: 8, pendingDeletionIds: ['d-open', 'd-course'] },
+        { id: 'ns-b', generation: 1, pendingDeletionIds: ['d-semester'] },
+        { id: 'ns-c', generation: 1, pendingDeletionIds: [] }]);
+      assert.deepEqual(result.records, ['c-draft']);
+      assert.deepEqual(result.metadata, ['c-draft']);
+      assert.deepEqual(result.tombstones, [
+        { id: 'a-course', namespace: 'ns-a', kind: 'course', objectId: 'c1', retainDrafts: true, deletionIds: [] },
+        { id: 'a-room', namespace: 'ns-a', kind: 'class_session', objectId: 'r1', deletionIds: ['d-room'] },
+        { id: 'b-semester', namespace: 'ns-b', kind: 'semester', objectId: 's1', deletionIds: [] },
+        { id: 'c-course', namespace: 'ns-c', kind: 'course', objectId: 'c2' }]);
+    } finally { await v4Page.close(); }
   });
   await test('ordinary-change-preserves-unsent-merge-body-and-note-after-reopen', async () => {
     await page.evaluate(() => editable('pr08b-editor-ordinary', {}, true));
@@ -1667,7 +1734,7 @@ try {
   await context.close();
   await new Promise(resolve => server.close(resolve));
   await writeFile(join(output, 'sync-browser.json'), JSON.stringify({ chromium: browserVersion, synthetic_transport: true,
-    native_crypto_indexeddb: true, results, passed: results.length === 56 && results.every(result => result.passed) }, null, 2));
+    native_crypto_indexeddb: true, results, passed: results.length === 57 && results.every(result => result.passed) }, null, 2));
 }
 console.log(JSON.stringify({ tests: results.length, passed: results.filter(result => result.passed).length, results }));
-if (results.length !== 56 || results.some(result => !result.passed)) process.exitCode = 1;
+if (results.length !== 57 || results.some(result => !result.passed)) process.exitCode = 1;

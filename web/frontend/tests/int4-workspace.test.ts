@@ -411,6 +411,161 @@ describe('INT-4 end and change of a session', () => {
     await other.say(ended(one));
     await screen.findByRole('heading', { name: '合成新昵称' });
   });
+
+  it('INT fix: hides the old workspace as soon as a check finds another account, while a newer check is still out', async () => {
+    const one = account('a'), two = account('b');
+    const state = server(one);
+    open('/courses');
+    await screen.findAllByText(`课程-${one.user.nickname}`);
+    const answers: ((response: Response) => void)[] = [];
+    state.overrides['GET /auth/session'] = () => new Promise<Response>(resolve => { answers.push(resolve); });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); window.dispatchEvent(new Event('focus')); });
+    expect(answers).toHaveLength(1);
+    // A second return while the first question is out asks again; only the newer answer may be adopted.
+    await act(async () => { window.dispatchEvent(new Event('focus')); await vi.advanceTimersByTimeAsync(5000); });
+    vi.useRealTimers();
+    expect(answers).toHaveLength(1);
+    state.current = two;
+    await act(async () => { answers[0]!(Response.json(two)); });
+    await screen.findByRole('heading', { name: '正在核对当前账号' });
+    expect(document.body.textContent).not.toContain(one.user.nickname);
+    await waitFor(() => expect(answers).toHaveLength(2));
+    await act(async () => { answers[1]!(Response.json(two)); });
+    await waitFor(() => expect(location.pathname).toBe('/dashboard'));
+    expect(document.body.textContent).not.toContain(one.user.nickname);
+  });
+
+  it('INT fix: an older check of the codes never shows them while a newer one is still out', async () => {
+    const one = account('m', 'admin');
+    const state = server(one), other = tabs();
+    const codes = ['k'.repeat(43), 'n'.repeat(43)];
+    state.overrides['POST /auth/reauth'] = proof;
+    state.overrides['POST /auth/mfa/enroll'] = () => Response.json({ enrollment_id: crypto.randomUUID(), expires_at: at, otpauth_uri: 'otpauth://totp/synthetic' });
+    state.overrides['POST /auth/mfa/confirm'] = () => { state.current = null; return Response.json({ codes, shown_once: true }); };
+    open('/account/security');
+    await screen.findByRole('heading', { name: one.user.nickname });
+    type('当前密码', 'synthetic-password');
+    fireEvent.click(screen.getByRole('button', { name: '更换验证器' }));
+    await screen.findByText('otpauth://totp/synthetic');
+    type('当前密码', 'synthetic-password');
+    type('新验证器验证码', '123456');
+    fireEvent.click(screen.getByRole('button', { name: '确认新验证器' }));
+    await screen.findByRole('heading', { name: '登录课间' });
+    await screen.findByText(codes[0]!);
+    expect(other.told.length).toBeGreaterThan(0);
+    const answers: ((response: Response) => void)[] = [];
+    state.overrides['GET /auth/session'] = () => new Promise<Response>(resolve => { answers.push(resolve); });
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await screen.findByRole('heading', { name: '恢复码已暂时隐藏' });
+    fireEvent.click(screen.getByRole('button', { name: '核对后显示' }));
+    await waitFor(() => expect(answers).toHaveLength(2));
+    // The first answer may predate a sign-in that the second one will report: it shows nothing.
+    await act(async () => { answers[0]!(unauthenticated()); });
+    expect(document.body.textContent).not.toContain(codes[0]);
+    await act(async () => { answers[1]!(unauthenticated()); });
+    await screen.findByText(codes[0]!);
+  });
+
+  it('INT fix: asks the queued check even when the earlier one fails', async () => {
+    const one = account('a'), two = account('b');
+    const state = server(one);
+    open('/courses');
+    await screen.findAllByText(`课程-${one.user.nickname}`);
+    const answers: { resolve: (response: Response) => void; reject: (error: Error) => void }[] = [];
+    state.overrides['GET /auth/session'] = () => new Promise<Response>((resolve, reject) => { answers.push({ resolve, reject }); });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); window.dispatchEvent(new Event('focus')); });
+    await act(async () => { window.dispatchEvent(new Event('focus')); await vi.advanceTimersByTimeAsync(5000); });
+    vi.useRealTimers();
+    expect(answers).toHaveLength(1);
+    state.current = two;
+    await act(async () => { answers[0]!.reject(new TypeError('Failed to fetch')); });
+    await waitFor(() => expect(answers).toHaveLength(2));
+    await act(async () => { answers[1]!.resolve(Response.json(two)); });
+    await waitFor(() => expect(location.pathname).toBe('/dashboard'));
+    expect(document.body.textContent).not.toContain(one.user.nickname);
+  });
+
+  it('INT fix: an unreadable session answer keeps the recovery codes hidden, not lost', async () => {
+    const one = account('m', 'admin');
+    const state = server(one); tabs();
+    const codes = ['k'.repeat(43), 'n'.repeat(43)];
+    state.overrides['POST /auth/reauth'] = proof;
+    state.overrides['POST /auth/mfa/enroll'] = () => Response.json({ enrollment_id: crypto.randomUUID(), expires_at: at, otpauth_uri: 'otpauth://totp/synthetic' });
+    state.overrides['POST /auth/mfa/confirm'] = () => { state.current = null; return Response.json({ codes, shown_once: true }); };
+    open('/account/security');
+    await screen.findByRole('heading', { name: one.user.nickname });
+    type('当前密码', 'synthetic-password');
+    fireEvent.click(screen.getByRole('button', { name: '更换验证器' }));
+    await screen.findByText('otpauth://totp/synthetic');
+    type('当前密码', 'synthetic-password');
+    type('新验证器验证码', '123456');
+    fireEvent.click(screen.getByRole('button', { name: '确认新验证器' }));
+    await screen.findByText(codes[0]!);
+    // An answer that names an account but is not a complete session proves nothing.
+    state.overrides['GET /auth/session'] = () => Response.json({ user: { id: 'unknown' } });
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await screen.findByRole('heading', { name: '恢复码已暂时隐藏' });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(document.body.textContent).not.toContain(codes[0]);
+    state.overrides['GET /auth/session'] = unauthenticated;
+    fireEvent.click(screen.getByRole('button', { name: '核对后显示' }));
+    await screen.findByText(codes[0]!);
+  });
+
+  it('INT fix: codes answered after another account signed in are never shown to it', async () => {
+    const one = account('m', 'admin'), two = account('q');
+    const state = server(one); tabs();
+    const codes = ['k'.repeat(43), 'n'.repeat(43)];
+    let answer!: (response: Response) => void;
+    state.overrides['POST /auth/reauth'] = proof;
+    state.overrides['POST /auth/mfa/enroll'] = () => Response.json({ enrollment_id: crypto.randomUUID(), expires_at: at, otpauth_uri: 'otpauth://totp/synthetic' });
+    state.overrides['POST /auth/mfa/confirm'] = () => new Promise<Response>(resolve => { answer = resolve; });
+    open('/account/security');
+    await screen.findByRole('heading', { name: one.user.nickname });
+    type('当前密码', 'synthetic-password');
+    fireEvent.click(screen.getByRole('button', { name: '更换验证器' }));
+    await screen.findByText('otpauth://totp/synthetic');
+    type('当前密码', 'synthetic-password');
+    type('新验证器验证码', '123456');
+    fireEvent.click(screen.getByRole('button', { name: '确认新验证器' }));
+    await waitFor(() => expect(state.calls.at(-1)!.path).toBe('/auth/mfa/confirm'));
+    // Another tab signs in another account; no announcement reaches this one.
+    state.current = two;
+    const sent = state.calls.length;
+    await act(async () => { answer(Response.json({ codes, shown_once: true })); });
+    await waitFor(() => expect(state.calls.slice(sent).some(call => call.path === '/auth/session' && call.method === 'GET')).toBe(true));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(document.body.textContent).not.toContain(codes[0]);
+    expect(screen.queryByRole('heading', { name: '恢复码已暂时隐藏' })).toBeNull();
+  });
+
+  it('INT fix: a sign-out answered after another account took over leaves that account signed in', async () => {
+    const one = account('a'), two = account('b');
+    const state = server(one), other = tabs();
+    open('/settings/profile');
+    await screen.findByLabelText('昵称');
+    let answer!: (response: Response) => void;
+    state.overrides['POST /auth/logout'] = () => new Promise<Response>(resolve => { answer = resolve; });
+    fireEvent.click(await nav());
+    fireEvent.click(await screen.findByRole('button', { name: '退出当前会话' }));
+    await waitFor(() => expect(state.calls.at(-1)!.path).toBe('/auth/logout'));
+    state.current = two;
+    await other.say(active(two));
+    await act(async () => { answer(new Response('{}', { status: 200 })); });
+    fireEvent.click(await nav());
+    await screen.findByRole('heading', { name: two.user.nickname });
+    // Its writes still carry the new account's CSRF token.
+    state.overrides['PATCH /me/profile'] = () => Response.json(two.user);
+    state.overrides['PATCH /me'] = state.overrides['PATCH /me/profile'];
+    history.pushState(null, '', '/settings/profile'); window.dispatchEvent(new PopStateEvent('popstate'));
+    const field = await screen.findByLabelText('昵称');
+    fireEvent.change(field, { target: { value: '新昵称' } });
+    fireEvent.submit(field.closest('form')!);
+    await waitFor(() => expect(state.calls.some(call => call.method === 'PATCH')).toBe(true));
+    expect(state.calls.filter(call => call.method === 'PATCH').map(call => call.csrf)).toEqual([two.csrf_token]);
+  });
 });
 
 describe('INT-4 connectivity', () => {

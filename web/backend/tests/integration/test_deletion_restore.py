@@ -433,7 +433,8 @@ def test_restore_revokes_a_course_moved_into_a_semester_deleted_after_the_backup
             assert tx.catalog.get_class_session(m.classroom.id).deleted_at is None
         assert restored.rows('SELECT status FROM media_assets WHERE id=:id', id=asset['id'])[0]['status'] == 'deleted'
         assert versions(m, key) == []
-        own = DeletionIntent.for_scope(m.uid, 'course', travelling.id, members=[room.id])
+        # INT fix A1: the local revocation kept a confirmed empty moved list, and the ledger records it.
+        own = DeletionIntent.for_scope(m.uid, 'course', travelling.id, members=[room.id], moved=())
         assert len(report['reconcile']['accepted']) == 1 and report['audit']['unaccepted_requests'] == 0
         assert [e.generation for e in m.deploy.ledger.entries() if e.intent == own] == report['reconcile']['accepted']
         assert restored.rows('SELECT status FROM media_assets WHERE id=:id', id=stayed_asset['id'])[0]['status'] == 'committed'

@@ -97,12 +97,20 @@ export type RevocationLedger = {
 
 /**
  * What the deletion dialog submitted; the receipt is applied with exactly these values. `moved`: classrooms the
- * confirmed preview listed as moved out of the scope but bound to its material (`moved_class_sessions`); the
- * server closes them with the scope although their current course lies elsewhere.
+ * confirmed preview listed as moved out of the scope but bound to its material (`moved_class_sessions`). They are
+ * only hidden while the outcome is unknown: once confirmed, the receipt's `moved_class_session_ids` (the list the
+ * server accepted, which a deletion that already existed may have fixed earlier) is what is revoked.
  */
 export type ScopeDeletionRequest = { kind: ScopeKind; id: string; mode: DeleteMode; destination: string; revision: number; token: string; moved?: readonly string[] };
 
 /** Moved-out classrooms join the deletion's membership: revoked by ID once confirmed, hidden while unknown. */
+/** The receipt's accepted moved list, or null when it is missing or malformed (the outcome is then unknown). */
+const UUID = /^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
+export function acceptedMoved(value: unknown): string[] | null {
+  // The same rule as the sync consumer: UUIDs, at most 5000, no repeats. Anything else is an unknown outcome.
+  if (!Array.isArray(value) || value.length > 5000 || !value.every(item => typeof item === 'string' && UUID.test(item))) return null;
+  return new Set(value).size === value.length ? [...value] as string[] : null;
+}
 function withMoved(prepared: PreparedDeletion | undefined, moved: readonly string[]): PreparedDeletion | undefined {
   if (!prepared || !moved.length) return prepared;
   if (prepared.members) return { ...prepared, members: { ...prepared.members, classes: [...new Set([...prepared.members.classes, ...moved])] } };
@@ -115,9 +123,10 @@ function withMoved(prepared: PreparedDeletion | undefined, moved: readonly strin
  */
 export async function submitScopeDeletion(api: Pick<ApiClient, 'deleteCourse' | 'deleteSemester'>, revocation: RevocationLedger | undefined, submitted: ScopeDeletionRequest) {
   const scope: ScopeDeletion = { kind: submitted.kind, id: submitted.id, mode: submitted.mode, ...(submitted.mode === 'move_children' ? { destination: submitted.destination } : {}) };
-  // Only a cascade closes them (the server refuses any other mode).
-  const moved = submitted.mode === 'cascade' ? submitted.moved ?? [] : [];
-  const prepared = withMoved(await revocation?.prepareScopeDeletion(scope), moved);
+  // Only a cascade closes them (the server refuses any other mode). The preview's list only ever hides.
+  const shown = submitted.mode === 'cascade' ? submitted.moved ?? [] : [];
+  const prepared = await revocation?.prepareScopeDeletion(scope);
+  const ambiguous = withMoved(prepared, shown);
   const body = { base_revision: submitted.revision, mode: submitted.mode, confirmation_token: submitted.token, ...(submitted.mode === 'move_children' ? { destination_id: submitted.destination } : {}) };
   let receipt: unknown;
   try {
@@ -125,18 +134,21 @@ export async function submitScopeDeletion(api: Pick<ApiClient, 'deleteCourse' | 
   } catch (error) {
     // The server may have deleted it although its reply was lost, unreadable or indeterminate: hide what it
     // may have removed until a read says otherwise. A definitive refusal changes nothing.
-    if (isIndeterminate(error)) revocation?.applyAmbiguousScopeDeletion(scope, prepared);
+    if (isIndeterminate(error)) revocation?.applyAmbiguousScopeDeletion(scope, ambiguous);
     throw error;
   }
-  // Only a receipt for exactly the submitted scope confirms the deletion; anything else is an unknown outcome.
-  const value = receipt as { scope_type?: unknown; scope_id?: unknown; state?: unknown } | null;
+  // Only a receipt for exactly the submitted scope, with the list the server accepted, confirms the deletion;
+  // anything else is an unknown outcome.
+  const value = receipt as { scope_type?: unknown; scope_id?: unknown; state?: unknown; moved_class_session_ids?: unknown } | null;
   const states = ['access_revoked', 'pending_delete', 'delete_failed', 'deleted'];
-  if (!value || typeof value !== 'object' || value.scope_type !== submitted.kind || value.scope_id !== submitted.id || !states.includes(String(value.state))) {
-    revocation?.applyAmbiguousScopeDeletion(scope, prepared);
+  const moved = value && typeof value === 'object' ? acceptedMoved(value.moved_class_session_ids) : null;
+  if (!value || typeof value !== 'object' || value.scope_type !== submitted.kind || value.scope_id !== submitted.id || !states.includes(String(value.state))
+    || moved === null || (submitted.mode !== 'cascade' && moved.length)) {
+    revocation?.applyAmbiguousScopeDeletion(scope, ambiguous);
     throw new ApiClientError('invalid_response');
   }
-  revocation?.applyScopeReceipt(scope, prepared);
-  // Without a listing they were only unresolved in `prepared`: the receipt confirms them.
+  revocation?.applyScopeReceipt(scope, withMoved(prepared, moved));
+  // Without a listing they were only unresolved: the receipt confirms them.
   if (!prepared?.members) for (const classId of moved) revocation?.revokeClass(classId);
   return receipt;
 }

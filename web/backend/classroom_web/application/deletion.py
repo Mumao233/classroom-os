@@ -22,7 +22,7 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from ..domain.auth import AuthRejected, AuthReply
 from ..domain.data import Gone, InactiveOwner, NotFound, OwnerContext, RevisionConflict
 from ..domain.deletion import (CATALOG_SCOPES, Clock, DeletionIntent, DeletionPolicy, LedgerConflict, LedgerCorrupt,
-                               LedgerUnavailable, MovedListTooLong, ScopeExpanded, SettleWindowOpen, StaleDeletionFence, SystemClock, canonical,
+                               LedgerUnavailable, MOVED_SCOPES, MovedListTooLong, MovedListUnknown, ScopeExpanded, SettleWindowOpen, StaleDeletionFence, SystemClock, canonical,
                                deletion_dto)
 from ..domain.identity import AuthorizationDenied
 from ..domain.media import ObjectUnavailable
@@ -118,6 +118,9 @@ class DeletionService:
             raise AuthRejected('REVISION_CONFLICT', 409) from None
         except MovedListTooLong:
             raise AuthRejected('CAPACITY_EXCEEDED', 422) from None
+        except MovedListUnknown:
+            # Accepted before its moved list was kept: what it closed cannot be confirmed.
+            raise AuthRejected('STORAGE_UNAVAILABLE', 503) from None
         except IdempotencyMismatch:
             raise AuthRejected('IDEMPOTENCY_MISMATCH', 409) from None
         except AuthorizationDenied:
@@ -199,9 +202,16 @@ class DeletionService:
                 if impact['revision'] != body['base_revision']:
                     raise AuthRejected('REVISION_CONFLICT', 409)
                 self._confirm(principal, scope_type, scope, impact, body['confirmation_token'])
+                # The list the token confirmed; kept with the revocation below and never recomputed.
+                moved = tuple(room['id'] for room in impact.get('moved_class_sessions', ()))
+            else:
+                # Revoked locally while the ledger was away: the list kept then, or unknown.
+                moved = existing['moved']
+                moved = None if moved is None else tuple(moved)
             try:
                 courses, rooms = repo.descendants(scope_type, scope)
-                intent = DeletionIntent.for_scope(principal.user_id, scope_type, scope, members=rooms, courses=courses)
+                intent = DeletionIntent.for_scope(principal.user_id, scope_type, scope, members=rooms, courses=courses,
+                                                  moved=moved if scope_type in MOVED_SCOPES else None)
             except ValueError:
                 raise AuthRejected('VALIDATION_FAILED', 422) from None
             left = remaining()
@@ -220,12 +230,17 @@ class DeletionService:
                 repo.apply(intent, None, self.settle_seconds)
                 accepted = False
             else:
+                # An entry already in the ledger (an earlier attempt landed) carries the first list.
                 row = repo.apply(entry.intent, entry.generation, self.settle_seconds)
             if not receipt:
                 repo.remember(operation, key, digest, intent.request_id, 202 if accepted else 503)
         if not accepted:
             raise AuthRejected('STORAGE_UNAVAILABLE', 503)
-        return deletion_dto(row)
+        try:
+            return deletion_dto(row)
+        except MovedListUnknown:
+            # Committed: access stays revoked. Only the confirmed detail is refused.
+            raise AuthRejected('STORAGE_UNAVAILABLE', 503) from None
 
     def status(self, ctx, deletion_id):
         with self.transaction(ctx) as (repo, _):
@@ -297,7 +312,15 @@ class DeletionService:
         """
         verification = self._close()
         try:
-            report = self._replay(self._witness(witness))
+            if witness is not None:
+                # Stating a witness closes the gate in the same commit: a verification that
+                # read the previous witness can no longer open it.
+                self._witness(witness)
+                verification = self._close()
+            # Verify the witness stored after the closure this verification opens with, which
+            # may be one another process stated meanwhile. Any statement after that closure
+            # closes the gate again, so this verification can no longer open it.
+            report = self._replay(self._witness(None))
         except Exception:
             # Another verifier could have completed while this one was reading the ledger.
             self._close()
@@ -370,9 +393,11 @@ class DeletionService:
             with self.database.transaction(OwnerContext(row['owner_id'])) as tx:
                 repo = PgDeletionRepository(tx, row['owner_id'])
                 courses, rooms = repo.descendants(row['scope_type'], row['scope_id'])
+                # The moved list kept with the local revocation; unknown when none was kept.
+                kept = (repo.request(row['request_id']) or {}).get('moved')
                 entry = self.ledger.append(DeletionIntent.for_scope(
                     row['owner_id'], row['scope_type'], row['scope_id'], row['origin'],
-                    members=rooms, courses=courses))
+                    members=rooms, courses=courses, moved=None if kept is None else tuple(kept)))
                 repo.apply(entry.intent, entry.generation, self.settle_seconds)
         return entry.generation
 

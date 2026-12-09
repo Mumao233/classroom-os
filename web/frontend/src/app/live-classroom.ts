@@ -89,7 +89,7 @@ export function createLiveClassroom(options: {
       pendingChunks: classId => session.pendingChunks(classId),
       liveSegments: transcript.of,
       transcription: { waiting: classId => session.transcriptionWaiting(classId), recovered: classId => session.recoveredChunks(classId), submitRecovered: classId => session.submitRecovered(classId),
-        blocked: classId => session.transcriptionBlocked(classId), retry: classId => session.retryTranscription(classId) },
+        blocked: classId => session.transcriptionBlocked(classId), retry: (classId, reason) => session.retryTranscription(classId, reason) },
     },
     pendingStops: stops,
     pendingCommands: commands,

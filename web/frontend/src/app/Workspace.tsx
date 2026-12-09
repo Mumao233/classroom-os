@@ -60,22 +60,29 @@ function Content(host: WorkspaceHost) {
   // False from the moment the auth client drops or replaces this session, before any re-render, so a late
   // answer can never enter this account's cache.
   const live = useRef(true);
-  useEffect(() => client.subscribeSession(current => { live.current = current?.session_id === session.session_id; }), [client, session.session_id]);
+  useEffect(() => {
+    const unsubscribe = client.subscribeSession(current => { live.current = current?.session_id === session.session_id; });
+    // Unmounted (another account, or this session ended): its late answers must not reach the next session.
+    return () => { unsubscribe(); live.current = false; };
+  }, [client, session.session_id]);
 
   const [connectivity] = useState(() => createConnectivity());
   const online = useSyncExternalStore(connectivity.subscribe, connectivity.online);
   // Every request of this session, the uploads of a capture included.
   const [transport] = useState(() => async (input: RequestInfo | URL, init?: RequestInit) => {
+    // A replaced or ended session sends nothing more: the browser would attach the next session's cookie, and a
+    // capture upload reads its CSRF token from the shared auth client.
+    if (!live.current) throw new TypeError('The signed-in session has changed.');
     const response = await connectivity.transport(input, init);
     // A refused write may mean that the cookie and the CSRF token no longer belong together.
-    if (response.status === 403 && init?.method && init.method !== 'GET') hostRef.current.onVerify();
+    if (response.status === 403 && init?.method && init.method !== 'GET' && live.current) hostRef.current.onVerify();
     // The session is over, whoever asked. A refused reauthentication may also be a wrong password.
     if (response.status === 401 && live.current) {
       if (String(input).endsWith('/auth/reauth')) hostRef.current.onVerify(); else hostRef.current.onSessionEnded();
     }
     return response;
   });
-  const api = useMemo(() => createApiClient({ epoch: 1, isCurrent: () => live.current }, { csrfToken: () => client.csrf || null, transport }), [client, transport]);
+  const api = useMemo(() => createApiClient({ epoch: 1, isCurrent: () => live.current }, { csrfToken: () => live.current ? client.csrf || null : null, transport }), [client, transport]);
   const accountKey = `${session.user.id}:${session.session_id}`;
   const apiRef = useRef(api);
   apiRef.current = api;
@@ -181,10 +188,11 @@ function Content(host: WorkspaceHost) {
 
 function Frame({ session, security, noticeToken, onVerify }: { session: Session; security: ReactNode; noticeToken: number; onVerify: () => void }) {
   const appearance = useAppearance();
-  const palette = useSearchPalette(true);
   const me = useMe();
   // The server answers for whoever the cookie names: a different user means this tab shows the wrong account.
   const foreign = me.data !== undefined && me.data.id !== session.user.id;
+  // Search results are private to one account: neither the palette nor its shortcut outlives a foreign answer.
+  const palette = useSearchPalette(!foreign);
   useEffect(() => { if (foreign) onVerify(); }, [foreign, onVerify]);
   const { pathname } = useLocation();
   const nav = navigation(me.data ? me.data.role === 'admin' && !me.isError : session.user.role === 'admin');
@@ -197,7 +205,7 @@ function Frame({ session, security, noticeToken, onVerify }: { session: Session;
     {foreign ? <main id="main-content" className={styles.page}><p role="status">正在核对当前账号…</p></main>
       : <PageBoundary path={pathname}><ShellRoutes appearance={appearance} noticeToken={noticeToken} extra={<Route path={ACCOUNT_PATH} element={security}/>}/></PageBoundary>}
     {bound?.active && !foreign && <CaptureBar bound={bound}/>}
-    <ShellSearchPalette open={palette.open} onClose={palette.close}/>
+    {!foreign && <ShellSearchPalette open={palette.open} onClose={palette.close}/>}
     <ShellMobileNav nav={nav} liveTarget={liveTarget}/>
   </div>;
 }

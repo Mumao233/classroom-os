@@ -75,7 +75,7 @@ function fixture() {
   const transport: SyncTransport = {
     bootstrap: async () => ({ watermark: 'snapshot', generated_at: stamp, projection_complete: true, projections: structuredClone(projections), maximum_projection_count: 10000 }),
     changes: async () => ({ items: [], next_cursor: 'consumed', has_more: false }),
-    deletion: async () => ({ id: id(400), revision: 1, created_at: stamp, updated_at: stamp, scope_type: 'course', scope_id: id(100), state: 'access_revoked', access_revoked_at: stamp, physical_completed_at: null, failure_code: null }),
+    deletion: async () => ({ id: id(400), revision: 1, created_at: stamp, updated_at: stamp, scope_type: 'course', scope_id: id(100), state: 'access_revoked', access_revoked_at: stamp, physical_completed_at: null, failure_code: null, moved_class_session_ids: [] }),
     receipt: async (opId, name) => { const value = receipts.get(opId); if (!value || value.operation !== name) throw new SyncError('NOT_FOUND'); return structuredClone(value); },
     push: async op => { received.push(structuredClone(op)); const saved = await receipt(op); receipts.set(op.op_id, saved); return { receipts: [saved], cursor: 'unconsumed-server-hint' }; },
     conflict: async () => ({ id: id(300), object_id: id(100), base_revision: 1, server_revision: 2, local_operation: operation(), server_content: { id: id(100) } as S['Course'], resolved: false }),
@@ -227,6 +227,45 @@ describe('PR-08b encrypted operation queue', () => {
     await f.runtime.unlock('');
     expect(f.runtime.snapshot().pending[0].state).toBe('restricted'); expect(f.cache.records.size).toBe(1);
     await expect(f.runtime.readDraft(reference)).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' }); expect(f.received).toHaveLength(0);
+  });
+
+  it('INT fix A1: closes the moved-out classrooms first and lifts the fence only with the scope', async () => {
+    const f = fixture(); await f.runtime.unlock('');
+    const applied: Array<[string, string, boolean]> = [];
+    let failOnce = true;
+    f.cache.applyDeletion = async (notice, options) => {
+      if (notice.object_type === 'class_session' && notice.object_id === id(152) && failOnce) { failOnce = false; throw new SyncError('STORAGE_UNAVAILABLE'); }
+      applied.push([notice.object_type, notice.object_id, options.completeFence === true]); f.cache.lock();
+    };
+    const detail = f.transport.deletion;
+    f.transport.deletion = async deletionId => ({ ...await detail(deletionId), moved_class_session_ids: [id(151), id(152)] });
+    f.transport.changes = async cursor => ({ items: cursor === 'consumed' ? [{ event_id: id(401), object_type: 'deletion' as const, object_id: id(400), revision: 1, deleted: true }] : [],
+      next_cursor: 'after-deletion', has_more: false });
+    // Interrupted after the first classroom: the scope (and with it the fence) is not completed, the cursor stays.
+    await f.runtime.pollChanges();
+    expect(applied).toEqual([['class_session', id(151), false]]);
+    expect(f.runtime.snapshot()).toMatchObject({ unlocked: false, cursor: 'consumed' });
+    // The next pass applies the whole detail again, then completes the fence and advances.
+    applied.length = 0;
+    await f.runtime.unlock('');
+    expect(applied).toEqual([['class_session', id(151), false], ['class_session', id(152), false], ['course', id(100), true]]);
+    expect(f.runtime.snapshot().cursor).toBe('after-deletion');
+  });
+
+  it.each([undefined, [id(151), id(151)], ['not-a-uuid'], null])('INT fix A1: an invalid moved list keeps the fence %#', async moved => {
+    const f = fixture(); await f.runtime.unlock('');
+    const applied: string[] = [];
+    f.cache.applyDeletion = async notice => { applied.push(notice.object_id); };
+    const detail = f.transport.deletion;
+    f.transport.deletion = async deletionId => {
+      const { moved_class_session_ids: _drop, ...rest } = await detail(deletionId); void _drop;
+      return (moved === undefined ? rest : { ...rest, moved_class_session_ids: moved }) as never;
+    };
+    f.transport.changes = async cursor => ({ items: cursor === 'consumed' ? [{ event_id: id(401), object_type: 'deletion' as const, object_id: id(400), revision: 1, deleted: true }] : [],
+      next_cursor: 'after-deletion', has_more: false });
+    await f.runtime.pollChanges();
+    expect(applied).toEqual([]);
+    expect(f.runtime.snapshot()).toMatchObject({ unlocked: false, cursor: 'consumed' });
   });
 
   it('consumes intervening deletion events from the old cursor when a new bootstrap advances', async () => {

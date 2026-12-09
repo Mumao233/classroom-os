@@ -25,7 +25,7 @@ const bundle = await build({
   plugins: [{
     name: 'serve-unchanged-pcm-worklet',
     setup(builder) {
-      builder.onResolve({filter: /pcm-worklet\.js\?url$/}, () => ({path: 'pcm', namespace: 'worklet'}));
+      builder.onResolve({filter: /pcm-worklet\.js\?url(&no-inline)?$/}, () => ({path: 'pcm', namespace: 'worklet'}));
       builder.onLoad({filter: /.*/, namespace: 'worklet'}, () => ({contents: 'export default "/pcm-worklet.js";'}));
     },
   }],

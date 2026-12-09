@@ -312,15 +312,30 @@ export class OfflineSyncRuntime extends EventTarget {
   private async reconcileDeletionDetail(id: string, epoch: number): Promise<number> {
     const deletion = await this.transport.deletion(id);
     this.sameEpoch(epoch);
-    if (deletion.id !== id || !uuid(deletion.scope_id)
+    // INT fix A1: a course or semester deletion also closed the classrooms moved out of it but bound to its material.
+    const moved: unknown = deletion?.moved_class_session_ids;
+    if (!deletion || deletion.id !== id || !uuid(deletion.scope_id)
       || !['account', 'semester', 'course', 'class_session', 'audio', 'media_asset'].includes(deletion.scope_type)
-      || !['access_revoked', 'pending_delete', 'delete_failed', 'deleted'].includes(deletion.state)) throw new SyncError('INCOMPATIBLE_CLIENT');
+      || !['access_revoked', 'pending_delete', 'delete_failed', 'deleted'].includes(deletion.state)
+      || !Array.isArray(moved) || moved.length > 5000 || !moved.every(uuid) || new Set(moved).size !== moved.length
+      || (moved.length && !['course', 'semester'].includes(deletion.scope_type))) throw new SyncError('INCOMPATIBLE_CLIENT');
+    // The moved classrooms first, the scope last: only the scope lifts the persistent fence. An interruption
+    // leaves the fence in place, and the next pass applies the whole (idempotent) detail again.
+    let lockedEpoch = epoch;
+    for (const classId of moved as string[]) {
+      const closing = this.cache.applyDeletion({ object_type: 'class_session', object_id: classId,
+        deletion_id: deletion.id, state: deletion.state }, { retainDrafts: true });
+      lockedEpoch = this.epoch;
+      await closing;
+      this.sameEpoch(lockedEpoch);
+    }
     const applying = this.cache.applyDeletion({ object_type: deletion.scope_type, object_id: deletion.scope_id,
       deletion_id: deletion.id, state: deletion.state }, { retainDrafts: true, completeFence: true });
-    const lockedEpoch = this.epoch;
+    lockedEpoch = this.epoch;
     await applying;
     this.sameEpoch(lockedEpoch);
     this.removeProjection(deletion.scope_type, deletion.scope_id);
+    for (const classId of moved as string[]) this.removeProjection('class_session', classId);
     return lockedEpoch;
   }
 

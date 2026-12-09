@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { components } from '../generated/openapi';
-import { AuthClient, AuthError } from '../api/auth-client';
+import { AuthClient, AuthError, sessionContext } from '../api/auth-client';
 import { Button, Input, Panel } from '../ui';
 import type { WorkspaceHost } from './Workspace';
 import styles from './AuthWorkbench.module.css';
@@ -87,7 +87,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     if(working.current){waiting.current??='verify';return;}
     // The question already sent may have been answered before whatever asks for another one.
     if(verifying.current){verifyAgain.current=true;return;}
-    verifying.current=true;
+    verifying.current=true;let again=false;
     try {
       do {
         verifyAgain.current=false;
@@ -95,18 +95,32 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
         if(api.current!==current||held.current?.session_id!==before.session_id)return;
         if(now===undefined){waiting.current??='verify';return;}
         if(!now){sessionEnded();return;}
+        // Another account owns the cookie now: the old workspace is hidden at once, whatever comes next,
+        // until an answer is adopted (or stays hidden as failed if the next question cannot be answered).
+        if(now.user?.id!==before.user?.id)setDoubt({session:before.session_id,failed:false});
+        // Asked again meanwhile (another tab may have changed the account): only the newer answer counts.
+        if(verifyAgain.current)continue;
         adopt(now);setDoubt(null);
         if(now.session_id!==before.session_id)return;
         setVerified(value=>value+1);
       } while(verifyAgain.current);
     } catch {
+      // A check asked for meanwhile is still owed (another account may have taken the cookie), whatever
+      // happened to the older question: it is asked, and only its own failure is reported as offline.
+      if(verifyAgain.current&&api.current===current&&held.current?.session_id===before.session_id)again=true;
       // Unreachable: nothing changes, and the workspace shows that it is offline. A session in doubt stays hidden.
-      setDoubt(value=>value&&{...value,failed:true});
+      else setDoubt(value=>value&&{...value,failed:true});
     }
     finally{verifying.current=false;}
+    if(again)void verify();
   },[sessionEnded,adopt]);
   /** Another account took the cookie: no answer of this page's session is waited for. */
-  const replaced=useCallback(()=>{working.current=false;waiting.current=null;void verify();},[verify]);
+  const replaced=useCallback(()=>{
+    // Answers still on their way, recovery codes included, belong to the account that left: they are dropped.
+    working.current=false;waiting.current=null;api.current?.abandonPending();
+    if(verifying.current)verifyAgain.current=true;
+    void verify();
+  },[verify]);
   const signedIn=session?.session_id,owner=session?.user.id,shared=workspace!==undefined;
   useEffect(()=>{
     if(!shared||!signedIn||!owner)return;
@@ -139,6 +153,33 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     channel.onmessage=(event:MessageEvent<Announcement>)=>{if(!event.data.ended&&event.data.user!==last.current?.user)setCodes([]);};
     return ()=>channel.close();
   },[shared,signedIn,issued]);
+  const [codesHeld,setCodesHeld]=useState(false);
+  // Only the latest check for the codes on screen may show them again: an older answer may predate a sign-in.
+  const codesProbe=useRef(0);
+  useEffect(()=>{codesProbe.current++;},[codes]);
+  const checkCodes=useCallback(async()=>{
+    const current=api.current;if(!current)return;
+    const probe=++codesProbe.current;
+    setCodesHeld(true);
+    try{
+      const now=sessionContext(await current.request('/auth/session'));
+      if(probe!==codesProbe.current)return;
+      // Only a complete answer naming another account discards the codes; anything else keeps them hidden.
+      if(!now)return;
+      if(now.user.id!==last.current?.user)setCodes([]);
+      setCodesHeld(false);
+    }catch(error){
+      // Nobody is signed in: the codes are still their owner's. Any other failure keeps them hidden, not lost.
+      if(probe===codesProbe.current&&error instanceof AuthError&&error.status===401)setCodesHeld(false);
+    }
+  },[]);
+  useEffect(()=>{
+    if(!shared||signedIn||!issued)return;
+    const onReturn=()=>{if(document.visibilityState==='visible')void checkCodes();};
+    window.addEventListener('focus',onReturn);document.addEventListener('visibilitychange',onReturn);
+    return ()=>{window.removeEventListener('focus',onReturn);document.removeEventListener('visibilitychange',onReturn);};
+  },[shared,signedIn,issued,checkCodes]);
+  useEffect(()=>{if(!issued)setCodesHeld(false);},[issued]);
   useEffect(()=>{if(screen==='login'&&mailIntent){setMode(mailIntent.mode);setLinkToken(mailIntent.token);}},[screen,mailIntent]);
   const client=()=>{if(!api.current)throw new AuthError('STORAGE_UNAVAILABLE');return api.current;};
   async function run(action:()=>Promise<void>) {
@@ -173,14 +214,18 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   async function loggedOut(issued:string[]=[]) {
     // Nothing other requests learned about this session concerns the page any more.
     held.current=null;waiting.current=null;
-    client().clear();setSession(null);setChallenge(null);setSeed(null);setCodes(issued);setSessions([]);setDevices([]);
+    // Another tab may have signed in another account while the answer was on its way: codes
+    // issued with the end of the session stay hidden until a check finds no other account.
+    const hold=shared&&issued.length>0;
+    client().clear();setSession(null);setChallenge(null);setSeed(null);setCodes(issued);setCodesHeld(hold);setSessions([]);setDevices([]);
     try{await client().refreshCsrf();setScreen('login');}
     catch(error){
       // Once-only recovery codes were already received and the server keeps only their hashes.
-      // A failed follow-up request must not discard them: keep them on screen and offer to reconnect.
+      // A failed follow-up request must not discard them: keep them and offer to reconnect.
       if(!issued.length)throw error;
       setScreen('unavailable');
     }
+    if(hold)void checkCodes();
   }
   async function restartLogin() {
     if(screen==='recovery'||screen==='orphan') {
@@ -270,7 +315,8 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
           <Button variant="ghost" disabled={busy} onClick={()=>{void restartLogin();}}>重新开始登录</Button></>}
         {screen==='login'&&<nav className={styles.links} aria-label="账户入口">{([['login','登录'],['register','邀请注册'],['forgot','忘记密码'],['reset','重置密码'],['verify','验证邮箱']] as const).filter(([value])=>value!==mode).map(([value,label])=><Button variant="ghost" key={value} disabled={busy} onClick={()=>{setMailIntent(null);setMode(value);setPassword('');setLinkToken('');setMessage('');}}>{label}</Button>)}</nav>}
       </>}
-      {!!codes.length&&<aside className={styles.section}><h2>恢复码只展示这一次</h2><p>请保存在你自己的安全位置。关闭页面后无法重新查看，下一次轮换会废弃旧码。</p><div className={styles.codes}>{codes.map(value=><code key={value}>{value}</code>)}</div><Button variant="secondary" onClick={()=>setCodes([])}>我已妥善保存</Button></aside>}
+      {!!codes.length&&codesHeld&&<aside className={styles.section}><h2>恢复码已暂时隐藏</h2><p role="status">回到本页后，先核对没有其他账号登录，再显示恢复码。</p><Button variant="secondary" onClick={()=>{void checkCodes();}}>核对后显示</Button></aside>}
+      {!!codes.length&&!codesHeld&&<aside className={styles.section}><h2>恢复码只展示这一次</h2><p>请保存在你自己的安全位置。关闭页面后无法重新查看，下一次轮换会废弃旧码。</p><div className={styles.codes}>{codes.map(value=><code key={value}>{value}</code>)}</div><Button variant="secondary" onClick={()=>setCodes([])}>我已妥善保存</Button></aside>}
       {message&&<p role="status" className={styles.message}>{message}</p>}
     </Panel>
   </main>;

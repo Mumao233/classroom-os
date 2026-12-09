@@ -3771,6 +3771,8 @@ export interface components {
             access_revoked_at: string;
             physical_completed_at: string | null;
             failure_code: string | null;
+            /** @description 服务端第一次接受这次删除时一并关闭的移出课堂（范围外、绑定本范围教材），按 ID 升序。课程和学期级联删除时，追认、重试和详情都返回这同一份名单；其他范围和没有移出课堂时为空数组。这些课堂只关闭访问，不计入物理清理。 */
+            moved_class_session_ids: string[];
         };
         DeletionSubmit: {
             confirmation_token: string;
