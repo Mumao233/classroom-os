@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Navigate, NavLink, useParams } from 'react-router';
+import { Link, Navigate, NavLink, useParams } from 'react-router';
 import { useMutation } from '@tanstack/react-query';
 import type { components } from '../../generated/openapi';
 import { describeError, isConflict, useAppData, useDevices, useDeviceSessions, useInvalidateAccount, useMe, useMeta, usePreferences, useQuota } from '../../features/data';
@@ -91,12 +91,19 @@ function Security() {
   return <section className={styles.panel}><h2>账号安全与 MFA</h2>
     {me.isPending ? <Loading label="正在读取…" /> : me.isError ? <QueryError error={me.error} /> :
       <dl className={styles.dl}><dt>两步验证（MFA）</dt><dd>{me.data.mfa_enabled ? <Badge tone="success">已开启</Badge> : <Badge tone="warning">未开启</Badge>}</dd></dl>}
-    <p className={`${styles.small} ${styles.muted}`}>改密、修改邮箱、开启或关闭 MFA、轮换恢复码和退出所有设备都需要重新验证身份，由账号安全流程（PR-03b）处理，本页不重复实现这些敏感操作。</p>
+    <p className={`${styles.small} ${styles.muted}`}>改密、修改邮箱、开启或关闭 MFA、轮换恢复码和退出所有设备都需要重新验证身份，在账号与安全页完成。</p>
+    <AccountLink label="前往账号与安全" />
   </section>;
 }
 
+/** Sensitive account changes need fresh verification, which only the account page collects. */
+function AccountLink({ label }: { label: string }) {
+  const { accountPath } = useAppData();
+  return accountPath ? <Link className={styles.buttonSecondary} to={accountPath}>{label}</Link> : null;
+}
+
 function Sessions() {
-  const { api, online } = useAppData();
+  const { api, online, accountPath } = useAppData();
   const invalidate = useInvalidateAccount();
   const sessions = useDeviceSessions();
   const revoke = useMutation({ mutationFn: (id: string) => api.revokeSession(id), onSuccess: () => invalidate() });
@@ -107,14 +114,15 @@ function Sessions() {
     {sessions.data.items.length === 0 ? <Empty title="没有会话" description="当前没有可显示的登录会话。" /> :
       <ul className={styles.list}>{sessions.data.items.map(item => <li key={item.id} className={styles.listItem}><div><strong>{item.device_name || '未命名设备'}</strong>
         <p>最近活动 {formatDateTime(item.last_active_at)} · 到期 {formatDateTime(item.expires_at)}{item.revoked_at ? ` · 已撤销 ${formatDateTime(item.revoked_at)}` : ''}</p></div>
-        {item.is_current ? <Badge tone="info">当前会话</Badge> : item.revoked_at ? <Badge>已撤销</Badge> :
+        {item.is_current ? <Badge tone="info">当前会话</Badge> : item.revoked_at ? <Badge>已撤销</Badge> : accountPath ? <Badge>其他会话</Badge> :
           <button type="button" className={styles.buttonSecondary} disabled={!online || revoke.isPending} onClick={() => revoke.mutate(item.id)}>撤销</button>}</li>)}</ul>}
-    <p className={`${styles.small} ${styles.muted}`}>退出当前会话请使用账号菜单中的退出登录，以便先处理未同步内容。</p>
+    <p className={`${styles.small} ${styles.muted}`}>退出当前会话请前往账号与安全页。</p>
+    <AccountLink label="管理会话或退出登录" />
   </section>;
 }
 
 function Trust() {
-  const { api, online } = useAppData();
+  const { api, online, accountPath } = useAppData();
   const invalidate = useInvalidateAccount();
   const devices = useDevices();
   const revoke = useMutation({ mutationFn: (id: string) => api.revokeDevice(id), onSuccess: () => invalidate() });
@@ -125,7 +133,7 @@ function Trust() {
     {revoke.isError && <p role="alert" className={styles.error}>{describeError(revoke.error)}</p>}
     {devices.data.items.length === 0 ? <Empty title="还没有设备记录" description="登录过的设备会显示在这里。" /> :
       <ul className={styles.list}>{devices.data.items.map(item => <li key={item.id} className={styles.listItem}><div><strong>{item.device_name || '未命名设备'}</strong><p>{item.trusted ? '已信任' : '未信任'}{item.revoked_at ? ` · 已撤销 ${formatDateTime(item.revoked_at)}` : ''}</p></div>
-        {item.trusted && !item.revoked_at && <button type="button" className={styles.buttonSecondary} disabled={!online || revoke.isPending} onClick={() => revoke.mutate(item.id)}>撤销信任</button>}</li>)}</ul>}
+        {item.trusted && !item.revoked_at && !accountPath && <button type="button" className={styles.buttonSecondary} disabled={!online || revoke.isPending} onClick={() => revoke.mutate(item.id)}>撤销信任</button>}</li>)}</ul>}
   </section>;
 }
 
@@ -193,15 +201,13 @@ function AiForm({ preferences }: { preferences: S['Preferences'] }) {
   const { api, online } = useAppData();
   const invalidate = useInvalidateAccount();
   const [language, setLanguage] = useState(preferences.explanation_language);
-  const [automatic, setAutomatic] = useState(preferences.automatic_explanation);
-  const changed = language !== preferences.explanation_language || automatic !== preferences.automatic_explanation;
+  const changed = language !== preferences.explanation_language;
   const cas = usePreferenceBase(preferences, changed);
-  const save = useMutation({ mutationFn: (revision: number) => api.updatePreferences({ base_revision: revision, explanation_language: language, automatic_explanation: automatic }), onSuccess: async next => { cas.acknowledge(next); await invalidate(); }, onError: cas.onError });
+  const save = useMutation({ mutationFn: (revision: number) => api.updatePreferences({ base_revision: revision, explanation_language: language }), onSuccess: async next => { cas.acknowledge(next); await invalidate(); }, onError: cas.onError });
   return <form className={`${styles.panel} ${styles.form}`} onSubmit={event => { event.preventDefault(); save.mutate(cas.base); }} aria-label="AI 使用偏好" data-testid="ai-preferences">
     <div className={styles.field}><label htmlFor="ai-language">解释语言</label><select id="ai-language" value={language} onChange={event => setLanguage(event.target.value as S['Preferences']['explanation_language'])}><option value="auto">跟随课堂</option><option value="zh">中文</option><option value="en">英文</option></select></div>
-    <label className={styles.choice}><input type="checkbox" checked={automatic} onChange={event => setAutomatic(event.target.checked)} aria-describedby="ai-auto-hint" /> <span>课堂中自动解释<br /><small id="ai-auto-hint" className={styles.muted}>默认关闭。开启后每次自动解释都计入个人互动额度，额度不足时停止。</small></span></label>
     <p className={`${styles.small} ${styles.muted}`}>模型服务和密钥由平台在服务端统一管理，学生账号不配置模型地址或密钥，也不支持自带 API Key。</p>
-    {cas.latest ? <PreferenceConflict onKeep={() => save.mutate(cas.takeLatest())} onDiscard={() => { setLanguage(cas.latest!.explanation_language); setAutomatic(cas.latest!.automatic_explanation); cas.takeLatest(); save.reset(); }} />
+    {cas.latest ? <PreferenceConflict onKeep={() => save.mutate(cas.takeLatest())} onDiscard={() => { setLanguage(cas.latest!.explanation_language); cas.takeLatest(); save.reset(); }} />
       : save.isError && <p role="alert" className={styles.error}>{describeError(save.error)}</p>}
     <div><button type="submit" className={styles.button} disabled={!online || save.isPending || !changed}>保存</button></div>
   </form>;

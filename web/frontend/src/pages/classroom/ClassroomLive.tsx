@@ -201,7 +201,9 @@ export function ClassroomLive() {
 }
 
 function Preparation({ session, courseName, blocked, busy, onStart }: { session: S['ClassSession']; courseName: string | null; blocked: boolean; busy: boolean; onStart: () => void }) {
-  const { online } = useAppData();
+  const { online, dataSourceLabel } = useAppData();
+  const { captureUnavailable } = useClassroomShell();
+  const preview = dataSourceLabel !== null;
   const quota = useQuota();
   const [consent, setConsent] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -214,7 +216,7 @@ function Preparation({ session, courseName, blocked, busy, onStart }: { session:
     return () => window.clearInterval(timer);
   }, [testing]);
   const billing = quota.data?.platform_billing_state;
-  const canStart = online && consent && !blocked && !busy;
+  const canStart = online && consent && !blocked && !busy && !captureUnavailable;
   return <section className={styles.stack} aria-labelledby="prep-title" data-testid="classroom-prep">
     <h2 id="prep-title">课前准备</h2>
     <div className={styles.prepGrid}>
@@ -225,14 +227,14 @@ function Preparation({ session, courseName, blocked, busy, onStart }: { session:
       <div className={styles.panel}>
         <h3>设备与网络</h3>
         <ul className={styles.checkList}>
-          <li><span aria-hidden="true">◌</span><span>麦克风：开发预览使用模拟输入，不访问真实设备。点击「开始采集」前不会请求麦克风。</span></li>
+          <li><span aria-hidden="true">◌</span><span>麦克风：{preview ? '开发预览使用模拟输入，不访问真实设备。' : ''}点击「开始采集」前不会请求麦克风。</span></li>
           <li><span aria-hidden="true">{online ? '✓' : '!'}</span><span>网络：{online ? '已连接' : '离线，不能开始采集'}</span></li>
         </ul>
-        <div className={styles.stack} style={{ marginTop: '.6rem' }}>
+        {preview && <div className={styles.stack} style={{ marginTop: '.6rem' }}>
           <button type="button" className={styles.buttonSecondary} aria-pressed={testing} onClick={() => setTesting(value => !value)}>{testing ? '结束试音' : '开始试音'}</button>
           <div className={styles.meter} role="meter" aria-label="模拟输入音量" aria-valuemin={0} aria-valuemax={100} aria-valuenow={level}><div className={styles.meterFill} style={{ width: `${level}%` }} /></div>
           <p className={`${styles.small} ${styles.muted}`}>试音只在本机进行，不创建录音、不上传、不计费。（模拟电平）</p>
-        </div>
+        </div>}
       </div>
       <div className={styles.panel}>
         <h3>额度</h3>
@@ -248,6 +250,7 @@ function Preparation({ session, courseName, blocked, busy, onStart }: { session:
       <label className={styles.checkbox}><input type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} /><span>我已了解以上用途和原音 7 天保存期限，同意开始采集</span></label>
     </div>
     {blocked && <p className={styles.toneWarning}>另一节课堂正在采集，请先结束那节课堂。</p>}
+    {captureUnavailable && <p className={styles.toneWarning} role="status">{captureUnavailable}</p>}
     <div className={styles.row}><button type="button" className={styles.button} disabled={!canStart} onClick={onStart}><IconPlayerPlay size={17} aria-hidden="true" /> {busy ? '正在开始…' : '开始采集'}</button>
       <Link className={styles.buttonGhost} to="/classrooms">返回课堂入口</Link></div>
   </section>;

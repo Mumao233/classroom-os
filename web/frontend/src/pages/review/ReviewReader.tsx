@@ -285,7 +285,7 @@ function SourcePanel({ revision, session, classId }: { revision: Revision; sessi
   const slides = useSlides(classId, revision.source_snapshot_id !== null);
   const marks = useMarks(classId);
   const audio = session ? audioState(session, app.now()) : 'unknown';
-  const audioText = audio === 'expired' ? '原音已过期：只保留时间位置，不能播放或重新识别。' : audio === 'in_period' ? `原音保留至 ${session!.audio_expires_at!.slice(0, 10)}；开发预览不提供播放。` : '原音不可用或未保存：只保留时间位置。';
+  const audioText = audio === 'expired' ? '原音已过期：只保留时间位置，不能播放或重新识别。' : audio === 'in_period' ? `原音保留至 ${session!.audio_expires_at!.slice(0, 10)}；暂不支持播放。` : '原音不可用或未保存：只保留时间位置。';
   return <aside id="source-panel" className={styles.sources} aria-labelledby="sources-heading" data-testid="source-panel">
     <h2 id="sources-heading">来源</h2>
     <p className={pages.small} data-testid="audio-trace">{audioText}</p>
@@ -300,7 +300,7 @@ function SourcePanel({ revision, session, classId }: { revision: Revision; sessi
               const resolved = resolveSource(ref, { segments: segments.data ?? [], slides: slides.data?.items ?? [], marks: marks.data?.items ?? [] }, snapshot.data.created_at);
               return <div key={`${ref.kind}-${ref.id}-${index}`} className={`${styles.sourceItem} ${resolved.state !== 'current' ? styles.changed : ''}`} data-source-state={resolved.state} data-testid="source-item">
                 <p style={{ margin: 0 }}><span className={styles.sourceTag}>{resolved.label}</span>{resolved.startMs !== null && <span className={pages.small}>{formatMs(resolved.startMs)}</span>}</p>
-                {resolved.state === 'current' ? <p style={{ margin: '4px 0 0' }}>{resolved.text}{ref.kind === 'slide_version' && <span className={`${pages.small} ${pages.muted}`}>（图片内容未加载：开发预览不读取课件原图，只显示标题和时间）</span>}</p>
+                {resolved.state === 'current' ? <p style={{ margin: '4px 0 0' }}>{resolved.text}{ref.kind === 'slide_version' && <span className={`${pages.small} ${pages.muted}`}>（暂不显示课件原图，只显示标题和时间）</span>}</p>
                   : resolved.state === 'changed' ? <p className={pages.warning} style={{ margin: '4px 0 0' }}>{ref.kind === 'mark' ? '标记在生成后被修改过，生成时的内容暂不可读；不会用修改后的内容代替。' : '来源已更新，生成时使用的原版本暂不可读；不会用新版本代替。'}</p>
                     : <p className={pages.warning} style={{ margin: '4px 0 0' }}>{ref.kind === 'slide_version' ? '课件图片当前不可用（已移除或离线缺失）。' : '来源当前不可用。'}</p>}
               </div>;

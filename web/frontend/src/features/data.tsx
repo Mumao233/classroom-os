@@ -20,6 +20,8 @@ export type AppData = {
   localRisk: LocalRisk;
   /** Shown verbatim so mock data can never be mistaken for real records. */
   dataSourceLabel: string | null;
+  /** Route of the account and security page; absent where sign-in is simulated. */
+  accountPath?: string;
   /** Mock-only quick start (simulated classroom; no microphone, no charge). */
   onQuickStart?: () => void;
   /** Mock-only projection of a revoked classroom from scripted events (PR-09a scenario). */

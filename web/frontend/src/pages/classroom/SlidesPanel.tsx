@@ -84,6 +84,6 @@ export function SlidesPanel({ classId, positionMs, readOnly }: { classId: string
         </li>;
       })}</ul>}
     {removedCount > 0 && <p className={`${styles.small} ${styles.muted}`}>已移除 {removedCount} 张图片，历史来源仍保留原版本。</p>}
-    <p className={`${styles.small} ${styles.muted}`}>开发预览不提供服务端图片内容，只能预览本页刚添加的图片。</p>
+    <p className={`${styles.small} ${styles.muted}`}>暂不显示已上传的图片内容，只能预览本页刚添加的图片。</p>
   </div>;
 }

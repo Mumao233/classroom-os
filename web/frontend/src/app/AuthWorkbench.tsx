@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { components } from '../generated/openapi';
 import { AuthClient, AuthError } from '../api/auth-client';
 import { Button, Input, Panel } from '../ui';
+import type { WorkspaceHost } from './Workspace';
 import styles from './AuthWorkbench.module.css';
 
 type S = components['schemas'];
@@ -18,7 +19,17 @@ const messages: Record<string,string> = {
   AUTH_CONTEXT_EXPIRED:'登录或验证流程已过期，请重新登录。',
 };
 
-export default function AuthWorkbench() {
+/** Signed-in tabs of this browser share one cookie: a sign-in or the end of a session is announced to all of them. */
+const SIGN_IN_CHANNEL='classroom-os-sign-in';
+type Announcement={session:string;user:string;ended:boolean};
+const VERIFY_INTERVAL_MS=5000;
+const MAIL_PATHS={'/reset-password':'reset','/verify-email':'verify','/confirm-email':'confirm_email'} as const;
+
+/**
+ * Sign-in, recovery and account security. With `workspace`, a signed-in account sees the application and
+ * the security page becomes one of its routes; without it the security page is shown on its own.
+ */
+export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHost)=>ReactNode}={}) {
   const api=useRef<AuthClient|null>(null);
   const [reload,setReload]=useState(0),[screen,setScreen]=useState<Screen>('loading');
   const [session,setSession]=useState<S['SessionContext']|null>(null),[challenge,setChallenge]=useState<Challenge|null>(null);
@@ -31,20 +42,112 @@ export default function AuthWorkbench() {
   const [more,setMore]=useState<{sessions:string|null;devices:string|null}>({sessions:null,devices:null});
   const [mode,setMode]=useState<'login'|'register'|'forgot'|'reset'|'verify'|'confirm_email'>('login'),[linkToken,setLinkToken]=useState('');
   const [mailIntent,setMailIntent]=useState<{mode:'reset'|'verify'|'confirm_email';token:string}|null>(null);
+  const last=useRef<{user:string;session:string}|null>(null);
+  const adopt=useCallback((value:S['SessionContext'])=>{
+    const before=last.current;
+    last.current={user:value.user.id,session:value.session_id};
+    // Another account never starts on a page address of the previous one, and no account on a used email link.
+    // This happens before its router mounts.
+    if((before&&before.user!==value.user.id)||location.pathname in MAIL_PATHS)history.replaceState(null,'','/');
+    if(before&&before.session!==value.session_id){
+      setSeed(null);setSessions([]);setDevices([]);setMore({sessions:null,devices:null});setNewEmail('');
+      setPassword('');setCode('');setNewPassword('');setNewCode('');setMessage('');
+      // Codes shown only once stay in front of their own account, also after it signed in again elsewhere.
+      if(before.user!==value.user.id)setCodes([]);
+    }
+    setSession(value);
+  },[]);
   useEffect(()=>{
-    const mailMode={'/reset-password':'reset','/verify-email':'verify','/confirm-email':'confirm_email'}[location.pathname] as 'reset'|'verify'|'confirm_email'|undefined;
+    const mailMode=MAIL_PATHS[location.pathname as keyof typeof MAIL_PATHS] as 'reset'|'verify'|'confirm_email'|undefined;
     const token=new URLSearchParams(location.hash.slice(1)).get('token');
     if(mailMode&&token){history.replaceState(null,'',location.pathname);if(/^[A-Za-z0-9_-]{43}$/.test(token))setMailIntent({mode:mailMode,token});}
     const client=new AuthClient();api.current=client;let active=true;
-    void client.bootstrap().then(value=>{if(active){setSession(value);setScreen(value?'account':client.orphanedRecovery?'orphan':'login');}})
+    void client.bootstrap().then(value=>{if(active){if(value)adopt(value);else setSession(null);setScreen(value?'account':client.orphanedRecovery?'orphan':'login');}})
       .catch(()=>{if(active)setScreen('unavailable');});
     return ()=>{active=false;client.clear();};
-  },[reload]);
+  },[reload,adopt]);
+  const held=useRef<S['SessionContext']|null>(null);held.current=session;
+  const verifying=useRef(false),verifyAgain=useRef(false),[verified,setVerified]=useState(0);
+  // The session another tab says is over or replaced. Nothing of it is shown until the server has answered.
+  const [doubt,setDoubt]=useState<{session:string;failed:boolean}|null>(null);
+  // A command of this page may end its own session, and its answer may hold codes that are shown only once.
+  // What other requests learn about the session meanwhile waits until that answer was read.
+  const working=useRef(false),waiting=useRef<'verify'|'ended'|null>(null);
+  const sessionEnded=useCallback(()=>{
+    if(!held.current)return;
+    if(working.current){waiting.current='ended';setDoubt({session:held.current.session_id,failed:false});return;}
+    held.current=null;
+    api.current?.clear();setSession(null);setChallenge(null);setSeed(null);setCodes([]);setSessions([]);setDevices([]);
+    setPassword('');setCode('');setNewPassword('');setNewCode('');
+    setMessage('会话已结束，请重新登录。');setScreen('loading');setReload(value=>value+1);
+  },[]);
+  const verify=useCallback(async()=>{
+    const current=api.current,before=held.current;
+    if(!current||!before)return;
+    if(working.current){waiting.current??='verify';return;}
+    // The question already sent may have been answered before whatever asks for another one.
+    if(verifying.current){verifyAgain.current=true;return;}
+    verifying.current=true;
+    try {
+      do {
+        verifyAgain.current=false;
+        const now=await current.currentSession(()=>!working.current);
+        if(api.current!==current||held.current?.session_id!==before.session_id)return;
+        if(now===undefined){waiting.current??='verify';return;}
+        if(!now){sessionEnded();return;}
+        adopt(now);setDoubt(null);
+        if(now.session_id!==before.session_id)return;
+        setVerified(value=>value+1);
+      } while(verifyAgain.current);
+    } catch {
+      // Unreachable: nothing changes, and the workspace shows that it is offline. A session in doubt stays hidden.
+      setDoubt(value=>value&&{...value,failed:true});
+    }
+    finally{verifying.current=false;}
+  },[sessionEnded,adopt]);
+  /** Another account took the cookie: no answer of this page's session is waited for. */
+  const replaced=useCallback(()=>{working.current=false;waiting.current=null;void verify();},[verify]);
+  const signedIn=session?.session_id,owner=session?.user.id,shared=workspace!==undefined;
+  useEffect(()=>{
+    if(!shared||!signedIn||!owner)return;
+    let asked=Date.now(),later:ReturnType<typeof setTimeout>|undefined;
+    const onReturn=()=>{
+      if(document.visibilityState!=='visible')return;
+      const wait=asked+VERIFY_INTERVAL_MS-Date.now();
+      clearTimeout(later);
+      if(wait>0){later=setTimeout(onReturn,wait);return;}
+      asked=Date.now();void verify();
+    };
+    const channel=typeof BroadcastChannel==='undefined'?null:new BroadcastChannel(SIGN_IN_CHANNEL);
+    const announce=(ended:boolean)=>channel?.postMessage({session:signedIn,user:owner,ended} satisfies Announcement);
+    if(channel)channel.onmessage=(event:MessageEvent<Announcement>)=>{
+      const {session:named,user:who,ended}=event.data;
+      // The end of some other session is no news here, and neither is this one being in use.
+      if(ended!==(named===signedIn))return;
+      setDoubt({session:signedIn,failed:false});
+      if(ended||who===owner)void verify();else replaced();
+    };
+    announce(false);
+    window.addEventListener('focus',onReturn);document.addEventListener('visibilitychange',onReturn);
+    return ()=>{clearTimeout(later);announce(true);channel?.close();window.removeEventListener('focus',onReturn);document.removeEventListener('visibilitychange',onReturn);};
+  },[shared,signedIn,owner,verify,replaced]);
+  // Codes issued by a command that also ended the session stay on the sign-in page, for their own account only.
+  const issued=codes.length>0;
+  useEffect(()=>{
+    if(!shared||signedIn||!issued||typeof BroadcastChannel==='undefined')return;
+    const channel=new BroadcastChannel(SIGN_IN_CHANNEL);
+    channel.onmessage=(event:MessageEvent<Announcement>)=>{if(!event.data.ended&&event.data.user!==last.current?.user)setCodes([]);};
+    return ()=>channel.close();
+  },[shared,signedIn,issued]);
   useEffect(()=>{if(screen==='login'&&mailIntent){setMode(mailIntent.mode);setLinkToken(mailIntent.token);}},[screen,mailIntent]);
   const client=()=>{if(!api.current)throw new AuthError('STORAGE_UNAVAILABLE');return api.current;};
   async function run(action:()=>Promise<void>) {
-    setBusy(true);setMessage('');
-    try{await action();}catch(error){
+    setBusy(true);setMessage('');working.current=true;
+    try{await action().finally(()=>{working.current=false;});}catch(error){
+      // The answer belongs to a session this page no longer shows.
+      if(error instanceof AuthError && error.code==='STALE_ACCOUNT')return;
+      // A refused or lost request that would have ended the session: only the server knows whether it still exists.
+      if(held.current&&api.current&&!api.current.signedIn&&!(error instanceof AuthError&&error.code==='AUTH_CONTEXT_EXPIRED'))await verify();
       if(error instanceof AuthError && error.code==='AUTH_CONTEXT_EXPIRED') {
         setSession(null);setChallenge(null);setSeed(null);setCodes([]);setSessions([]);setDevices([]);
         setScreen('loading');setReload(value=>value+1);
@@ -55,15 +158,21 @@ export default function AuthWorkbench() {
       if(error instanceof AuthError && error.code==='RESULT_UNKNOWN')setLinkToken('');
       setMessage(error instanceof AuthError ? messages[error.code]??'服务暂不可用，请稍后重试。':'服务暂不可用，请稍后重试。');
     }
-    finally{setPassword('');setCode('');setNewPassword('');setNewCode('');setBusy(false);}
+    finally{
+      setPassword('');setCode('');setNewPassword('');setNewCode('');setBusy(false);
+      const learned=waiting.current;waiting.current=null;
+      if(learned==='ended')sessionEnded();else if(learned==='verify')void verify();
+    }
   }
   async function accept(value:S['LoginResult']) {
     setSeed(null);setCodes([]);
-    if(value.state==='authenticated') {const current=await client().bootstrap();setSession(current);setScreen('account');setChallenge(null);}
+    if(value.state==='authenticated') {const current=await client().bootstrap();if(current)adopt(current);setScreen('account');setChallenge(null);}
     else if(value.state==='mfa_required'){setChallenge(value);setScreen('mfa');}
     else {setChallenge(null);setScreen('recovery');}
   }
   async function loggedOut(issued:string[]=[]) {
+    // Nothing other requests learned about this session concerns the page any more.
+    held.current=null;waiting.current=null;
     client().clear();setSession(null);setChallenge(null);setSeed(null);setCodes(issued);setSessions([]);setDevices([]);
     try{await client().refreshCsrf();setScreen('login');}
     catch(error){
@@ -113,7 +222,7 @@ export default function AuthWorkbench() {
   }
   const controls=<><Input label="当前密码" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} maxLength={2048}/>
     {session?.user.mfa_enabled&&<Input label="当前验证器验证码" inputMode="numeric" autoComplete="one-time-code" value={code} onChange={e=>setCode(e.target.value)} maxLength={6}/>}</>;
-  return <main className={styles.main} id="main-content"><header className={styles.brand}><span aria-hidden="true">课间</span><p>Classroom OS · Web Alpha</p></header>
+  const view=<main className={styles.main} id="main-content"><header className={styles.brand}><span aria-hidden="true">课间</span><p>Classroom OS · Web Alpha</p></header>
     <Panel className={styles.card}>
       {screen==='loading'?<><h1>正在检查会话…</h1><p role="status">请稍候。</p></>:screen==='unavailable'?<><h1>服务暂不可用</h1><p>无法连接认证服务。请连接可用的服务后重试。</p><Button onClick={()=>{setScreen('loading');setReload(x=>x+1);}}>重新连接</Button></>:
       screen==='account'&&session?<>
@@ -165,4 +274,14 @@ export default function AuthWorkbench() {
       {message&&<p role="status" className={styles.message}>{message}</p>}
     </Panel>
   </main>;
+  if(session&&doubt?.session===session.session_id)return <main className={styles.main} id="main-content"><Panel className={styles.card}><h1>正在核对当前账号</h1>
+    <p role="status">{doubt.failed?'暂时无法连接服务。核对完成前不显示任何账号的内容。':'另一个标签页登录或退出了账号，请稍候。'}</p>
+    {doubt.failed&&<Button onClick={()=>{setDoubt({...doubt,failed:false});void verify();}}>重新核对</Button>}</Panel></main>;
+  // An email link that needs this account to sign out first keeps the security page in front.
+  if(workspace&&screen==='account'&&session&&api.current&&!mailIntent) {
+    // So do recovery codes shown only once. The application stays mounted behind them, with its unsent drafts.
+    return <><div style={{display:issued?'none':'contents'}}>{workspace({client:api.current,session,verified,security:issued?null:view,
+      onLeaveSecurity:()=>{setPassword('');setCode('');setNewPassword('');setNewCode('');setMessage('');},onVerify:()=>{void verify();},onSessionEnded:sessionEnded})}</div>{issued&&view}</>;
+  }
+  return view;
 }

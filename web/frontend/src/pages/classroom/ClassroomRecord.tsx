@@ -49,7 +49,7 @@ export function ClassroomRecord() {
   const audio = data.capture_ended_at === null ? '课堂尚未结束。'
     : expires === null ? '原音不可用（已删除或未保存），字幕保留原时间位置，不能播放。'
       : expires <= app.now() ? '原音已过期，不能播放或重新识别；字幕保留原时间位置。'
-        : `原音保留至 ${data.audio_expires_at!.slice(0, 10)}。开发预览不提供播放。`;
+        : `原音保留至 ${data.audio_expires_at!.slice(0, 10)}。暂不支持播放。`;
   return <ReadOnlyWhile stale={session.isError}><main ref={page} id="main-content" className={styles.page}>
     <header className={styles.header}>
       <div><p className={styles.eyebrow}>{course.data?.name ?? '课程'} · 课堂记录</p><h1 ref={heading} tabIndex={-1}>{data.title || '未命名课堂'}</h1><p className={`${styles.small} ${styles.muted}`} data-testid="audio-status">{audio}</p></div>

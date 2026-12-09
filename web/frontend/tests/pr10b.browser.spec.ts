@@ -73,7 +73,7 @@ test.describe('PR-10b review', () => {
     // The adopted version's sources are all current: no source-status warning.
     await expect(page.getByTestId('source-status')).toHaveCount(0);
     await page.getByTestId('toggle-sources').click();
-    await expect(page.getByTestId('audio-trace')).toContainText('开发预览不提供播放');
+    await expect(page.getByTestId('audio-trace')).toContainText('暂不支持播放');
     await expect(page.getByTestId('source-item').filter({ hasText: '今天讨论特征值' })).toHaveAttribute('data-source-state', 'current');
     await expect(page.getByTestId('source-item').filter({ hasText: '板书' })).toHaveCount(1);
     await versionRow(page, CANDIDATE).getByRole('button', { name: /^查看/ }).click();

@@ -35,6 +35,12 @@ describe('formal authentication consumer',()=>{
     const unavailable=new AuthClient(vi.fn(async()=>new Response('',{status:503})));
     await expect(unavailable.bootstrap()).rejects.toBeInstanceOf(AuthError);
   });
+  it('an answer about the session that is no longer wanted changes nothing',async()=>{
+    const gone=new AuthClient(vi.fn(async()=>Response.json({error:{code:'UNAUTHENTICATED'}},{status:401})));
+    gone.csrf='a'.repeat(43);
+    expect(await gone.currentSession(()=>false)).toBe(undefined);expect(gone.csrf).toBe('a'.repeat(43));
+    expect(await gone.currentSession()).toBe(null);expect(gone.csrf).toBe('');
+  });
   it('calls the browser fetch with the global receiver',async()=>{
     const client=new AuthClient(function(this:unknown){expect(this).toBe(globalThis);return Promise.resolve(Response.json({accepted:true}));} as typeof fetch);
     await expect(client.request('/auth/logout',{})).resolves.toEqual({accepted:true});

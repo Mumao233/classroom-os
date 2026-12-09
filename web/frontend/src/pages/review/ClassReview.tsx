@@ -213,7 +213,7 @@ function Retranscribe({ session }: { session: S['ClassSession'] }) {
   const retranscriptions = (tasks.data?.items ?? []).filter(item => item.kind === 'asr_retranscribe');
   const rangeInvalid = scope === 'range' && !(Number(endSec) > Number(startSec) && Number(startSec) >= 0);
   return <section className={pages.panel} aria-labelledby="retranscribe-heading"><h2 id="retranscribe-heading">重新转写</h2>
-    <p className={`${pages.small} ${pages.muted}`}>用已保存的原音重新识别，结果是新的转写候选，不会自动采用。开发预览只使用合成结果，不会调用真实服务。</p>
+    <p className={`${pages.small} ${pages.muted}`}>用已保存的原音重新识别，结果是新的转写候选，不会自动采用。{app.dataSourceLabel !== null && '开发预览只使用合成结果，不会调用真实服务。'}</p>
     <p className={pages.small} data-testid="retranscribe-audio">{audio === 'expired' ? '原音已过期，服务端会拒绝重新转写。' : audio === 'in_period' ? `原音保留至 ${session.audio_expires_at!.slice(0, 10)}。` : '原音期限未知。'}</p>
     <form className={pages.form} style={{ maxWidth: 'none' }} onSubmit={event => { event.preventDefault(); prepare.mutate(); }}>
       {/* Inputs are locked while a plan is prepared or submitted, so the confirmation always matches them. */}
