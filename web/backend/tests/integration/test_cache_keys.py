@@ -234,7 +234,8 @@ def test_actual_device_revoke_rejects_preissued_proof_and_retains_key(cache):
     revoke = post(cache.a, f"/me/devices/{body['device_id']}/revoke", {}, cache.session["csrf_token"], **{
         "Idempotency-Key": target["candidate_parameters"]["idempotency_key"], "X-Reauth-Token": response.json()["reauth_token"]})
     assert revoke.status_code == 200
-    cache.a.client.cookies.set('__Host-classroom_session', old_cookie)
+    # The answer leaves the cookie in the jar (auth answers never expire it); the server refuses it.
+    assert cache.a.client.cookies.get('__Host-classroom_session') == old_cookie
     assert unlock(cache, body, old).status_code == 401
     with cache.a.pg.admin.begin() as connection:
         assert connection.scalar(sa.text("SELECT key_epoch FROM devices WHERE id=:id"), {"id": body["device_id"]}) == 2
@@ -255,7 +256,8 @@ def test_real_password_change_invalidates_proof_and_does_not_resurrect_device(ca
     result = post(cache.a, "/auth/password/change", change, cache.session["csrf_token"], **{
         "Idempotency-Key": key, "X-Reauth-Token": proof.json()["reauth_token"]})
     assert result.status_code == 200
-    cache.a.client.cookies.set('__Host-classroom_session', old_cookie)
+    # The answer leaves the cookie in the jar (auth answers never expire it); the server refuses it.
+    assert cache.a.client.cookies.get('__Host-classroom_session') == old_cookie
     assert unlock(cache, body, old).status_code == 401
     with cache.a.pg.admin.begin() as connection:
         assert connection.scalar(sa.text("SELECT count(*) FROM cache_keys WHERE id=:id"), {"id": first.json()["key_id"]}) == 1

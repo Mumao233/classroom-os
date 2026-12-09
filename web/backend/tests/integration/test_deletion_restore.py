@@ -127,7 +127,8 @@ def test_restored_copy_replays_deletions_revokes_sessions_and_never_revives(d, t
     late, _ = upload(m, rooms['kept'], 'after-backup')
     late_key = object_key(m, late['id'])
     assert m.client.post(BASE + '/auth/logout', json={}, headers=headers(m)).status_code == 200
-    m.client.cookies.set('__Host-classroom_session', old_cookie)
+    # The answer leaves the cookie in the jar (auth answers never expire it); the server refuses it.
+    assert m.client.cookies.get('__Host-classroom_session') == old_cookie
     assert m.client.get(BASE + '/auth/session').status_code == 401
     time.sleep(3.2)
 
