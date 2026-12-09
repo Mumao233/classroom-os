@@ -1720,4 +1720,4 @@ try {
     native_crypto_indexeddb: true, results, passed: results.length === 57 && results.every(result => result.passed) }, null, 2));
 }
 console.log(JSON.stringify({ tests: results.length, passed: results.filter(result => result.passed).length, results }));
-if (results.length !== 56 || results.some(result => !result.passed)) process.exitCode = 1;
+if (results.length !== 57 || results.some(result => !result.passed)) process.exitCode = 1;
