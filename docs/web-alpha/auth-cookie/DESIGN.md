@@ -34,11 +34,12 @@
 | `disableMfa` | POST `/auth/mfa/disable` | — | session | `security_epoch` 已递增 |
 | `revokeDevice`（本设备） | POST `/me/devices/{id}/revoke` | — | session | 该设备的会话已撤销 |
 | `email_action reset` | POST `/auth/password/reset` | — | session | **被重置账号**的 `security_epoch` 已递增；罐里的 Cookie 可能属于另一个账号 |
-| `automatic confirm` | POST `/auth/recovery/confirm` | — | session 和 recovery | 流程已消费，本账号 `security_epoch` 已递增 |
+| `email_action confirm_email` | POST `/auth/email/confirm` | — | session | **邮件所属账号**的派生授权已撤销；罐里的 Cookie 可能属于另一个账号 |
+| `automatic confirm` | POST `/auth/recovery/confirm` | — | session 和 recovery | 流程已消费，**恢复所属账号**的 `security_epoch` 已递增；罐里的 session 可能属于另一个账号 |
 
-`revokeSession`（撤销别的会话）、`enrollMfa`、`rotateRecoveryCodes`、`requestEmailChange` 不改 Cookie。preauth Cookie 从来只设不删。
+`revokeSession`（撤销别的会话）、`enrollMfa`、`rotateRecoveryCodes`、`requestEmailChange` 不改 Cookie。`login` 得到 `mfa_required` 时不设置 session。preauth Cookie 从来只设不删；后到的设置答复仍会覆盖同名值（见“不在范围内”）。
 
-逐条核对过 `0007_authentication.sql` 的 `apply_account_change`、`revoke_session` 和恢复流程：**凡是带过期指令的答复，被过期的那个 Cookie 在服务端都已经失效**。唯一的例外是 `email_action reset`：它过期的是罐里碰巧存在的会话 Cookie，可能属于另一个仍然有效的账号，这本身也是同一类错误。
+逐条核对过 `0007_authentication.sql` 的 `apply_account_change`、`revoke_session` 和恢复流程：以**发出请求的凭据**为准，凡是带过期指令的答复，那个凭据在服务端都已经失效。但浏览器删的是**答复到达时**罐里的同名 Cookie，不是发出请求的那个。密码重置、确认邮箱、自动恢复确认三条路由更直接：发请求时罐里的 session 就可能属于另一个仍然有效的账号，它们照样删掉。这本身也是同一类错误。
 
 ## 方案对比
 
@@ -80,7 +81,9 @@
 | 情况 | 行为 |
 |---|---|
 | 再次打开页面 | `GET /auth/csrf` 查到 session 失效，落到 preauth，与以前第一次调用的答复相同。以后每次调用都会多一次失效会话的查库，开销与现在一次 `validate_session` 相同 |
-| `GET /auth/session`、业务请求、WS 升级 | 401，与清除后无 Cookie 时相同 |
+| `GET /auth/session`、业务请求 | 401，与清除后无 Cookie 时相同 |
+| WS 升级（事件、采集） | 握手被拒，与无 Cookie 时相同：两个入口都在 `accept` 前校验会话 |
+| 带着原 CSRF 的写请求 | 无 Cookie 时 CSRF 校验先失败，得 403；保留失效 Cookie 时 CSRF 仍匹配，进入会话校验得 401。前端对两者都回到登录（`checkRejectedContext`），契约里补登这一可观察差异 |
 | 登出时同时存在 session 与 recovery Cookie | `logout` 已按 CSRF 作用域区分，不受影响 |
 | 登录 | `login` 只看 preauth；成功后用新值覆盖 session Cookie |
 | 学生“记住我”的持久 Cookie | 失效的值最长在磁盘上留到原 `Max-Age`（30 天）或下次登录。它只是一个已撤销会话的随机令牌，库里只存摘要；拿到它的人得不到任何权限 |
@@ -137,3 +140,21 @@
 2. 保留失效的持久 Cookie 是否可以接受；若不可以，有没有不会重新引入答复时删除竞争的替代做法。
 3. 契约补登的范围是否足够，0.5.0 内补登是否合适。
 4. 双标签页测试的扣住方式能否证明结论，正对照是否充分。
+
+## Astra 设计评审结论（2026-12-09，gpt-6.2-astra / ultra，只读）
+
+结论：**修改后批准**。原文见 `outputs/auth-cookie/astra-design-r0/review.md`（不入库）。评审基于 `21508f5`，未运行测试。评审进行中本分支多了一个测试提交 `9f32411`，所以包装脚本的工作区比对报告“有变化”，变化来自本分支，Codex 运行在只读沙箱中。
+
+四个问题的回答：(b3) 能修复迟到删除，但不能只删 `clear_*`，有几处入口按“Cookie 是否存在”选分支；可以保留已撤销的持久 Cookie；可以在 0.5.0 内补登，范围要扩大；服务端扣住答复可行，放行条件和正对照要加强。
+
+| 发现 | 判定 | 处理 |
+|---|---|---|
+| P1 登出后人工恢复接收页无法登记：`recovery_receiver.py` 只要有 session Cookie 就用 session 作用域校验 CSRF | 成立 | 先校验 session：有效才用 session 作用域；401 时退回 preauth；其他错误照旧抛出。补“真实登出 → 取 preauth → 登记成功”的测试 |
+| P1 迟到的 `checkCodes` 401 仍能显示恢复码：核对在服务端得到 401 后，答复到达前 B 无广播登录 | 成立，但与 Cookie 无关 | **不在本分支修复**，列为未关闭的 P1。本分支只保证迟到的答复不再删掉新会话。彻底关闭需要改恢复码的展示方式（401 也保持隐藏，展示前要求签发账号的显式身份确认），属于产品决定，交给负责人 |
+| P2 保住 B 的 Cookie 后，A 标签页停在登录表单，表单带着 B 的 session CSRF，登录得 403 | 成立 | `loggedOut()` 改用 `bootstrap()`：服务端说罐里是另一个账号时，丢弃 A 的恢复码、采用该会话；同一账号保留恢复码；确认无人登录才进入登录表单。双标签页测试断言 A 页最终状态 |
+| P2 现状表漏了确认邮箱和自动恢复确认 | 成立 | 已改表。后端测试按凭据所属账号断言：重置、确认邮箱、自动恢复确认之后，罐里 B 的会话仍是 200 |
+| P2 管理员待 TOTP 时得到 401 而不是 403：`classroom_http.py` 的待 TOTP 分支要求没有 session Cookie | 成立 | 先查待 TOTP；有待 TOTP 时再校验 session，无效（401）才返回 403。补保留已撤销 Cookie 的测试 |
+| P2 契约和现有浏览器门禁依赖旧行为 | 成立 | `logout` 声明 session 或 recovery 两种认证；补登 401/403 差异；重新生成 `openapi.ts` 和 PR-11a 的契约摘要。`browser_live.mjs` 改为断言旧 Cookie 失效，保留 403 敏感写不重放、WSS 因撤销关闭的覆盖 |
+| P2 浏览器验收可能假通过 | 成立 | 放行改为显式控制：浏览器用独立请求读到 B 之后才放行 A，每个用例各自建立“读到 B → 放行 A → 页面核对完成”的顺序。MFA 用例等核对答复和暂藏状态消失后再断言。正对照另查 B 的服务端会话仍有效。不截取可能含恢复码的页面。后端不变量逐个检查 `Set-Cookie`：结束命令不得写 session 或 recovery，同名空值覆盖也算失败 |
+
+另：“WS 升级返回 401”改为“握手被拒”，已改。
