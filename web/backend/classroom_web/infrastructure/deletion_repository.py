@@ -172,7 +172,9 @@ class PgDeletionRepository:
                     moved = {room['id'] for room in self.moved(intent.scope_type, intent.scope_id)}
                 except MovedListTooLong:
                     raise ScopeExpanded() from None
-                if moved - set(intent.moved):
+                # A recorded member found outside the root (a copy from before it moved
+                # back in) is erased on its own below, as the intent authorized.
+                if moved - set(intent.moved) - set(intent.members):
                     raise ScopeExpanded()
         if fresh and (account or intent.scope_type in CATALOG_SCOPES):
             sequence = self.execute('SELECT coalesce(max(ledger_sequence),0)+1 FROM deletion_tombstones WHERE owner_id=:owner').scalar_one()
@@ -210,10 +212,21 @@ class PgDeletionRepository:
                 rooms = self.descendants('course', course)[1]
                 if set(rooms) - set(intent.members):
                     raise ScopeExpanded()
-                try:
-                    moved = tuple(room['id'] for room in self.moved('course', course))
-                except MovedListTooLong:
-                    moved = None  # revoked all the same; its list stays unknown
+                if intent.moved is None:
+                    try:
+                        moved = tuple(room['id'] for room in self.moved('course', course))
+                    except MovedListTooLong:
+                        moved = None  # revoked all the same; its list stays unknown
+                else:
+                    # The child request closes what its course's material reaches now. The
+                    # accepted parent bounds that: a classroom it never named (moved out of the
+                    # course since) stays, and the whole replay waits for an operator.
+                    try:
+                        moved = tuple(room['id'] for room in self.moved('course', course))
+                    except MovedListTooLong:
+                        raise ScopeExpanded() from None
+                    if set(moved) - set(intent.moved) - set(intent.members):
+                        raise ScopeExpanded()
                 self.apply(DeletionIntent.for_scope(self.owner_id, 'course', course, members=rooms, moved=moved),
                            None, settle_seconds)
             for member in intent.members:

@@ -272,10 +272,12 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     transcriptionBlocked: (classroom: string) => {
       // A retry that would resend an unknown request shows its duplicate-billing warning first.
       if (epochs.some(item => item.classId === classroom && !item.abandoned && item.transcription.blocked() === 'RESULT_UNKNOWN')) return 'RESULT_UNKNOWN';
-      // A reason the retry can act on comes first. An abandoned epoch (consent withdrawn, for example) only
-      // explains why its audio stays untranscribed when no live epoch is stopped.
+      // A reason the retry can act on comes first. The pages offer no retry for a refused consent, so another
+      // stopped epoch is shown before it; an abandoned epoch (consent withdrawn, for example) only explains why
+      // its audio stays untranscribed when no live epoch is stopped.
       const reasons = (abandoned: boolean) => epochs.flatMap(item => item.classId === classroom && item.abandoned === abandoned ? item.transcription.blocked() ?? [] : []);
-      return reasons(false)[0] ?? reasons(true)[0] ?? null;
+      const live = reasons(false);
+      return live.find(reason => reason !== 'CONSENT_REQUIRED') ?? live[0] ?? reasons(true)[0] ?? null;
     },
     /** Continue only the epochs stopped for the reason the user saw and confirmed. */
     retryTranscription(classroom: string, reason: string) {

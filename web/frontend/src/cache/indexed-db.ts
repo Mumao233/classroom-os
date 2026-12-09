@@ -1,5 +1,5 @@
 import { CacheError } from './types';
-import type { CacheMetadata, CipherRecord } from './types';
+import type { CacheMetadata, CipherRecord, NamespaceState, Tombstone } from './types';
 
 export const DATABASE_NAME = 'classroom-os-trusted-cache';
 export const STORES = ['records', 'metadata', 'nonces', 'namespaces', 'tombstones'] as const;
@@ -47,6 +47,7 @@ export function openCacheDatabase(name = DATABASE_NAME): Promise<IDBDatabase> {
           cursor.continue();
         };
       }
+      if (event.oldVersion > 0 && event.oldVersion < 5) reopenCascadeFences(request.transaction!);
     };
     request.onblocked = () => { abandoned = true; reject(new CacheError('DATABASE_BLOCKED')); };
     request.onerror = () => reject(new CacheError('STORAGE_UNAVAILABLE'));
@@ -57,6 +58,35 @@ export function openCacheDatabase(name = DATABASE_NAME): Promise<IDBDatabase> {
       else resolve(db);
     };
   });
+}
+
+/**
+ * A v4 page completed course and semester fences without closing the classrooms moved out of
+ * them. Those deletions are pending again: reads stay fenced until the sync runtime applies
+ * their detail, moved list included. The tombstones and the records they removed stay.
+ */
+function reopenCascadeFences(tx: IDBTransaction) {
+  const tombstones = tx.objectStore('tombstones');
+  const states = tx.objectStore('namespaces');
+  const all = tombstones.getAll();
+  all.onsuccess = () => {
+    const reopened = new Map<string, Set<string>>();
+    for (const tombstone of all.result as Tombstone[]) {
+      if ((tombstone.kind !== 'course' && tombstone.kind !== 'semester') || !tombstone.deletionIds?.length) continue;
+      const ids = reopened.get(tombstone.namespace) ?? new Set<string>();
+      for (const id of tombstone.deletionIds) ids.add(id);
+      reopened.set(tombstone.namespace, ids);
+      tombstones.put({ ...tombstone, deletionIds: [] });
+    }
+    for (const [namespace, ids] of reopened) {
+      const load = states.get(namespace);
+      load.onsuccess = () => {
+        const state = load.result as NamespaceState | undefined;
+        states.put({ ...state, id: namespace, generation: (state?.generation ?? 0) + 1,
+          pendingDeletionIds: [...new Set([...(state?.pendingDeletionIds ?? []), ...ids])] });
+      };
+    }
+  };
 }
 
 export function storageError(error: unknown): CacheError {

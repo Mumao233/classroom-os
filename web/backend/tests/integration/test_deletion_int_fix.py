@@ -142,6 +142,62 @@ def test_a_classroom_moved_out_before_the_replay_leaves_the_replay_unresolved(d,
     assert status(m, request)['moved_class_session_ids'] == moved
 
 
+
+def _crash_once(m, monkeypatch, kind, target):
+    """Submit a deletion whose local transaction rolls back after the ledger accepted it."""
+    shown = preview(m, kind, target).json()
+    original = PgDeletionRepository.apply
+    monkeypatch.setattr(PgDeletionRepository, 'apply', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('synthetic crash before commit')))
+    assert submit(m, kind, target, shown).status_code == 503
+    monkeypatch.setattr(PgDeletionRepository, 'apply', original)
+    assert rows(m, 'SELECT 1 FROM deletion_requests WHERE owner_id=:o', o=m.uid) == []
+
+
+def test_a_recorded_member_found_outside_the_course_is_still_erased_by_the_replay(d, monkeypatch):
+    m = d
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        nearby = tx.catalog.create_course(m.semester.id, 'Synthetic nearby course')
+        room = tx.catalog.create_class_session(m.course.id, 'Synthetic member')
+    _crash_once(m, monkeypatch, 'course', m.course.id)
+    entry = _entry(m, m.course.id)
+    assert room.id in entry.intent.members and room.id not in entry.intent.moved
+    # Before the replay the member sits outside the course, still on its material: what a
+    # copy from before it moved back in holds. The intent named it, so it is erased.
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        tx.catalog.move_class_session(room.id, room.revision, nearby.id)
+    report = m.deletion.reconcile()
+    assert report['unresolved'] == [] and report['applied'] and m.deletion.ready
+    assert m.client.get(BASE + f'/class-sessions/{room.id}').status_code in (404, 410)
+    assert m.client.get(BASE + f'/courses/{nearby.id}').status_code == 200
+    request = one(m, 'SELECT id FROM deletion_requests WHERE owner_id=:o AND scope_id=:s', o=m.uid, s=m.course.id)['id']
+    assert status(m, request)['moved_class_session_ids'] == []
+
+
+def test_a_child_course_replay_never_closes_a_classroom_the_semester_did_not_name(d, monkeypatch):
+    m = d
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        child = tx.catalog.create_course(m.semester.id, 'Synthetic child course')
+        tx.catalog.create_class_session(child.id, 'Synthetic child member')
+    _crash_once(m, monkeypatch, 'semester', m.semester.id)
+    # Before the replay the child course moves to another semester, and a classroom made in it
+    # afterwards moves on with the child's material. The semester never named that classroom.
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        other = tx.catalog.create_semester('Synthetic other semester')
+        beyond = tx.catalog.create_course(other.id, 'Synthetic beyond course')
+        late = tx.catalog.create_class_session(child.id, 'Synthetic late room')
+        tx.catalog.move_course(child.id, tx.catalog.get_course(child.id).revision, other.id)
+        tx.catalog.move_class_session(late.id, late.revision, beyond.id)
+    report = m.deletion.reconcile()
+    assert [entry['reason'] for entry in report['unresolved']] == ['ScopeExpanded'] and not report['applied']
+    assert not m.deletion.ready
+    assert rows(m, 'SELECT 1 FROM deletion_requests WHERE owner_id=:o', o=m.uid) == []
+    # Revoked on its own, the classroom no longer widens the child; the replay completes and
+    # the shared service opens again for the tests that follow.
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        PgDeletionRepository(tx, m.uid).apply(DeletionIntent.for_scope(m.uid, 'class_session', late.id), None, 0)
+    report = m.deletion.reconcile()
+    assert report['unresolved'] == [] and report['applied'] and m.deletion.ready
+
 def test_the_kept_list_cannot_be_changed(d):
     m = d
     _moved_out(m, 1)

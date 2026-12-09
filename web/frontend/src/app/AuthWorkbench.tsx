@@ -215,14 +215,18 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   async function loggedOut(issued:string[]=[]) {
     // Nothing other requests learned about this session concerns the page any more.
     held.current=null;waiting.current=null;
-    client().clear();setSession(null);setChallenge(null);setSeed(null);setCodes(issued);setSessions([]);setDevices([]);
+    // Another tab may have signed in another account while the answer was on its way: codes
+    // issued with the end of the session stay hidden until a check finds no other account.
+    const hold=shared&&issued.length>0;
+    client().clear();setSession(null);setChallenge(null);setSeed(null);setCodes(issued);setCodesHeld(hold);setSessions([]);setDevices([]);
     try{await client().refreshCsrf();setScreen('login');}
     catch(error){
       // Once-only recovery codes were already received and the server keeps only their hashes.
-      // A failed follow-up request must not discard them: keep them on screen and offer to reconnect.
+      // A failed follow-up request must not discard them: keep them and offer to reconnect.
       if(!issued.length)throw error;
       setScreen('unavailable');
     }
+    if(hold)void checkCodes();
   }
   async function restartLogin() {
     if(screen==='recovery'||screen==='orphan') {

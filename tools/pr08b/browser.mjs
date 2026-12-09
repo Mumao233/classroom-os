@@ -1409,6 +1409,51 @@ try {
       await oldPage.close();
     }
   });
+  await test('v5-reopens-course-and-semester-fences-a-v4-page-completed', async () => {
+    const v4Page = await context.newPage();
+    const name = 'pr08b-v4-to-v5-cascade-fences';
+    try {
+      await install(v4Page);
+      const result = await v4Page.evaluate(async name => {
+        const nativeOpen = IDBFactory.prototype.open;
+        IDBFactory.prototype.open = function(nameToOpen, version) {
+          return nativeOpen.call(this, nameToOpen, nameToOpen === name ? 4 : version);
+        };
+        const write = (db, run) => new Promise((resolve, reject) => {
+          const tx = db.transaction(['namespaces', 'tombstones'], 'readwrite');
+          run(tx.objectStore('namespaces'), tx.objectStore('tombstones'));
+          tx.oncomplete = () => resolve(); tx.onabort = () => reject(tx.error);
+        });
+        const read = db => new Promise((resolve, reject) => {
+          const tx = db.transaction(['namespaces', 'tombstones'], 'readonly');
+          const states = tx.objectStore('namespaces').getAll(), stones = tx.objectStore('tombstones').getAll();
+          tx.oncomplete = () => resolve({ states: states.result, tombstones: stones.result.sort((a, b) => a.id < b.id ? -1 : 1) });
+          tx.onabort = () => reject(tx.error);
+        });
+        let v4;
+        try {
+          v4 = await lib.openCacheDatabase(name);
+          // What a v4 page leaves after completing a course and a semester deletion.
+          await write(v4, (states, stones) => {
+            states.put({ id: 'ns-a', generation: 7, pendingDeletionIds: ['d-open'] });
+            stones.put({ id: 'a-course', namespace: 'ns-a', kind: 'course', objectId: 'c1', retainDrafts: true, deletionIds: ['d-course'] });
+            stones.put({ id: 'a-room', namespace: 'ns-a', kind: 'class_session', objectId: 'r1', deletionIds: ['d-room'] });
+            stones.put({ id: 'b-semester', namespace: 'ns-b', kind: 'semester', objectId: 's1', deletionIds: ['d-semester'] });
+          });
+        } finally { v4?.close(); IDBFactory.prototype.open = nativeOpen; }
+        const v5 = await lib.openCacheDatabase(name);
+        try { return { version: v5.version, ...await read(v5) }; } finally { v5.close(); }
+      }, name);
+      assert.equal(result.version, 5);
+      assert.deepEqual(result.states, [
+        { id: 'ns-a', generation: 8, pendingDeletionIds: ['d-open', 'd-course'] },
+        { id: 'ns-b', generation: 1, pendingDeletionIds: ['d-semester'] }]);
+      assert.deepEqual(result.tombstones, [
+        { id: 'a-course', namespace: 'ns-a', kind: 'course', objectId: 'c1', retainDrafts: true, deletionIds: [] },
+        { id: 'a-room', namespace: 'ns-a', kind: 'class_session', objectId: 'r1', deletionIds: ['d-room'] },
+        { id: 'b-semester', namespace: 'ns-b', kind: 'semester', objectId: 's1', deletionIds: [] }]);
+    } finally { await v4Page.close(); }
+  });
   await test('ordinary-change-preserves-unsent-merge-body-and-note-after-reopen', async () => {
     await page.evaluate(() => editable('pr08b-editor-ordinary', {}, true));
     await page.getByRole('textbox', { name: '合并正文', exact: true }).fill('UNSENT ORDINARY MERGE');

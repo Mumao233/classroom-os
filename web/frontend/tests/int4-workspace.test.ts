@@ -513,6 +513,33 @@ describe('INT-4 end and change of a session', () => {
     await screen.findByText(codes[0]!);
   });
 
+  it('INT fix: codes answered after another account signed in are never shown to it', async () => {
+    const one = account('m', 'admin'), two = account('q');
+    const state = server(one); tabs();
+    const codes = ['k'.repeat(43), 'n'.repeat(43)];
+    let answer!: (response: Response) => void;
+    state.overrides['POST /auth/reauth'] = proof;
+    state.overrides['POST /auth/mfa/enroll'] = () => Response.json({ enrollment_id: crypto.randomUUID(), expires_at: at, otpauth_uri: 'otpauth://totp/synthetic' });
+    state.overrides['POST /auth/mfa/confirm'] = () => new Promise<Response>(resolve => { answer = resolve; });
+    open('/account/security');
+    await screen.findByRole('heading', { name: one.user.nickname });
+    type('当前密码', 'synthetic-password');
+    fireEvent.click(screen.getByRole('button', { name: '更换验证器' }));
+    await screen.findByText('otpauth://totp/synthetic');
+    type('当前密码', 'synthetic-password');
+    type('新验证器验证码', '123456');
+    fireEvent.click(screen.getByRole('button', { name: '确认新验证器' }));
+    await waitFor(() => expect(state.calls.at(-1)!.path).toBe('/auth/mfa/confirm'));
+    // Another tab signs in another account; no announcement reaches this one.
+    state.current = two;
+    const sent = state.calls.length;
+    await act(async () => { answer(Response.json({ codes, shown_once: true })); });
+    await waitFor(() => expect(state.calls.slice(sent).some(call => call.path === '/auth/session' && call.method === 'GET')).toBe(true));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(document.body.textContent).not.toContain(codes[0]);
+    expect(screen.queryByRole('heading', { name: '恢复码已暂时隐藏' })).toBeNull();
+  });
+
   it('INT fix: a sign-out answered after another account took over leaves that account signed in', async () => {
     const one = account('a'), two = account('b');
     const state = server(one), other = tabs();

@@ -193,6 +193,28 @@ describe('INT-6 capture session', () => {
     await until(() => r.session.transcriptionBlocked(CLASS) === 'CONSENT_REQUIRED', 'abandoned reason again');
   });
 
+  it('INT fix: a later epoch stopped for its quota is offered for retry before an earlier refused consent', async () => {
+    const r = rig();
+    const create = vi.spyOn(r.transcription, 'create').mockRejectedValue(new CaptureError('CONSENT_REQUIRED'));
+    const first = r.grant();
+    r.session.start(CLASS, first, 'asr-1');
+    await until(() => r.input.opened === 1, 'input');
+    await r.input.deliver(second());
+    await until(() => r.session.transcriptionBlocked(CLASS) === 'CONSENT_REQUIRED', 'consent refused');
+    r.session.pause();
+    await r.session.settled();
+    r.state.live.set(first.capture_epoch_id, 'paused');
+    create.mockRejectedValue(new CaptureError('QUOTA_EXCEEDED'));
+    expect(r.session.resume(r.grant(1000))).toBe(true);
+    await until(() => r.input.opened === 2, 'second input');
+    await r.input.deliver(second());
+    await until(() => r.session.transcriptionBlocked(CLASS) === 'QUOTA_EXCEEDED', 'the retryable reason');
+    create.mockResolvedValue({ id: 's', state: 'succeeded', submitted_end_sample: 1e9 } as S['AsrStream']);
+    const before = create.mock.calls.length;
+    r.session.retryTranscription(CLASS, 'QUOTA_EXCEEDED');
+    await until(() => create.mock.calls.length > before, 'retried');
+  });
+
   it('a renewal, too, ends capture when it is the first to hear that the consent is gone', async () => {
     const r = rig(() => 1);
     r.session.start(CLASS, r.grant(), 'asr-1');

@@ -105,7 +105,8 @@ describe('INT-6 signed-in classroom', () => {
       effective_capture_ms: 0, known_gap_count: 0, unknown_gap_count: 0, audio_expires_at: null, adopted_transcript_version_id: null, deleted_at: null,
       flows: { capture: 'idle', upload: 'pending', asr: 'idle', ai: 'idle', sync: 'synced' } };
     const consents = (n: number) => ({ microphone: { version: `m${n}`, text: `麦克风原文 ${n}` }, recovery: { version: `r${n}`, text: `恢复原文 ${n}` }, asr: { version: `a${n}`, text: `识别原文 ${n}` } });
-    const state = { version: 1, refuse: false, lose: false, signedOut: false, deleted: false, quota: false, held: null as string | null, calls: [] as { method: string; path: string; body: Record<string, unknown> | null; key: string | null }[], classroom };
+    const sessions: ((value: { session_id: string } | null) => void)[] = [];
+    const state = { version: 1, refuse: false, lose: false, signedOut: false, deleted: false, quota: false, held: null as string | null, replaceOnChunk: false, calls: [] as { method: string; path: string; body: Record<string, unknown> | null; key: string | null }[], classroom };
     const chunks = new Map<string, Record<string, unknown>>();
     vi.stubGlobal('fetch', vi.fn(async (target: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(target), 'https://classroom.test').pathname.replace('/api/web/v1', '');
@@ -128,6 +129,8 @@ describe('INT-6 signed-in classroom', () => {
       }
       if (path.endsWith('/audio-chunks')) {
         if (state.signedOut) return Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 });
+        // Another session takes over while this answer is on its way.
+        if (state.replaceOnChunk) for (const listener of sessions) listener({ session_id: crypto.randomUUID() });
         const chunk = { id: crypto.randomUUID(), descriptor: { class_session_id: id, encoding: 'pcm_s16le', sample_rate: 16000, channels: 1, ...body! }, state: 'pending', durable_at: null, receipt_id: crypto.randomUUID(), asr_submission: 'not_submitted' };
         delete (chunk.descriptor as Record<string, unknown>).fence_token;
         chunks.set(chunk.id, chunk);
@@ -139,7 +142,7 @@ describe('INT-6 signed-in classroom', () => {
       if (path.endsWith('/capture/stop')) { classroom.capture_ended_at = at; classroom.flows.capture = 'ended'; return Response.json({ class_session_id: id, capture_epoch_id: epoch, sealed: true, expected_last_seq: 0, durable_ranges: [], missing_ranges: [], unknown_provider_ranges: [], audio_expires_at: null }); }
       return Response.json(empty);
     }));
-    const host = { client: { csrf: session.csrf_token, subscribeSession: () => () => undefined }, session, verified: 0, security: createElement('p', null, '账号页'),
+    const host = { client: { csrf: session.csrf_token, subscribeSession: (listener: (value: { session_id: string } | null) => void) => { sessions.push(listener); return () => undefined; } }, session, verified: 0, security: createElement('p', null, '账号页'),
       onLeaveSecurity: () => undefined, onVerify: () => undefined, onSessionEnded: vi.fn() } as unknown as WorkspaceHost;
     return { state, id, epoch, host };
   }
@@ -291,6 +294,19 @@ describe('INT-6 signed-in classroom', () => {
     state.signedOut = true;
     await act(() => input.deliver!(new Uint8Array(32000)));
     await waitFor(() => expect(host.onSessionEnded).toHaveBeenCalled(), { timeout: 3000 });
+  });
+
+  it('INT fix: a workspace replaced between preparing a chunk and its upload sends nothing more', async () => {
+    const { state, id, host } = server();
+    await start(id, host);
+    await waitFor(() => expect(input.opened).toBe(1));
+    state.replaceOnChunk = true;
+    await act(() => input.deliver!(new Uint8Array(32000)));
+    await waitFor(() => expect(state.calls.some(call => call.path.endsWith('/audio-chunks'))).toBe(true), { timeout: 3000 });
+    const after = state.calls.length;
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
+    expect(state.calls.slice(after)).toEqual([]);
+    expect(state.calls.some(call => call.method === 'PUT')).toBe(false);
   });
 
   it('closes the input when the signed-in session ends', async () => {

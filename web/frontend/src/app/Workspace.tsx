@@ -70,6 +70,9 @@ function Content(host: WorkspaceHost) {
   const online = useSyncExternalStore(connectivity.subscribe, connectivity.online);
   // Every request of this session, the uploads of a capture included.
   const [transport] = useState(() => async (input: RequestInfo | URL, init?: RequestInit) => {
+    // A replaced or ended session sends nothing more: the browser would attach the next session's cookie, and a
+    // capture upload reads its CSRF token from the shared auth client.
+    if (!live.current) throw new TypeError('The signed-in session has changed.');
     const response = await connectivity.transport(input, init);
     // A refused write may mean that the cookie and the CSRF token no longer belong together.
     if (response.status === 403 && init?.method && init.method !== 'GET' && live.current) hostRef.current.onVerify();
