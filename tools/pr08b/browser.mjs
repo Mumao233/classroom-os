@@ -71,7 +71,7 @@ async function install(target = page) {
       }
       async bootstrap() { return { projection_complete: true, maximum_projection_count: 10000, projections: structuredClone(this.projections), watermark: 'watermark-0' }; }
       async changes(after) { return this.pages.shift() ?? { items: [], next_cursor: after, has_more: false }; }
-      async deletion(id) { return { id, scope_id: ids.classroom, scope_type: 'class_session', state: 'access_revoked', revision: 1 }; }
+      async deletion(id) { return { id, scope_id: ids.classroom, scope_type: 'class_session', state: 'access_revoked', revision: 1, moved_class_session_ids: [] }; }
       async document(id) {
         const projection = this.projections.find(value => value.object_id === id && value.object_type === 'review_document');
         if (!projection) throw Object.assign(new Error('Document missing'), { code: 'NOT_FOUND' });
