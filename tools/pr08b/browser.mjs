@@ -1425,9 +1425,11 @@ try {
           tx.oncomplete = () => resolve(); tx.onabort = () => reject(tx.error);
         });
         const read = db => new Promise((resolve, reject) => {
-          const tx = db.transaction(['namespaces', 'tombstones'], 'readonly');
+          const tx = db.transaction(['namespaces', 'tombstones', 'records', 'metadata'], 'readonly');
           const states = tx.objectStore('namespaces').getAll(), stones = tx.objectStore('tombstones').getAll();
-          tx.oncomplete = () => resolve({ states: states.result, tombstones: stones.result.sort((a, b) => a.id < b.id ? -1 : 1) });
+          const records = tx.objectStore('records').getAllKeys(), metadata = tx.objectStore('metadata').getAllKeys();
+          tx.oncomplete = () => resolve({ states: states.result, tombstones: stones.result.sort((a, b) => a.id < b.id ? -1 : 1),
+            records: records.result, metadata: metadata.result });
           tx.onabort = () => reject(tx.error);
         });
         let v4;
@@ -1439,6 +1441,17 @@ try {
             stones.put({ id: 'a-course', namespace: 'ns-a', kind: 'course', objectId: 'c1', retainDrafts: true, deletionIds: ['d-course'] });
             stones.put({ id: 'a-room', namespace: 'ns-a', kind: 'class_session', objectId: 'r1', deletionIds: ['d-room'] });
             stones.put({ id: 'b-semester', namespace: 'ns-b', kind: 'semester', objectId: 's1', deletionIds: ['d-semester'] });
+            // A v3 cascade tombstone names no deletion; a moved classroom's learning copy and a draft remain.
+            stones.put({ id: 'c-course', namespace: 'ns-c', kind: 'course', objectId: 'c2' });
+          });
+          await new Promise((resolve, reject) => {
+            const tx = v4.transaction(['records', 'metadata'], 'readwrite');
+            for (const [id, scope] of [['c-learning', 'learning'], ['c-draft', 'drafts']]) {
+              const record = { id, namespace: 'ns-c', header: { scope, objectId: id, revision: 1, generation: 1 }, bytes: 1, accessedAt: 1 };
+              tx.objectStore('records').put(record);
+              tx.objectStore('metadata').put({ id, namespace: 'ns-c', header: record.header, bytes: 1, accessedAt: 1 });
+            }
+            tx.oncomplete = () => resolve(); tx.onabort = () => reject(tx.error);
           });
         } finally { v4?.close(); IDBFactory.prototype.open = nativeOpen; }
         const v5 = await lib.openCacheDatabase(name);
@@ -1447,11 +1460,15 @@ try {
       assert.equal(result.version, 5);
       assert.deepEqual(result.states, [
         { id: 'ns-a', generation: 8, pendingDeletionIds: ['d-open', 'd-course'] },
-        { id: 'ns-b', generation: 1, pendingDeletionIds: ['d-semester'] }]);
+        { id: 'ns-b', generation: 1, pendingDeletionIds: ['d-semester'] },
+        { id: 'ns-c', generation: 1, pendingDeletionIds: [] }]);
+      assert.deepEqual(result.records, ['c-draft']);
+      assert.deepEqual(result.metadata, ['c-draft']);
       assert.deepEqual(result.tombstones, [
         { id: 'a-course', namespace: 'ns-a', kind: 'course', objectId: 'c1', retainDrafts: true, deletionIds: [] },
         { id: 'a-room', namespace: 'ns-a', kind: 'class_session', objectId: 'r1', deletionIds: ['d-room'] },
-        { id: 'b-semester', namespace: 'ns-b', kind: 'semester', objectId: 's1', deletionIds: [] }]);
+        { id: 'b-semester', namespace: 'ns-b', kind: 'semester', objectId: 's1', deletionIds: [] },
+        { id: 'c-course', namespace: 'ns-c', kind: 'course', objectId: 'c2' }]);
     } finally { await v4Page.close(); }
   });
   await test('ordinary-change-preserves-unsent-merge-body-and-note-after-reopen', async () => {

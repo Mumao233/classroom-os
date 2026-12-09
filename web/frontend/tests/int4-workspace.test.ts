@@ -503,7 +503,8 @@ describe('INT-4 end and change of a session', () => {
     type('新验证器验证码', '123456');
     fireEvent.click(screen.getByRole('button', { name: '确认新验证器' }));
     await screen.findByText(codes[0]!);
-    state.overrides['GET /auth/session'] = () => Response.json({});
+    // An answer that names an account but is not a complete session proves nothing.
+    state.overrides['GET /auth/session'] = () => Response.json({ user: { id: 'unknown' } });
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
     await screen.findByRole('heading', { name: '恢复码已暂时隐藏' });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });

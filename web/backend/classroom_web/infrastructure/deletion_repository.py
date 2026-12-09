@@ -116,6 +116,24 @@ class PgDeletionRepository:
         return dict(revision=target.revision, class_session_count=count, media_bytes=int(size),
                     moved_class_sessions=self.moved(scope_type, scope_id))
 
+    def _moved_from(self, scope_type):
+        if scope_type == 'course':
+            owners, outside = 'm.course_id=:scope', 's.course_id<>:scope'
+        elif scope_type == 'semester':
+            inner = 'SELECT c.id FROM courses c WHERE c.owner_id=:owner AND c.semester_id=:scope'
+            owners, outside = f'm.course_id IN ({inner})', f's.course_id NOT IN ({inner})'
+        else:
+            raise ValueError('scope has no moved classrooms')
+        return f'''FROM class_sessions s JOIN course_material_versions m
+                ON (m.owner_id,m.id)=(s.owner_id,s.course_material_version_id)
+            WHERE s.owner_id=:owner AND {owners} AND {outside} AND s.deleted_at IS NULL
+              AND classroom_web_qa_class_live(s.id)'''
+
+    def _has_unexpected_moved(self, scope_type, scope_id, intent):
+        return self.execute(f'''SELECT 1 {self._moved_from(scope_type)}
+            AND NOT (s.id = ANY(CAST(:authorized AS uuid[]))) LIMIT 1''',
+            scope=scope_id, authorized=[str(room) for room in intent.moved + intent.members]).scalar() is not None
+
     def moved(self, scope_type, scope_id):
         """Readable classrooms outside the scope that are bound to material inside it.
 
@@ -124,19 +142,11 @@ class PgDeletionRepository:
         classroom into or out of a course locks that course, and the material's course,
         FOR SHARE. A locked deletion holds those FOR UPDATE, so this list cannot change.
         """
-        if scope_type == 'course':
-            owners, outside = 'm.course_id=:scope', 's.course_id<>:scope'
-        elif scope_type == 'semester':
-            inner = 'SELECT c.id FROM courses c WHERE c.owner_id=:owner AND c.semester_id=:scope'
-            owners, outside = f'm.course_id IN ({inner})', f's.course_id NOT IN ({inner})'
-        else:
+        if scope_type not in MOVED_SCOPES:
             return ()
         # One past the contract limit: a longer list is refused, never cut short.
         rows = self.execute(
-            f'''SELECT s.id,s.title,s.course_id FROM class_sessions s JOIN course_material_versions m
-                ON (m.owner_id,m.id)=(s.owner_id,s.course_material_version_id)
-            WHERE s.owner_id=:owner AND {owners} AND {outside} AND s.deleted_at IS NULL
-              AND classroom_web_qa_class_live(s.id) ORDER BY s.id LIMIT :cap''',
+            f'SELECT s.id,s.title,s.course_id {self._moved_from(scope_type)} ORDER BY s.id LIMIT :cap',
             scope=scope_id, cap=MOVED_CLASS_SESSIONS_LIMIT + 1).mappings().all()
         if len(rows) > MOVED_CLASS_SESSIONS_LIMIT:
             raise MovedListTooLong()
@@ -164,18 +174,8 @@ class PgDeletionRepository:
             courses, rooms = self.descendants(intent.scope_type, intent.scope_id)
             if set(courses) - set(intent.courses) or set(rooms) - set(intent.members):
                 raise ScopeExpanded()
-            if intent.moved is not None:
-                # The same holds for classrooms that moved out but still use material under
-                # this root: one that moved after acceptance would lose access here without
-                # being named in the receipt, so other devices would keep it cached.
-                try:
-                    moved = {room['id'] for room in self.moved(intent.scope_type, intent.scope_id)}
-                except MovedListTooLong:
-                    raise ScopeExpanded() from None
-                # A recorded member found outside the root (a copy from before it moved
-                # back in) is erased on its own below, as the intent authorized.
-                if moved - set(intent.moved) - set(intent.members):
-                    raise ScopeExpanded()
+            if intent.moved is not None and self._has_unexpected_moved(intent.scope_type, intent.scope_id, intent):
+                raise ScopeExpanded()
         if fresh and (account or intent.scope_type in CATALOG_SCOPES):
             sequence = self.execute('SELECT coalesce(max(ledger_sequence),0)+1 FROM deletion_tombstones WHERE owner_id=:owner').scalar_one()
             if account:
@@ -212,21 +212,13 @@ class PgDeletionRepository:
                 rooms = self.descendants('course', course)[1]
                 if set(rooms) - set(intent.members):
                     raise ScopeExpanded()
-                if intent.moved is None:
-                    try:
-                        moved = tuple(room['id'] for room in self.moved('course', course))
-                    except MovedListTooLong:
-                        moved = None  # revoked all the same; its list stays unknown
-                else:
-                    # The child request closes what its course's material reaches now. The
-                    # accepted parent bounds that: a classroom it never named (moved out of the
-                    # course since) stays, and the whole replay waits for an operator.
-                    try:
-                        moved = tuple(room['id'] for room in self.moved('course', course))
-                    except MovedListTooLong:
-                        raise ScopeExpanded() from None
-                    if set(moved) - set(intent.moved) - set(intent.members):
-                        raise ScopeExpanded()
+                if intent.moved is not None and self._has_unexpected_moved('course', course, intent):
+                    raise ScopeExpanded()
+                try:
+                    moved = tuple(room['id'] for room in self.moved('course', course))
+                except MovedListTooLong:
+                    # An authorized cascade can exceed the child receipt limit; never store a partial list.
+                    moved = None
                 self.apply(DeletionIntent.for_scope(self.owner_id, 'course', course, members=rooms, moved=moved),
                            None, settle_seconds)
             for member in intent.members:

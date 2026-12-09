@@ -178,6 +178,27 @@ def test_a_recorded_member_found_outside_the_course_is_still_erased_by_the_repla
     assert status(m, request)['moved_class_session_ids'] == []
 
 
+def test_course_replay_at_moved_limit_allows_a_recorded_member_outside(d, monkeypatch):
+    m = d
+    moved, = _moved_out(m, 1)
+    monkeypatch.setattr('classroom_web.infrastructure.deletion_repository.MOVED_CLASS_SESSIONS_LIMIT', 1)
+    _crash_once(m, monkeypatch, 'course', m.course.id)
+    intent = _entry(m, m.course.id).intent
+    assert intent.moved == (UUID(moved),) and m.classroom.id in intent.members
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        nearby = tx.catalog.get_class_session(UUID(moved)).course_id
+        tx.catalog.move_class_session(m.classroom.id, m.classroom.revision, nearby)
+    report = m.deletion.reconcile()
+    assert report['unresolved'] == [] and report['applied'] and m.deletion.ready
+    assert _snapshot(m, intent.request_id) == [moved]
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        assert tx.catalog.get_course(nearby).id == nearby
+        with pytest.raises(Gone):
+            tx.catalog.get_class_session(m.classroom.id)
+        with pytest.raises(Gone):
+            tx.catalog.readable_class_session(UUID(moved))
+
+
 def test_a_child_course_replay_never_closes_a_classroom_the_semester_did_not_name(d, monkeypatch):
     m = d
     with m.pg.db.transaction(OwnerContext(m.uid)) as tx:

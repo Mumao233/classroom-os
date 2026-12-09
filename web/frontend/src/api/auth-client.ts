@@ -20,6 +20,11 @@ const exact = (v: Record<string, unknown>, keys: string[]) => Object.keys(v).len
 const user = (v: unknown) => object(v) && exact(v,['id','revision','created_at','updated_at','email','nickname','school','major','role','status','mfa_enabled'])
   && uuid(v.id) && Number.isInteger(v.revision) && Number(v.revision)>=1 && ['created_at','updated_at'].every(k=>typeof v[k]==='string'&&Number.isFinite(Date.parse(v[k] as string)))
   && ['email','nickname','school','major'].every(k=>typeof v[k]==='string') && ['student','admin'].includes(String(v.role)) && v.status==='active' && typeof v.mfa_enabled==='boolean';
+/** A complete session answer, or null. Reading it changes nothing. */
+export function sessionContext(v: unknown): S['SessionContext'] | null {
+  return object(v) && exact(v,['user','device_id','session_id','csrf_token']) && user(v.user) && uuid(v.device_id) && uuid(v.session_id) && token(v.csrf_token)
+    ? v as S['SessionContext'] : null;
+}
 
 export function parseLogin(value: unknown): Login {
   if (!object(value)) throw new AuthError('INCOMPATIBLE_CLIENT');
@@ -134,7 +139,7 @@ export class AuthClient {
     try {
       const session = await this.request<S['SessionContext']>('/auth/session');
       if (!wanted()) return undefined;
-      if (!object(session) || !exact(session,['user','device_id','session_id','csrf_token']) || !user(session.user) || !uuid(session.device_id) || !uuid(session.session_id) || !token(session.csrf_token)) throw new AuthError('OUTPUT_INVALID');
+      if (!sessionContext(session)) throw new AuthError('OUTPUT_INVALID');
       // An answer to the previous session's request never reaches the next one.
       if (this.lastSessionId !== null && this.lastSessionId !== session.session_id) this.generation++;
       this.lastSessionId = session.session_id;

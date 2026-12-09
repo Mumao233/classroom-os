@@ -61,9 +61,14 @@ export function openCacheDatabase(name = DATABASE_NAME): Promise<IDBDatabase> {
 }
 
 /**
- * A v4 page completed course and semester fences without closing the classrooms moved out of
+ * An older page completed course and semester fences without closing the classrooms moved out of
  * them. Those deletions are pending again: reads stay fenced until the sync runtime applies
  * their detail, moved list included. The tombstones and the records they removed stay.
+ *
+ * A tombstone written without a deletion ID (v3, or a change-feed notice) names no detail to
+ * fetch, and nothing tells which cached classrooms had moved out. Its account loses every
+ * replaceable learning copy instead; they are fetched again under current authorization. Drafts
+ * and local recordings stay: the server refuses to accept them for a revoked classroom.
  */
 function reopenCascadeFences(tx: IDBTransaction) {
   const tombstones = tx.objectStore('tombstones');
@@ -71,20 +76,26 @@ function reopenCascadeFences(tx: IDBTransaction) {
   const all = tombstones.getAll();
   all.onsuccess = () => {
     const reopened = new Map<string, Set<string>>();
+    const unnamed = new Set<string>();
     for (const tombstone of all.result as Tombstone[]) {
-      if ((tombstone.kind !== 'course' && tombstone.kind !== 'semester') || !tombstone.deletionIds?.length) continue;
+      if (tombstone.kind !== 'course' && tombstone.kind !== 'semester') continue;
+      if (!tombstone.deletionIds?.length) { unnamed.add(tombstone.namespace); continue; }
       const ids = reopened.get(tombstone.namespace) ?? new Set<string>();
       for (const id of tombstone.deletionIds) ids.add(id);
       reopened.set(tombstone.namespace, ids);
       tombstones.put({ ...tombstone, deletionIds: [] });
     }
-    for (const [namespace, ids] of reopened) {
+    for (const namespace of new Set([...reopened.keys(), ...unnamed])) {
+      const ids = reopened.get(namespace) ?? new Set<string>();
       const load = states.get(namespace);
       load.onsuccess = () => {
         const state = load.result as NamespaceState | undefined;
         states.put({ ...state, id: namespace, generation: (state?.generation ?? 0) + 1,
           pendingDeletionIds: [...new Set([...(state?.pendingDeletionIds ?? []), ...ids])] });
       };
+      if (!unnamed.has(namespace)) continue;
+      const learning = tx.objectStore('metadata').index('pool').getAllKeys([namespace, 'learning']);
+      learning.onsuccess = () => { for (const id of learning.result) deleteCacheRecord(tx, id); };
     }
   };
 }

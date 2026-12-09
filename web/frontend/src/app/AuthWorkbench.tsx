@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { components } from '../generated/openapi';
-import { AuthClient, AuthError } from '../api/auth-client';
+import { AuthClient, AuthError, sessionContext } from '../api/auth-client';
 import { Button, Input, Panel } from '../ui';
 import type { WorkspaceHost } from './Workspace';
 import styles from './AuthWorkbench.module.css';
@@ -162,12 +162,11 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     const probe=++codesProbe.current;
     setCodesHeld(true);
     try{
-      const now:unknown=await current.request('/auth/session');
+      const now=sessionContext(await current.request('/auth/session'));
       if(probe!==codesProbe.current)return;
-      // Only a readable answer naming another account discards the codes; anything else keeps them hidden.
-      const user=typeof now==='object'&&now!==null&&'user' in now&&typeof now.user==='object'&&now.user!==null&&'id' in now.user?now.user.id:undefined;
-      if(typeof user!=='string'||!user)return;
-      if(user!==last.current?.user)setCodes([]);
+      // Only a complete answer naming another account discards the codes; anything else keeps them hidden.
+      if(!now)return;
+      if(now.user.id!==last.current?.user)setCodes([]);
       setCodesHeld(false);
     }catch(error){
       // Nobody is signed in: the codes are still their owner's. Any other failure keeps them hidden, not lost.

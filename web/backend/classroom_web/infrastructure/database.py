@@ -61,7 +61,7 @@ class Database:
                     SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
                     WHERE n.nspname='public' AND c.relname IN (
                       'users','semesters','courses','course_material_versions',
-                      'class_sessions','deletion_requests','deletion_tombstones',
+                      'class_sessions','deletion_requests','deletion_tombstones','deletion_moved_snapshots',
                       'tasks','task_attempts','provider_results','operation_receipts',
                       'owner_event_counters','outbox_events','invitations',
                       'pending_registrations','identity_capacity','identity_mail_intents',
