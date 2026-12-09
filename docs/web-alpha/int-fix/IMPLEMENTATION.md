@@ -75,9 +75,9 @@ Astra 轮 1（0 个 P0，2 个 P1，6 个 P2，1 个 P3），逐条核实后全�
 | P2 回退边界漏了本地快照 | 回退前同时查账本和 `deletion_moved_snapshots`，见上文“回退”和契约 CHANGELOG |
 | P3 失败读取的用例没有在续期到期时验证 | 先让续期到期，再验证 404、409 不续期，成功读取才续期 |
 
-## 复审轮 2（最后一轮，未修复）
+## 复审轮 2 的处理（第 3 轮修复）
 
-Astra 轮 2（`outputs/astra-review/20261209T051134Z-base-feature_web-int6-classroom-r2-EqYhgT`，`review_completed`）：0 个 P0，4 个 P1，3 个 P2。两轮修复与复审已用完，按规定停止，以下发现均未修复。
+Astra 轮 2（`outputs/astra-review/20261209T051134Z-base-feature_web-int6-classroom-r2-EqYhgT`，`review_completed`）：0 个 P0，4 个 P1，3 个 P2。两轮额度用完后按规定停止；2026-12-09 用户追加授权一轮修复，修了 4 个 P1 和后两个 P2，登出 Cookie 那条 P2 留作已知问题。每条的处理见表格下方。
 
 | 发现 | 说明 |
 |---|---|
@@ -89,6 +89,18 @@ Astra 轮 2（`outputs/astra-review/20261209T051134Z-base-feature_web-int6-class
 | P2 采集上传仍可能使用新会话的 CSRF | `CaptureClient` 直接用共享的认证客户端，没有经过工作区的退役检查 |
 | P2 重试原因仍可能选到只需重新同意的轮次 | 应先选界面实际提供重试的原因，`RESULT_UNKNOWN` 仍然优先 |
 
+处理（`30a77a4`，测试修正 `1841f17`、`e3c5bb7`）：
+
+- **v4→v5 已完成的级联屏障**：v5 升级事务把每个命名空间里课程、学期墓碑记下的删除 ID 放回待处理集合，清空这些墓碑的完成标记并递增代数。墓碑本身和它已删除的记录保留。待处理期间缓存读取保持锁定，sync 运行时重新取删除详情（含移出名单）后才解除。0024 之前接受、没有保存名单的删除，详情返回 503，缓存会一直锁定，这是失败即关闭。新增真实 Chromium 用例 `v5-reopens-course-and-semester-fences-a-v4-page-completed`。
+- **子课程移出名单**：意图带名单时，子课程当前的移出课堂必须都在父意图的 `moved` 或 `members` 里，否则（含超出上限）`ScopeExpanded`。没有名单的旧意图保持原行为。新增集成测试 `test_a_child_course_replay_never_closes_a_classroom_the_semester_did_not_name`。
+- **先移出后移回的成员**：根上的移出检查同时减去 `members`，这类课堂由已有的逐成员撤权处理。新增集成测试 `test_a_recorded_member_found_outside_the_course_is_still_erased_by_the_replay`。
+- **新签发的恢复码**：随会话结束签发的恢复码（多标签页模式）先隐藏，`loggedOut` 结束后立即做一次所有权核对；401 或同一账号才显示，另一账号则丢弃。新增前端测试。
+- **采集上传**：工作区的共享传输层在 `live` 为假时直接拒绝发送，因此采集上传和普通请求一样，在会话被替换后不再发出。新增前端测试：在准备分块的答复途中换会话，之后没有任何请求，也没有 PUT。
+- **重试原因**：未放弃的轮次里，先取界面会提供重试的原因（不是 `CONSENT_REQUIRED`），再退回其他原因和已放弃轮次。新增前端测试。
+- **未修**：迟到的登出答复会删除新会话的 Cookie。客户端已忽略该答复，彻底修复需要改协议或在标签页间串行化登录、登出，超出本包范围。
+
+4 个新前端测试都逐个确认过，去掉对应修复后会失败。2 个新后端测试按逻辑判断去掉修复会失败，没有在来宾单独做对照。来宾第一次运行时，新后端测试读课程得到 404：`d` 夹具的应用没有挂目录路由，GET 一律是路由 404。Codex 只读诊断后确认重放没有动该课程，测试改为以所有者身份直接读目录。轮 0 写的“没有保存名单的删除”测试里那条课程读取同样是假通过，一并改正。
+
 ## 分诊复核
 
 C3（中途中断的音频被记为成功）不成立，理由见 [DESIGN.md](DESIGN.md#分诊复核)。A2 原计划后续再做，因为和 A1 共用一处契约增补，本包一并完成。C4 仍留待后续。
@@ -99,6 +111,9 @@ C3（中途中断的音频被记为成功）不成立，理由见 [DESIGN.md](DE
 
 | 运行 | 提交 | 结果 |
 |---|---|---|
+| 宿主静态检查（第 3 轮修复后） | `30a77a4` | tsc、ESLint 通过；前端全量 1034 项通过 |
+| 来宾 r1 `b11b-r1-ee705fa308` | `1841f17` | 前端 1034 项通过。后端 admin 139、identity 187、media 155、asr 147、learning 230、portable 18 项全部通过，含第 3 轮的 2 个新集成测试。foundation 批 184 项通过，1 个错误仍是 `INT3_RUNTIME_CONFIG`，pool 批因此未运行 |
+| PR-08b 浏览器门禁 `pr08b-20261209-105725-621cb2e1` | `1841f17` | sync-browser 57/57 全部通过（含新的 v5 级联屏障用例）。门禁退出码为 1，是因为脚本另一处仍写死 56 项，`e3c5bb7` 已改；后端 pytest 照旧是缺 `PIL` |
 | 宿主静态检查（轮 1 修复后） | `11da77c` | tsc、ESLint 通过；前端全量 1031 项通过；轮 1 新增的 6 个前端回归用例逐个确认去掉修复会失败 |
 | 来宾 r1 `b11b-r1-f3c8afbee6` | `26d62f4`（源码与 `11da77c` 相同，后者只改 PR-08b 测试工具） | 前端 1031 项通过。后端 admin 139、identity 187、media 153、asr 147、learning 230、portable 18 项全部通过，含 P1 重放检查和 P3 续期用例。foundation 批 184 项通过，1 个错误同下文 `INT3_RUNTIME_CONFIG`。因此 pool 批（`test_pr08c_pool`，本包未改动）未运行 |
 | PR-08b 浏览器门禁 `pr08b-20261209-050828-8a8821be` | `11da77c` | 真实 Chromium：sync-browser 56/56（含缓存库 v3→v5 升级，v3、v4 打开请求都被拒绝）、cache-browser、capture-cache-browser 通过；前端类型、lint、单测、构建通过。门禁里的后端 pytest 53 个错误都是 `No module named 'PIL'`：该门禁沿用的离线依赖目录早于 Pillow 依赖，与本包无关，这些模块已在上面的 r1 中通过 |
