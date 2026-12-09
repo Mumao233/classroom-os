@@ -161,8 +161,8 @@ describe('INT-4 production workspace', () => {
     const start = screen.getByRole('button', { name: '开始采集' });
     expect((start as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(start);
-    expect(state.calls.filter(call => call.method !== 'GET')).toEqual([]);
-    expect(createViewerClassroomShell(one.device_id).capture.start(id, { captureEpochId: id, fenceToken: 1, timelineOffsetMs: 0 })).toBe(false);
+    expect(state.calls.filter(call => call.method !== 'GET' && call.path !== '/ws-tickets')).toEqual([]);
+    expect(createViewerClassroomShell(one.device_id).capture.start(id, {} as never, { microphone: '', recovery: '', asr: '' })).toBe(false);
   });
 });
 

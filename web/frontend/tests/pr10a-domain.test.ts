@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { components } from '../src/generated/openapi';
-import { assessProcessing, buildTimeline, columnWidths, createDraftStore, defaultLayout, formatClock, formatYuan, layoutMode, MIN_WIDTH, moveSeparator, parseLayout, preparationQuotaLines, SEPARATOR_PX, type LiveSegmentInput } from '../src/domain/classroom';
+import { assessProcessing, batchMembers, buildTimeline, columnWidths, createDraftStore, defaultLayout, formatClock, formatYuan, layoutMode, MIN_WIDTH, moveSeparator, parseLayout, preparationQuotaLines, SEPARATOR_PX, type LiveSegmentInput } from '../src/domain/classroom';
 
 type S = components['schemas'];
 
@@ -55,6 +55,16 @@ describe('transcript timeline (UI-CLASS-07)', () => {
   it('a higher live revision wins over the stored server revision, with its own revision ID', () => {
     const entry = buildTimeline(CLASS, [server({ revision: 1, segment_revision_id: 'old' })], [live({ revision: 2, text: 'revised', segmentRevisionId: 'new' })])[0]!;
     expect(entry).toMatchObject({ text: 'revised', segmentRevisionId: 'new' });
+  });
+
+  it('once a version is adopted, live finals of any other version are not part of the record', () => {
+    const version = (id: string, adopted: boolean) => ({ id, adopted }) as S['TranscriptVersion'];
+    const heard = [live({ segmentId: 'a', versionId: 'old', text: 'old wording' }), live({ segmentId: 'b', versionId: 'new', startMs: 2000, text: 'new wording' }), live({ segmentId: 'c', versionId: null, startMs: 4000, text: 'version not told' })];
+    const texts = (shown: S['TranscriptVersion'][]) => buildTimeline(CLASS, [], heard, shown).map(entry => entry.text);
+    expect(texts([version('new', true)])).toEqual(['new wording', 'version not told']);
+    // Nothing adopted yet, or the versions were not read: what was heard stays.
+    expect(texts([version('first', false)])).toHaveLength(3);
+    expect(texts([])).toHaveLength(3);
   });
 
   it('other classrooms, personal revisions and unknown times are handled without invention', () => {
@@ -130,6 +140,29 @@ describe('processing assessment (UI-CLASS-10/11, FE-05/09)', () => {
     expect(result.canLeaveSafely).toBe(false);
     expect(result.leaveWarning).toContain('2 个音频分片');
     expect(result.items.find(item => item.key === 'local')?.tone).toBe('danger');
+  });
+
+  it('audio only this page still submits for transcription blocks leaving; recovered audio waits for a decision', () => {
+    const assess = (localTranscription: { waiting: boolean; recovered: number; blocked: string | null }) => assessProcessing({ session: session(), manifests: [manifest()], localStopPending: false, localPendingChunks: 0, localTranscription, tasks: [] });
+    expect(assess({ waiting: true, recovered: 0, blocked: null })).toMatchObject({ complete: false, canLeaveSafely: false, missing: ['部分录音尚未提交转写'] });
+    expect(assess({ waiting: true, recovered: 0, blocked: null }).leaveWarning).toContain('没有提交转写');
+    const recovered = assess({ waiting: false, recovered: 3, blocked: null });
+    expect(recovered).toMatchObject({ complete: false, canLeaveSafely: false });
+    expect(recovered.leaveWarning).toContain('不再显示哪些录音没有转写');
+    expect(recovered.items.find(item => item.key === 'recovered')?.title).toContain('3 个音频分片');
+    // Every window the server knows succeeded, but it refused the next one.
+    const blocked = assess({ waiting: false, recovered: 0, blocked: 'QUOTA_EXCEEDED' });
+    expect(blocked).toMatchObject({ complete: false, canLeaveSafely: false, missing: ['部分录音没有转写'] });
+    expect(blocked.items.find(item => item.key === 'blocked')?.detail).toContain('额度已用完');
+    expect(assess({ waiting: false, recovered: 0, blocked: null }).complete).toBe(true);
+  });
+
+  it('the later batches of a summary are parts of it, its root and its retries are not', () => {
+    const root = { ...task('failed'), id: 'root', batch_tasks: [{ batch_index: 0, task_id: 'root' }, { batch_index: 1, task_id: 'second' }, { batch_index: 2, task_id: null }] } as unknown as S['Task'];
+    const second = { ...task('failed'), id: 'second', parent_task_id: 'root' };
+    const retry = { ...task('running'), id: 'retry', parent_task_id: 'root' };
+    expect([...batchMembers([root, second, retry])]).toEqual(['second']);
+    expect(batchMembers([task('running')]).size).toBe(0);
   });
 
   it('an unconfirmed stop, missing chunks or unfinished ASR each make the material partial', () => {

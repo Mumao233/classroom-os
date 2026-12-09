@@ -309,7 +309,7 @@ function MockWorkbenchContent({ runtime }: { runtime: ReturnType<typeof useMockR
   // PR-11c: the dashboard's notification snapshot may name revoked content; a confirmed revocation drops
   // it before reading again (an offline refetch must not leave the old snapshot on screen).
   useEffect(() => revocation.subscribe(() => queueMicrotask(() => {
-    void queryClient.resetQueries({ queryKey: ['account', `${account}:${epoch}`, 'notifications'] });
+    for (const kind of ['notifications', 'export-tasks']) void queryClient.resetQueries({ queryKey: ['account', `${account}:${epoch}`, kind] });
   })), [revocation, queryClient, account, epoch]);
   const palette = useSearchPalette(account !== null);
   const devAsr = (state: 'succeeded' | 'failed') => { if (routeClassId && finishMockAsr(routeClassId, state)) void queryClient.invalidateQueries(); };

@@ -1,4 +1,5 @@
-import workletUrl from '../../../../static/pcm-worklet.js?url';
+// Inlined as a data: URL, the content security policy of the site would refuse to load it.
+import workletUrl from '../../../../static/pcm-worklet.js?url&no-inline';
 import { CaptureError } from './ports';
 
 export function pcm16(samples: Float32Array): Uint8Array<ArrayBuffer> {

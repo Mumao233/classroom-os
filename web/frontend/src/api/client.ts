@@ -63,6 +63,9 @@ const withQuery = (path: string, query: Query = {}) => {
   return `${PREFIX}${path}${text ? `?${text}` : ''}`;
 };
 const segment = (value: string) => encodeURIComponent(value);
+/** One range of an export download. The server allows 16 MB; a smaller one fits its 60 s budget on a slow line. */
+const EXPORT_RANGE = 4_000_000;
+const EXPORT_NAME: Record<string, string> = { 'application/zip': 'classroom-export.zip', 'application/json': 'classroom-export.json', 'text/markdown': 'classroom-export.md' };
 
 /** A request belongs to the account epoch captured by its caller, including during body parsing. */
 export function createApiClient(scope: Scope, transportOrOptions: typeof fetch | ApiOptions = fetch) {
@@ -71,14 +74,14 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
   const newKey = options.newKey ?? (() => crypto.randomUUID());
   const assertCurrent = () => { if (!scope.isCurrent(scope.epoch)) throw new ApiClientError('stale'); };
 
-  async function request<T>(method: 'GET' | 'POST' | 'PATCH', url: string, body?: unknown, signal?: AbortSignal, key?: string, reauth?: string): Promise<T> {
+  async function request<T>(method: 'GET' | 'POST' | 'PATCH', url: string, body?: unknown, signal?: AbortSignal, key?: string, reauth?: string, extra?: { headers?: Record<string, string>; received?: (headers: Headers) => void }): Promise<T> {
     assertCurrent();
     let response: Response;
     try {
       if (method === 'GET') {
         response = await transport(url, { method, credentials: 'same-origin', cache: 'no-store', signal });
       } else {
-        const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Idempotency-Key': key ?? newKey() };
+        const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Idempotency-Key': key ?? newKey(), ...extra?.headers };
         const csrf = options.csrfToken?.();
         if (csrf) headers['X-CSRF-Token'] = csrf;
         // Purpose-bound proof for a sensitive write; held in memory by the caller only, never persisted.
@@ -99,7 +102,73 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     }
     assertCurrent();
     if (!response.ok) throw new ApiClientError('http', response.status, parsed as ErrorBody);
+    extra?.received?.(response.headers);
     return parsed as T;
+  }
+  /**
+   * An export file is served in ranges only. Every range is checked against the length, version and SHA-256 the
+   * server issued with the first ticket; a ticket lasts 60 s, so a later range may need a new one for that version.
+   */
+  async function exportFile(assetId: string, signal: AbortSignal, onProgress: (received: number, total: number) => void): Promise<{ blob: Blob; name: string }> {
+    let expected: { version: string; sha256: string; length: number } | null = null;
+    const issue = async () => {
+      let issued: Headers | null = null;
+      const access: S['MediaAccess'] = await request('POST', `${PREFIX}/media/${segment(assetId)}/access`, {}, signal, undefined, undefined,
+        { headers: expected ? { 'X-Asset-Version': expected.version } : {}, received: headers => { issued = headers; } });
+      const headers = issued as Headers | null;
+      const next = { version: headers?.get('X-Asset-Version') ?? '', sha256: headers?.get('X-Archive-SHA256') ?? '', length: Number(headers?.get('X-Archive-Length')) };
+      if (!access.download_path.startsWith(`${PREFIX}/`) || !next.version || !/^[0-9a-f]{64}$/.test(next.sha256) || !index(next.length, 1)
+        || (expected && (next.version !== expected.version || next.sha256 !== expected.sha256 || next.length !== expected.length))) throw new ApiClientError('invalid_response');
+      expected = next;
+      return { path: access.download_path, ...next };
+    };
+    let ticket = await issue();
+    const { length, sha256 } = ticket;
+    const parts: Uint8Array<ArrayBuffer>[] = [];
+    let type = '';
+    for (let first = 0; first < length;) {
+      const last = Math.min(length, first + EXPORT_RANGE) - 1;
+      // Reading a range again changes nothing on the server, so a lost or refused one is tried twice more.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          assertCurrent();
+          signal.throwIfAborted();
+          let response: Response;
+          let bytes: Uint8Array<ArrayBuffer>;
+          try {
+            response = await transport(ticket.path, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal, headers: { Range: `bytes=${first}-${last}` } });
+            bytes = new Uint8Array(await response.arrayBuffer());
+          } catch (error) {
+            assertCurrent();
+            if (signal.aborted) throw error;
+            throw new ApiClientError('network');
+          }
+          assertCurrent();
+          if (!response.ok) {
+            let detail: ErrorBody | undefined;
+            try { detail = JSON.parse(new TextDecoder().decode(bytes)) as ErrorBody; } catch { /* no typed body */ }
+            throw new ApiClientError('http', response.status, detail);
+          }
+          if (response.status !== 206 || response.headers.get('Content-Range') !== `bytes ${first}-${last}/${length}` || bytes.byteLength !== last - first + 1) throw new ApiClientError('invalid_response');
+          type = response.headers.get('Content-Type')?.split(';')[0]?.trim() ?? '';
+          parts.push(bytes);
+          break;
+        } catch (error) {
+          const again = error instanceof ApiClientError && (error.kind === 'network' || error.status === 403 || error.status === 503);
+          if (!again || attempt === 3) throw error;
+          if (error.status === 403) ticket = await issue();
+          else await new Promise(resolve => setTimeout(resolve, attempt * 500));
+          if (signal.aborted) throw error;
+        }
+      }
+      first = last + 1;
+      onProgress(first, length);
+    }
+    const blob = new Blob(parts, { type });
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+    assertCurrent();
+    if ([...digest].map(value => value.toString(16).padStart(2, '0')).join('') !== sha256) throw new ApiClientError('invalid_response');
+    return { blob, name: EXPORT_NAME[type] ?? 'classroom-export' };
   }
   /** Raw bytes to a server-issued same-origin upload path (media content). */
   async function putBytes<T>(url: string, bytes: Uint8Array<ArrayBuffer>, digest: string, key: string): Promise<T> {
@@ -188,10 +257,10 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     writeMaterial: (courseId: string, body: S['CourseMaterialWrite']) => post<S['CourseMaterial']>(`/courses/${segment(courseId)}/materials`, body),
 
     classSessions: (query: { course_id?: string }, signal?: AbortSignal) => get<S['ClassSessionPage']>('/class-sessions', { ...query, limit: 100 }, signal),
-    /** Every classroom of a course, read to the last page (a cascade deletion lists what it removes first). */
-    allClassSessions: (query: { course_id: string }, signal?: AbortSignal) => allPages<S['ClassSession']>('/class-sessions', signal, query),
-    /** Every course of a semester, archived ones included, read to the last page. */
-    allCourses: async (query: { semester_id: string }, signal?: AbortSignal) => {
+    /** Every classroom, or those of a course, read to the last page (a cascade deletion lists what it removes first). */
+    allClassSessions: (query: { course_id?: string }, signal?: AbortSignal) => allPages<S['ClassSession']>('/class-sessions', signal, query),
+    /** Every course, or those of a semester, archived ones included, read to the last page. */
+    allCourses: async (query: { semester_id?: string }, signal?: AbortSignal) => {
       // Both outcomes first: an expired session wins over a sibling's transport failure.
       const results = await Promise.allSettled([allPages<S['Course']>('/courses', signal, { ...query, archived: false }), allPages<S['Course']>('/courses', signal, { ...query, archived: true })]);
       const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason as unknown] : []);
@@ -219,7 +288,12 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     classSession: (id: string, signal?: AbortSignal) => get<S['ClassSession']>(`/class-sessions/${segment(id)}`, undefined, signal),
     createClassSession: (body: S['ClassSessionCreate'], key?: string) => post<S['ClassSession']>('/class-sessions', body, key),
     acquireCapture: (id: string, body: S['CaptureAcquire'], key?: string) => post<S['CaptureLease']>(`/class-sessions/${segment(id)}/capture/acquire`, body, key),
+    createAsrStream: (id: string, body: S['AsrStreamCreate'], key: string) => post<S['AsrStream']>(`/class-sessions/${segment(id)}/asr-streams`, body, key),
+    asrStream: (streamId: string, signal?: AbortSignal) => get<S['AsrStream']>(`/asr-streams/${segment(streamId)}`, undefined, signal),
+    /** Single use: every connection of the account's event stream asks for a new one. */
+    eventsTicket: () => post<S['WsTicket']>('/ws-tickets', { channel: 'events', class_session_id: null, capture_epoch_id: null, fence_token: null } satisfies S['WsTicketRequest']),
     captureCommand: (id: string, action: 'pause' | 'resume', body: S['CaptureCommand'], key?: string) => post<S['CaptureLease']>(`/class-sessions/${segment(id)}/capture/${action}`, body, key),
+    authorizeRecovery: (id: string, body: S['RecoveryAuthorization'], key: string) => post<S['RecoveryAuthorizationResult']>(`/class-sessions/${segment(id)}/capture/recovery-authorize`, body, key),
     stopCapture: (id: string, body: S['CaptureStop'], key?: string) => post<S['AudioManifest']>(`/class-sessions/${segment(id)}/capture/stop`, body, key),
     /** One capture epoch's manifest (0.3.0: the epoch is required). Without a known epoch, use audioManifests. */
     audioManifest: (id: string, captureEpochId: string, signal?: AbortSignal) => get<S['AudioManifest']>(`/class-sessions/${segment(id)}/audio-manifest`, { capture_epoch_id: captureEpochId }, signal),
@@ -262,6 +336,9 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     plan: (planId: string, signal?: AbortSignal) => get<S['GenerationPlan']>(`/generation-plans/${segment(planId)}`, undefined, signal),
     executePlan: (planId: string, body: S['ExecutePlan'], key?: string) => post<S['Task']>(`/generation-plans/${segment(planId)}/execute`, body, key),
     tasks: (classSessionId: string, signal?: AbortSignal) => allPages<S['Task']>('/tasks', signal, { class_session_id: classSessionId }),
+    allTasks: (signal?: AbortSignal) => allPages<S['Task']>('/tasks', signal),
+    createExport: (body: S['ExportRequest'], key: string) => post<S['Task']>('/exports', body, key),
+    exportFile,
     task: (taskId: string, signal?: AbortSignal) => get<S['Task']>(`/tasks/${segment(taskId)}`, undefined, signal),
     reconcileTask: (taskId: string, key?: string) => post<S['TaskReconcile']>(`/tasks/${segment(taskId)}/reconcile`, {}, key),
     cancelTask: (taskId: string, key?: string) => post<S['Task']>(`/tasks/${segment(taskId)}/cancel`, {}, key),
@@ -275,6 +352,7 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     writePersonalRevision: (id: string, body: S['PersonalRevisionWrite'], key: string) => post<S['ReviewRevision']>(`/review-documents/${segment(id)}/personal-revisions`, body, key),
     adoptReviewRevision: (id: string, body: S['AdoptRequest'], key: string) => post<S['ReviewDocument']>(`/review-documents/${segment(id)}/adopt`, body, key),
     createPersonalNote: (body: S['ReviewDocumentCreate'], key: string) => post<S['ReviewDocument']>('/review-documents', body, key),
+    question: (questionId: string, signal?: AbortSignal) => get<S['Question']>(`/questions/${segment(questionId)}`, undefined, signal),
     updateQuestion: (questionId: string, body: S['QuestionPatch'], key?: string) => patch<S['Question']>(`/questions/${segment(questionId)}`, body, key),
     sourceSnapshot: (snapshotId: string, signal?: AbortSignal) => get<S['SourceSnapshot']>(`/source-snapshots/${segment(snapshotId)}`, undefined, signal),
     retryTask: (taskId: string, body: S['RetryTask'], key: string) => post<S['Task']>(`/tasks/${segment(taskId)}/retry`, body, key),

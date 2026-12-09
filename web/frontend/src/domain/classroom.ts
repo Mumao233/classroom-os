@@ -20,16 +20,18 @@ export function preparationQuotaLines(quota: S['QuotaView']): string[] {
 // ---------------------------------------------------------------- transcript timeline
 
 /** One live segment as projected from transcript events (shape owned by the capture runtime). */
-export type LiveSegmentInput = { classroomId: string; streamId: string; segmentId: string; sequence: number; revision: number; text: string; status: 'partial' | 'final'; startMs: number | null; endMs: number | null; segmentRevisionId?: string | null };
+export type LiveSegmentInput = { classroomId: string; streamId: string; segmentId: string; sequence: number; revision: number; text: string; status: 'partial' | 'final'; startMs: number | null; endMs: number | null; segmentRevisionId?: string | null; versionId?: string | null };
 export type TimelineEntry = { key: string; segmentId: string; status: 'partial' | 'final'; text: string; startMs: number | null; endMs: number | null; revision: number; sequence: number | null; segmentRevisionId: string | null };
 
 /**
  * Durable server segments and live events merge by segment ID; the higher revision wins, and an
  * older or duplicate delivery never replaces a newer one. A partial is shown only while no final
  * exists for the same segment. Entries are ordered by their original time, so a late or
- * reconnect-replayed final is inserted where it belongs instead of being appended.
+ * reconnect-replayed final is inserted where it belongs instead of being appended. Once a version is
+ * adopted (`shown` names it), live finals of any other version are no longer part of the record.
  */
-export function buildTimeline(classroomId: string, server: readonly S['TranscriptSegment'][], live: readonly LiveSegmentInput[]): TimelineEntry[] {
+export function buildTimeline(classroomId: string, server: readonly S['TranscriptSegment'][], live: readonly LiveSegmentInput[], shown: readonly S['TranscriptVersion'][] = []): TimelineEntry[] {
+  const replaced = (item: LiveSegmentInput) => !!item.versionId && shown.some(version => version.adopted) && !shown.some(version => version.id === item.versionId);
   const finals = new Map<string, TimelineEntry>();
   for (const item of server) {
     if (item.class_session_id !== classroomId || item.kind !== 'machine' || item.status !== 'final') continue;
@@ -37,7 +39,7 @@ export function buildTimeline(classroomId: string, server: readonly S['Transcrip
     if (!previous || item.revision > previous.revision) finals.set(item.id, { key: `final:${item.id}`, segmentId: item.id, status: 'final', text: item.text, startMs: item.start_ms, endMs: item.end_ms, revision: item.revision, sequence: null, segmentRevisionId: item.segment_revision_id });
   }
   for (const item of live) {
-    if (item.classroomId !== classroomId || item.status !== 'final') continue;
+    if (item.classroomId !== classroomId || item.status !== 'final' || replaced(item)) continue;
     const previous = finals.get(item.segmentId);
     if (!previous || item.revision > previous.revision) finals.set(item.segmentId, { key: `final:${item.segmentId}`, segmentId: item.segmentId, status: 'final', text: item.text, startMs: item.startMs, endMs: item.endMs, revision: item.revision, sequence: item.sequence, segmentRevisionId: item.segmentRevisionId ?? null });
     else if (previous.sequence === null) previous.sequence = item.sequence;
@@ -54,6 +56,42 @@ function compareEntries(a: TimelineEntry, b: TimelineEntry): number {
   } else if (a.startMs !== b.startMs) return a.startMs - b.startMs;
   if (a.status !== b.status) return a.status === 'final' ? -1 : 1;
   return (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) || a.segmentId.localeCompare(b.segmentId);
+}
+
+/**
+ * The thought group being spoken: the newest final segment and those before it, back to the first pause.
+ * Nothing in the transcript marks one, so the pause is a product rule. One request cites at most twelve sources.
+ */
+export const THOUGHT_GROUP_PAUSE_MS = 1500;
+export const MAX_CITED_SOURCES = 12;
+export type TimedFinal = TimelineEntry & { startMs: number; endMs: number; segmentRevisionId: string };
+export function currentThoughtGroup(entries: readonly TimelineEntry[]): TimedFinal[] {
+  const finals = entries.filter((entry): entry is TimedFinal => entry.status === 'final' && entry.startMs !== null && entry.endMs !== null && entry.segmentRevisionId !== null && entry.text.trim() !== '');
+  const group: TimedFinal[] = [];
+  for (const entry of [...finals].reverse()) {
+    if (group.length === MAX_CITED_SOURCES || (group[0] && group[0].startMs - entry.endMs >= THOUGHT_GROUP_PAUSE_MS)) break;
+    group.unshift(entry);
+  }
+  return group;
+}
+
+const COVERAGE_NOTE: Record<string, string | null> = {
+  unaligned_boundary_segment: '范围边界上有一段话没有说完，未纳入',
+  source_has_no_classroom_time: '没有时间位置的内容未纳入',
+  not_visible_at_question: '提交时还看不到的内容未纳入',
+  empty_source: '没有文字的片段未纳入',
+  duplicate_excerpt: '重复的内容只保留一次',
+  input_budget: '内容超过一次请求的长度上限',
+  entry_limit: `内容超过一次请求的 ${MAX_CITED_SOURCES} 处来源上限`,
+  partial_source_coverage: '所选范围只纳入了一部分',
+  no_lexical_match: '没有找到与问题用词直接对应的内容',
+  // Leaving out what the chosen window does not cover is the request itself.
+  outside_time_window: null,
+};
+/** Server coverage codes in words. Text that is not a code is shown as it is; an unknown code is not. */
+export function coverageNotes(reasons: readonly string[]): string[] {
+  const notes = reasons.map(reason => Object.hasOwn(COVERAGE_NOTE, reason) ? COVERAGE_NOTE[reason]! : /^[a-z0-9_]+$/.test(reason) ? '部分来源未纳入' : reason);
+  return [...new Set(notes.filter((note): note is string => note !== null))];
 }
 
 export function formatClock(ms: number | null): string {
@@ -159,6 +197,8 @@ export type ProcessingInput = {
   localStopPending: boolean;
   /** Chunks this device still holds that the server has not durably acknowledged. */
   localPendingChunks: number;
+  /** Confirmed audio whose transcription only this page asks for, and recovered audio nobody asked to transcribe. */
+  localTranscription?: { waiting: boolean; recovered: number; blocked: string | null };
   tasks: readonly S['Task'][];
 };
 export type ProcessingAssessment = {
@@ -172,6 +212,14 @@ export type ProcessingAssessment = {
   missing: string[];
   unknownTasks: S['Task'][];
 };
+
+const STOPPED: Record<string, string> = {
+  QUOTA_EXCEEDED: '本月的语音识别额度已用完。', BUDGET_BLOCKED: '语音识别服务因预算限制已暂停。', SERVICE_DISABLED: '语音识别服务暂未开放。',
+  PROVIDER_FAILED: '语音识别连续失败。', RESULT_UNKNOWN: '有一次语音识别请求的结果未知，可能已经计费。继续转写会再次请求，可能重复计费。',
+  CONSENT_REQUIRED: '采集授权说明已更新，原来的授权不再用于转写。',
+};
+/** Why transcription stopped, for the code the capture session reports. */
+export const transcriptionStopText = (code: string) => STOPPED[code] ?? '服务没有接受转写请求。';
 
 const countRanges = (ranges: ReadonlyArray<{ first_seq: number; last_seq: number }>) => ranges.reduce((n, range) => n + range.last_seq - range.first_seq + 1, 0);
 
@@ -189,6 +237,21 @@ export function assessProcessing(input: ProcessingInput): ProcessingAssessment {
   if (input.localPendingChunks > 0) {
     items.push({ key: 'local', tone: 'danger', title: `本机仍有 ${input.localPendingChunks} 个音频分片待上传`, detail: '这些音频只在本机，服务器尚未接收。关闭浏览器不会继续上传，请保持页面打开直到确认。' });
     missing.push(`本机 ${input.localPendingChunks} 个分片待上传`);
+  }
+  const waiting = input.localTranscription?.waiting === true;
+  const recovered = input.localTranscription?.recovered ?? 0;
+  if (waiting) {
+    items.push({ key: 'submit', tone: 'warning', title: '还有录音没有提交转写', detail: '录音已保存在服务器，由本页分段提交转写。请保持页面打开，直到全部提交。' });
+    missing.push('部分录音尚未提交转写');
+  }
+  const blocked = input.localTranscription?.blocked ?? null;
+  if (blocked !== null) {
+    items.push({ key: 'blocked', tone: 'danger', title: '部分录音没有转写', detail: `${transcriptionStopText(blocked)}录音已保存在服务器。` });
+    missing.push('部分录音没有转写');
+  }
+  if (recovered > 0) {
+    items.push({ key: 'recovered', tone: 'warning', title: `恢复上传的 ${recovered} 个音频分片没有转写`, detail: '采集中断后才上传的录音只会保存，不会自动转写。转写会使用语音识别额度。' });
+    missing.push(`恢复上传的 ${recovered} 个音频分片没有转写`);
   }
   // Chunk numbers restart in every capture epoch, so gaps are counted and named per epoch. Without
   // the whole list (not read, failed, or empty) the audio is never reported complete.
@@ -238,13 +301,20 @@ export function assessProcessing(input: ProcessingInput): ProcessingAssessment {
   if (failed.length) items.push({ key: 'failed', tone: 'danger', title: `${failed.length} 个任务失败`, detail: '失败任务保留原记录。' });
   // All five flows (AI included) plus every task: a queued, running, failed or unknown task is unfinished work.
   const unfinishedTasks = input.tasks.filter(task => task.state === 'queued' || task.state === 'running' || task.state === 'failed' || task.state === 'unknown' || task.state === 'cancel_requested');
-  const complete = stopped && !input.localStopPending && input.localPendingChunks === 0 && isClassComplete(session.flows)
+  const complete = stopped && !input.localStopPending && input.localPendingChunks === 0 && !waiting && recovered === 0 && blocked === null && isClassComplete(session.flows)
     && unfinishedTasks.length === 0 && audioListed && missingChunks === 0;
-  const canLeaveSafely = stopped && !input.localStopPending && input.localPendingChunks === 0;
+  // The server does not tell which stored audio was never transcribed: only this page knows, until it is closed.
+  const undecided = recovered > 0 || blocked !== null;
+  const canLeaveSafely = stopped && !input.localStopPending && input.localPendingChunks === 0 && !waiting && !undecided;
   const leaveWarning = input.localPendingChunks > 0 ? `本机仍有 ${input.localPendingChunks} 个音频分片未上传，离开或关闭页面可能丢失。`
-    : input.localStopPending ? '停止范围尚未被服务端确认，离开前请先重试确认。' : null;
+    : input.localStopPending ? '停止范围尚未被服务端确认，离开前请先重试确认。'
+      : waiting ? '还有录音没有提交转写，离开或关闭页面后这部分不会继续转写。'
+        : undecided ? '部分录音还没有转写。录音已保存在服务器，但关闭或刷新后，本页不再显示哪些录音没有转写，也不能再从这里转写它们。' : null;
   return { items, complete, canLeaveSafely, leaveWarning, missing, unknownTasks };
 }
+
+/** The later calls of a summary in several batches. They are parts of their root, not requests of their own. */
+export const batchMembers = (tasks: readonly S['Task'][]) => new Set(tasks.flatMap(task => (task.batch_tasks ?? []).flatMap(batch => batch.task_id !== null && batch.task_id !== task.id ? [batch.task_id] : [])));
 
 export const TASK_LABEL: Record<S['Task']['kind'], string> = {
   asr_live: '实时转写', asr_retranscribe: '重新转写', ai_question: 'AI 问答', ai_explanation: 'AI 解释', review_summary: '课堂总结', export: '导出', import: '导入', delete: '删除',

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiClientError, createApiClient, type ApiClient } from '../src/api/client';
-import { commandCapture, confirmStop, reconcileCommand, startCapture, stopCapture, type CaptureBinding, type ClassroomShell, type PendingCommand, type PendingStop } from '../src/features/classroom';
+import { commandCapture, confirmStop, reconcileCommand, startCapture, startUnconfirmed, stopCapture, type ClassroomShell, type PendingCommand, type PendingStop } from '../src/features/classroom';
 import { sha256Hex } from '../src/mock/sha256';
 import { createMockRuntime } from '../src/mock/runtime';
 import type { components } from '../src/generated/openapi';
@@ -407,6 +407,7 @@ describe('PR-10a review round 2 regressions', () => {
 });
 
 describe('PR-10a review round 3 regressions', () => {
+  const CONSENT = { microphone: 'mock-microphone-1', recovery: 'mock-recovery-1', asr: 'mock-asr-1' };
   // A capture port and shell double over the real Mock server; `lose` makes the next response vanish
   // after the server processed the request (a lost response, not a rejected one).
   function rig() {
@@ -431,15 +432,14 @@ describe('PR-10a review round 3 regressions', () => {
     const stops = new Map<string, PendingStop>();
     const commands = new Map<string, PendingCommand>();
     let resumes = 0;
-    const bindLease = (lease: CaptureBinding) => { state.captureEpochId = lease.captureEpochId; state.fenceToken = lease.fenceToken; state.lastSeq = 0; state.lastSample = 0; return true; };
+    const bindLease = (lease: S['CaptureLease']) => { state.captureEpochId = lease.capture_epoch_id; state.fenceToken = lease.fence_token; state.lastSeq = 0; state.lastSample = 0; return true; };
     const shell = {
-      deviceId: h.acquire.device_id, consent: { microphone: 'mock-microphone-1', recovery: 'mock-recovery-1', asr: 'mock-asr-1' }, now: () => 1,
+      deviceId: h.acquire.device_id, now: () => 1,
       capture: {
         bound: () => state.captureEpochId ? { classId: state.classId, captureEpochId: state.captureEpochId, fenceToken: state.fenceToken, active: state.active, flows: { ...created.flows, capture: state.active ? (state.paused ? 'paused' : 'recording') : 'ended' }, leaseLost: false, classroomRevoked: false, lastSeq: state.lastSeq, lastSample: state.lastSample } : null,
-        start: (_classId: string, lease: CaptureBinding) => { bindLease(lease); state.active = true; state.paused = false; return true; },
+        start: (_classId: string, lease: S['CaptureLease']) => { bindLease(lease); state.active = true; state.paused = false; return true; },
         pause: () => { if (!state.active || state.paused) return false; state.paused = true; return true; },
-        rebind: (lease: CaptureBinding) => bindLease(lease),
-        resume: (lease: CaptureBinding) => { if (!state.active || !state.paused) return false; resumes++; bindLease(lease); state.paused = false; return true; },
+        resume: (lease: S['CaptureLease']) => { if (!state.active || !state.paused) return false; resumes++; bindLease(lease); state.paused = false; return true; },
         positionMs: () => null, stopLocal: () => { state.active = false; }, durableSeqs: () => [], pendingChunks: () => 0, liveSegments: () => [],
       },
       pendingStops: { get: (id: string) => stops.get(id) ?? null, set: (id: string, value: PendingStop | null) => { if (value) stops.set(id, value); else stops.delete(id); } },
@@ -453,7 +453,7 @@ describe('PR-10a review round 3 regressions', () => {
 
   it('an offline 继续 confirmed on reconnect resumes capture locally (P1)', async () => {
     const r = rig();
-    await startCapture(r.api, r.shell, r.created.id, r.key);
+    await startCapture(r.api, r.shell, r.created.id, CONSENT, r.key);
     expect((await commandCapture(r.api, r.shell, r.created.id, 'pause', r.key())).serverConfirmed).toBe(true);
     r.setOffline(true);
     expect((await commandCapture(r.api, r.shell, r.created.id, 'resume', r.key())).serverConfirmed).toBe(false);
@@ -467,7 +467,7 @@ describe('PR-10a review round 3 regressions', () => {
 
   it('a stop after a resume whose response was lost names the epoch the server resumed (P1)', async () => {
     const r = rig();
-    await startCapture(r.api, r.shell, r.created.id, r.key);
+    await startCapture(r.api, r.shell, r.created.id, CONSENT, r.key);
     const paused = r.shell.capture.bound()!;
     await commandCapture(r.api, r.shell, r.created.id, 'pause', r.key());
     r.lose();
@@ -483,9 +483,79 @@ describe('PR-10a review round 3 regressions', () => {
     expect(r.resumes()).toBe(0);
   });
 
+  it('a resume answered while the input is still closing names the epoch it opened in the stop', async () => {
+    const r = rig();
+    await startCapture(r.api, r.shell, r.created.id, CONSENT, r.key);
+    r.state.lastSeq = 4; r.state.lastSample = 80_000;
+    const paused = r.shell.capture.bound()!;
+    await commandCapture(r.api, r.shell, r.created.id, 'pause', r.key());
+    const gate = () => { let open = () => {}; const wait = new Promise<void>(resolve => { open = resolve; }); return { open, wait }; };
+    const answer = gate(), closing = gate();
+    const send = r.api.captureCommand;
+    r.api.captureCommand = async (...args) => { await answer.wait; return send(...args); };
+    const resume = commandCapture(r.api, r.shell, r.created.id, 'resume', r.key());
+    while (!r.shell.pendingCommands.get(r.created.id)) await Promise.resolve();
+    r.shell.capture.settled = () => closing.wait;
+    const stop = stopCapture(r.api, r.shell, r.created.id, r.key);
+    expect(r.shell.pendingStops.get(r.created.id)).toMatchObject({ afterCommand: true });
+    answer.open();
+    await resume;
+    closing.open();
+    const result = await stop;
+    expect(result.confirmed).toBe(true);
+    expect(result.manifest!.capture_epoch_id).not.toBe(paused.captureEpochId);
+    expect(r.resumes()).toBe(0);
+    expect(r.shell.pendingStops.get(r.created.id)).toBeNull();
+    expect(r.session().flows.capture).toBe('ended');
+  });
+
+  it('a stop refused because the lease ended seals the recorded range by recovery instead', async () => {
+    const refused = (status: number, code: string) => new ApiClientError('http', status, { error: { code } } as unknown as S['Error']);
+    const stopped = async (samples: number, stop: ApiClientError, recover?: () => Promise<unknown>) => {
+      const r = rig();
+      await startCapture(r.api, r.shell, r.created.id, CONSENT, r.key);
+      r.state.lastSeq = 2; r.state.lastSample = samples;
+      const sealed = vi.fn<(...args: unknown[]) => Promise<unknown>>(recover ?? (() => Promise.resolve({})));
+      r.api.stopCapture = () => Promise.reject(stop);
+      r.api.authorizeRecovery = sealed as unknown as ApiClient['authorizeRecovery'];
+      const epoch = r.shell.capture.bound()!.captureEpochId;
+      const result = await stopCapture(r.api, r.shell, r.created.id, r.key);
+      return { result, sealed, epoch, pending: r.shell.pendingStops.get(r.created.id) };
+    };
+    const ok = await stopped(40_000, refused(409, 'STALE_FENCE'));
+    expect(ok.result.confirmed).toBe(true);
+    expect(ok.sealed.mock.calls[0]![1]).toMatchObject({ capture_epoch_id: ok.epoch, known_last_seq: 2, known_last_sample: 40_000, confirm_retired_epoch: true });
+    expect(ok.pending).toBeNull();
+    // The answer to the recovery was lost: the stop is kept and can be tried again.
+    const lost = await stopped(40_000, refused(409, 'STALE_FENCE'), () => Promise.reject(new ApiClientError('network')));
+    expect(lost.result.confirmed).toBe(false);
+    expect(lost.pending).not.toBeNull();
+    // Nothing recorded, recovery refused, or the consent is gone: repeating this stop can never succeed.
+    const gone = await stopped(40_000, refused(403, 'CONSENT_REQUIRED'));
+    expect(gone.sealed).not.toHaveBeenCalled();
+    for (const other of [gone, await stopped(0, refused(409, 'STALE_FENCE')), await stopped(40_000, refused(409, 'STALE_FENCE'), () => Promise.reject(refused(409, 'LEASE_CONFLICT')))]) {
+      expect(other.result.confirmed).toBe(false);
+      expect(other.pending).toBeNull();
+    }
+    // Any other refusal says nothing about the lease.
+    expect((await stopped(40_000, refused(503, 'STORAGE_UNAVAILABLE'))).pending).not.toBeNull();
+  });
+
+  it('a capture that was never ended is continued only after naming its lease', async () => {
+    const r = rig();
+    const left = await startCapture(r.api, r.shell, r.created.id, CONSENT, r.key);
+    // The page was closed: the server still holds the lease, and this page knows nothing of it.
+    r.state.captureEpochId = ''; r.state.active = false;
+    await expect(startCapture(r.api, r.shell, r.created.id, CONSENT, r.key)).rejects.toMatchObject({ code: 'LEASE_CONFLICT', conflictId: left.id });
+    expect(startUnconfirmed(r.shell, r.created.id)).toBe(false);
+    const lease = await startCapture(r.api, r.shell, r.created.id, CONSENT, r.key, left.id);
+    expect(lease.capture_epoch_id).not.toBe(left.capture_epoch_id);
+    expect(r.state.active).toBe(true);
+  });
+
   it('concurrent reconciliations of one command share a single request and apply the receipt once (P2)', async () => {
     const r = rig();
-    await startCapture(r.api, r.shell, r.created.id, r.key);
+    await startCapture(r.api, r.shell, r.created.id, CONSENT, r.key);
     await commandCapture(r.api, r.shell, r.created.id, 'pause', r.key());
     r.setOffline(true);
     await commandCapture(r.api, r.shell, r.created.id, 'resume', r.key());
@@ -499,10 +569,12 @@ describe('PR-10a review round 3 regressions', () => {
   it('a start whose response was lost is recovered by replaying its key, not competed with (P2)', async () => {
     const r = rig();
     r.lose();
-    await expect(startCapture(r.api, r.shell, r.created.id, r.key)).rejects.toBeInstanceOf(ApiClientError);
-    const lease = await startCapture(r.api, r.shell, r.created.id, r.key);
+    await expect(startCapture(r.api, r.shell, r.created.id, CONSENT, r.key)).rejects.toBeInstanceOf(ApiClientError);
+    expect(startUnconfirmed(r.shell, r.created.id)).toBe(true);
+    const lease = await startCapture(r.api, r.shell, r.created.id, CONSENT, r.key);
     expect(lease.fence_token).toBe(1);
     expect(r.state.active).toBe(true);
+    expect(startUnconfirmed(r.shell, r.created.id)).toBe(false);
   });
 
   it('a creation receipt of a deleted classroom is not replayed (P2)', () => {
@@ -571,6 +643,20 @@ describe('PR-10a review round 3 regressions', () => {
     const second = newClass();
     expect(backend.releaseAccountLeases('A')).toBe(1);
     expect(call('A', 'POST', `/class-sessions/${second.id}/capture/acquire`, acquire).status).toBe(201);
+  });
+
+  it('lists for an export name no course or semester and are read to the last page', async () => {
+    const asked: URL[] = [];
+    const transport = vi.fn(async (target: RequestInfo | URL) => {
+      const url = new URL(String(target), 'https://classroom.test');
+      asked.push(url);
+      const more = !url.searchParams.has('cursor');
+      return Response.json({ items: [{ id: `${url.pathname}:${more ? 1 : 2}` }], next_cursor: more ? 'next' : null });
+    });
+    const client = createApiClient({ epoch: 1, isCurrent: () => true }, transport as typeof fetch);
+    expect((await client.allClassSessions({})).items).toHaveLength(2);
+    expect((await client.allCourses({})).items).toHaveLength(4);
+    expect(asked.some(url => url.searchParams.has('course_id') || url.searchParams.has('semester_id'))).toBe(false);
   });
 
   it('the slide edit client sends an operation key', async () => {

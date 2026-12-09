@@ -40,6 +40,11 @@ export async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   return [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, '0')).join('');
 }
 
+/** The same digest seals an epoch at stop and proves the same range when its remaining audio is recovered. */
+export function manifestSha256(epoch: string, lastSeq: number, lastSample: number): Promise<string> {
+  return sha256(new TextEncoder().encode(JSON.stringify({ epoch, lastSeq, lastSample })));
+}
+
 export function matchesReceipt(expected: Descriptor, receipt: Receipt): boolean {
   return receipt.state === 'durable' && typeof receipt.durable_at === 'string'
     && Number.isFinite(Date.parse(receipt.durable_at)) && typeof receipt.id === 'string' && receipt.id.length > 0

@@ -24,7 +24,7 @@ export function ClassroomRecord() {
   const marks = useMarks(classId);
   const questions = useClassQuestions(classId);
   const live = shell.capture.liveSegments(classId);
-  const entries = useMemo(() => buildTimeline(classId, transcript.data?.segments ?? [], live).filter(entry => entry.status === 'final'), [classId, transcript.data, live]);
+  const entries = useMemo(() => buildTimeline(classId, transcript.data?.segments ?? [], live, transcript.data?.versions).filter(entry => entry.status === 'final'), [classId, transcript.data, live]);
   // PR-11c: a search hit opens at its formal segment (`?transcriptVersion=&segment=&segmentRevision=`), highlighted
   // only while the transcript shown from the server holds that exact version, segment and revision together (a
   // live final retained from a superseded version never takes the highlight).
