@@ -567,3 +567,11 @@ BEGIN
 END
 $filetrans$;
 COMMENT ON FUNCTION billing_api.apply_admin(jsonb) IS 'classroom-admin-0.4.0-sql-5';
+
+DO $admin_reads$
+BEGIN
+  IF to_regprocedure('public.classroom_web_admin_observe(text,text,integer,timestamptz,uuid)') IS NOT NULL THEN
+    GRANT USAGE ON SCHEMA billing_control TO classroom_web_session_writer;
+    GRANT SELECT(id,actor_id,op_id,action,reason,created_at) ON billing_control.audit TO classroom_web_session_writer;
+  END IF;
+END $admin_reads$;

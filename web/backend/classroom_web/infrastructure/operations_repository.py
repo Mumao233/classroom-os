@@ -1,4 +1,5 @@
 """Read live sources and write minimized operation receipts under owner RLS."""
+import time
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -96,6 +97,15 @@ class PgOperationsRepository:
 
     def _execute(self, sql, **params):
         return self.tx.connection.execute(text(sql), {'owner': self.owner, **params})
+
+    def page_cursor(self, scope, *anchor):
+        return self.pages.encode(scope, int(time.time()) + 3600, *anchor)
+
+    def page_anchor(self, cursor, scope):
+        expires, *anchor = self.pages.decode(cursor, scope)
+        if int(expires) <= time.time():
+            raise AuthRejected('CURSOR_EXPIRED', 409)
+        return anchor
 
     def search(self, params, readers):
         query = params['q'].strip()

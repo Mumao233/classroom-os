@@ -29,6 +29,8 @@ if os.environ.get("PR04B_DELETION_INTEGRATION") != "1":
     collect_ignore.append("test_pr08c_v21.py")
     collect_ignore.append("test_pr08c_jobs.py")
     collect_ignore.append("test_pr08c_pool.py")
+    collect_ignore.append("test_int5_slides.py")
+    collect_ignore.append("test_int5_task_http.py")
 if os.environ.get("PR05B_CAPTURE_INTEGRATION") != "1":
     collect_ignore.append("test_capture_recovery.py")
     collect_ignore.append("test_capture_admission_switch.py")
@@ -37,6 +39,7 @@ if os.environ.get("PR05B_CAPTURE_INTEGRATION") != "1":
 if (os.environ.get("PR04B_DELETION_INTEGRATION") != "1"
         or os.environ.get("PR05B_CAPTURE_INTEGRATION") != "1"):
     collect_ignore.append("test_filetrans.py")
+    collect_ignore.append("test_int5_classroom.py")
     collect_ignore.append("test_int2_catalog.py")
 # PR-08b's VMware runner supplies the native browser and two owned object services.
 if os.environ.get("PR08B_SYNC_INTEGRATION") != "1":

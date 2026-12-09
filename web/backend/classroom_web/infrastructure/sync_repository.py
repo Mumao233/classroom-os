@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text as sql
 
+from ..domain.auth import AuthRejected
 from ..domain.data import Gone, NotFound, Resource, RevisionConflict
 from ..domain.qa import QaRejected
 from ..domain.policies import bounded_text, language_value
@@ -180,7 +181,10 @@ class PgSyncRepository:
         catalog_write = operation in (
             'updateProfile', 'createSemester', 'updateSemester', 'createCourse', 'updateCourse',
             'writeCourseMaterial', 'createClassSession', 'updateClassSession')
-        if row is None or (not catalog_write and row['resource_type'] not in (
+        # INT-5 writes: the slide version or question snapshot is reauthorized below.
+        classroom_write = {'createSlide': 'slide', 'updateSlide': 'slide', 'updateQuestion': 'question'}.get(operation)
+        if row is None or (classroom_write is not None and row['resource_type'] != classroom_write) or (
+                not catalog_write and classroom_write is None and row['resource_type'] not in (
                 'review_document','review_revision','review_conflict','task','mark','sync_batch')):
             raise NotFound('operation unavailable')
         result = dict(op_id=str(key),operation=operation,request_sha256=row['request_hash'],status='applied',
@@ -200,6 +204,17 @@ class PgSyncRepository:
                 conflict=self.review._conflict_dto(identity)
                 result.update(status='conflict',conflict_id=str(identity),revision=conflict['current_revision'],
                               object_id=conflict['submitted_revision']['document_id'])
+            elif kind=='slide':
+                from .slide_repository import PgSlideRepository
+                slides=PgSlideRepository(self.tx)
+                version=slides._row(identity, UUID(row['response_body']['version_id']))
+                slides._class(version['class_session_id'])
+                slides._asset(version['class_session_id'], version['asset_id'])
+                result.update(object_id=str(identity),revision=version['revision'])
+            elif kind=='question':
+                from .qa_repository import PgQaRepository
+                PgQaRepository(self.tx).question(identity)
+                result.update(object_id=str(identity),revision=row['response_body']['revision'])
             elif kind=='mark':
                 self.mark(identity)
                 result['object_id']=str(identity)
@@ -210,8 +225,8 @@ class PgSyncRepository:
                 result['status']='pending'
         except (Gone,NotFound):
             result['status']='deleted'
-        except QaRejected as error:
-            if error.status!=404:
+        except (QaRejected, AuthRejected) as error:
+            if error.status not in (404, 410):
                 raise
             result['status']='deleted'
         return result

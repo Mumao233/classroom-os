@@ -44,6 +44,24 @@ class PortableJobs:
                     source_snapshot_id=None, provider_outcome='not_submitted', maximum_cost_microyuan='0',
                     settled_cost_microyuan='0', may_have_charged=False)
 
+    def authorized_view(self, life, repo, task, binding):
+        """The only projection of a portable task: whoever may no longer read its classrooms sees no task."""
+        tx = repo.tx
+        if task.kind == 'export':
+            sources = life.sources(binding['transfer_id'])
+            if not sources:
+                raise NotFound()
+            self.transfers._authorize_sources(repo, sources)
+            self.transfers.authorize_dependencies(life, repo, binding['transfer_id'])
+        else:
+            destination = life.rows('''SELECT destination_course_id FROM portable_transfers
+                WHERE owner_id=:owner AND id=:id''', id=binding['transfer_id']).one()
+            tx.catalog._load(Resource.COURSE, destination['destination_course_id'], share=True)
+            # Row security hides a revoked classroom, so name the one the task would return.
+            if task.state == 'succeeded':
+                tx.tasks.sources.authorize(binding['result_id'], {'schema_version': 1})
+        return self._view(tx, task, binding)
+
     def export(self, ctx, key, body):
         if body['include_audio'] or body['confirmed_audio_privacy']:
             raise AuthRejected('VALIDATION_FAILED', 422)
@@ -66,7 +84,7 @@ class PortableJobs:
             if binding is not None:
                 if binding['payload'] != body:
                     raise AuthRejected('IDEMPOTENCY_MISMATCH', 409)
-                return self._view(tx, task, binding)
+                return self.authorized_view(life, repo, task, binding)
             if kind == 'export':
                 scope_id = identifier(body['scope_id'])
                 sources = scope_members(life, tx, body['scope'], scope_id)
@@ -110,13 +128,16 @@ class PortableJobs:
             if binding is None:
                 raise AuthRejected('NOT_FOUND', 404)
             task = repo.tx.tasks.get(task_id)
+            value = self.authorized_view(life, repo, task, binding)
             if cancel_key is not None:
                 life.gate()
                 task = repo.tx.tasks.cancel(task_id, operation_key(cancel_key))
                 if task.state == 'cancelled':
                     life.close(binding['transfer_id'])
                     life.gate()
-            return self._view(repo.tx, task, binding)
+                # The worker may have finished first, and then the binding names a result.
+                value = self.authorized_view(life, repo, task, self._binding(life, task_id))
+            return value
 
     def dispatch(self, operation_id, ctx, body, key, params):
         if operation_id == 'createExport':

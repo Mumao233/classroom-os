@@ -47,7 +47,7 @@ class BillingBrowser:
                 value.update(created_at=task.created_at.isoformat(), updated_at=task.updated_at.isoformat(),
                     attempt_id=str(attempt.id) if attempt else None, completed_units=0, total_units=None,
                     result_id=None, source_snapshot_id=None,
-                    provider_outcome=attempt.provider_outcome if attempt else 'not_submitted',
+                    provider_outcome=tx.tasks.provider_outcome(task, attempt),
                     maximum_cost_microyuan=str(reservation['reserved_microyuan']),
                     settled_cost_microyuan=str(reservation['settled_microyuan']) if reservation and reservation['settled_microyuan'] is not None else None)
                 return AuthReply(value)

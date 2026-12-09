@@ -53,7 +53,8 @@ class Database:
                 SELECT r.rolsuper OR r.rolbypassrls OR EXISTS (
                     SELECT 1 FROM pg_roles reader
                     WHERE reader.rolname IN ('classroom_web_feedback_admin','classroom_web_feedback_excerpt',
-                                             'classroom_web_profile_writer','classroom_web_catalog_history')
+                                             'classroom_web_profile_writer','classroom_web_catalog_history',
+                                             'classroom_web_statistics')
                       AND (pg_has_role(current_user, reader.oid, 'MEMBER')
                            OR pg_has_role(session_user, reader.oid, 'MEMBER'))
                 ) OR EXISTS (
@@ -75,7 +76,8 @@ class Database:
                       'sync_operations','sync_conflicts','sync_resolutions','sync_preferences','sync_marks',
                       'portable_transfers','portable_transfer_media','portable_export_sources','portable_slots',
                       'portable_imported_classrooms','portable_import_assets','portable_task_bindings','portable_export_dependencies',
-                      'notifications','feedback_reports')
+                      'notifications','feedback_reports','slides','slide_versions','generation_retry_intents',
+                      'classroom_backup_confirmations')
                     AND pg_has_role(current_user, c.relowner, 'USAGE')
                 ) FROM pg_roles r WHERE r.rolname=current_user
             """))

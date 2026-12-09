@@ -13,7 +13,7 @@ from test_task_migrations import previous_schema, upgrade, version
 
 
 def test_migrations_from_empty_and_previous_head(pg, previous_schema):
-    assert version(SimpleNamespace(engine=pg.admin)) == '0020_catalog'
+    assert version(SimpleNamespace(engine=pg.admin)) == '0021_classroom'
     upgrade(previous_schema, '0018_filetrans')
     assert version(previous_schema) == '0018_filetrans'
     owner = OwnerContext(previous_schema.owner_id)

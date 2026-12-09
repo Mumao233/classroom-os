@@ -134,9 +134,7 @@ class CaptureService:
             lost_event = dict(class_session_id=str(current['class_session_id']), capture_epoch_id=str(current['capture_epoch_id']),
                               fence_token=current['fence_token'], reason='takeover')
         epoch_id, lease_id = uuid4(), uuid4()
-        timeline = repo.execute("""SELECT coalesce(max(e.timeline_offset_ms+(greatest(coalesce(e.end_sample,0),s.last_sample)+15)/16),0)
-            FROM capture_epochs e JOIN capture_epoch_state s ON s.epoch_id=e.id
-            WHERE e.owner_id=:owner AND e.class_session_id=:classroom""", classroom=identifier(classroom)).scalar_one()
+        timeline = repo.timeline_end(identifier(classroom))
         repo.execute("""INSERT INTO capture_epochs(id,owner_id,class_session_id,device_id,fence_token,
             timeline_offset_ms,wall_started_at,status) VALUES(:id,:owner,:classroom,:device,:fence,:timeline,:now,'recording')""",
             id=epoch_id, classroom=identifier(classroom), device=principal.device_id, fence=fence, timeline=timeline, now=now)
