@@ -230,14 +230,21 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     // and this account's codes are dropped by adopt(); a pending recovery flow gets its own screen; only
     // a jar with neither shows the sign-in form.
     let holder:'none'|'same'|'other'='none';
-    // This page no longer listens for sign-in announcements (its session is gone), so collect the
-    // sessions other tabs report ended while reading: one of them is never adopted.
-    const ended=new Set<string>();
+    // This page no longer listens for sign-in announcements (its session is gone). Another tab may
+    // sign in or out while the reads are on their way, and then the browser's cookie is no longer the
+    // session they report: any such announcement voids the reads, which are repeated before anything
+    // is adopted. Only the end of this page's own session is no news.
+    const mine=last.current?.session;let news=0;
     const listen=shared&&typeof BroadcastChannel!=='undefined'?new BroadcastChannel(SIGN_IN_CHANNEL):null;
-    if(listen)listen.onmessage=(event:MessageEvent<Announcement>)=>{if(event.data?.ended)ended.add(event.data.session);};
+    if(listen)listen.onmessage=(event:MessageEvent<Announcement>)=>{if(!(event.data?.ended&&event.data.session===mine))news++;};
     try{
-      let current=await client().settle();
-      if(current&&ended.has(current.session_id))current=await client().settle();
+      let current:Awaited<ReturnType<AuthClient['settle']>>;
+      for(let attempt=1;;attempt++){
+        const seen=news;current=await client().settle();
+        if(news===seen)break;
+        // Still changing after a few reads: offer to reconnect rather than adopt a guess.
+        if(attempt===3)throw new AuthError('SERVICE_UNAVAILABLE',503);
+      }
       if(current){holder=current.user.id===owner?'same':'other';adopt(current);setScreen('account');}else setScreen(client().orphanedRecovery?'orphan':'login');
     }
     catch(error){

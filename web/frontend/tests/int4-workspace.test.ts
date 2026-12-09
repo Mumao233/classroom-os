@@ -248,6 +248,30 @@ describe('INT-4 end and change of a session', () => {
     expect(other.told).not.toContainEqual(active(two));
   });
 
+  it('does not adopt the account a pending read reports when another tab signed in a third one meanwhile', async () => {
+    const one = account('a'), two = account('b'), three = account('c');
+    const state = server(one), other = tabs();
+    open('/account/security');
+    await screen.findByRole('heading', { name: one.user.nickname });
+    let answer: ((response: Response) => void) | undefined;
+    state.overrides['POST /auth/logout'] = () => {
+      // Another tab signed in account b; this tab's next session read is held.
+      state.current = two;
+      state.overrides['GET /auth/session'] = () => new Promise<Response>(resolve => { answer = resolve; });
+      return new Response('{}', { status: 200 });
+    };
+    fireEvent.click(screen.getByRole('button', { name: '退出当前会话' }));
+    await waitFor(() => expect(answer).toBeDefined());
+    // Before the held read answers with b, a tab signs in c (the browser now sends c's cookie) and says so.
+    state.current = three; delete state.overrides['GET /auth/session'];
+    await other.say(active(three));
+    answer!(Response.json(two));
+    fireEvent.click(await nav());
+    await screen.findByRole('heading', { name: three.user.nickname });
+    expect(screen.queryByRole('heading', { name: two.user.nickname })).toBeNull();
+    expect(other.told).not.toContainEqual(active(two));
+  });
+
   it('leaves the private page at once when the server ended the session, even if nothing else answers', async () => {
     const one = account('a');
     const state = server(one), other = tabs();
