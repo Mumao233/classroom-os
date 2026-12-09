@@ -8,7 +8,8 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $staging = Join-Path $BrokerRoot 'work\pr03b\vmware-broker\scripts'
 $statusPath = Join-Path $BrokerRoot 'work\pr03b\vmware-broker\broker.status.json'
-$status = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+. (Join-Path $repo 'tools\pr03b\vmware\broker-status.ps1')
+$status = Read-BrokerStatus $statusPath   # retries a read that races the broker heartbeat
 if ($status.PSObject.Properties['StoppedUtc'] -or -not (Get-Process -Id $status.Pid -ErrorAction SilentlyContinue)) { throw 'Broker is not running' }
 if (-not $status.Share.Ready -or $status.Share.HostPath -ne $BrokerRoot) { throw 'Expected read-only broker share is unavailable' }
 $archive = Join-Path $staging "$RunId.zip"

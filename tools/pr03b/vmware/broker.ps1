@@ -55,9 +55,9 @@ function Test-Under([string]$Path, [string]$Root) {
 }
 function Say([string]$Text) { Write-Host ("[{0:HH:mm:ss}] {1}" -f (Get-Date), $Text) }
 # A status write that fails is reported and skipped; it must never end the loop.
-function Update-Status($Value) {
-    $problem = Write-BrokerStatus $statusFile $Value
-    if ($problem) { Say "WARNING: status write skipped, broker continues: $problem" }
+function Update-Status($Value, [int]$Attempts = 20) {
+    $problem = Write-BrokerStatus $statusFile $Value -Attempts $Attempts
+    if ($problem) { Say "WARNING: status write skipped: $problem" }
 }
 
 Import-Module $ModulePath -Force
@@ -187,7 +187,8 @@ try {
         Start-Sleep -Seconds $PollSeconds
     }
 } finally {
-    Update-Status ([ordered]@{ Pid = $PID; StartedUtc = $started.ToString('o'); StoppedUtc = [DateTime]::UtcNow.ToString('o'); VmxPath = $VmxPath; Share = $share; Busy = $null })
+    # Submitters must see StoppedUtc, so retry this one for about ten seconds rather than half a second.
+    Update-Status ([ordered]@{ Pid = $PID; StartedUtc = $started.ToString('o'); StoppedUtc = [DateTime]::UtcNow.ToString('o'); VmxPath = $VmxPath; Share = $share; Busy = $null }) -Attempts 400
     $vmPassword = $null; $guestCredential = $null; $common.Clear()
     Say 'Broker stopped. Credentials released; VM state unchanged.'
 }

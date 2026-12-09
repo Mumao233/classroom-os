@@ -29,7 +29,7 @@ function Write-JsonAtomic {
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)]$Value,
-        [ValidateRange(1, 100)][int]$Attempts = 20,
+        [ValidateRange(1, 1000)][int]$Attempts = 20,
         [ValidateRange(1, 2000)][int]$DelayMilliseconds = 25
     )
     $json = $Value | ConvertTo-Json -Depth 6
@@ -53,9 +53,13 @@ function Write-JsonAtomic {
 
 function Write-BrokerStatus {
     # Returns $null on success, or the failure message. Never throws.
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)]$Value)
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)]$Value,
+        [ValidateRange(1, 1000)][int]$Attempts = 20
+    )
     try {
-        Write-JsonAtomic -Path $Path -Value $Value
+        Write-JsonAtomic -Path $Path -Value $Value -Attempts $Attempts
         $null
     } catch {
         [string]$_.Exception.Message

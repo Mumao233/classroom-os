@@ -21,11 +21,21 @@
   Get-Content | ConvertFrom-Json read. That fallback is how the test is shown
   to fail on the old code.
 
-  It never touches work/pr03b/vmware-broker: everything lives in a fresh temp
-  folder that is removed afterwards.
+  A plain reader may be refused with a sharing violation for a moment while
+  the writer's rename handle closes; that is contention, counted separately
+  and allowed. A missing file, unparsable JSON or a status without Pid is a
+  failure.
+
+  It never touches work/pr03b/vmware-broker: everything lives in a fresh
+  folder under this worktree's work/pr03b/broker-status-test that is removed
+  afterwards.
 
 .EXAMPLE
   pwsh -NoProfile -File tools/pr03b/vmware/test-broker-status.ps1
+.EXAMPLE
+  # Show the failure on the old code: point -ToolsDir at a folder holding
+  # broker.ps1 and submit.ps1 from main.
+  pwsh -NoProfile -File tools/pr03b/vmware/test-broker-status.ps1 -ToolsDir <folder>
 #>
 [CmdletBinding()]
 param(
@@ -36,6 +46,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+$ToolsDir = (Resolve-Path -LiteralPath $ToolsDir).ProviderPath
 $brokerScript = Join-Path $ToolsDir 'broker.ps1'
 $submitScript = Join-Path $ToolsDir 'submit.ps1'
 $helper = Join-Path $ToolsDir 'broker-status.ps1'
@@ -68,8 +79,11 @@ $submitReads = @($submitAst.FindAll({ param($n) $n -is [Management.Automation.La
 if (-not $submitReads) { $problems.Add('submit.ps1: broker.status.json is not read through Read-BrokerStatus.') }
 
 # 2. Dynamic race.
-$root = Join-Path ([IO.Path]::GetTempPath()) ("broker-status-test-" + [guid]::NewGuid().ToString('N'))
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).ProviderPath
+$root = Join-Path $repo ('work\pr03b\broker-status-test\' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $root
+$signals = Join-Path $root 'signals'
+$null = New-Item -ItemType Directory -Path $signals
 $statusPath = Join-Path $root 'broker.status.json'
 
 if ($legacy) {
@@ -107,12 +121,21 @@ if (@(Get-ChildItem -LiteralPath $root -Filter '*.tmp').Count) { $problems.Add('
 # work/pr11b-backend/invoke.ps1 still do. In current mode half the readers are
 # plain, to show the new writer alone keeps such callers safe.
 $readerBlock = {
-    param([string]$StatusPath, [string]$HelperPath, [string]$Style, [DateTime]$UntilUtc)
+    param([string]$StatusPath, [string]$HelperPath, [string]$Style, [string]$SignalDir, [int]$Index)
     Set-StrictMode -Version Latest
     $ErrorActionPreference = 'Stop'
     if ($Style -eq 'helper') { . $HelperPath }
-    $reads = 0; $failures = 0; $first = $null
-    while ([DateTime]::UtcNow -lt $UntilUtc) {
+    # Ready barrier: report ready, then wait for the shared deadline.
+    New-Item -ItemType File -Path (Join-Path $SignalDir "ready-$Index") | Out-Null
+    $go = Join-Path $SignalDir 'go'
+    $waitUntil = [DateTime]::UtcNow.AddMinutes(2)
+    while (-not (Test-Path -LiteralPath $go)) {
+        if ([DateTime]::UtcNow -gt $waitUntil) { return [pscustomobject]@{ Style = $Style; Reads = 0; Failures = 1; Contention = 0; First = 'no go signal' } }
+        Start-Sleep -Milliseconds 20
+    }
+    $untilUtc = [DateTime]::new([long](Get-Content -LiteralPath $go -Raw), [DateTimeKind]::Utc)
+    $reads = 0; $failures = 0; $contention = 0; $first = $null
+    while ([DateTime]::UtcNow -lt $untilUtc) {
         try {
             if ($Style -eq 'helper') {
                 $s = Read-BrokerStatus $StatusPath
@@ -122,20 +145,34 @@ $readerBlock = {
             if (-not $s -or -not $s.PSObject.Properties['Pid'] -or -not $s.PSObject.Properties['Seq']) { throw 'status has no Pid/Seq' }
             $reads++
         } catch {
-            $failures++
-            if (-not $first) { $first = $_.Exception.Message }
+            $e = $_.Exception
+            while ($e.InnerException -and $e -isnot [IO.IOException]) { $e = $e.InnerException }
+            # 0x80070020 sharing violation / 0x80070021 lock violation: the file is
+            # there and whole, just busy. Only plain readers can hit it.
+            if ($Style -eq 'plain' -and $e -is [IO.IOException] -and $e -isnot [IO.FileNotFoundException] -and ($e.HResult -band 0xFFFF) -in 0x20, 0x21) {
+                $contention++
+            } else {
+                $failures++
+                if (-not $first) { $first = $_.Exception.Message }
+            }
         }
     }
-    [pscustomobject]@{ Style = $Style; Reads = $reads; Failures = $failures; First = $first }
+    [pscustomobject]@{ Style = $Style; Reads = $reads; Failures = $failures; Contention = $contention; First = $first }
 }
 
-$warmup = 6
-$until = [DateTime]::UtcNow.AddSeconds($warmup + $Seconds)
 $jobs = @(1..$Readers | ForEach-Object {
         $style = if ($legacy -or $_ % 2 -eq 0) { 'plain' } else { 'helper' }
-        Start-Job -ScriptBlock $readerBlock -ArgumentList $statusPath, $helper, $style, $until
+        Start-Job -ScriptBlock $readerBlock -ArgumentList $statusPath, $helper, $style, $signals, $_
     })
 try {
+    $readyUntil = [DateTime]::UtcNow.AddMinutes(2)
+    while (@(Get-ChildItem -LiteralPath $signals -Filter 'ready-*').Count -lt $Readers) {
+        if ([DateTime]::UtcNow -gt $readyUntil) { throw 'Reader processes did not start within two minutes.' }
+        Start-Sleep -Milliseconds 50
+    }
+    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    [IO.File]::WriteAllText((Join-Path $signals 'go.tmp'), [string]$until.Ticks)
+    [IO.File]::Move((Join-Path $signals 'go.tmp'), (Join-Path $signals 'go'))
     $writes = 0; $skipped = 0; $escaped = 0; $firstEscape = $null; $seq = 0
     while ([DateTime]::UtcNow -lt $until) {
         $seq++
@@ -152,15 +189,17 @@ try {
 } finally {
     $jobs | Remove-Job -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    $parent = Split-Path $root
+    if (-not @(Get-ChildItem -LiteralPath $parent -Force -ErrorAction SilentlyContinue).Count) { Remove-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue }
 }
 
 $reads = ($results | Measure-Object Reads -Sum).Sum
 $readFailures = ($results | Measure-Object Failures -Sum).Sum
 Write-Host ("Writer: {0} writes, {1} reported (skipped) writes, {2} escaped exceptions{3}" -f $writes, $skipped, $escaped, $(if ($firstEscape) { " (first: $firstEscape)" } else { '' }))
 foreach ($group in $results | Group-Object Style) {
-    $r = ($group.Group | Measure-Object Reads -Sum).Sum; $f = ($group.Group | Measure-Object Failures -Sum).Sum
+    $r = ($group.Group | Measure-Object Reads -Sum).Sum; $f = ($group.Group | Measure-Object Failures -Sum).Sum; $c = ($group.Group | Measure-Object Contention -Sum).Sum
     $firstFailure = @($group.Group | Where-Object First | ForEach-Object First) | Select-Object -First 1
-    Write-Host ("Readers ({0}): {1} processes, {2} good reads, {3} failed reads{4}" -f $group.Name, $group.Count, $r, $f, $(if ($firstFailure) { " (first: $firstFailure)" } else { '' }))
+    Write-Host ("Readers ({0}): {1} processes, {2} good reads, {3} busy (sharing violation) retries, {4} failed reads{5}" -f $group.Name, $group.Count, $r, $c, $f, $(if ($firstFailure) { " (first: $firstFailure)" } else { '' }))
 }
 if ($escaped) { $problems.Add("A status write threw $escaped time(s); the broker would have stopped.") }
 if ($readFailures) { $problems.Add("Readers got $readFailures missing, partial or invalid status read(s) after retries.") }
