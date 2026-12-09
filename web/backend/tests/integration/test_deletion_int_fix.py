@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 import sqlalchemy as sa
 
-from classroom_web.domain.data import OwnerContext
+from classroom_web.domain.data import Gone, OwnerContext
 from classroom_web.domain.deletion import DeletionIntent
 from classroom_web.infrastructure.deletion_repository import PgDeletionRepository
 from deletion_support import auth, d, deploy, ledger_store, one, pg, rows, services  # noqa: F401  (fixtures)
@@ -71,7 +71,9 @@ def test_a_deletion_without_a_kept_list_stays_revoked_and_its_detail_is_refused(
     assert refused.status_code == 503 and refused.json()['error']['code'] == 'STORAGE_UNAVAILABLE'
     again = submit(m, 'course', m.course.id, shown, str(uuid4()))
     assert again.status_code == 503 and again.json()['error']['code'] == 'STORAGE_UNAVAILABLE'
-    assert m.client.get(BASE + f'/courses/{m.course.id}').status_code in (404, 410)
+    # Read as the owner: this fixture's app mounts no catalog routes.
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx, pytest.raises(Gone):
+        tx.catalog.get_course(m.course.id)
 
 
 def test_a_local_revocation_keeps_its_list_while_the_ledger_is_away(d):
@@ -167,8 +169,11 @@ def test_a_recorded_member_found_outside_the_course_is_still_erased_by_the_repla
         tx.catalog.move_class_session(room.id, room.revision, nearby.id)
     report = m.deletion.reconcile()
     assert report['unresolved'] == [] and report['applied'] and m.deletion.ready
-    assert m.client.get(BASE + f'/class-sessions/{room.id}').status_code in (404, 410)
-    assert m.client.get(BASE + f'/courses/{nearby.id}').status_code == 200
+    # Read as the owner (this fixture's app mounts no catalog routes): the course it sits in stays.
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        assert tx.catalog.get_course(nearby.id).id == nearby.id
+        with pytest.raises(Gone):
+            tx.catalog.get_class_session(room.id)
     request = one(m, 'SELECT id FROM deletion_requests WHERE owner_id=:o AND scope_id=:s', o=m.uid, s=m.course.id)['id']
     assert status(m, request)['moved_class_session_ids'] == []
 
