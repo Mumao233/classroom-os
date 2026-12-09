@@ -47,6 +47,8 @@
 | `ack-r1-1174a25df7` | `6922436`，全部集成测试 | 前端全量 1037 通过、1 失败，后端未运行：INT-4 的“结束会话时通知其他标签页”在登录页出现的瞬间断言通知。通知在已登录效果的清理中发出，`settle()` 改变读取顺序后，慢速来宾里登录页可能先画出来。测试改为等待通知（下一行） |
 | `ack-r1-529159a436` | `0a6fdc2`，全部集成测试 | **未完成**：前端全量、契约、候选组合和 backend-admin 组通过，backend-identity 组退出码 1，其余后端组未运行。代理重启后取回证据：唯一失败是 `test_cache_keys` 撤销设备后把旧 Cookie 再写一次，答复不再删 Cookie，于是罐里出现两个同名 Cookie，服务端按重复拒绝（403）。同类三处在 `107ad26` 改为断言 Cookie 仍在 |
 | `ack-r1-d9d4e9cc33` | `107ad26`，全部集成测试 | 前端全量 1038、契约 369、候选组合 572；后端 admin 139、identity 190、media 146、asr 147、learning 898、portable 18 全部通过。foundation 77 通过、1 错误：`test_int3_composition` 缺 `INT3_RUNTIME_CONFIG`，它由 `tools/int3/guest.py` 单独驱动，默认目标本就排除它，只有 r1 的通配把它带进来，与本分支无关；pool 组因此未运行。之后的 r1 通配同样排除它 |
+| `ack-task1-bb6ecf46c5` | `85db532`（第 2 轮 P1 修复），针对性 | 绿：后端 764 通过 0 失败（含两个真实 Chromium 测试），前端全量 1043、契约 369、候选组合 572，`complete=true` |
+| `ack-r1-5bde5c6d66` | `ac7ebc4`（含 `85db532`），全部集成测试，排除 `test_int3_composition` | **绿**：`complete=true`，后端 1899 通过 0 失败（admin 139、identity 190、media 146、asr 147、learning 898、portable 18、foundation 357、pool 4），前端全量 1043、契约 369、候选组合 572 |
 
 `ack-task1-58288302fe`、`ack-task1-45436fee5a`（红）和 `ack-task1-a9d4ac5f9b`、`ack-task1-fc43277031`（绿）是作废的早期包：前两次因工作区 CRLF 使契约摘要不符而停在候选组合；之后红包因前端新测试先失败没跑到后端，第一次绿包暴露了第 0 轮复审指出的问题，已在 `6922436` 修复。
 
