@@ -108,6 +108,7 @@ class AsrWorker:
                 claim.lease_token, self.worker_id)
             stream = repo.set_state(stream, 'streaming' if stream['mode'] == 'live' else 'catching_up',
                                     attempt=attempt.id)
+            stream = dict(stream, language=tx.catalog.get_class_session(stream['class_session_id']).language)
             identity = StreamIdentity(str(claim.id), str(attempt.id), str(stream['id']), str(stream['provider_task_id']))
             permit = SyntheticRequestPermit(reservation_id=str(reservation['id']),
                 permit_id=str(handshake['id']), identity=identity, maximum_units=units)
@@ -266,7 +267,8 @@ class AsrWorker:
                         break
                     adapter = DashScopeAdapter(transport, permit=permit)
                     await adapter.start({**vars(identity), 'class_session_id': str(stream['class_session_id']),
-                                         'capture_epoch_id': str(stream['capture_epoch_id'])})
+                                         'capture_epoch_id': str(stream['capture_epoch_id']),
+                                         'language': stream['language']})
                     if adapter.state != 'streaming':
                         break
                 for frame in frames:

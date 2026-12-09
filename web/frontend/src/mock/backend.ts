@@ -215,7 +215,13 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
   const touch = <T extends { revision: number; updated_at: string }>(value: T): T => ({ ...value, revision: value.revision + 1, updated_at: now() });
 
   function liveCourses(store: Store) { return store.courses.filter(course => !store.deletedCourses.has(course.id)); }
-  function liveSessions(store: Store) { return store.sessions.filter(item => item.deleted_at === null); }
+  function liveSessions(store: Store) { return store.sessions.filter(item => item.deleted_at === null && !isClosed(store, item.id)); }
+  /** Like the server (INT-2 decision B), a classroom keeps the material of the course it was created in: a move does not rebind it. */
+  const materialCourse = new WeakMap<Store, Map<string, string>>();
+  const boundCourse = (store: Store, session: S['ClassSession']) => materialCourse.get(store)?.get(session.id) ?? session.course_id;
+  /** Classrooms moved elsewhere but closed with the course owning their material: 410, never listed. */
+  const closedSessions = new WeakMap<Store, Set<string>>();
+  const isClosed = (store: Store, id: string) => closedSessions.get(store)?.has(id) ?? false;
   function courseView(store: Store, course: Store['courses'][number]): S['Course'] {
     const owned = liveSessions(store).filter(item => item.course_id === course.id);
     const last = owned.map(item => item.started_at).filter((v): v is string => v !== null).sort().at(-1) ?? null;
@@ -354,11 +360,23 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
     if ('icon_token' in body && !str(body.icon_token, 64)) return false;
     return true;
   }
-  /** What a scope deletion would remove right now: its courses (semester) and classrooms. */
+  /** What a scope deletion would remove right now: its courses (semester) and classrooms, and what it closes. */
   function impactOf(store: Store, scope: 'semester' | 'course', id: string) {
     const courseIds = scope === 'course' ? [id] : liveCourses(store).filter(course => course.semester_id === id).map(course => course.id);
     const sessionIds = liveSessions(store).filter(item => courseIds.includes(item.course_id)).map(item => item.id);
-    return JSON.stringify([[...courseIds].sort(), sessionIds.sort(), moves(store, `${scope}:${id}`)]);
+    return JSON.stringify([[...courseIds].sort(), sessionIds.sort(), moves(store, `${scope}:${id}`), movedOut(store, scope, id)]);
+  }
+  /** Readable classrooms outside the scope still bound to material inside it, by ID: listed, bound to the token, closed with it. */
+  function movedOut(store: Store, scope: 'semester' | 'course', id: string): NonNullable<S['DeletionPreview']['moved_class_sessions']> {
+    const live = new Set(liveCourses(store).map(course => course.id));
+    const inside = new Set(scope === 'course' ? [id] : liveCourses(store).filter(course => course.semester_id === id).map(course => course.id));
+    return liveSessions(store).filter(item => !inside.has(item.course_id) && live.has(item.course_id) && inside.has(boundCourse(store, item)))
+      .map(item => ({ id: item.id, title: item.title, course_id: item.course_id })).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  }
+  function closeMovedOut(store: Store, scope: 'semester' | 'course', id: string) {
+    const closed = closedSessions.get(store) ?? new Set<string>();
+    closedSessions.set(store, closed);
+    for (const room of movedOut(store, scope, id)) closed.add(room.id);
   }
   /**
    * Moves into or out of a scope since its preview, counted per course and semester: a classroom that moved in and
@@ -375,7 +393,8 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
   /** The confirmation token is bound to the object's revision and its impact scope (04-CONTRACTS-FLOWS: 删除). */
   const previewImpact = new WeakMap<S['DeletionPreview'], string>();
   function issuePreview(store: Store, scope: 'semester' | 'course', id: string, revision: number, sessionCount: number): MockReply {
-    const preview: S['DeletionPreview'] = { scope_type: scope, scope_id: id, revision, class_session_count: sessionCount, media_bytes: sessionCount * 48000000, confirmation_token: `mock-confirm-${newId()}`, expires_at: new Date(Date.parse(now()) + 10 * 60000).toISOString().replace('.000Z', 'Z') };
+    const moved = movedOut(store, scope, id);
+    const preview: S['DeletionPreview'] = { scope_type: scope, scope_id: id, revision, class_session_count: sessionCount, media_bytes: sessionCount * 48000000, confirmation_token: `mock-confirm-${newId()}`, expires_at: new Date(Date.parse(now()) + 10 * 60000).toISOString().replace('.000Z', 'Z'), ...(moved.length ? { moved_class_sessions: moved } : {}) };
     store.previews.set(`${scope}:${id}`, preview);
     previewImpact.set(preview, impactOf(store, scope, id));
     return ok(preview);
@@ -546,6 +565,7 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
             if (!target || target.id === id) return error(400, 'VALIDATION_FAILED', '请选择另一个学期接收课程');
             store.courses = store.courses.map(course => course.semester_id === id ? touch({ ...course, semester_id: target.id }) : course);
           } else {
+            closeMovedOut(store, 'semester', id);
             for (const course of children) store.deletedCourses.add(course.id);
             const removed = new Set(children.map(course => course.id));
             store.sessions = store.sessions.map(item => removed.has(item.course_id) && item.deleted_at === null ? { ...item, deleted_at: now() } : item);
@@ -611,6 +631,7 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
             // Moving keeps the original start/capture times and history; only ownership changes.
             store.sessions = store.sessions.map(item => item.course_id === id && item.deleted_at === null ? touch({ ...item, course_id: target.id }) : item);
           } else {
+            closeMovedOut(store, 'course', id);
             store.sessions = store.sessions.map(item => item.course_id === id && item.deleted_at === null ? { ...item, deleted_at: now() } : item);
           }
           store.deletedCourses.add(id);
@@ -642,14 +663,19 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
         const live = new Set(liveCourses(store).map(item => item.id));
         return page(liveSessions(store).filter(item => live.has(item.course_id) && (!course || item.course_id === course)));
       }
-      case 'GET /class-sessions/:id': { const found = liveSessions(store).find(item => item.id === id); return found ? ok(found) : error(404, 'NOT_FOUND', '课堂不存在'); }
+      case 'GET /class-sessions/:id': { if (isClosed(store, id)) return error(410, 'GONE', '课堂已随教材所属课程删除'); const found = liveSessions(store).find(item => item.id === id); return found ? ok(found) : error(404, 'NOT_FOUND', '课堂不存在'); }
       case 'PATCH /class-sessions/:id': {
         const found = liveSessions(store).find(item => item.id === id); if (!found) return error(404, 'NOT_FOUND', '课堂不存在');
         if (!only(body, ['base_revision', 'course_id', 'title', 'language']) || ('title' in body && !str(body.title, 200)) || ('language' in body && !languages.includes(String(body.language)))) return error(400, 'VALIDATION_FAILED', '课堂信息无效');
         if ('course_id' in body && !findCourse(store, String(body.course_id))) return error(404, 'NOT_FOUND', '目标课程不存在');
         const conflict = cas(found, body); if (conflict) return conflict;
         const { base_revision: _ignored, ...change } = body; void _ignored;
-        if ('course_id' in change && change.course_id !== found.course_id) countMove(store, [found.course_id, String(change.course_id)], []);
+        if ('course_id' in change && change.course_id !== found.course_id) {
+          countMove(store, [found.course_id, String(change.course_id)], []);
+          const bindings = materialCourse.get(store) ?? new Map<string, string>();
+          materialCourse.set(store, bindings);
+          if (!bindings.has(id)) bindings.set(id, found.course_id);
+        }
         // started_at / capture_ended_at / flows are history and never rewritten by a move.
         const next = touch({ ...found, ...change }) as S['ClassSession'];
         store.sessions = store.sessions.map(item => item.id === id ? next : item);
