@@ -102,11 +102,13 @@ try {
     page.on('request',r=>{if(r.method()==='POST'&&['/api/web/v1/auth/reauth','/api/web/v1/auth/password/change'].includes(new URL(r.url()).pathname))sensitiveWrites++;});
     await page.getByLabel('当前密码',{exact:true}).fill(cfg.password);
     await page.getByLabel('新密码',{exact:true}).fill('unused-synthetic-new-password');
-    const forbidden=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/web/v1/auth/reauth'&&r.status()===403);
-    await page.getByRole('button',{name:'更改密码',exact:true}).click();await forbidden;
+    // The revoked cookie stays in the jar and still matches the page's CSRF token, so the server
+    // refuses the session itself (401) rather than the token (403, as when the cookie is missing).
+    const refused=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/web/v1/auth/reauth'&&r.status()===401);
+    await page.getByRole('button',{name:'更改密码',exact:true}).click();await refused;
     await page.getByRole('heading',{name:'登录课间',exact:true}).waitFor();mark('expired_session_clears_UI_and_returns_to_login');
     if(sensitiveWrites!==1)throw new Error('forbidden_sensitive_write_was_replayed');
-    mark('second_tab_logout_then_sensitive_403_restores_login_without_replay');
+    mark('second_tab_logout_then_sensitive_401_restores_login_without_replay');
   } else {
     await page.getByRole('button',{name:'退出当前会话',exact:true}).click();await page.getByRole('heading',{name:'登录课间',exact:true}).waitFor();
   }

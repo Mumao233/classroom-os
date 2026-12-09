@@ -223,14 +223,16 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     client().clear();setSession(null);setChallenge(null);setSeed(null);setCodes(issued);setCodesHeld(hold);setSessions([]);setDevices([]);
     // The server never expires the cookie in an answer, so the jar may already hold a session another
     // tab signed in. Ask whose it is: another account is adopted (its CSRF would refuse a sign-in here)
-    // and this account's codes are dropped by adopt(); only a jar without a session shows the sign-in form.
+    // and this account's codes are dropped by adopt(); a pending recovery flow gets its own screen; only
+    // a jar with neither shows the sign-in form.
     let same=true;
-    try{const current=await client().bootstrap();if(current){same=current.user.id===owner;adopt(current);setScreen('account');}else setScreen('login');}
+    try{const current=await client().settle();if(current){same=current.user.id===owner;adopt(current);setScreen('account');}else setScreen(client().orphanedRecovery?'orphan':'login');}
     catch(error){
-      // Once-only recovery codes were already received and the server keeps only their hashes.
-      // A failed follow-up request must not discard them: keep them and offer to reconnect.
-      if(!issued.length)throw error;
+      // The session is gone from this page either way: offer to reconnect rather than an account
+      // screen without an account. Once-only recovery codes were already received and the server
+      // keeps only their hashes, so a failed follow-up request must not discard them.
       setScreen('unavailable');
+      if(!issued.length)throw error;
     }
     if(hold)void checkCodes();
     return same;

@@ -46,7 +46,9 @@ def browser(m, **components):
     review = ReviewBrowser(auth=m.a.service, database=db, config=CONFIG, qa=qa)
     app = create_app(auth=m.a.service, contract=contract(), origin='https://testserver',
                      deletion=m.deletion, classroom=True, qa=qa, review=review, **components)
-    with TestClient(app, base_url='https://testserver', cookies=dict(m.client.cookies)) as client:
+    # Copy the jar with each cookie's domain and path, so a cookie the server sets replaces its
+    # copy here as it would in a browser instead of being sent beside it under the same name.
+    with TestClient(app, base_url='https://testserver', cookies=m.client.cookies) as client:
         yield client
 
 

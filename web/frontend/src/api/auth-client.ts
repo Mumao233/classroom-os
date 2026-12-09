@@ -149,6 +149,20 @@ export class AuthClient {
     if (!session) await this.refreshCsrf();
     return session;
   }
+  /**
+   * Like bootstrap(), but reads the CSRF context before the session, for a page that has just
+   * ended its own session while other tabs may sign in. A sign-in landing between the two reads
+   * shows up in the session read and is adopted; the pre-authentication (or recovery) token is
+   * kept only when no session answers, so the page never offers a form with another scope's token.
+   */
+  async settle() {
+    const value = await this.refreshCsrf();
+    const orphaned = this.orphanedRecovery;
+    const session = await this.currentSession();
+    if (session) this.orphanedRecovery = false;
+    else { this.csrf = value.csrf_token; this.orphanedRecovery = orphaned; }
+    return session;
+  }
   async refreshCsrf() {
     const value = await this.request<S['CsrfBootstrap']>('/auth/csrf');
     if (!token(value.csrf_token)) throw new AuthError('OUTPUT_INVALID');

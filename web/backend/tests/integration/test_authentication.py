@@ -77,12 +77,14 @@ def other_session(a):
     with a.pg.admin.begin() as c:
         c.execute(sa.text("INSERT INTO users(id,normalized_email,password_hash,role,state,email_verified_at) VALUES(:id,:email,:phc,'student','active',clock_timestamp())"),
                   dict(id=uuid4(),email=email,phc=a.crypto.hash(PASSWORD)))
-    with TestClient(a.client.app,base_url='https://testserver') as other:
-        csrf=other.get(BASE+'/auth/csrf').json()['csrf_token']
-        r=other.post(BASE+'/auth/login',json=dict(email=email,password=PASSWORD,remember_me=False,device_name='Other tab'),
-                     headers={'Origin':'https://testserver','Sec-Fetch-Site':'same-origin','X-CSRF-Token':csrf,'Idempotency-Key':str(uuid4())})
-        assert r.status_code==200 and r.json()['state']=='authenticated',r.text
-        return other.cookies.get('__Host-classroom_session'),email
+    # Only a separate cookie jar: entering this client would run a second lifespan on the
+    # fixture's app, and leaving it would shut down the workers the fixture's client still uses.
+    other=TestClient(a.client.app,base_url='https://testserver')
+    csrf=other.get(BASE+'/auth/csrf').json()['csrf_token']
+    r=other.post(BASE+'/auth/login',json=dict(email=email,password=PASSWORD,remember_me=False,device_name='Other tab'),
+                 headers={'Origin':'https://testserver','Sec-Fetch-Site':'same-origin','X-CSRF-Token':csrf,'Idempotency-Key':str(uuid4())})
+    assert r.status_code==200 and r.json()['state']=='authenticated',r.text
+    return other.cookies.get('__Host-classroom_session'),email
 
 
 def signed_in_as(a):
@@ -116,6 +118,8 @@ def test_session_ending_answers_never_write_the_cookie_another_tab_signed_in(aut
     def ended(path,purpose=None,body=None,target=None):
         a.client.cookies.delete('__Host-classroom_session')
         session=login(a);mine=a.client.cookies.get('__Host-classroom_session')
+        # Each login registers a new device: a device command targets the one just signed in.
+        if callable(path):path,target=path(),target()
         headers=reauth(a,session,purpose,body or {},target=target) if purpose else {}
         r=post(a,path,body or {},session['csrf_token'],**headers);assert r.status_code==200,(path,r.text)
         assert_no_auth_cookie_write(r);assert a.client.cookies.get('__Host-classroom_session')==mine,path
@@ -127,9 +131,8 @@ def test_session_ending_answers_never_write_the_cookie_another_tab_signed_in(aut
     ended('/auth/logout-all','logoutAll')
     ended('/auth/password/change','changePassword',dict(new_password='Synthetic-changed-20261209'))
     with a.pg.admin.begin() as c:c.execute(sa.text('UPDATE users SET password_hash=:h WHERE id=:id'),dict(h=a.crypto.hash(PASSWORD),id=a.uid))
-    a.client.cookies.delete('__Host-classroom_session');login(a)
-    device=a.client.get(BASE+'/auth/session').json()['device_id']
-    ended('/me/devices/'+device+'/revoke','revokeDevice',target=device)
+    device=lambda:a.client.get(BASE+'/auth/session').json()['device_id']
+    ended(lambda:'/me/devices/'+device()+'/revoke','revokeDevice',target=device)
 
 
 def test_protocol_defenses_reject_before_hash_and_never_echo_secrets(auth):

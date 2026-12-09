@@ -71,20 +71,27 @@ class ClassroomRoutes:
             cursor = pages.page_cursor(scope, value[-1]['created_at'], value[-1]['id'])
         return dict(items=value, next_cursor=cursor)
 
+    def _admin_awaits_totp(self, ctx):
+        try:
+            hashed = digest('preauth', ctx.preauth)
+        except AuthRejected:
+            return False
+        with self.database._runtime_connection() as connection:
+            return bool(connection.scalar(text('SELECT public.classroom_web_admin_awaits_totp(:hash)'), {'hash': hashed}))
+
     def dispatch(self, operation, ctx, body, key, params):
         try:
             if key:
                 self.auth.require_csrf(ctx, 'session')
             admin = operation in ('adminListAudit', 'adminGetHealth')
-            if admin and ctx.preauth:
-                with self.database._runtime_connection() as connection:
-                    pending = connection.scalar(text('SELECT public.classroom_web_admin_awaits_totp(:hash)'),
-                                                {'hash': digest('preauth', ctx.preauth)})
-                # A session cookie may outlive its session (answers never expire it), so only a
-                # session the server still accepts takes precedence over the pending sign-in.
-                if pending and self.auth.signed_in_scope(ctx) == 'preauth':
-                    raise AuthRejected('FORBIDDEN', 403)
-            principal = self.auth.principal(ctx)
+            try:
+                principal = self.auth.principal(ctx)
+            except AuthRejected as error:
+                # No session the server accepts. A session cookie may outlive its session (answers
+                # never expire it), so the pending second factor is checked here, not by cookie presence.
+                if error.status == 401 and admin and ctx.preauth and self._admin_awaits_totp(ctx):
+                    raise AuthRejected('FORBIDDEN', 403) from error
+                raise
             if admin:
                 if principal.role != 'admin' or principal.mfa_level != 'totp':
                     raise AuthRejected('FORBIDDEN', 403)

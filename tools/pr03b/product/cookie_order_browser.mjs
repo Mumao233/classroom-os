@@ -139,6 +139,14 @@ try {
     if(signIn.status!==200||signIn.state!=='authenticated')throw new Error('quiet_sign_in');
     mark('late_confirm_second_signed_in_quietly');
     const seen=probes.length;
+    // Watch the page from before the release, so codes shown even for a moment are caught; only
+    // booleans leave the page, never the codes.
+    await first.evaluate(()=>{
+      window.__codesSeen=false;window.__heldSeen=false;
+      const look=()=>{for(const h of document.querySelectorAll('h2')){
+        if(h.textContent==='恢复码只展示这一次')window.__codesSeen=true;if(h.textContent==='恢复码已暂时隐藏')window.__heldSeen=true;}};
+      look();new MutationObserver(look).observe(document.body,{childList:true,subtree:true,characterData:true});
+    });
     await releaseAfterReading(cfg.second,result);
     result.confirm_status=(await answered).status();await delivered();result.hold=await holdState();
     // Tab 1 reads who owns the cookie after the answer (GET /auth/session) before it decides about the codes.
@@ -148,9 +156,10 @@ try {
     await until(async()=>await first.getByRole('heading',{name:'恢复码已暂时隐藏',exact:true}).count()===0,'codes_still_held',15000).catch(()=>{});
     result.codes_held=await first.getByRole('heading',{name:'恢复码已暂时隐藏',exact:true}).count()>0;
     result.codes_shown=await first.getByRole('heading',{name:'恢复码只展示这一次',exact:true}).count()>0;
+    result.codes_ever_shown=await first.evaluate(()=>window.__codesSeen);result.codes_held_seen=await first.evaluate(()=>window.__heldSeen);
     result.jar=await whoAmI(control);result.cookie_present=await sessionCookie();
     result.first_tab=await finalState(first,cfg.second);
-    result.passed=!result.codes_shown&&!result.codes_held&&result.session_read_status===200&&result.jar.status===200
+    result.passed=!result.codes_ever_shown&&!result.codes_shown&&!result.codes_held&&result.session_read_status===200&&result.jar.status===200
       &&result.jar.email===cfg.second&&result.cookie_present&&result.first_tab==='newer_account';
   });
 
