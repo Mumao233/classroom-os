@@ -55,9 +55,11 @@ function Test-Under([string]$Path, [string]$Root) {
 }
 function Say([string]$Text) { Write-Host ("[{0:HH:mm:ss}] {1}" -f (Get-Date), $Text) }
 # A status write that fails is reported and skipped; it must never end the loop.
+# Returns $true when the status was written.
 function Update-Status($Value, [int]$Attempts = 20) {
     $problem = Write-BrokerStatus $statusFile $Value -Attempts $Attempts
     if ($problem) { Say "WARNING: status write skipped: $problem" }
+    -not $problem
 }
 
 Import-Module $ModulePath -Force
@@ -169,14 +171,20 @@ $started = [DateTime]::UtcNow
 Say "Broker ready. Queue: $($dirs.queue). Press Ctrl+C or create '$stopFile' to stop. The VM is left running."
 try {
     while (-not (Test-Path -LiteralPath $stopFile)) {
-        Update-Status ([ordered]@{ Pid = $PID; StartedUtc = $started.ToString('o'); HeartbeatUtc = [DateTime]::UtcNow.ToString('o'); VmxPath = $VmxPath; Share = $share; Busy = $null })
-        foreach ($file in @(Get-ChildItem -LiteralPath $dirs.queue -Filter '*.json' -File | Sort-Object LastWriteTimeUtc)) {
+        $statusWritten = Update-Status ([ordered]@{ Pid = $PID; StartedUtc = $started.ToString('o'); HeartbeatUtc = [DateTime]::UtcNow.ToString('o'); VmxPath = $VmxPath; Share = $share; Busy = $null })
+        # If the broker folder cannot be written (disk full, contention), leave the
+        # queue untouched this poll: a job whose result cannot be saved would run again.
+        $queued = if ($statusWritten) { @(Get-ChildItem -LiteralPath $dirs.queue -Filter '*.json' -File | Sort-Object LastWriteTimeUtc) } else { @() }
+        foreach ($file in $queued) {
             $begin = [DateTime]::UtcNow; $id = $file.BaseName; $result = $null; $failure = $null
             try {
                 $job = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
                 if ([string](Get-Prop $job 'id') -ne $id -or $id -notmatch '^[A-Za-z0-9_-]{1,64}$') { throw 'Job id must match its file name and be [A-Za-z0-9_-]{1,64}.' }
                 Say "Job $id ($([string](Get-Prop $job 'kind')))"
-                Update-Status ([ordered]@{ Pid = $PID; StartedUtc = $started.ToString('o'); HeartbeatUtc = $begin.ToString('o'); VmxPath = $VmxPath; Share = $share; Busy = $id })
+                if (-not (Update-Status ([ordered]@{ Pid = $PID; StartedUtc = $started.ToString('o'); HeartbeatUtc = $begin.ToString('o'); VmxPath = $VmxPath; Share = $share; Busy = $id }))) {
+                    Say "  left $id queued; retrying next poll"
+                    break
+                }
                 $result = Invoke-Job $job
             } catch { $failure = $_.Exception.Message }
             $record = [ordered]@{ Id = $id; BeganUtc = $begin.ToString('o'); EndedUtc = [DateTime]::UtcNow.ToString('o'); BrokerError = $failure; Result = $result }
@@ -188,7 +196,10 @@ try {
     }
 } finally {
     # Submitters must see StoppedUtc, so retry this one for about ten seconds rather than half a second.
-    Update-Status ([ordered]@{ Pid = $PID; StartedUtc = $started.ToString('o'); StoppedUtc = [DateTime]::UtcNow.ToString('o'); VmxPath = $VmxPath; Share = $share; Busy = $null }) -Attempts 400
+    if (-not (Update-Status ([ordered]@{ Pid = $PID; StartedUtc = $started.ToString('o'); StoppedUtc = [DateTime]::UtcNow.ToString('o'); VmxPath = $VmxPath; Share = $share; Busy = $null }) -Attempts 400)) {
+        # Fall back to the stop file, which submit.ps1 also treats as "stopped". The next start removes it.
+        try { $null = New-Item -ItemType File -Path $stopFile -Force; Say "Created '$stopFile' to mark the broker stopped." } catch { Say "WARNING: could not mark the broker stopped: $($_.Exception.Message)" }
+    }
     $vmPassword = $null; $guestCredential = $null; $common.Clear()
     Say 'Broker stopped. Credentials released; VM state unchanged.'
 }

@@ -74,6 +74,21 @@ foreach ($call in $statusWrites) {
         $problems.Add("broker.ps1 line $($call.Extent.StartLineNumber): status written with '$($call.GetCommandName())', not Write-BrokerStatus.")
     }
 }
+# The wrapper must also be called where the broker publishes status: the
+# heartbeat and the Busy update inside the polling loop, and StoppedUtc in the
+# loop's finally block.
+$updateCalls = @($brokerAst.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Update-Status' }, $true))
+function Test-InsideAst($Node, [scriptblock]$Predicate) {
+    for ($p = $Node.Parent; $p; $p = $p.Parent) { if (& $Predicate $p $Node) { return $true } }
+    $false
+}
+$loopUpdates = @($updateCalls | Where-Object { Test-InsideAst $_ { param($p) $p -is [Management.Automation.Language.WhileStatementAst] } })
+$finallyUpdates = @($updateCalls | Where-Object {
+        $call = $_
+        Test-InsideAst $call { param($p) $p -is [Management.Automation.Language.TryStatementAst] -and $p.Finally -and $p.Finally.Extent.StartOffset -le $call.Extent.StartOffset -and $call.Extent.EndOffset -le $p.Finally.Extent.EndOffset }
+    })
+if ($loopUpdates.Count -lt 2) { $problems.Add("broker.ps1: expected the heartbeat and Busy status updates (Update-Status) in the polling loop, found $($loopUpdates.Count).") }
+if ($finallyUpdates.Count -lt 1) { $problems.Add('broker.ps1: the StoppedUtc status update (Update-Status) is missing from the finally block.') }
 $submitAst = Get-ScriptAst $submitScript
 $submitReads = @($submitAst.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Read-BrokerStatus' }, $true))
 if (-not $submitReads) { $problems.Add('submit.ps1: broker.status.json is not read through Read-BrokerStatus.') }
@@ -112,6 +127,15 @@ try {
     $lockedResult = try { $null = & $writeStatus $statusPath (New-Status -1); 'returned' } catch { "threw: $($_.Exception.Message)" }
 } finally { $lock.Dispose() }
 Write-Host "Write while the file is locked: $lockedResult"
+if (-not $legacy) {
+    # Relative paths resolve against the PowerShell location, as Get-Content did.
+    Push-Location -LiteralPath $root
+    try {
+        $relative = try { $null = Write-BrokerStatus 'broker.status.json' (New-Status -2); [long](Read-BrokerStatus 'broker.status.json').Seq } catch { "threw: $($_.Exception.Message)" }
+    } finally { Pop-Location }
+    Write-Host "Relative-path write and read: Seq=$relative"
+    if ($relative -ne -2) { $problems.Add("Relative status paths are not resolved against the PowerShell location (got $relative).") }
+}
 if ($lockedResult -ne 'returned') { $problems.Add("A status write while a reader locked the file $lockedResult; the broker would have stopped.") }
 if (@(Get-ChildItem -LiteralPath $root -Filter '*.tmp').Count) { $problems.Add('A failed status write left a temp file behind.') }
 
@@ -173,12 +197,12 @@ try {
     $until = [DateTime]::UtcNow.AddSeconds($Seconds)
     [IO.File]::WriteAllText((Join-Path $signals 'go.tmp'), [string]$until.Ticks)
     [IO.File]::Move((Join-Path $signals 'go.tmp'), (Join-Path $signals 'go'))
-    $writes = 0; $skipped = 0; $escaped = 0; $firstEscape = $null; $seq = 0
+    $writes = 0; $skipped = 0; $escaped = 0; $firstEscape = $null; $seq = 0; $lastWritten = 0
     while ([DateTime]::UtcNow -lt $until) {
         $seq++
         try {
             $problem = & $writeStatus $statusPath (New-Status $seq)
-            if ($problem) { $skipped++ } else { $writes++ }
+            if ($problem) { $skipped++ } else { $writes++; $lastWritten = $seq }
         } catch {
             # In broker.ps1 this exception would leave the main loop and stop the broker.
             $escaped++
@@ -186,6 +210,8 @@ try {
         }
     }
     $results = @($jobs | Wait-Job | Receive-Job)
+    # The last write reported as successful must be the one on disk.
+    $published = try { [long]((Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json).Seq) } catch { -1 }
 } finally {
     $jobs | Remove-Job -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
@@ -204,7 +230,9 @@ foreach ($group in $results | Group-Object Style) {
 if ($escaped) { $problems.Add("A status write threw $escaped time(s); the broker would have stopped.") }
 if ($readFailures) { $problems.Add("Readers got $readFailures missing, partial or invalid status read(s) after retries.") }
 if (@($results | Where-Object Reads -lt 1).Count) { $problems.Add('Readers made too few reads for the test to mean anything.') }
-if ($writes -lt 50) { $problems.Add("Only $writes status writes succeeded; the writer barely ran.") }
+Write-Host "Last successful write Seq=$lastWritten; Seq on disk=$published"
+if ($lastWritten -lt 1) { $problems.Add('No status write during the race succeeded.') }
+elseif ($published -ne $lastWritten) { $problems.Add("The file holds Seq=$published, not the last successful write Seq=$lastWritten.") }
 
 if ($problems.Count) {
     Write-Host 'FAIL' -ForegroundColor Red

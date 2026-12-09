@@ -32,8 +32,11 @@ function Write-JsonAtomic {
         [ValidateRange(1, 1000)][int]$Attempts = 20,
         [ValidateRange(1, 2000)][int]$DelayMilliseconds = 25
     )
+    # .NET resolves relative paths against the process directory, not the
+    # PowerShell location, so resolve them the PowerShell way first.
+    $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     $json = $Value | ConvertTo-Json -Depth 6
-    $directory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
+    $directory = [IO.Path]::GetDirectoryName($Path)
     $tmp = Join-Path $directory ('{0}.{1}.tmp' -f [IO.Path]::GetFileName($Path), [guid]::NewGuid().ToString('N'))
     try {
         [IO.File]::WriteAllText($tmp, $json + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
@@ -74,6 +77,7 @@ function Read-BrokerStatus {
         [ValidateRange(1, 100)][int]$Attempts = 10,
         [ValidateRange(1, 5000)][int]$DelayMilliseconds = 100
     )
+    $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     $last = $null
     for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
         try {
