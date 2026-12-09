@@ -220,7 +220,8 @@ describe('INT-4 end and change of a session', () => {
     state.overrides['POST /auth/logout'] = () => { state.current = null; return new Response('{}', { status: 200 }); };
     fireEvent.click(screen.getByRole('button', { name: '退出当前会话' }));
     await screen.findByRole('heading', { name: '登录课间' });
-    expect(other.told).toEqual([active(one), ended(one)]);
+    // Announced when the signed-in effect is cleaned up, which may run just after the sign-in form is drawn.
+    await waitFor(() => expect(other.told).toEqual([active(one), ended(one)]));
   });
 
   it('leaves the private page at once when the server ended the session, even if nothing else answers', async () => {
