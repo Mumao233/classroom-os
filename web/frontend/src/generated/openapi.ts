@@ -170,7 +170,7 @@ export interface paths {
         put?: never;
         /**
          * logout
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics. Current-session logout never requires additional reauth; revoke server session and clear matching cookie attributes.
+         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics. Current-session logout never requires additional reauth; revoke the server session (or, with the recovery-scoped CSRF token, abandon the automatic recovery flow). The answer sets no cookie and never expires one: the revoked cookie stays in the browser, inert, until a later sign-in overwrites it.
          */
         post: operations["logout"];
         delete?: never;
@@ -2458,7 +2458,7 @@ export interface paths {
         put?: never;
         /**
          * confirmRecoveryMfa
-         * @description Automatic recovery only: reverify current password, fresh receiver PoP and current pending new TOTP; record actual server verified_at and fix operation deadline at most 120s later, intersecting flow/current qualification expiry. Recheck clock_timestamp, target epoch, flow, credential versions and all deadlines after all locks; atomically consume cap/challenge, activate new factor, invalidate old factor and old recovery-code group, increment sole security_epoch, revoke all old sessions/derived grants, and write mandatory audit/independent identity notification. Return completion fact only, clear restricted cookie; never issue normal session or new recovery codes. Full password+new-MFA login then an explicit rotateRecoveryCodes operation is required. PG/KEK/audit failure rolls back. Unknown COMMIT outcome is not a retry grant: old cap/old target epoch cannot query terminal status or blindly repeat final; use full login or separately reviewed fresh authorization. No public manual finalize/status.
+         * @description Automatic recovery only: reverify current password, fresh receiver PoP and current pending new TOTP; record actual server verified_at and fix operation deadline at most 120s later, intersecting flow/current qualification expiry. Recheck clock_timestamp, target epoch, flow, credential versions and all deadlines after all locks; atomically consume cap/challenge, activate new factor, invalidate old factor and old recovery-code group, increment sole security_epoch, revoke all old sessions/derived grants, and write mandatory audit/independent identity notification. Return completion fact only; the consumed recovery cookie is not expired by the answer and stays inert; never issue normal session or new recovery codes. Full password+new-MFA login then an explicit rotateRecoveryCodes operation is required. PG/KEK/audit failure rolls back. Unknown COMMIT outcome is not a retry grant: old cap/old target epoch cannot query terminal status or blindly repeat final; use full login or separately reviewed fresh authorization. No public manual finalize/status.
          */
         post: operations["confirmRecoveryMfa"];
         delete?: never;
@@ -4467,7 +4467,7 @@ export interface components {
             code: string;
             receiver_proof: components["schemas"]["ReceiverProof"];
         };
-        /** @description Non-secret completion fact only. Atomic factor replacement, old code-group invalidation, sole epoch increment and full derived-authorization revocation; no session, seed, codes or terminal-status capability. Clear recovery cookie. Full password plus new MFA login is required. */
+        /** @description Non-secret completion fact only. Atomic factor replacement, old code-group invalidation, sole epoch increment and full derived-authorization revocation; no session, seed, codes or terminal-status capability. The answer sets no cookie; the consumed recovery cookie stays inert. Full password plus new MFA login is required. */
         RecoveryCompleted: {
             /** @constant */
             state: "completed";

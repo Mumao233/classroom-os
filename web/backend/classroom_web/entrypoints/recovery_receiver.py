@@ -67,7 +67,7 @@ def create_receiver_app(*,broker,origin):
             kind=body.get('kind');ctx=request_context(request)
             if kind=='receiver.register.request':
                 def register():
-                    broker.auth.require_csrf(ctx,'session' if ctx.session else 'preauth')
+                    broker.auth.require_csrf(ctx,broker.auth.signed_in_scope(ctx))
                     broker.auth.budget('preauth_source',ctx.source,True);broker.auth.budget('preauth_global','deployment',True)
                     return broker.register_receiver(body)
                 result=await work(register);token=random_token()

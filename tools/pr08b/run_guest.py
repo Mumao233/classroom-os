@@ -158,7 +158,8 @@ def main():
                     'tests/integration/test_cache_keys.py', 'tests/integration/test_trusted_device_guard.py',
                 ]
             if mode == 'frontend':
-                selected += ['tests/integration/test_trusted_cache_browser.py', 'tests/integration/test_auth_browser.py']
+                selected += ['tests/integration/test_trusted_cache_browser.py', 'tests/integration/test_auth_browser.py',
+                             'tests/integration/test_auth_cookie_order_browser.py']
             if mode == 'full':
                 from object_service import ObjectService
                 media = ObjectService(WORK / 'objects', 'pr04a-media', access='pr04a-synthetic',
@@ -192,6 +193,9 @@ def main():
                 auth_cases = [case for case in cases if case.get('classname', '').endswith('test_auth_browser')]
                 junit['pr03b_auth_browser_cases'] = len(auth_cases)
                 results['junit-required-auth-browser'] = 0 if auth_cases else 1
+                order_cases = [case for case in cases if case.get('classname', '').endswith('test_auth_cookie_order_browser')]
+                junit['auth_cookie_order_browser_cases'] = len(order_cases)
+                results['junit-required-auth-cookie-order'] = 0 if order_cases else 1
     except Exception as error:
         failure = {'type': type(error).__name__, 'message': str(error)}
         results['runner'] = 1

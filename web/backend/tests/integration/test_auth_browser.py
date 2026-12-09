@@ -98,6 +98,6 @@ def test_real_Chromium_login_and_WSS_revocation(auth,tmp_path):
     assert 'real_WSS_single_ticket_authentication' in steps and 'real_WSS_revocation_after_logout' in steps
     assert 'wrong_password_then_correct_login_without_reload' in steps
     assert 'expired_session_clears_UI_and_returns_to_login' in steps
-    assert 'second_tab_logout_then_sensitive_403_restores_login_without_replay' in steps
+    assert 'second_tab_logout_then_sensitive_401_restores_login_without_replay' in steps
     assert browser['secret_values_exported'] is False and browser['external_web_requests_allowed'] is False
     assert screenshot.is_file() and not thread.is_alive()

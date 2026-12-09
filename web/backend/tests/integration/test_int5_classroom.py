@@ -46,7 +46,9 @@ def browser(m, **components):
     review = ReviewBrowser(auth=m.a.service, database=db, config=CONFIG, qa=qa)
     app = create_app(auth=m.a.service, contract=contract(), origin='https://testserver',
                      deletion=m.deletion, classroom=True, qa=qa, review=review, **components)
-    with TestClient(app, base_url='https://testserver', cookies=dict(m.client.cookies)) as client:
+    # Copy the jar with each cookie's domain and path, so a cookie the server sets replaces its
+    # copy here as it would in a browser instead of being sent beside it under the same name.
+    with TestClient(app, base_url='https://testserver', cookies=m.client.cookies) as client:
         yield client
 
 
@@ -336,15 +338,21 @@ def test_admin_real_invitation_audit_and_observations(pg, d, fee_control, monkey
         monkeypatch.setattr(d.deletion.store, 'validate_private', probe)
         for path in (audit_url, health_url):
             assert response(client.get(path), 403)['error']['code'] == 'FORBIDDEN'
-        client.cookies.clear()
-        assert client.get(health_url).status_code == client.get(audit_url).status_code == 401
         api = SimpleNamespace(a=d.a, client=client)
+        # A real sign-out: the answer leaves the revoked session cookie in the jar, where it
+        # must not lift the pending second factor below into an administrator session.
+        signed_in = response(client.get(BASE+'/auth/session'), 200)['csrf_token']
+        response(post(api, '/auth/logout', {}, signed_in), 200)
+        revoked = client.cookies.get('__Host-classroom_session')
+        assert revoked
+        assert client.get(health_url).status_code == client.get(audit_url).status_code == 401
         csrf = response(client.get(BASE+'/auth/csrf'), 200)['csrf_token']
         assert client.get(health_url).status_code == client.get(audit_url).status_code == 401
         _, seed = install_factor(d.a, role='admin')
         challenge = response(post(api, '/auth/login', dict(email=d.a.email, password=PASSWORD,
             remember_me=False, device_name='Synthetic administrator'), csrf), 200)
         assert challenge['state'] == 'mfa_required'
+        assert client.cookies.get('__Host-classroom_session') == revoked
         assert client.get(health_url).status_code == client.get(audit_url).status_code == 403
         session = response(post(api, '/auth/login/mfa', dict(factor_type='totp',
             challenge_id=challenge['challenge_id'], code=pyotp.TOTP(seed).now()), csrf), 200)

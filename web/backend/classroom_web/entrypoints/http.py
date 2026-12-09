@@ -526,8 +526,9 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                 for kind in COOKIES:
                     token=getattr(reply,kind)
                     if token:response.set_cookie(COOKIES[kind],token,secure=True,httponly=True,samesite='lax',path='/',max_age=reply.persistent_seconds if kind=='session' else None)
-                for kind in ('session','recovery'):
-                    if getattr(reply,'clear_'+kind):response.delete_cookie(COOKIES[kind],path='/',secure=True,httponly=True,samesite='lax')
+                # Authentication cookies are only ever set, never expired: an expiry applies to whatever
+                # the shared jar holds when the answer arrives, possibly a session another tab signed in
+                # meanwhile. Ending a session or flow is a server-side change; the stale value is inert.
                 return response
             except AuthRejected as error:return failure(error,request_id)
             except TimeoutError:return failure(AuthRejected('RESULT_UNKNOWN' if dispatched else 'RATE_LIMITED',503 if dispatched else 429),request_id)

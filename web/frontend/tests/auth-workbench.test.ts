@@ -93,15 +93,15 @@ describe('authentication UI context recovery',()=>{
 describe('authentication UI outcomes that must not be lost or misreported',()=>{
   const reauth=()=>Response.json({reauth_token:'p'.repeat(43),expires_at:'2026-11-12T00:00:00Z'});
   it('keeps once-only recovery codes on screen when the follow-up bootstrap fails',async()=>{
-    const codes=['k'.repeat(43),'m'.repeat(43)];const enrollment=crypto.randomUUID();
+    const codes=['k'.repeat(43),'m'.repeat(43)];const enrollment=crypto.randomUUID();let confirmed=false;
     vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
       const path=String(url);
+      // The server has committed and ended the session; the next request never arrives.
+      if(confirmed&&(path.endsWith('/auth/session')||path.endsWith('/auth/csrf')))throw new TypeError('synthetic network failure');
       if(path.endsWith('/auth/session'))return Response.json(session);
       if(path.endsWith('/auth/reauth'))return reauth();
       if(path.endsWith('/auth/mfa/enroll'))return Response.json({enrollment_id:enrollment,expires_at:'2026-11-12T00:00:00Z',otpauth_uri:'otpauth://totp/synthetic'});
-      if(path.endsWith('/auth/mfa/confirm'))return Response.json({codes,shown_once:true});
-      // The server has committed and cleared the session; the next request never arrives.
-      if(path.endsWith('/auth/csrf'))throw new TypeError('synthetic network failure');
+      if(path.endsWith('/auth/mfa/confirm')){confirmed=true;return Response.json({codes,shown_once:true});}
       throw new Error('unexpected route');
     }));
     render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
@@ -113,6 +113,128 @@ describe('authentication UI outcomes that must not be lost or misreported',()=>{
     for(const value of codes)expect(screen.getByText(value)).toBeDefined();
     expect(screen.getByRole('heading',{name:'恢复码只展示这一次'})).toBeDefined();
     expect(screen.getByRole('button',{name:'重新连接'})).toBeDefined();
+  });
+  it('adopts the account another tab signed in before a session-ending answer arrived, without the codes of the account before it',async()=>{
+    // The server no longer expires the cookie in that answer, so the jar keeps the newer session.
+    const codes=['k'.repeat(43),'m'.repeat(43)];const enrollment=crypto.randomUUID();let confirmed=false;const logins:string[]=[];
+    const other={...session,user:{...user,id:crypto.randomUUID(),email:'other@example.test'},session_id:crypto.randomUUID(),csrf_token:'o'.repeat(43)};
+    vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
+      const path=String(url);
+      if(path.endsWith('/auth/session'))return Response.json(confirmed?other:session);
+      if(path.endsWith('/auth/csrf'))return bootstrap(confirmed?other.csrf_token:csrf);
+      if(path.endsWith('/auth/reauth'))return reauth();
+      if(path.endsWith('/auth/mfa/enroll'))return Response.json({enrollment_id:enrollment,expires_at:'2026-11-12T00:00:00Z',otpauth_uri:'otpauth://totp/synthetic'});
+      if(path.endsWith('/auth/mfa/confirm')){confirmed=true;return Response.json({codes,shown_once:true});}
+      if(path.endsWith('/auth/login')){logins.push(path);return Response.json({error:{code:'FORBIDDEN'}},{status:403});}
+      throw new Error('unexpected route');
+    }));
+    render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
+    enter('当前密码','synthetic-password');fireEvent.click(screen.getByRole('button',{name:'启用验证器'}));
+    await screen.findByLabelText('新验证器验证码');
+    enter('当前密码','synthetic-password');enter('新验证器验证码','123456');
+    fireEvent.click(screen.getByRole('button',{name:'确认新验证器'}));
+    await screen.findByRole('heading',{name:other.user.email});
+    for(const value of codes)expect(screen.queryByText(value)).toBeNull();
+    expect(screen.queryByRole('heading',{name:'恢复码只展示这一次'})).toBeNull();
+    expect(screen.queryByText(/验证器已启用/)).toBeNull();
+    // Not stranded on a sign-in form that would send the other session's CSRF token to /auth/login.
+    expect(screen.queryByRole('heading',{name:'登录课间'})).toBeNull();expect(logins).toEqual([]);
+  });
+  it('adopts a session another tab signed in between the reads that follow a sign-out',async()=>{
+    // The other tab's sign-in lands after the first read that follows the sign-out, whichever read that is.
+    const other={...session,user:{...user,id:crypto.randomUUID(),email:'other@example.test'},session_id:crypto.randomUUID(),csrf_token:'o'.repeat(43)};
+    let out=false,reads=0;const logins:string[]=[];
+    vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
+      const path=String(url);const signedIn=out&&reads++>0;
+      if(path.endsWith('/auth/session'))return !out?Response.json(session):signedIn?Response.json(other):unauthenticated();
+      if(path.endsWith('/auth/csrf'))return bootstrap(signedIn?other.csrf_token:anonymous);
+      if(path.endsWith('/auth/logout')){out=true;return Response.json({});}
+      if(path.endsWith('/auth/login')){logins.push(path);return Response.json({error:{code:'FORBIDDEN'}},{status:403});}
+      throw new Error('unexpected route');
+    }));
+    render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
+    fireEvent.click(screen.getByRole('button',{name:'退出当前会话'}));
+    await screen.findByRole('heading',{name:other.user.email});
+    expect(screen.queryByRole('heading',{name:'登录课间'})).toBeNull();expect(logins).toEqual([]);
+  });
+  it('reads the CSRF context again when a session seen after a sign-out has ended before the session read',async()=>{
+    // First read: another tab's session (its token). It signs out before the session read, which answers 401.
+    let out=false,csrfReads=0;const sent:string[]=[];
+    vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL,options?:RequestInit)=>{
+      const path=String(url);
+      if(path.endsWith('/auth/session'))return out?unauthenticated():Response.json(session);
+      if(path.endsWith('/auth/csrf'))return bootstrap(out&&++csrfReads===1?'o'.repeat(43):anonymous);
+      if(path.endsWith('/auth/logout')){out=true;return Response.json({});}
+      if(path.endsWith('/auth/login')){sent.push(new Headers(options?.headers).get('X-CSRF-Token')??'');return Response.json({error:{code:'FORBIDDEN'}},{status:403});}
+      throw new Error('unexpected route');
+    }));
+    render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
+    fireEvent.click(screen.getByRole('button',{name:'退出当前会话'}));
+    await screen.findByRole('heading',{name:'登录课间'});
+    enter('邮箱',user.email);enter('密码','synthetic-password');fireEvent.click(screen.getByRole('button',{name:'继续',exact:true}));
+    await waitFor(()=>expect(sent.length).toBe(1));
+    expect(sent).toEqual([anonymous]);
+  });
+  it('does not ask to sign in again when the same account signed in elsewhere before the password change answered',async()=>{
+    let changed=false;const again={...session,session_id:crypto.randomUUID(),csrf_token:'s'.repeat(43)};
+    vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
+      const path=String(url);
+      if(path.endsWith('/auth/session'))return Response.json(changed?again:session);
+      if(path.endsWith('/auth/csrf'))return bootstrap(changed?again.csrf_token:csrf);
+      if(path.endsWith('/auth/reauth'))return reauth();
+      if(path.endsWith('/auth/password/change')){changed=true;return Response.json({});}
+      throw new Error('unexpected route');
+    }));
+    render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
+    enter('当前密码','synthetic-password');enter('新密码','synthetic-new-password');
+    fireEvent.click(screen.getByRole('button',{name:'更改密码',exact:true}));
+    await screen.findByText('密码已更改。');
+    expect(screen.queryByText(/请重新登录/)).toBeNull();expect(screen.getByRole('heading',{name:user.email})).toBeDefined();
+  });
+  it('adopts a session another tab signed in while an email-link action was answered',async()=>{
+    const link='t'.repeat(43);let reset=false;
+    const other={...session,user:{...user,id:crypto.randomUUID(),email:'other@example.test'},session_id:crypto.randomUUID(),csrf_token:'o'.repeat(43)};
+    history.replaceState(null,'','/reset-password#token='+link);
+    vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
+      const path=String(url);
+      if(path.endsWith('/auth/session'))return reset?Response.json(other):unauthenticated();
+      if(path.endsWith('/auth/csrf'))return bootstrap(reset?other.csrf_token:anonymous);
+      if(path.endsWith('/auth/password/reset')){reset=true;return Response.json({accepted:true,request_id:crypto.randomUUID()},{status:202});}
+      throw new Error('unexpected route');
+    }));
+    render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:'重置密码'});
+    enter('新密码','synthetic-new-password');fireEvent.click(screen.getByRole('button',{name:'继续',exact:true}));
+    await screen.findByRole('heading',{name:other.user.email});
+    expect(screen.queryByRole('heading',{name:'登录课间'})).toBeNull();
+  });
+  it('shows the pending recovery flow, not the sign-in form, when one is still in the jar after a sign-out',async()=>{
+    let out=false;
+    vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
+      const path=String(url);
+      if(path.endsWith('/auth/session'))return out?unauthenticated():Response.json(session);
+      if(path.endsWith('/auth/csrf'))return Response.json({csrf_token:'r'.repeat(43),expires_at:'2026-11-12T00:00:00Z',receiver_challenge:'b'.repeat(43)});
+      if(path.endsWith('/auth/logout')){out=true;return Response.json({});}
+      throw new Error('unexpected route');
+    }));
+    render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
+    fireEvent.click(screen.getByRole('button',{name:'退出当前会话'}));
+    await screen.findByRole('heading',{name:'有未完成的验证器更换'});
+    expect(screen.queryByRole('heading',{name:'登录课间'})).toBeNull();
+  });
+  it('offers to reconnect when the reads after a sign-out fail',async()=>{
+    let out=false;
+    vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
+      const path=String(url);
+      if(out&&(path.endsWith('/auth/session')||path.endsWith('/auth/csrf')))throw new TypeError('synthetic network failure');
+      if(path.endsWith('/auth/session'))return Response.json(session);
+      if(path.endsWith('/auth/logout')){out=true;return Response.json({});}
+      throw new Error('unexpected route');
+    }));
+    render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
+    fireEvent.click(screen.getByRole('button',{name:'退出当前会话'}));
+    await screen.findByRole('heading',{name:'服务暂不可用'});
+    expect(screen.getByRole('button',{name:'重新连接'})).toBeDefined();
+    expect(screen.queryByRole('heading',{name:user.email})).toBeNull();
   });
   it.each(['lost','truncated'] as const)('reports a %s write response as an unknown outcome, not a retry',async(kind)=>{
     let changes=0;

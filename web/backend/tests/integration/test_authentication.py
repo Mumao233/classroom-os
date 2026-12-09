@@ -59,13 +59,80 @@ def login(a):
     return r.json()
 
 
+AUTH_COOKIES=('__host-classroom_session=','__host-classroom_recovery=')
+
+
+def assert_no_auth_cookie_write(response):
+    """An answer never sets an empty value for, nor expires, the session or recovery cookie.
+
+    The browser applies it to whatever the jar holds when the answer arrives, possibly a
+    session another tab signed in meanwhile. Only a sign-in may write these cookies."""
+    written=[v for v in response.headers.get_list('set-cookie') if v.lower().startswith(AUTH_COOKIES)]
+    assert not written,written
+
+
+def other_session(a):
+    """A second account signed in through its own jar; returns (session cookie value, email)."""
+    email='other-'+uuid4().hex[:12]+'@example.test'
+    with a.pg.admin.begin() as c:
+        c.execute(sa.text("INSERT INTO users(id,normalized_email,password_hash,role,state,email_verified_at) VALUES(:id,:email,:phc,'student','active',clock_timestamp())"),
+                  dict(id=uuid4(),email=email,phc=a.crypto.hash(PASSWORD)))
+    # Only a separate cookie jar: entering this client would run a second lifespan on the
+    # fixture's app, and leaving it would shut down the workers the fixture's client still uses.
+    other=TestClient(a.client.app,base_url='https://testserver')
+    csrf=other.get(BASE+'/auth/csrf').json()['csrf_token']
+    r=other.post(BASE+'/auth/login',json=dict(email=email,password=PASSWORD,remember_me=False,device_name='Other tab'),
+                 headers={'Origin':'https://testserver','Sec-Fetch-Site':'same-origin','X-CSRF-Token':csrf,'Idempotency-Key':str(uuid4())})
+    assert r.status_code==200 and r.json()['state']=='authenticated',r.text
+    return other.cookies.get('__Host-classroom_session'),email
+
+
+def signed_in_as(a):
+    r=a.client.get(BASE+'/auth/session')
+    return r.json()['user']['email'] if r.status_code==200 else r.status_code
+
+
 def test_real_login_cookie_context_logout_and_revoked_cookie(auth):
     a=auth;result=login(a);cookie=a.client.cookies.get('__Host-classroom_session')
     r=a.client.get(BASE+'/auth/session');assert r.status_code==200,r.text
     assert r.json()['user']['id']==str(a.uid) and r.json()['csrf_token']==result['csrf_token']
     r=post(a,'/auth/logout',{},result['csrf_token']);assert r.status_code==200,r.text
-    a.client.cookies.set('__Host-classroom_session',cookie)
+    # The answer leaves the cookie alone; the server no longer accepts it.
+    assert_no_auth_cookie_write(r);assert a.client.cookies.get('__Host-classroom_session')==cookie
     assert a.client.get(BASE+'/auth/session').status_code==401
+    # The revoked cookie is inert: bootstrap falls back to a pre-authentication context without touching it.
+    r=a.client.get(BASE+'/auth/csrf');assert r.status_code==200 and 'receiver_challenge' not in r.json()
+    assert_no_auth_cookie_write(r)
+    assert post(a,'/auth/logout',{},r.json()['csrf_token']).status_code==403
+    assert a.client.get(BASE+'/auth/session').status_code==401
+    # A sign-in overwrites it.
+    login(a);assert a.client.cookies.get('__Host-classroom_session')!=cookie and signed_in_as(a)==a.email
+
+
+def test_session_ending_answers_never_write_the_cookie_another_tab_signed_in(auth):
+    """Each command ends this account's session without writing the cookie; another account's session survives.
+
+    A browser applies an answer's Set-Cookie to the jar as it is when the answer arrives. With no
+    write in the answer, a session another tab signed in meanwhile stays in the jar and stays valid."""
+    a=auth;other,other_email=other_session(a)
+    def ended(path,purpose=None,body=None,target=None):
+        a.client.cookies.delete('__Host-classroom_session')
+        session=login(a);mine=a.client.cookies.get('__Host-classroom_session')
+        # Each login registers a new device: a device command targets the one just signed in.
+        if callable(path):path,target=path(),target()
+        headers=reauth(a,session,purpose,body or {},target=target) if purpose else {}
+        r=post(a,path,body or {},session['csrf_token'],**headers);assert r.status_code==200,(path,r.text)
+        assert_no_auth_cookie_write(r);assert a.client.cookies.get('__Host-classroom_session')==mine,path
+        assert signed_in_as(a)==401,path
+        # As if the other tab's sign-in had replaced the cookie (one value per name, as in a browser).
+        a.client.cookies.delete('__Host-classroom_session');a.client.cookies.set('__Host-classroom_session',other)
+        assert signed_in_as(a)==other_email,path
+    ended('/auth/logout')
+    ended('/auth/logout-all','logoutAll')
+    ended('/auth/password/change','changePassword',dict(new_password='Synthetic-changed-20261209'))
+    with a.pg.admin.begin() as c:c.execute(sa.text('UPDATE users SET password_hash=:h WHERE id=:id'),dict(h=a.crypto.hash(PASSWORD),id=a.uid))
+    device=lambda:a.client.get(BASE+'/auth/session').json()['device_id']
+    ended(lambda:'/me/devices/'+device()+'/revoke','revokeDevice',target=device)
 
 
 def test_protocol_defenses_reject_before_hash_and_never_echo_secrets(auth):
@@ -124,7 +191,7 @@ def test_lists_match_contract_and_no_capture_or_trust_is_enabled(auth):
 
 
 def reauth(a,session,purpose,body,target=None,code=None):
-    key=str(uuid4());kind='mfa_enrollment' if purpose=='confirmMfa' else 'account'
+    key=str(uuid4());kind={'confirmMfa':'mfa_enrollment','revokeDevice':'device','revokeSession':'session'}.get(purpose,'account')
     value=dict(password=PASSWORD,operation=dict(purpose=purpose,target=dict(kind=kind,id=target or str(a.uid)),candidate_parameters=dict(idempotency_key=key,body=body)))
     if code:value['mfa_code']=code
     r=post(a,'/auth/reauth',value,session['csrf_token']);assert r.status_code==200,r.text
@@ -140,6 +207,8 @@ def test_real_mfa_enrollment_is_once_only_and_requires_full_new_login(auth):
     headers=reauth(a,l,'confirmMfa',body,target=enrollment['enrollment_id'])
     r=post(a,'/auth/mfa/confirm',body,l['csrf_token'],**headers);assert r.status_code==200,r.text
     assert len(r.json()['codes'])==10 and len(set(r.json()['codes']))==10
+    # The codes answer leaves the cookie alone: a session another tab signed in meanwhile would survive it.
+    assert_no_auth_cookie_write(r)
     assert a.client.get(BASE+'/auth/session').status_code==401
     csrf=a.client.get(BASE+'/auth/csrf').json()['csrf_token']
     r=post(a,'/auth/login',dict(email=a.email,password=PASSWORD,remember_me=True,device_name='MFA login'),csrf)
@@ -229,9 +298,19 @@ def test_real_automatic_recovery_requires_bound_key_each_action_and_never_logs_i
     key=str(uuid4());path='/auth/recovery/confirm'
     body=signed(dict(flow_id=flow['flow_id'],enrollment_id=pending['enrollment_id'],password=PASSWORD,code=pyotp.TOTP(seed).now()),
                 path=path,kind='automatic_recovery',context=flow['flow_id'],nonce=pending['receiver_challenge'],key=key)
+    # Another tab of this browser signed in another account while the flow was open.
+    other,other_email=other_session(a);a.client.cookies.set('__Host-classroom_session',other)
     r=post(a,path,body,flow['csrf_token'],**{'Idempotency-Key':key});assert r.status_code==200,r.text
     assert r.json()==dict(state='completed',flow_id=flow['flow_id'],requires_full_login=True,new_recovery_codes_issued=False)
-    assert not a.client.cookies.get('__Host-classroom_session') and not a.client.cookies.get('__Host-classroom_recovery')
+    # Completion ends only the flow's own account: the other session and its cookie stay.
+    assert_no_auth_cookie_write(r);assert signed_in_as(a)==other_email
+    # The consumed recovery cookie is inert: bootstrap answers in the other session's scope,
+    # and the flow cannot be used again.
+    bootstrap=a.client.get(BASE+'/auth/csrf').json();assert 'receiver_challenge' not in bootstrap
+    assert_no_auth_cookie_write(a.client.get(BASE+'/auth/csrf'))
+    key=str(uuid4());again=signed(dict(flow_id=flow['flow_id'],password=PASSWORD),path='/auth/recovery/enroll',kind='automatic_recovery',
+                                  context=flow['flow_id'],nonce=pending['receiver_challenge'],key=key)
+    assert post(a,'/auth/recovery/enroll',again,flow['csrf_token'],**{'Idempotency-Key':key}).status_code in (401,403)
     with a.pg.admin.connect() as c:
         assert c.scalar(sa.text('SELECT security_epoch FROM users WHERE id=:id'),dict(id=a.uid))==2
         assert c.scalar(sa.text('SELECT count(*) FROM recovery_code_groups WHERE owner_id=:id AND revoked_at IS NULL'),dict(id=a.uid))==0
@@ -351,8 +430,14 @@ def test_expired_cookie_can_bootstrap_anonymous_without_reviving_authority(auth)
     with a.pg.admin.begin() as sql:sql.execute(sa.text('UPDATE auth_sessions SET revoked_at=clock_timestamp() WHERE owner_id=:u'),dict(u=a.uid))
     assert a.client.get(BASE+'/auth/session').status_code==401
     result=a.client.get(BASE+'/auth/csrf');assert result.status_code==200
-    assert not a.client.cookies.get('__Host-classroom_session') and a.client.cookies.get('__Host-classroom_preauth')
+    # The revoked cookie stays (answers never write it) and stays without authority.
+    assert_no_auth_cookie_write(result)
+    assert a.client.cookies.get('__Host-classroom_session') and a.client.cookies.get('__Host-classroom_preauth')
     assert a.client.get(BASE+'/auth/session').status_code==401
+    # The pre-authentication context it fell back to signs in normally and replaces the cookie.
+    r=post(a,'/auth/login',dict(email=a.email,password=PASSWORD,remember_me=False,device_name='After revocation'),result.json()['csrf_token'])
+    assert r.status_code==200 and r.json()['state']=='authenticated',r.text
+    assert a.client.get(BASE+'/auth/session').status_code==200
 
 
 def test_identity_notice_claim_never_follows_user_lock_and_delivery_is_after_commit(auth):
