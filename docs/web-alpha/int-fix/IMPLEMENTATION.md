@@ -101,9 +101,9 @@ Astra 轮 2（`outputs/astra-review/20261209T051134Z-base-feature_web-int6-class
 
 4 个新前端测试都逐个确认过，去掉对应修复后会失败。2 个新后端测试按逻辑判断去掉修复会失败，没有在来宾单独做对照。来宾第一次运行时，新后端测试读课程得到 404：`d` 夹具的应用没有挂目录路由，GET 一律是路由 404。Codex 只读诊断后确认重放没有动该课程，测试改为以所有者身份直接读目录。轮 0 写的“没有保存名单的删除”测试里那条课程读取同样是假通过，一并改正。
 
-## 复审轮 3（未修复）
+## 复审轮 3
 
-Astra 第 3 轮（脚本标号仍为 r2：`outputs/astra-review/20261209T110115Z-base-feature_web-int6-classroom-r2-anHEeh`，`review_completed`）：0 个 P0，2 个 P1，4 个 P2。按授权停止，以下均未修复。
+Astra 第 3 轮（脚本标号仍为 r2：`outputs/astra-review/20261209T110115Z-base-feature_web-int6-classroom-r2-anHEeh`，`review_completed`）：0 个 P0，2 个 P1，4 个 P2。Draft PR #51 开出后，用户授权修了除 Cookie 那条 P1 之外的 5 项（`cbe1b0a`、`17f905a`），修完后没有再复审。Cookie 那条 P1 与第 2 轮的登出 Cookie P2 交给单独的会话设计处理。
 
 | 发现 | 说明 |
 |---|---|
@@ -114,6 +114,14 @@ Astra 第 3 轮（脚本标号仍为 r2：`outputs/astra-review/20261209T110115Z
 | P2 运行时表所有者检查漏了 `deletion_moved_snapshots` | 拥有该表的登录可改授权或关 RLS，`Database._runtime_connection` 的保护表清单应加入它 |
 | P2 回滚说明不准确 | 0024 让陈述见证时再关一次门，旧服务先取的关门令牌无法重新开门；`0024` 的 downgrade 直接报错。应写明 SQL 与旧服务的兼容边界和可验证的恢复路径 |
 
+处理：
+
+- **没有删除 ID 的级联墓碑**：v5 升级时，带这类课程、学期墓碑的命名空间递增代数，并删除该命名空间的全部 `learning` 记录（服务端副本，之后按当前授权重新获取）。没有删除列表接口，无法逐条核对。草稿和本地录音保留，服务端会拒绝为已撤权课堂接收它们。浏览器用例 `v5-reopens-course-and-semester-fences-a-v4-page-completed` 扩展到这种情况。
+- **名单上限**：根和子课程都改为一条有界的存在性查询，排除意图的 `moved` 和 `members` 后查有没有未授权的移出课堂，不再先取整份名单。子课程名单超过上限但全部已授权时记为未知（`None`），不截断。后端改动由 Codex 编写、我审核。新增集成测试 `test_course_replay_at_moved_limit_allows_a_recorded_member_outside`。
+- **恢复码核对**：`auth-client.ts` 导出无副作用的 `sessionContext` 校验，核对只在完整的会话答复属于另一账号时丢弃恢复码。原测试改用 `{user:{id:'unknown'}}` 这种答复，去掉修复会失败。
+- **表所有者检查**：保护表清单加入 `deletion_moved_snapshots`；新增测试 `test_runtime_login_owning_only_moved_snapshots_is_refused`，强制 RLS 检查也覆盖该表。
+- **回滚说明**：本文“回退”一条与 CHANGELOG 改为后端只能向前修复，写明原因和恢复路径。
+
 
 C3（中途中断的音频被记为成功）不成立，理由见 [DESIGN.md](DESIGN.md#分诊复核)。A2 原计划后续再做，因为和 A1 共用一处契约增补，本包一并完成。C4 仍留待后续。
 
@@ -123,6 +131,9 @@ C3（中途中断的音频被记为成功）不成立，理由见 [DESIGN.md](DE
 
 | 运行 | 提交 | 结果 |
 |---|---|---|
+| 宿主静态检查（未关闭项修复后） | `cbe1b0a` | tsc、ESLint 通过，前端 1034 项通过 |
+| 来宾 r1 `b11b-r1-76ad023015` | `17f905a` | 前端 1034 项通过。后端 admin 139、identity 187、media 156、asr 147、learning 230、portable 18 项通过，foundation 185 项通过、1 个错误仍是 `INT3_RUNTIME_CONFIG`，pool 批未运行。上一次 `b11b-r1-002f77d20b` 因来宾磁盘不足 13 GB 未进入测试；经用户同意删除本包在来宾上的 b11b-r1 和 PR-08b 运行副本后重跑 |
+| PR-08b 浏览器门禁 `pr08b-20261209-115453-b0d2a0b5` | `17f905a` | sync-browser 57/57（含扩展后的 v5 升级用例），前端各步通过；后端 pytest 照旧缺 `PIL` |
 | 宿主静态检查（第 3 轮修复后） | `30a77a4` | tsc、ESLint 通过；前端全量 1034 项通过 |
 | 来宾 r1 `b11b-r1-ee705fa308` | `1841f17` | 前端 1034 项通过。后端 admin 139、identity 187、media 155、asr 147、learning 230、portable 18 项全部通过，含第 3 轮的 2 个新集成测试。foundation 批 184 项通过，1 个错误仍是 `INT3_RUNTIME_CONFIG`，pool 批因此未运行 |
 | PR-08b 浏览器门禁 `pr08b-20261209-110105-6a5d001d` | `e3c5bb7` | 前端与浏览器各步全部通过，sync-browser 57/57；唯一失败的是门禁自带的后端 pytest（缺 `PIL`） |
