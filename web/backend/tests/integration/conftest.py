@@ -17,7 +17,7 @@ import sqlalchemy as sa
 # only in the prepared VMware guest. Its runner (tools/pr03b/product/test_backend.py) opts in
 # explicitly; everywhere else, including CI, the module is not collected at all, so it
 # counts neither as passed nor as skipped.
-collect_ignore = [] if os.environ.get("PR03B_REAL_BROWSER") == "1" else ["test_auth_browser.py"]
+collect_ignore = [] if os.environ.get("PR03B_REAL_BROWSER") == "1" else ["test_auth_browser.py", "test_auth_cookie_order_browser.py"]
 if not os.environ.get("INT3_RUNTIME_CONFIG"):
     collect_ignore.append("test_int3_composition.py")
 # PR-04a's owned object-service runner explicitly enables its additional service suite.
