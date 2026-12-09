@@ -1,4 +1,4 @@
-"""Explicit synthetic-only worker CLI. No environment-selected provider or DB."""
+"""Synthetic-only integration worker and individual legacy fixture entrypoints."""
 import argparse
 import json
 from pathlib import Path
@@ -51,12 +51,32 @@ def portable_worker(database, queue, worker_id, config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--runtime-url', required=True)
-    parser.add_argument('--scheduler-url', required=True)
-    parser.add_argument('--worker-id', required=True)
+    parser.add_argument('--config', type=Path, help='INT-3 synthetic guest configuration')
+    parser.add_argument('--stop-file', type=Path, help='stop obtaining claims when this file appears')
+    parser.add_argument('--ready-file', type=Path, help='publish after the first successful worker cycle')
+    parser.add_argument('--runtime-url')
+    parser.add_argument('--scheduler-url')
+    parser.add_argument('--worker-id')
     parser.add_argument('--portable-config', type=Path, help='explicit isolated portable worker settings')
     parser.add_argument('--once', action='store_true')
     args = parser.parse_args()
+    if args.config is not None:
+        if any(value is not None for value in (args.runtime_url, args.scheduler_url,
+                                                args.worker_id, args.portable_config)):
+            parser.error('--config cannot be combined with legacy fixture settings')
+        from .runtime_config import ConfigurationError, RuntimeConfig
+        from .runtime_worker import WorkerStartupError, run
+        try:
+            config = RuntimeConfig.load(args.config)
+            run(config, once=args.once, stop_file=args.stop_file, ready_file=args.ready_file)
+        except (ConfigurationError, WorkerStartupError) as error:
+            parser.exit(1, str(error) + '\n')
+        except Exception as error:
+            parser.exit(1, f'worker startup or execution failed ({type(error).__name__})\n')
+        return
+    if (not all((args.runtime_url, args.scheduler_url, args.worker_id))
+            or args.stop_file is not None or args.ready_file is not None):
+        parser.error('supply --config or the explicit legacy runtime, scheduler and worker settings')
     runtime = validate_test_database_target(args.runtime_url)
     scheduler = validate_test_database_target(args.scheduler_url)
     if (runtime.host, runtime.port, runtime.database) != (scheduler.host, scheduler.port, scheduler.database):

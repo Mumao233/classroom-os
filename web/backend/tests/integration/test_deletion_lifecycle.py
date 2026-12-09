@@ -1039,26 +1039,42 @@ def test_replay_freezes_cascade_membership_before_checking_it(d, monkeypatch):
     m.worker.drain()
 
 
-def test_reconcile_tolerates_a_deletion_accepted_while_it_reads(d):
+def test_reconcile_tolerates_a_deletion_accepted_while_it_reads(d, monkeypatch):
     m = d
     room = classroom(m, 'Accepted during reconciliation')
     upload(m, room, 'during')
     checker = build(m.a, m.deploy, m.spool, ledger=ledger_store(m.deploy.services, m.deploy.ledger_bucket), reconcile=False)
-    real, accepted = checker.deletion.ledger.entries, {}
+    read_entries, append = checker.deletion.ledger.entries, m.deletion.ledger.append
+    entered, release = threading.Event(), threading.Event()
+    shown = preview(m, 'class_session', room.id).json()
+    key = str(uuid4())
 
-    def read_then_accept():
-        snapshot = real()
-        # Another process accepts a deletion after this one has read the ledger.
-        accepted.update(delete(m, 'class_session', room.id))
-        return snapshot
+    def wait_then_append(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return append(*args, **kwargs)
 
-    checker.deletion.ledger.entries = read_then_accept
-    try:
+    monkeypatch.setattr(m.deletion.ledger, 'append', wait_then_append)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # The HTTP request has passed admission before the separate verifier closes
+        # the gate. Its transaction can still commit after the ledger snapshot.
+        in_flight = pool.submit(submit, m, 'class_session', room.id, shown, key)
+        assert entered.wait(10)
+
+        def read_then_accept():
+            snapshot = read_entries()
+            release.set()
+            assert in_flight.result(timeout=15).status_code == 503
+            return snapshot
+
+        monkeypatch.setattr(checker.deletion.ledger, 'entries', read_then_accept)
         report = checker.deletion.reconcile()
-    finally:
-        del checker.deletion.ledger.entries
+    monkeypatch.undo()
     # A valid ledger that simply grew is not mistaken for one that fell behind.
     assert report['unresolved'] == [] and checker.deletion.ready
+    retried = submit(m, 'class_session', room.id, shown, key)
+    assert retried.status_code == 202
+    accepted = retried.json()
     assert one(m, 'SELECT ledger_generation FROM deletion_executions WHERE request_id=:id', id=accepted['id'])['ledger_generation']
     assert checker.deletion.reconcile()['applied'] == []
     m.worker.drain()

@@ -65,10 +65,12 @@ class PgAsrRepository(PgCaptureRepository):
             raise AuthRejected()
 
     def request_scope(self, stream):
+        # Web requests lock the session before any capture row. The worker must use
+        # the same order, or one of them is cancelled as a deadlock victim.
+        self.check_session(stream)
         policy = self.scope(stream['class_session_id'])
         epoch = self.epoch(stream['capture_epoch_id'], stream['class_session_id'])
         self.consents(epoch, policy)
-        self.check_session(stream)
         if not policy['synthetic'] or policy['asr_consent_version'] != stream['consent_version']:
             raise AuthRejected('CONSENT_REQUIRED', 403)
         return epoch

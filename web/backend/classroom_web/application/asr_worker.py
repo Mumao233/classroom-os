@@ -52,6 +52,12 @@ class AsrWorker:
             self.lifecycle.synchronize(claim.owner_id, claim.id)
 
     async def run_once(self):
+        # A sibling's startup/restore reconciliation temporarily closes capture.
+        # Leave unclaimed streams and their reservations available to resume.
+        try:
+            await asyncio.to_thread(self.service.require_enabled)
+        except AuthRejected:
+            return False
         await asyncio.to_thread(self.recover_expired)
         claims = await asyncio.to_thread(self.queue.claim, self.worker_id, lease_seconds=60, schema_version=ASR_SCHEMA)
         if not claims:
@@ -98,6 +104,8 @@ class AsrWorker:
             current = repo.next_chunk(stream, epoch, cutoff)
             if current is None or current[0] != candidate:
                 raise AuthRejected('SOURCE_CHANGED', 409)
+            # Deletion admission may have closed while the audio was read.
+            self.service.require_enabled()
             attempt = tx.tasks.prepare_attempt(claim.id, claim.lease_token, self.worker_id)
             fees = tx.billing
             reservation = fees.for_task(claim.id)
@@ -150,6 +158,9 @@ class AsrWorker:
     def _persist_product_event(self, claim, data, kind, epoch):
         with self.database.transaction(OwnerContext(claim.owner_id)) as tx:
             repo = self._repo(tx, claim)
+            if kind in ('asr.final_candidate', 'asr.partial'):
+                # The session comes before the window, as in web requests.
+                repo.check_session(repo.window(task=claim.id, lock=False))
             stream = repo.window(task=claim.id)
             tx.tasks._fenced(claim.id, claim.lease_token, self.worker_id)
             request = data['provider_request_id']
@@ -157,8 +168,6 @@ class AsrWorker:
                 if stream['provider_request_id'] not in (None, request):
                     raise ProtocolError('provider request identity changed')
                 repo.set_state(stream, stream['state'], request=request)
-            if kind in ('asr.final_candidate', 'asr.partial'):
-                repo.check_session(stream)
             if kind == 'asr.final_candidate':
                 repo.record_final(stream, data, epoch['timeline_offset_ms'])
         if kind == 'asr.partial':
@@ -235,6 +244,7 @@ class AsrWorker:
         adapter = None
         sent_samples = 0
         product_ok, billing_ok = True, True
+        paused = False
 
         async def publish():
             nonlocal product_ok, billing_ok
@@ -284,8 +294,10 @@ class AsrWorker:
                     await publish()
                 if datetime.now(timezone.utc) >= expires:
                     break
-        except (AuthRejected, BillingBlocked, DBAPIError, ObjectUnavailable, ProtocolError, ValueError, StaleFence):
-            pass
+        except (AuthRejected, BillingBlocked, DBAPIError, ObjectUnavailable, ProtocolError, ValueError, StaleFence) as error:
+            # Deletion admission closed between the claim and the first submission: nothing was
+            # sent. recover_expired() queues the task again once its lease has run out.
+            paused = adapter is None and isinstance(error, AuthRejected) and error.code == 'SERVICE_DISABLED'
         finally:
             if adapter is not None:
                 if adapter.state == 'streaming':
@@ -305,6 +317,7 @@ class AsrWorker:
                 finally:
                     await adapter.aclose()
             try:
-                await asyncio.to_thread(self._complete, claim, adapter, product_ok, billing_ok)
+                if not paused:
+                    await asyncio.to_thread(self._complete, claim, adapter, product_ok, billing_ok)
             except (AuthRejected, Gone, InactiveOwner, NotFound, StaleFence):
                 self.lifecycle.synchronize(claim.owner_id, claim.id)

@@ -104,7 +104,7 @@ def note(tx, classroom, content, title='Synthetic note'):
 
 
 @pytest.mark.parametrize('mount', ['', '/pilot'])
-def test_search_redacts_success_and_failure_in_access_logs(d, caplog, monkeypatch, mount):
+def test_search_redacts_success_and_failure_in_access_logs(d, caplog, mount):
     marker = 'PR11C_PRIVATE_SEARCH_SENTINEL'
     logger = logging.getLogger('uvicorn.access')
     caplog.set_level(logging.INFO, logger=logger.name)
@@ -131,9 +131,8 @@ def test_search_redacts_success_and_failure_in_access_logs(d, caplog, monkeypatc
     with browser(d, app_wrapper=lambda app: mounted(capture_access(app))) as member:
         assert result(search(member, marker + mount.strip('/')))['items'][0]['title'] == marker + mount.strip('/')
         assert result(search(member, marker, limit=101), 422)['error']['code'] == 'VALIDATION_FAILED'
-        with monkeypatch.context() as changes:
-            changes.setattr(d.deletion, 'ready', False)
-            assert result(search(member, marker), 503)['error']['code'] == 'SERVICE_DISABLED'
+        d.deletion.reconcile(admit=False)
+        assert result(search(member, marker), 503)['error']['code'] == 'SERVICE_DISABLED'
     access_lines = [record.getMessage() for record in caplog.records if record.name == logger.name]
     assert [line for line in access_lines if line.startswith(f'GET {mount}{BASE}/search')] == [
         f'GET {mount}{BASE}/search {status}' for status in (200, 422, 503)]
@@ -194,13 +193,13 @@ def test_deletion_gate_closes_api_routes_under_either_mount_convention(root, sen
     def failure(error, request_id):
         return PlainTextResponse(error.code, status_code=error.status)
 
-    closed = DeletionGate(app, deletion=SimpleNamespace(ready=False), failure=failure, prefix=BASE)
+    closed = DeletionGate(app, deletion=SimpleNamespace(admission=lambda: None), failure=failure, prefix=BASE)
     for route in ('/search', '/notifications', '/media/assets/x', '/sync/bootstrap'):
         scope = {'type': 'http', 'method': 'GET', 'path': sent_prefix + BASE + route, 'root_path': root,
                  'query_string': b'', 'headers': []}
         assert drive(closed, scope) == [(503, b'')]
     assert reached == []
-    opened = DeletionGate(app, deletion=SimpleNamespace(ready=True), failure=failure, prefix=BASE)
+    opened = DeletionGate(app, deletion=SimpleNamespace(admission=lambda: '1'), failure=failure, prefix=BASE)
     assert drive(opened, {'type': 'http', 'method': 'GET', 'path': sent_prefix + BASE + '/search',
                           'root_path': root, 'query_string': b'', 'headers': []}) == [(200, b'')]
 
