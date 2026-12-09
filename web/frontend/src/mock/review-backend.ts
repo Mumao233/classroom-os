@@ -1,10 +1,11 @@
 import type { components } from '../generated/openapi';
 import { sha256Hex } from './sha256';
+import { MOCK_SLIDE_SHA256, numbered, slideSource, textSource } from './source-items';
 
 /**
  * PR-10b review routes for the development-only Mock backend: review documents, their immutable
  * revisions, personal revisions, explicit adoption, question understanding and frozen source
- * snapshots. Same rules as backend.ts: only fields of the frozen contract 0.3.0, synthetic content,
+ * snapshots. Same rules as backend.ts: only fields of the frozen contract, synthetic content,
  * CAS on every write, no network, excluded from production builds.
  */
 type S = components['schemas'];
@@ -49,14 +50,26 @@ export function seedReview(seeded: boolean): ReviewStore {
   const ended = uuid('c0000000', 1);
   const segRef = (n: number, text: string, revision = uuid('73100000', n)): S['SourceRef'] => ({ kind: 'transcript_segment', id: uuid('73000000', n), revision_id: revision, content_sha256: sha256Hex(text) });
   const lines = ['今天讨论特征值与特征向量的定义（合成）。', '若 Av 等于 λv 且 v 非零，则 λ 称为特征值（合成）。', '求特征值时先写出特征多项式（合成）。'];
-  const slideRef: S['SourceRef'] = { kind: 'slide_version', id: uuid('76000000', 1), revision_id: uuid('76100000', 1), content_sha256: sha256Hex('mock-slide:0') };
+  const slideRef: S['SourceRef'] = { kind: 'slide_version', id: uuid('76000000', 1), revision_id: uuid('76100000', 1), content_sha256: MOCK_SLIDE_SHA256 };
   const markRef: S['SourceRef'] = { kind: 'mark', id: uuid('75000000', 1), revision_id: uuid('75100000', 1), content_sha256: sha256Hex('mark') };
+  const spans = [[0, 18_000], [20_000, 38_000], [40_000, 58_000]];
+  const classText = (n: number, text: string, revision?: string) => textSource(ended, segRef(n, text, revision), text, spans[n - 1][0], spans[n - 1][1], '2026-10-27T07:35:00Z');
+  const oldLine = '若 Av 等于 λv，则 λ 称为特征值（合成，旧版）。';
+  const partialLine = '红黑树插入后需要重新着色（合成）。';
+  const partialRef: S['SourceRef'] = { kind: 'transcript_segment', id: uuid('73000000', 10), revision_id: uuid('73100000', 10), content_sha256: sha256Hex(partialLine) };
   store.snapshots.push(
-    { id: uuid('e2000000', 1), class_session_id: ended, snapshot_sha256: sha256Hex('snapshot-1'), source_refs: [segRef(1, lines[0]), segRef(2, lines[1]), segRef(3, lines[2]), slideRef, markRef], start_ms: 0, end_ms: 58_000, scope_complete: true, missing_reasons: [], created_at: '2026-10-27T07:40:00Z' },
+    { id: uuid('e2000000', 1), class_session_id: ended, snapshot_sha256: sha256Hex('snapshot-1'), source_refs: [segRef(1, lines[0]), segRef(2, lines[1]), segRef(3, lines[2]), slideRef, markRef],
+      items: numbered([...lines.map((text, index) => classText(index + 1, text)), slideSource(ended, slideRef, { asset_id: uuid('77000000', 1), rotation: '0', start_ms: 40_000, end_ms: null })]), start_ms: 0, end_ms: 58_000, scope_complete: true, missing_reasons: [], created_at: '2026-10-27T07:40:00Z' },
     // Frozen before segment 2 was corrected: its revision no longer matches the current one.
-    { id: uuid('e2000000', 2), class_session_id: ended, snapshot_sha256: sha256Hex('snapshot-2'), source_refs: [segRef(1, lines[0]), segRef(2, '若 Av 等于 λv，则 λ 称为特征值（合成，旧版）。', uuid('73100000', 0x99)), segRef(3, lines[2])], start_ms: 0, end_ms: 58_000, scope_complete: true, missing_reasons: [], created_at: '2026-10-28T07:00:00Z' },
-    { id: uuid('e2000000', 4), class_session_id: uuid('c0000000', 4), snapshot_sha256: sha256Hex('snapshot-4'), source_refs: [{ kind: 'transcript_segment', id: uuid('73000000', 10), revision_id: uuid('73100000', 10), content_sha256: sha256Hex('红黑树插入后需要重新着色（合成）。') }], start_ms: 0, end_ms: 15_000, scope_complete: false, missing_reasons: ['原音有 59 个分片尚未持久确认'], created_at: '2026-10-25T05:00:00Z' },
+    { id: uuid('e2000000', 2), class_session_id: ended, snapshot_sha256: sha256Hex('snapshot-2'), source_refs: [segRef(1, lines[0]), segRef(2, oldLine, uuid('73100000', 0x99)), segRef(3, lines[2])],
+      items: numbered([classText(1, lines[0]), classText(2, oldLine, uuid('73100000', 0x99)), classText(3, lines[2])]), start_ms: 0, end_ms: 58_000, scope_complete: true, missing_reasons: [], created_at: '2026-10-28T07:00:00Z' },
+    { id: uuid('e2000000', 4), class_session_id: uuid('c0000000', 4), snapshot_sha256: sha256Hex('snapshot-4'), source_refs: [partialRef],
+      items: numbered([textSource(uuid('c0000000', 4), partialRef, partialLine, 0, 15_000, '2026-10-25T02:00:00Z')]), start_ms: 0, end_ms: 15_000, scope_complete: false, missing_reasons: ['原音有 59 个分片尚未持久确认'], created_at: '2026-10-25T05:00:00Z' },
   );
+  // What the three default questions were asked about. The third class keeps no transcript in the synthetic data.
+  store.snapshots.push(...[1, 2].map(n => ({ id: uuid('f2000000', n), class_session_id: ended, snapshot_sha256: sha256Hex(`question-${n}`), source_refs: [segRef(n, lines[n - 1])],
+    items: numbered([classText(n, lines[n - 1])]), start_ms: spans[n - 1][0], end_ms: spans[n - 1][1], scope_complete: true, missing_reasons: [], created_at: '2026-10-27T06:40:00Z' })),
+    { id: uuid('f2000000', 3), class_session_id: uuid('c0000000', 7), snapshot_sha256: sha256Hex('question-3'), source_refs: [], items: [], start_ms: null, end_ms: null, scope_complete: true, missing_reasons: [], created_at: '2026-10-10T02:10:00Z' });
   const rev = (n: number, document: number, kind: S['ReviewRevision']['kind'], created: string, over: Partial<S['ReviewRevision']>): S['ReviewRevision'] => ({
     id: uuid('e1000000', n), revision: 1, created_at: created, updated_at: created, document_id: uuid('e0000000', document), kind, parent_revision_id: null,
     source_snapshot_id: null, raw_output_ref: null, body_markdown: '', structured_content: null, personal_note: '', ...over });
@@ -64,27 +77,27 @@ export function seedReview(seeded: boolean): ReviewStore {
     rev(1, 1, 'ai_candidate', '2026-10-27T08:00:00Z', { source_snapshot_id: uuid('e2000000', 1), raw_output_ref: uuid('e3000000', 1),
       body_markdown: '## 课堂结构\n本节从定义出发，介绍特征值与特征向量（合成）。\n\n## 重点\n- 定义：Av = λv，且 v ≠ 0\n- 求法：解特征多项式 det(A − λI) = 0\n\n## 疑问\n特征向量为什么不唯一？',
       structured_content: { schema_version: 1, cards: [], notes: [
-        { section: 'structure', title: '课堂结构', body: '本节从定义出发，介绍特征值与特征向量（合成）。', supplement: '', source_ids: ['S0001'], missing: [] },
-        { section: 'focus', title: '重点', body: '定义：Av = λv，且 v ≠ 0。求法：解特征多项式 det(A − λI) = 0（合成）。', supplement: '', source_ids: ['S0002', 'S0003'], missing: [] },
-        { section: 'questions', title: '疑问', body: '特征向量为什么不唯一？（合成）', supplement: '', source_ids: ['S0002'], missing: [] },
-        { section: 'slides', title: '板书', body: '板书列出了特征多项式的展开（合成）。', supplement: '', source_ids: ['P0001'], missing: [] },
+        { section: 'structure', title: '课堂结构', body: '本节从定义出发，介绍特征值与特征向量（合成）。', supplement: '', source_ids: ['S1'], missing: [] },
+        { section: 'focus', title: '重点', body: '定义：Av = λv，且 v ≠ 0。求法：解特征多项式 det(A − λI) = 0（合成）。', supplement: '', source_ids: ['S2', 'S3'], missing: [] },
+        { section: 'questions', title: '疑问', body: '特征向量为什么不唯一？（合成）', supplement: '', source_ids: ['S2'], missing: [] },
+        { section: 'slides', title: '板书', body: '板书列出了特征多项式的展开（合成）。', supplement: '', source_ids: ['S4'], missing: [] },
       ] } }),
     rev(5, 1, 'ai_candidate', '2026-10-28T07:05:00Z', { source_snapshot_id: uuid('e2000000', 2), raw_output_ref: uuid('e3000000', 5),
       body_markdown: '## 课堂结构\n本节从定义出发，介绍特征值与特征向量，并补充了几何意义（合成）。\n\n## 重点\n- 定义：Av = λv，且 v ≠ 0\n- 求法：解特征多项式 det(A − λI) = 0\n- 几何意义：沿特征向量方向只做伸缩\n\n## 疑问\n特征向量为什么不唯一？',
       structured_content: { schema_version: 1, cards: [], notes: [
-        { section: 'structure', title: '课堂结构', body: '本节从定义出发，介绍特征值与特征向量，并补充了几何意义（合成）。', supplement: '', source_ids: ['S0001'], missing: [] },
-        { section: 'focus', title: '重点', body: '定义、求法与几何意义（合成）。', supplement: '', source_ids: ['S0002', 'S0003'], missing: [] },
+        { section: 'structure', title: '课堂结构', body: '本节从定义出发，介绍特征值与特征向量，并补充了几何意义（合成）。', supplement: '', source_ids: ['S1'], missing: [] },
+        { section: 'focus', title: '重点', body: '定义、求法与几何意义（合成）。', supplement: '', source_ids: ['S2', 'S3'], missing: [] },
       ] } }),
     rev(2, 2, 'ai_candidate', '2026-10-27T08:10:00Z', { source_snapshot_id: uuid('e2000000', 1), raw_output_ref: uuid('e3000000', 2), body_markdown: '特征多项式复习卡片（合成）。',
-      structured_content: { schema_version: 1, notes: [{ section: 'focus', title: '卡片说明', body: '三张卡片，按课堂内容生成（合成）。', supplement: '', source_ids: [], missing: [] }], cards: [
-        { type: 'concept', title: '特征值', front: '什么是矩阵 A 的特征值？', back: '存在非零向量 v 使 Av = λv 的数 λ（合成）。', supplement: '', english: 'eigenvalue', english_meaning: '特征值', source_ids: ['S0002'], missing: [] },
-        { type: 'derivation', title: '特征多项式', front: '如何求特征值？', back: '解 det(A − λI) = 0（合成）。', supplement: '对 n 阶矩阵是 n 次多项式。', english: 'characteristic polynomial', english_meaning: '特征多项式', source_ids: ['S0003'], missing: [] },
-        { type: 'pitfall', title: '零向量', front: '零向量能作为特征向量吗？', back: '不能，定义要求 v ≠ 0（合成）。', supplement: '', english: '', english_meaning: '', source_ids: ['S0002'], missing: ['课堂未讨论复数特征值的情形'] },
+      structured_content: { schema_version: 1, notes: [{ section: 'focus', title: '卡片说明', body: '三张卡片，按课堂内容生成（合成）。', supplement: '', source_ids: ['S2', 'S3'], missing: [] }], cards: [
+        { type: 'concept', title: '特征值', front: '什么是矩阵 A 的特征值？', back: '存在非零向量 v 使 Av = λv 的数 λ（合成）。', supplement: '', english: 'eigenvalue', english_meaning: '特征值', source_ids: ['S2'], missing: [] },
+        { type: 'derivation', title: '特征多项式', front: '如何求特征值？', back: '解 det(A − λI) = 0（合成）。', supplement: '对 n 阶矩阵是 n 次多项式。', english: 'characteristic polynomial', english_meaning: '特征多项式', source_ids: ['S3'], missing: [] },
+        { type: 'pitfall', title: '零向量', front: '零向量能作为特征向量吗？', back: '不能，定义要求 v ≠ 0（合成）。', supplement: '', english: '', english_meaning: '', source_ids: ['S2'], missing: ['课堂未讨论复数特征值的情形'] },
       ] } }),
     rev(3, 3, 'personal', '2026-10-23T12:00:00Z', { body_markdown: '## 我的补充\n对角化的前提：有 n 个线性无关的特征向量（合成个人笔记）。', personal_note: '下次课前再看一遍。' }),
     rev(4, 4, 'ai_candidate', '2026-10-25T05:00:00Z', { source_snapshot_id: uuid('e2000000', 4), raw_output_ref: uuid('e3000000', 4),
       body_markdown: '## 课堂结构\n红黑树插入后通过重新着色和旋转恢复性质（合成，部分范围）。',
-      structured_content: { schema_version: 1, cards: [], notes: [{ section: 'structure', title: '课堂结构', body: '红黑树插入后通过重新着色和旋转恢复性质（合成，部分范围）。', supplement: '', source_ids: ['S0001'], missing: ['后半节原音尚未上传，未纳入'] }] } }),
+      structured_content: { schema_version: 1, cards: [], notes: [{ section: 'structure', title: '课堂结构', body: '红黑树插入后通过重新着色和旋转恢复性质（合成，部分范围）。', supplement: '', source_ids: ['S1'], missing: ['后半节原音尚未上传，未纳入'] }] } }),
   );
   return store;
 }
@@ -95,7 +108,8 @@ export function addCandidate(store: ReviewStore, input: { revisionId: string; do
   store.revisions.push({ id: input.revisionId, revision: 1, created_at: input.created, updated_at: input.created, document_id: input.documentId, kind: 'ai_candidate', parent_revision_id: null,
     source_snapshot_id: input.snapshot?.id ?? null, raw_output_ref: input.rawOutputRef,
     body_markdown: input.snapshot && !input.snapshot.scope_complete ? '## 课堂结构\n合成候选总结（部分范围）：只覆盖已经持久确认的内容。' : '## 课堂结构\n合成候选总结：这是开发预览中的示例，没有调用任何模型。',
-    structured_content: { schema_version: 1, cards: [], notes: [{ section: 'structure', title: '课堂结构', body: '合成候选总结：这是开发预览中的示例，没有调用任何模型。', supplement: '', source_ids: [], missing: input.snapshot?.missing_reasons ?? [] }] }, personal_note: '' });
+    // A generated section always cites its snapshot; without a citable source there is only the plain text.
+    structured_content: input.snapshot?.items.length ? { schema_version: 1, cards: [], notes: [{ section: 'structure', title: '课堂结构', body: '合成候选总结：这是开发预览中的示例，没有调用任何模型。', supplement: '', source_ids: [input.snapshot.items[0].alias], missing: input.snapshot.missing_reasons }] } : null, personal_note: '' });
 }
 
 export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelpers, method: string, route: string, id: string, query: URLSearchParams, body: Record<string, unknown>, key: string | null): ReviewReply | null {
@@ -111,6 +125,14 @@ export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelp
     return ok({ items: items.slice(start, end), next_cursor: end < items.length ? `r${end}` : null });
   };
   const visible = () => new Map(host.visibleSessions().map(item => [item.session.id, item]));
+  /** Frozen text is served while every source is still there; a newer revision of a source does not matter. */
+  const readable = (snapshot: S['SourceSnapshot']) => !host.sourceState || snapshot.source_refs.every(ref => host.sourceState!(ref) !== 'missing');
+  /** One rule for every route that returns a question: its classroom, then its frozen record, then its sources. */
+  const questionRefusal = (question: S['Question'] | undefined) => {
+    if (!question || !visible().has(question.class_session_id)) return h.error(404, 'NOT_FOUND', '疑问不存在');
+    const snapshot = store.snapshots.find(item => item.id === question.source_snapshot_id);
+    return !snapshot ? h.error(409, 'SOURCE_UNAVAILABLE', '来源记录不完整') : readable(snapshot) ? null : h.error(404, 'SOURCE_UNAVAILABLE', '来源已不可用');
+  };
   const findDocument = (documentId: string) => { const doc = host.documents().find(item => item.id === documentId); return doc && visible().has(doc.class_session_id) ? doc : undefined; };
   const notFound = () => h.error(404, 'NOT_FOUND', '复习资料不存在');
   const conflict = (current: { revision: number }) => h.error(409, 'REVISION_CONFLICT', '内容已在其他地方更新', current.revision);
@@ -128,11 +150,16 @@ export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelp
   };
   // Access is rechecked before any idempotent replay: a revoked classroom never returns an earlier receipt.
   const writeTarget = route === 'POST /review-documents' ? (isUuid(body.class_session_id) && visible().has(body.class_session_id) ? 'ok' : 'denied')
-    : route.startsWith('POST /review-documents/:id') || route === 'PATCH /review-documents/:id' ? (findDocument(id) ? 'ok' : 'denied')
-      : route === 'PATCH /questions/:id' ? (host.questions().some(item => item.id === id && visible().has(item.class_session_id)) ? 'ok' : 'denied') : 'ok';
-  if (writeTarget === 'denied') return route === 'PATCH /questions/:id' ? h.error(404, 'NOT_FOUND', '疑问不存在') : route === 'POST /review-documents' ? h.error(404, 'NOT_FOUND', '课堂不存在') : notFound();
+    : route.startsWith('POST /review-documents/:id') || route === 'PATCH /review-documents/:id' ? (findDocument(id) ? 'ok' : 'denied') : 'ok';
+  const refusedQuestion = route === 'PATCH /questions/:id' ? questionRefusal(host.questions().find(item => item.id === id)) : null;
+  if (refusedQuestion) return refusedQuestion;
+  if (writeTarget === 'denied') return route === 'POST /review-documents' ? h.error(404, 'NOT_FOUND', '课堂不存在') : notFound();
 
   switch (route) {
+    case 'GET /questions': {
+      const sessionId = query.get('class_session_id');
+      return page(host.questions().filter(item => !questionRefusal(item) && (!sessionId || item.class_session_id === sessionId)));
+    }
     case 'GET /review-documents': {
       const sessions = visible();
       const kind = query.get('kind'); const understood = query.get('understood');
@@ -210,6 +237,10 @@ export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelp
       const candidates = store.revisions.filter(item => item.document_id === id && item.kind === 'ai_candidate' && item.id !== target.id && item.created_at > target.created_at).map(item => item.id);
       return ok(project(save(doc, { adopted_revision_id: target.id, candidate_revision_ids: candidates })));
     });
+    case 'GET /questions/:id': {
+      const question = host.questions().find(item => item.id === id);
+      return questionRefusal(question) ?? ok(question);
+    }
     case 'PATCH /questions/:id': return h.idempotent(key, `question-patch:${id}`, body, () => {
       const question = host.questions().find(item => item.id === id)!;
       if (!only(body, ['base_revision', 'understood']) || !positive(body.base_revision) || typeof body.understood !== 'boolean') return h.error(400, 'VALIDATION_FAILED', '修改内容无效');
@@ -220,7 +251,8 @@ export function handleReview(store: ReviewStore, host: ReviewHost, h: ReviewHelp
     });
     case 'GET /source-snapshots/:id': {
       const snapshot = store.snapshots.find(item => item.id === id);
-      return snapshot && visible().has(snapshot.class_session_id) ? ok(snapshot) : h.error(404, 'NOT_FOUND', '来源快照不存在');
+      if (!snapshot || !visible().has(snapshot.class_session_id)) return h.error(404, 'NOT_FOUND', '来源快照不存在');
+      return readable(snapshot) ? ok(snapshot) : h.error(404, 'SOURCE_UNAVAILABLE', '来源已不可用');
     }
     default: return null;
   }

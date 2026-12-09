@@ -127,90 +127,41 @@
     },
     "Authenticate": {
       "type": "object",
+      "description": "客户端首帧使用新签发的同会话单次票据。",
+      "additionalProperties": false,
       "properties": {
-        "protocol_version": {
-          "const": 1
-        },
         "type": {
           "const": "authenticate"
         },
-        "sent_at": {
+        "ticket": {
           "type": "string",
-          "format": "date-time"
-        },
-        "data": {
-          "type": "object",
-          "properties": {
-            "ticket": {
-              "type": "string",
-              "maxLength": 256
-            }
-          },
-          "required": [
-            "ticket"
-          ],
-          "additionalProperties": false
-        },
-        "connection_seq": {
-          "type": "integer",
-          "minimum": 0
+          "minLength": 1,
+          "maxLength": 256
         }
       },
       "required": [
-        "protocol_version",
         "type",
-        "sent_at",
-        "data",
-        "connection_seq"
-      ],
-      "additionalProperties": false
+        "ticket"
+      ]
     },
     "Resume": {
       "type": "object",
+      "description": "events 认证后从本账号最后已应用的持久游标继续，初连无游标时省略此帧。",
+      "additionalProperties": false,
       "properties": {
-        "protocol_version": {
-          "const": 1
-        },
         "type": {
-          "const": "resume"
+          "const": "resume.after"
         },
-        "sent_at": {
+        "cursor": {
           "type": "string",
-          "format": "date-time"
-        },
-        "data": {
-          "type": "object",
-          "properties": {
-            "after": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "maxLength": 512
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          },
-          "required": [
-            "after"
-          ],
-          "additionalProperties": false
-        },
-        "connection_seq": {
-          "type": "integer",
-          "minimum": 0
+          "minLength": 1,
+          "maxLength": 512
         }
       },
       "required": [
-        "protocol_version",
         "type",
-        "sent_at",
-        "data",
-        "connection_seq"
-      ],
-      "additionalProperties": false
+        "cursor"
+      ]
     },
     "ReplayComplete": {
       "type": "object",
@@ -1055,7 +1006,8 @@
         "data",
         "connection_seq"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "description": "协议 v1 保留的临时消息。Alpha 不发送 ai.delta，客户端按任务读取整段结果。"
     },
     "ObjectChanged": {
       "type": "object",

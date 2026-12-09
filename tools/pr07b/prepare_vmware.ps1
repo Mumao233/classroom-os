@@ -52,6 +52,9 @@ Add-Type -AssemblyName System.IO.Compression
 $zipPath = Join-Path $work 'source.zip'
 $files = @(& git -c core.quotepath=false -C $root ls-files --cached --others --exclude-standard)
 if ($LASTEXITCODE -ne 0) { throw 'Source enumeration failed.' }
+$deleted = @(& git -c core.quotepath=false -C $root ls-files --deleted)
+if ($LASTEXITCODE -ne 0) { throw 'Tracked deletion enumeration failed.' }
+$files = @($files | Where-Object { $deleted -cnotcontains $_ })
 $hashes = [ordered]@{}
 $stream = [IO.File]::Open($zipPath, [IO.FileMode]::CreateNew)
 $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
@@ -135,8 +138,8 @@ try {
     $phases.install = $LASTEXITCODE
     & $python -I -X utf8 -B tools/overnight/check_contracts.py --deps "$root\work\pr07b\validation-deps" --output "$root\outputs\pr07b\contracts.json" > "$root\outputs\pr07b\contracts.log" 2>&1
     $phases.contracts = $LASTEXITCODE
-    & $python -I -X utf8 -B tools/pr07b/check_contract_candidate.py --deps "$root\work\pr07b\validation-deps" --output "$root\outputs\pr07b\candidate-contract.json" > "$root\outputs\pr07b\candidate-contract.log" 2>&1
-    $phases.candidate_contract = $LASTEXITCODE
+    & $python -I -X utf8 -B tools/pr07b/check_contract.py --deps "$root\work\pr07b\validation-deps" --output "$root\outputs\pr07b\compositions.json" > "$root\outputs\pr07b\compositions.log" 2>&1
+    $phases.compositions = $LASTEXITCODE
     if ($manifest.mode -eq 'Full') {
         $ErrorActionPreference = 'Stop'
         Copy-Item -LiteralPath "$share\run_combined.py" -Destination "$root\work\pr07b\run_combined.py"
@@ -151,7 +154,7 @@ try {
     } else {
         $targets = @()
         foreach ($target in $manifest.test_targets) { $targets += '--test-target'; $targets += [string]$target }
-        & $python -I -X utf8 -B tools/pr11a/run_tests.py --pg-bin $pg --suite backend @targets > "$root\outputs\pr07b\runner.log" 2>&1
+        & $python -I -X utf8 -B tools/pr11a/run_tests.py --pg-bin $pg --validation-deps "$root\work\pr07b\validation-deps" --suite backend @targets > "$root\outputs\pr07b\runner.log" 2>&1
         $phases.tests = $LASTEXITCODE
     }
     $code = 0

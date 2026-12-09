@@ -99,9 +99,9 @@ JSON Schema 验证结构；以下约束仍必须由服务端领域逻辑和真�
 
 `wss://<same-origin>/api/web/v1/ws/events` 用于已授权主体的事件；`.../ws/capture` 用于一个已拥有租约的采集 epoch。两条连接避免大音频阻塞界面事件。后端到供应商的 WSS 完全独立，供应商密钥和 URL 不进入浏览器。
 
-浏览器先 POST `/ws-tickets`，提交 CSRF、Cookie 和 channel/课堂/epoch/fence；服务器签发短效单次票据。连接 upgrade 检查精确 Origin 和有效 Cookie；采用 `classroom.v1` subprotocol。第一条 JSON 必须为 `authenticate`，票据在短握手期限内消费并绑定 Cookie 会话；票据不放 URL 或日志。认证前不订阅、不接收音频、不披露资源。票据寿命和握手超时是配置初值，由 PR-03b 安全测试冻结。
+浏览器先 POST `/ws-tickets`，使用会话 Cookie、CSRF 和幂等头。events 提交 channel=events，课堂、epoch、fence 三项均为 null。capture 提交当前课堂、epoch 及 fence。服务器签发短效单次票据。连接 upgrade 检查精确 Origin 和有效 Cookie；采用 `classroom.v1` subprotocol。第一条 JSON 必须为 `{"type":"authenticate","ticket":"…"}`，票据在短握手期限内消费并绑定 Cookie 会话；票据不放 URL 或日志。认证前不订阅、不接收音频、不披露资源。票据寿命和握手超时是配置初值，由 PR-03b 安全测试冻结。
 
-每次消息处理仍验证 account/session 有效性；会话撤销、禁用、删除、fence 失效会停止新输入并关闭对应连接。事件发送前也重新确认 owner 和墓碑；公开运营事件不能携带学生正文。以 `4401` 关闭已失效身份、`4403` 关闭不允许 scope、`4409` 关闭 stale fence、`4429` 关闭限流、`1013` 提示服务暂不可用。客户端只对连接做退避重连，不因此重新开麦、重新执行计划或重放 unknown 供应商请求。
+每次消息处理仍验证 account/session 有效性；会话撤销、禁用、删除、fence 失效会停止新输入并关闭对应连接。事件发送前也重新确认 owner 和墓碑；公开运营事件不能携带学生正文。当前 events 入口以 1008 拒绝失效身份或无效命令。协议预留以 `4401` 关闭已失效身份、`4403` 关闭不允许 scope、`4409` 关闭 stale fence、`4429` 关闭限流、`1013` 提示服务暂不可用。客户端只对连接做退避重连，不因此重新开麦、重新执行计划或重放 unknown 供应商请求。
 
 ### 3.2 帧、持久 ACK 与回压
 
@@ -121,14 +121,14 @@ manifest 用闭区间 `durable_ranges/missing_ranges(first_seq,last_seq)` 压缩
 
 | 类别 | 事件 | 持久语义 |
 |---|---|---|
-| 临时 | `transcript.partial`、`ai.delta` | 有 connection_seq/stream/attempt/segment 标识；重连可丢弃；不作为学习证据或正式保存 |
+| 临时 | `transcript.partial`、`ai.delta` | Alpha 可发 transcript.partial，保留 ai.delta 类型，AI 按已发布任务整段读取。临时字幕重连可丢弃 |
 | 音频 | `audio.chunk_durable` | 与 manifest/receipt 同事务 outbox；重复事件按 event_id 去重 |
 | 正式转写 | `transcript.final` | final 的 source revision 先落 DB，再 outbox；唯一(provider/stream/segment/revision)，不用文本内容去重 |
 | 任务/资料 | `task.changed`、`object.changed` | 有 entity revision；缓存只前进，不用迟到旧事件回退 |
 | 删除/撤销 | `object.deleted`、`capture.lease_lost` | 立即失效本地可读状态和相关查询；删音频保留文字时间，删课堂删除其关联正文 |
 | 运营状态 | `quota.changed`、`notification.created` | 仅该用户可见元数据；高风险不会因读通知而消失 |
 
-每个 durable event 有 UUID `event_id` 和 opaque `cursor`。数据库事务锁当前 owner 事件计数器分配递增序列，和业务/outbox 同事务提交；没有先发序列后晚提交造成读者跨过未提交事件的问题。客户端不能把 cursor 当另一个用户的授权，不假设序列连续。`resume.after` 从最后已应用 cursor 继续，at-least-once 交付；相同事件可重复，投影按 event_id/对象 revision 幂等。
+每个 durable event 有 UUID `event_id` 和 opaque `cursor`。数据库事务锁当前 owner 事件计数器分配递增序列，和业务/outbox 同事务提交；没有先发序列后晚提交造成读者跨过未提交事件的问题。客户端不能把 cursor 当另一个用户的授权，不假设序列连续。客户端在认证后发送 `{"type":"resume.after","cursor":"…"}`，从该账号最后已应用的 durable cursor 继续，at-least-once 交付；相同事件可重复，投影按 event_id/对象 revision 幂等。
 
 重放窗口不足或客户端结构太旧发送 `resync.required`，客户端调用 `GET /sync/bootstrap`。服务器在**同一个 REPEATABLE READ 事务快照**中读取完整、有限的目录/采用指针投影和 committed owner event clock，返回 `projection_complete=true` 与 watermark。不能使用全局 bigserial 的 MAX 作为水位：低序列事务晚提交会被跳过。bootstrap 只含 object ID、revision、parent、采用指针与更新时间，不含全转写/私人正文；初值上限 10000 投影，超限显式 `CAPACITY_EXCEEDED`，不截断伪称完整。上限需 PR-08b 负载验证；未来需要分页时另加一致性快照设计，不用跨请求保持长事务。
 

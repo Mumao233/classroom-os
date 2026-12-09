@@ -1,6 +1,4 @@
 """PR-07a through HTTPS entrypoints, real sessions and real PostgreSQL."""
-from copy import deepcopy
-import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,9 +19,6 @@ from test_persistent_tasks import scheduler
 
 
 ROOT = Path(__file__).resolve().parents[4]
-spec = importlib.util.spec_from_file_location('pr07a_contract', ROOT / 'tools/pr07a/contract_candidate.py')
-candidate = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(candidate)
 
 
 @pytest.fixture
@@ -44,8 +39,7 @@ def qa_api(auth, scheduler):
                   input_token_budget=8192, max_output_tokens=1024,
                   destination=dict(provider='fake', model='qa-deterministic-v1', region='synthetic',
                                    configuration_revision='pr07a-fake-1'))
-    base = json.loads((ROOT / 'docs/web-alpha/architecture/contracts/openapi.json').read_text(encoding='utf-8'))
-    contract = candidate.build(base)
+    contract = json.loads((ROOT / 'docs/web-alpha/architecture/contracts/openapi.json').read_text(encoding='utf-8'))
     service = QaBrowser(auth=a.service, database=a.pg.db, config=config)
     app = create_app(auth=a.service, contract=contract, origin='https://testserver', qa=service)
     with TestClient(app, base_url='https://testserver') as client:
@@ -137,6 +131,27 @@ def test_prepare_and_execute_idempotency_and_changed_source_confirmation(qa_api)
     assert snapshot.json() == plan['source_snapshot']
 
 
+def test_failed_task_keeps_historical_answer_private(qa_api):
+    api = qa_api
+    task = execute(api, prepare(api).json()).json()
+    run_worker(api, FakeProvider(output='{}'))
+    status = api.client.get(BASE + '/tasks/' + task['id'])
+    assert status.status_code == 200
+    assert status.json()['state'] == 'failed' and status.json()['result_id'] is None
+    # Model an old synthetic row that retained unpublished content. Leave the
+    # task, immutable source evidence and database constraints intact.
+    with api.a.pg.db.transaction(api.owner) as tx:
+        question_id = tx.connection.scalar(sa.text('''UPDATE questions
+            SET answer_markdown=:answer, cited_source_ids=CAST(:citations AS jsonb), revision=revision+1
+            WHERE owner_id=:owner AND task_id=:task RETURNING id'''), dict(
+                answer='未核实的旧回答', citations='["S1"]', owner=api.owner.owner_id, task=UUID(task['id'])))
+    detail = api.client.get(BASE + '/questions/' + str(question_id))
+    page = api.client.get(BASE + '/questions', params={'class_session_id': str(api.classroom.id)})
+    assert detail.status_code == page.status_code == 200
+    assert detail.json()['answer_markdown'] is None and detail.json()['cited_source_ids'] == []
+    assert page.json()['items'] == [detail.json()]
+
+
 def test_source_update_during_generation_keeps_exact_old_excerpt(qa_api):
     api = qa_api
     plan = prepare(api).json()
@@ -169,6 +184,36 @@ def test_revocation_blocks_answer_snapshot_task_and_receipt_replay(qa_api):
         assert response.status_code in (404, 409), response.text
         assert '边际成本' not in response.text
     assert prepare(api, key=key).status_code in (404, 409)
+
+
+def test_published_answer_requires_its_complete_frozen_sources(qa_api):
+    api = qa_api
+    plan = prepare(api).json()
+    task = execute(api, plan).json()
+    run_worker(api)
+    task = api.client.get(BASE + '/tasks/' + task['id']).json()
+    question = '/questions/' + task['result_id']
+    assert api.client.get(BASE + question).status_code == 200
+    with api.a.pg.admin.begin() as connection:
+        # The frozen rows are all there, but one no longer holds what was hashed.
+        connection.execute(sa.text('SET LOCAL session_replication_role=replica'))
+        altered = connection.execute(sa.text('''UPDATE source_items SET frozen_text=left(frozen_text,2),excerpt_end=excerpt_start+2
+            WHERE snapshot_id=:snapshot AND source_id=:source'''),
+            dict(snapshot=UUID(task['source_snapshot_id']), source=api.first.source_id))
+        assert altered.rowcount == 1
+    response = api.client.get(BASE + '/source-snapshots/' + task['source_snapshot_id'])
+    assert (response.status_code, response.json()['error']['code']) == (409, 'SOURCE_UNAVAILABLE')
+    with api.a.pg.admin.begin() as connection:
+        # A historical snapshot that lost one frozen row; the source itself is still visible.
+        connection.execute(sa.text('SET LOCAL session_replication_role=replica'))
+        removed = connection.execute(sa.text('DELETE FROM source_items WHERE snapshot_id=:snapshot AND source_id=:source'),
+                                     dict(snapshot=UUID(task['source_snapshot_id']), source=api.first.source_id))
+        assert removed.rowcount == 1
+    for path in (question, '/source-snapshots/' + task['source_snapshot_id']):
+        response = api.client.get(BASE + path)
+        assert response.status_code == 409, response.text
+        assert response.json()['error']['code'] == 'SOURCE_UNAVAILABLE'
+        assert '边际成本' not in response.text
 
 
 def test_csrf_session_and_query_validation_precede_qa_work(qa_api):
@@ -207,10 +252,10 @@ def test_cancel_before_dispatch_persists_without_provider_call(qa_api):
     assert provider.calls == 0
 
 
-def test_candidate_is_required_and_disabled_config_rejects(qa_api):
+def test_old_http_version_and_disabled_qa_config_reject(qa_api):
     api = qa_api
-    base = json.loads((ROOT / 'docs/web-alpha/architecture/contracts/openapi.json').read_text(encoding='utf-8'))
-    with pytest.raises(ValueError, match='candidate'):
-        create_app(auth=api.a.service, contract=base, origin='https://testserver', qa=api.service)
+    old = dict(api.contract, info=dict(api.contract['info'], version='0.4.0'))
+    with pytest.raises(ValueError, match='approved HTTP contract'):
+        create_app(auth=api.a.service, contract=old, origin='https://testserver', qa=api.service)
     api.service.config['enabled'] = False
     assert prepare(api).status_code == 503

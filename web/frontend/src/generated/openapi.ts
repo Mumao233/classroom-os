@@ -8,7 +8,7 @@ export interface paths {
         };
         /**
          * getMeta
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 匿名、只读、no-store。返回服务端时钟、实际部署版本、有效能力与限额，供客户端检查最低构建。服务端按当前 capture_policy 的三项版本一次发布配套文案，文案变化必须换版。capture_consents=null 时准备页禁用开始采集。读取不创建授权记录。
          */
         get: operations["getMeta"];
         put?: never;
@@ -408,7 +408,7 @@ export interface paths {
         };
         /**
          * getMe
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 从当前有效会话读取本人 User。未登录或会话已失效返回 401 UNAUTHENTICATED。
          */
         get: operations["getMe"];
         put?: never;
@@ -418,7 +418,7 @@ export interface paths {
         head?: never;
         /**
          * updateProfile
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 只更新当前会话本人的昵称、学校和专业，空字符串用于清空。base_revision 须等于修改对象的当前 revision，冲突返回 409 REVISION_CONFLICT 和 current_revision。写入原子提交并推进一个修订号，省略的字段保留。按声明的 CSRF 与 Idempotency-Key 请求头写入。重新鉴权后，同操作、同键、同目标和正文重放收据，同键异体返回 409 IDEMPOTENCY_MISMATCH。输入无效返回 422 VALIDATION_FAILED。至少提交一项可修改字段，仅有 base_revision 返回 422 VALIDATION_FAILED。
          */
         patch: operations["updateProfile"];
         trace?: never;
@@ -496,7 +496,7 @@ export interface paths {
         };
         /**
          * listSecurityEvents
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description Alpha 延后此操作。客户端隐藏入口、跳过预取和重试。保留路径供后续版本使用，当前服务可不挂载。
          */
         get: operations["listSecurityEvents"];
         put?: never;
@@ -656,13 +656,13 @@ export interface paths {
         };
         /**
          * listSemesters
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。列出本人所有存续学期，含已归档，按 created_at DESC、id ASC。逐页鉴权并过滤墓碑后分页。每个查询参数至多一次，默认 20 项，上限 100，末页 next_cursor=null。游标绑定主体、操作、父级、筛选与排序。非法、篡改或跨作用域返回 422 VALIDATION_FAILED，过期返回 409 CURSOR_EXPIRED，须从首页重新读取。
          */
         get: operations["listSemesters"];
         put?: never;
         /**
          * createSemester
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。创建未归档学期，允许同名；未填学年或日期为 null。两日期均有值时起日不得晚于止日。按声明的 CSRF 与 Idempotency-Key 请求头写入。重新鉴权后，同操作、同键、同目标和正文重放收据，同键异体返回 409 IDEMPOTENCY_MISMATCH。输入无效返回 422 VALIDATION_FAILED。
          */
         post: operations["createSemester"];
         delete?: never;
@@ -680,7 +680,7 @@ export interface paths {
         };
         /**
          * getSemester
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。省略 revision 读取最新投影；指定时只返回该修订。精确修订不可读时返回 409 REVISION_CONFLICT。归档后仍可凭 ID 读取。
          */
         get: operations["getSemester"];
         put?: never;
@@ -690,7 +690,7 @@ export interface paths {
         head?: never;
         /**
          * updateSemester
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。按变更后的完整日期检查起止顺序。可空字段传 null 才清空。archived 只改变该学期标记，保留子孙的独立归档值和内容。base_revision 须等于修改对象的当前 revision，冲突返回 409 REVISION_CONFLICT 和 current_revision。写入原子提交并推进一个修订号，省略的字段保留。按声明的 CSRF 与 Idempotency-Key 请求头写入。重新鉴权后，同操作、同键、同目标和正文重放收据，同键异体返回 409 IDEMPOTENCY_MISMATCH。输入无效返回 422 VALIDATION_FAILED。至少提交一项可修改字段，仅有 base_revision 返回 422 VALIDATION_FAILED。
          */
         patch: operations["updateSemester"];
         trace?: never;
@@ -744,13 +744,13 @@ export interface paths {
         };
         /**
          * listCourses
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。semester_id 可选；archived 省略或 false 仅未归档课程，true 仅已归档课程。q 去首尾空白后对中英文课程名做忽略大小写的字面子串匹配。recent 按 last_class_session_at DESC NULLS LAST、updated_at DESC、id ASC；name 按中文（zh-CN）名称升序、id ASC。课程计数含所有存续课堂，最近上课时间取其中最大的非空 started_at，无则 null。逐页鉴权并过滤墓碑后分页。每个查询参数至多一次，默认 20 项，上限 100，末页 next_cursor=null。游标绑定主体、操作、父级、筛选与排序。非法、篡改或跨作用域返回 422 VALIDATION_FAILED，过期返回 409 CURSOR_EXPIRED，须从首页重新读取。 课程中每节课堂的 started_at 与 getClassSession 一致：有采集 epoch 时取最早 wall_started_at，否则取课堂记录的 started_at。
          */
         get: operations["listCourses"];
         put?: never;
         /**
          * createCourse
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。在本人指定学期创建未归档课程，允许同名，语言默认 auto，颜色 blue、图标 book，未填英文名、教师、教室投影为空字符串。同时创建 syllabus 为空串、glossary 为空数组、语言相同的不可变资料 v1。按声明的 CSRF 与 Idempotency-Key 请求头写入。重新鉴权后，同操作、同键、同目标和正文重放收据，同键异体返回 409 IDEMPOTENCY_MISMATCH。输入无效返回 422 VALIDATION_FAILED。
          */
         post: operations["createCourse"];
         delete?: never;
@@ -768,7 +768,7 @@ export interface paths {
         };
         /**
          * getCourse
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。省略 revision 读取最新投影；指定时只返回该修订。精确修订不可读时返回 409 REVISION_CONFLICT。归档后仍可凭 ID 读取。
          */
         get: operations["getCourse"];
         put?: never;
@@ -778,7 +778,7 @@ export interface paths {
         head?: never;
         /**
          * updateCourse
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。可改归属到本人存续学期。archived 切换活动列表可见性，保留历史和访问权。语言是后续新课堂的默认值；单独更新课程语言不会重写已有材料版本或课堂。base_revision 须等于修改对象的当前 revision，冲突返回 409 REVISION_CONFLICT 和 current_revision。写入原子提交并推进一个修订号，省略的字段保留。按声明的 CSRF 与 Idempotency-Key 请求头写入。重新鉴权后，同操作、同键、同目标和正文重放收据，同键异体返回 409 IDEMPOTENCY_MISMATCH。输入无效返回 422 VALIDATION_FAILED。至少提交一项可修改字段，仅有 base_revision 返回 422 VALIDATION_FAILED。
          */
         patch: operations["updateCourse"];
         trace?: never;
@@ -832,13 +832,13 @@ export interface paths {
         };
         /**
          * listCourseMaterials
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。按 revision DESC、id ASC 返回本课程所有仍可读的材料版本，第一页首项是当前版本。逐页鉴权并过滤墓碑后分页。每个查询参数至多一次，默认 20 项，上限 100，末页 next_cursor=null。游标绑定主体、操作、父级、筛选与排序。非法、篡改或跨作用域返回 422 VALIDATION_FAILED，过期返回 409 CURSOR_EXPIRED，须从首页重新读取。
          */
         get: operations["listCourseMaterials"];
         put?: never;
         /**
          * writeCourseMaterial
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。base_revision 针对本课程当前材料版本，冲突返回 409 REVISION_CONFLICT 及当前材料修订号。完整提交 syllabus、glossary、language，创建新不可变 ID，材料修订号加一；同一事务推进课程指针、课程 revision 及语言默认值。已有课堂保留原材料与语言。按声明的 CSRF 与 Idempotency-Key 请求头写入。重新鉴权后，同操作、同键、同目标和正文重放收据，同键异体返回 409 IDEMPOTENCY_MISMATCH。输入无效返回 422 VALIDATION_FAILED。
          */
         post: operations["writeCourseMaterial"];
         delete?: never;
@@ -856,13 +856,13 @@ export interface paths {
         };
         /**
          * listClassSessions
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。course_id 可选；不限制父级归档状态。按 COALESCE(started_at,created_at) DESC、id ASC 跨页返回最近课堂。逐页鉴权并过滤墓碑后分页。每个查询参数至多一次，默认 20 项，上限 100，末页 next_cursor=null。游标绑定主体、操作、父级、筛选与排序。非法、篡改或跨作用域返回 422 VALIDATION_FAILED，过期返回 409 CURSOR_EXPIRED，须从首页重新读取。 排序使用 getClassSession 的同一有效 started_at。
          */
         get: operations["listClassSessions"];
         put?: never;
         /**
          * createClassSession
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。以显式 language 或创建事务中所属课程当前语言创建课堂，同时绑定当前材料版本。创建时处于准备状态，不申请租约、启动 ASR 或计费。按声明的 CSRF 与 Idempotency-Key 请求头写入。重新鉴权后，同操作、同键、同目标和正文重放收据，同键异体返回 409 IDEMPOTENCY_MISMATCH。输入无效返回 422 VALIDATION_FAILED。
          */
         post: operations["createClassSession"];
         delete?: never;
@@ -880,7 +880,7 @@ export interface paths {
         };
         /**
          * getClassSession
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。省略 revision 读取最新投影；指定时只返回该修订。精确修订不可读时返回 409 REVISION_CONFLICT。归档后仍可凭 ID 读取。
          */
         get: operations["getClassSession"];
         put?: never;
@@ -890,7 +890,7 @@ export interface paths {
         head?: never;
         /**
          * updateClassSession
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 按当前有效会话、本人及父级归属授权。未认证返回 401 UNAUTHENTICATED，未知或非本人资源返回 404 NOT_FOUND，本人资源或祖先已撤销访问返回 410 GONE。移到本人存续课程保留课堂 ID、绑定材料、课堂语言以及历史来源/计时。先校验 CAS。更改到不同语言只允许在准备阶段；出现任一持久采集 epoch、开始/结束时间、实时流、历史转写（含导入）或已冻结重转写计划后，整笔返回 409 CLASS_LANGUAGE_LOCKED，retryable=false。首次采集与 PATCH 序列化。带当前语言但只改其他字段可成功。base_revision 须等于修改对象的当前 revision，冲突返回 409 REVISION_CONFLICT 和 current_revision。写入原子提交并推进一个修订号，省略的字段保留。按声明的 CSRF 与 Idempotency-Key 请求头写入。重新鉴权后，同操作、同键、同目标和正文重放收据，同键异体返回 409 IDEMPOTENCY_MISMATCH。输入无效返回 422 VALIDATION_FAILED。至少提交一项可修改字段，仅有 base_revision 返回 422 VALIDATION_FAILED。
          */
         patch: operations["updateClassSession"];
         trace?: never;
@@ -986,7 +986,7 @@ export interface paths {
         put?: never;
         /**
          * acquireCapture
-         * @description When new_capture_enabled is false, a new acquisition returns 503 SERVICE_DISABLED. An explicit takeover of the owner's current, unreleased, unexpired lease in this class session remains available with confirm_takeover and a matching expected_lease_id. Starting another class session, restarting after expiry or stop, and first acquisition are disabled. A valid idempotent replay preserves its existing lease checks.
+         * @description When new_capture_enabled is false, a new acquisition returns 503 SERVICE_DISABLED. An explicit takeover of the owner's current, unreleased, unexpired lease in this class session remains available with confirm_takeover and a matching expected_lease_id. Starting another class session, restarting after expiry or stop, and first acquisition are disabled. A valid idempotent replay preserves its existing lease checks. 客户端从 getMeta.capture_consents 展示三个对应版本的原文，用户确认后分别回传版本。服务端在事务内逐项核对当前策略。任一不匹配返回 403 CONSENT_REQUIRED，客户端刷新并重新取得明确同意。
          */
         post: operations["acquireCapture"];
         delete?: never;
@@ -1166,7 +1166,7 @@ export interface paths {
         put?: never;
         /**
          * createAsrStream
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 使用当前授权、课堂、epoch 和 fence 核验已有采集与 ASR 同意。ASR 使用已冻结的 ClassSession.language，consent_version 失配返回 403 CONSENT_REQUIRED。
          */
         post: operations["createAsrStream"];
         delete?: never;
@@ -1266,7 +1266,7 @@ export interface paths {
         put?: never;
         /**
          * correctTranscript
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description Alpha 延后此操作。客户端隐藏入口、跳过预取和重试。保留路径供后续版本使用，当前服务可不挂载。
          */
         post: operations["correctTranscript"];
         delete?: never;
@@ -1286,7 +1286,7 @@ export interface paths {
         put?: never;
         /**
          * adoptTranscriptCorrection
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description Alpha 延后此操作。客户端隐藏入口、跳过预取和重试。保留路径供后续版本使用，当前服务可不挂载。
          */
         post: operations["adoptTranscriptCorrection"];
         delete?: never;
@@ -1424,13 +1424,13 @@ export interface paths {
         };
         /**
          * listSlides
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 授权课堂下每张课件的最新版本，含 removed=true 的逻辑移除记录。按 start_ms ASC、id ASC 排列。游标绑定 owner、课堂与操作，过期返回 409 CURSOR_EXPIRED，错用、损坏、重复或未知参数返回 422 VALIDATION_FAILED。空页 items=[]、next_cursor=null。
          */
         get: operations["listSlides"];
         put?: never;
         /**
          * createSlide
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 仅可绑定同 owner、同课堂的 available 课件图片。不可见目标返回 404 NOT_FOUND，未完成校验返回 409 SOURCE_UNAVAILABLE。首版 revision=1、rotation="0"、removed=false，分配不可变 version_id。end_ms 可空，有值时须大于或等于 start_ms，否则 422 VALIDATION_FAILED。上传和挂载图片均不发送模型。写入须有当前会话、CSRF、精确 Origin 和操作声明的 Idempotency-Key。重放先重新授权，同键同目标同体返回原成功回执，同键异目标或异体返回 409 IDEMPOTENCY_MISMATCH。
          */
         post: operations["createSlide"];
         delete?: never;
@@ -1454,7 +1454,7 @@ export interface paths {
         head?: never;
         /**
          * updateSlide
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 更新最新元数据，至少提交一个变更字段。校验合并后的时间区间与 createSlide 相同。left/right 相对现方向转动 90 度。成功产生下一 revision 和新 version_id，旧版本可精确定位。removed 控制逻辑移除，恢复仍需有效图片及授权，墓碑优先。在一次事务中检查 base_revision、提交更新与回执。版本过期返回 409 REVISION_CONFLICT 和 current_revision。写入须有当前会话、CSRF、精确 Origin 和操作声明的 Idempotency-Key。重放先重新授权，同键同目标同体返回原成功回执，同键异目标或异体返回 409 IDEMPOTENCY_MISMATCH。
          */
         patch: operations["updateSlide"];
         trace?: never;
@@ -1518,7 +1518,7 @@ export interface paths {
         put?: never;
         /**
          * prepareGeneration
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics. 解释准备不调用模型。意群须来自可核对的同课堂正式片段，无分组依据返回 409 SOURCE_UNAVAILABLE。课件按选定版本预览图片、目的地、范围和费用。处理器无法受理时返回 422 UNSUPPORTED_SCOPE，不静默扩大范围。 课件的 source_ref 与 SlideSourceItem 使用相同的源/版本标识与图像字节哈希，方向单独按冻结版本展示。
          */
         post: operations["prepareGeneration"];
         delete?: never;
@@ -1558,7 +1558,7 @@ export interface paths {
         put?: never;
         /**
          * executeGeneration
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics. ai_explanation 在确认原计划、目的地、来源、发送及图片同意后创建任务。每次解释按 ai_interaction / interactive_month_count 预留一次，同计划只准入一次。
          */
         post: operations["executeGeneration"];
         delete?: never;
@@ -1578,7 +1578,7 @@ export interface paths {
         put?: never;
         /**
          * setAutomaticExplanation
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description Alpha 延后此操作。客户端隐藏入口、跳过预取和重试。保留路径供后续版本使用，当前服务可不挂载。
          */
         post: operations["setAutomaticExplanation"];
         delete?: never;
@@ -1596,7 +1596,7 @@ export interface paths {
         };
         /**
          * listTasks
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 仅列出会话 owner 当前仍可读取的任务，逐项应用 getTask 的课堂、来源和删除守卫。无筛选时包含本人的无课堂任务。可同时按 class_session_id、state 等值筛选。显式指定不可见课堂返回 404 NOT_FOUND。按 created_at DESC、id DESC 排列。游标绑定 owner、操作和完整筛选，过期返回 409 CURSOR_EXPIRED，损坏、错用、未知或重复参数返回 422 VALIDATION_FAILED。
          */
         get: operations["listTasks"];
         put?: never;
@@ -1678,7 +1678,7 @@ export interface paths {
         put?: never;
         /**
          * retryTask
-         * @description Creates a distinct attempt/task linkage and reservation. unknown requires explicit duplicate-billing acknowledgement. Existing attempt is immutable; source/consent/expiry checked again.
+         * @description Creates a distinct attempt/task linkage and reservation. unknown requires explicit duplicate-billing acknowledgement. Existing attempt is immutable; source/consent/expiry checked again. 问答、按需解释和总结仅允许用户显式重试 failed 或 unknown 且有匹配 attempt 的任务。原尝试已收费、可能收费或为 unknown 时须确认重复费用。保留原尝试和预留，新 attempt、关联任务和独立费用预留原子创建。同一原 attempt 最多一个直接后继。核验冻结快照、目的地、同意和有效期。总结通过根任务协调，只重试失败或未知批次，保留已成功批次及同次总结的额度根。 202 返回关联的新问答/解释任务或新的总结根任务，parent_task_id 指向原请求路径任务。新总结批次清单可引用原成功批次的实际 task_id 与原始输出。
          */
         post: operations["retryTask"];
         delete?: never;
@@ -1716,7 +1716,7 @@ export interface paths {
         };
         /**
          * getSourceSnapshot
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics. items 由授权的不可变版本投影，别名限本快照。没有时间定位返回 null；无法重建冻结项返回 SOURCE_UNAVAILABLE。
          */
         get: operations["getSourceSnapshot"];
         put?: never;
@@ -1736,7 +1736,7 @@ export interface paths {
         };
         /**
          * listQuestions
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics. 含授权范围内的问答及按需解释，task_id 关联 Task.kind。按 created_at ASC、id ASC 分页。
          */
         get: operations["listQuestions"];
         put?: never;
@@ -1754,7 +1754,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Read an authorized question and its validated source aliases
+         * @description 按 Question.id 读取问答或按需解释。每次核对会话 owner、课堂、冻结来源和墓碑；不可见返回 404，不披露正文或资源归属。历史来源无法完整投影时返回 409 SOURCE_UNAVAILABLE。
+         */
+        get: operations["getQuestion"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1762,7 +1766,7 @@ export interface paths {
         head?: never;
         /**
          * updateQuestion
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 仅修改本人可读取问题的 understood，true/false 均由用户明确设置。生成、读取、重试均不改变理解状态。成功返回更新的 Question，prompt、正文、引用及冻结快照不可改。在一次事务中检查 base_revision、提交更新与回执。版本过期返回 409 REVISION_CONFLICT 和 current_revision。写入须有当前会话、CSRF、精确 Origin 和操作声明的 Idempotency-Key。重放先重新授权，同键同目标同体返回原成功回执，同键异目标或异体返回 409 IDEMPOTENCY_MISMATCH。
          */
         patch: operations["updateQuestion"];
         trace?: never;
@@ -2328,7 +2332,7 @@ export interface paths {
         };
         /**
          * adminGetHealth
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 每次读取均要求当前有效的 Admin + TOTP 会话。未认证 401 UNAUTHENTICATED，角色或 MFA 不符 403 FORBIDDEN。GET 无需写入幂等键、CSRF 或二次认证凭证。仅返回运行汇总。checked_at 为本次观测时间，队列年龄取最早 queued 任务整秒数，空队列为 0；unknown_task_count 统计 unknown 任务；pending_delete_count 统计 access_revoked/pending，failed_delete_count 统计 failed；active_asr_streams 统计 idle/streaming/catching_up/draining 的未终结流。心跳取最近持久报告，备份取最近确认成功时间。无记录为 null。无法取得必需统计时返回 503 SERVICE_DISABLED，不以 0 或 healthy 填充。 database、objects 各按服务端探测显示 healthy/degraded/unavailable。读取不执行外部付费探测。
          */
         get: operations["adminGetHealth"];
         put?: never;
@@ -2372,7 +2376,7 @@ export interface paths {
         };
         /**
          * adminListAudit
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
+         * @description 每次读取均要求当前有效的 Admin + TOTP 会话。未认证 401 UNAUTHENTICATED，角色或 MFA 不符 403 FORBIDDEN。GET 无需写入幂等键、CSRF 或二次认证凭证。只投影平台六种管理员 HTTP 写入的持久审计。operation 为 operationId，target_type/target_id 为 user/用户 UUID、invitation/邀请 UUID 或 platform/null。返回原操作者理由及时间。不返回请求体、凭证、审计 detail 或学习内容。按 created_at DESC、id ASC；Alpha 没有操作、用户或时间筛选。逐页鉴权并过滤墓碑后分页。每个查询参数至多一次，默认 20 项，上限 100，末页 next_cursor=null。游标绑定主体、操作、父级、筛选与排序。非法、篡改或跨作用域返回 422 VALIDATION_FAILED，过期返回 409 CURSOR_EXPIRED，须从首页重新读取。 账本记录按主体、操作及操作键关联已提交的 HTTP 回执。额度目标为获调整用户 UUID。独立运维写入不作为 HTTP 管理操作返回。
          */
         get: operations["adminListAudit"];
         put?: never;
@@ -2394,7 +2398,7 @@ export interface paths {
         put?: never;
         /**
          * createWsTicket
-         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics. Secret-bearing response is never stored in operation_receipts. Recheck identity, authorization, epochs and expiry before reissuing; never replay old key/cookie/ticket. Full current session only, CSRF and exact Origin; recovery context is rejected. Ticket is purpose/owner/session/device/security_epoch/channel/class/fence bound and single-use. TLS upgrade independently checks Cookie+Origin; first authenticate frame must meet BOTH ticket expiry and a distinct upgrade-relative deadline. S1 experimental inputs 30s ticket/5s first frame are not frozen production values. No ticket in URL/subprotocol/log; authenticated messages recheck PG revocation.
+         * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics. Secret-bearing response is never stored in operation_receipts. Recheck identity, authorization, epochs and expiry before reissuing; never replay old key/cookie/ticket. Full current session only, CSRF and exact Origin; recovery context is rejected. Ticket is purpose/owner/session/device/security_epoch/channel/class/fence bound and single-use. TLS upgrade independently checks Cookie+Origin; first authenticate frame must meet BOTH ticket expiry and a distinct upgrade-relative deadline. S1 experimental inputs 30s ticket/5s first frame are not frozen production values. No ticket in URL/subprotocol/log; authenticated messages recheck PG revocation. events 是账号级通道，三个范围字段显式为 null。capture 必须提交课堂、epoch 和 fence。认证首帧为 {type:"authenticate",ticket}，重连使用新票并发送 {type:"resume.after",cursor}。
          */
         post: operations["createWsTicket"];
         delete?: never;
@@ -2499,7 +2503,7 @@ export interface components {
                  * @description Clients branch on the code. The message is display text. Filetrans-specific codes apply only to a verified audio or quota cause in asr_retranscribe.
                  * @enum {string}
                  */
-                code: "UNAUTHENTICATED" | "FORBIDDEN" | "NOT_FOUND" | "GONE" | "VALIDATION_FAILED" | "RATE_LIMITED" | "REVISION_CONFLICT" | "IDEMPOTENCY_MISMATCH" | "LEASE_CONFLICT" | "STALE_FENCE" | "SOURCE_CHANGED" | "SOURCE_UNAVAILABLE" | "CONSENT_REQUIRED" | "PLAN_EXPIRED" | "QUOTA_EXCEEDED" | "BUDGET_BLOCKED" | "SERVICE_DISABLED" | "RESULT_UNKNOWN" | "OUTPUT_INVALID" | "STORAGE_UNAVAILABLE" | "CAPACITY_EXCEEDED" | "CURSOR_EXPIRED" | "INCOMPATIBLE_CLIENT" | "MFA_REQUIRED" | "REAUTH_REQUIRED" | "INVITATION_UNAVAILABLE" | "SECRET_ALREADY_ISSUED" | "AUDIO_EXPIRED" | "AUDIO_DELETED" | "QUOTA_SESSION_EXCEEDED" | "QUOTA_MONTH_EXCEEDED";
+                code: "UNAUTHENTICATED" | "FORBIDDEN" | "NOT_FOUND" | "GONE" | "VALIDATION_FAILED" | "RATE_LIMITED" | "REVISION_CONFLICT" | "IDEMPOTENCY_MISMATCH" | "LEASE_CONFLICT" | "STALE_FENCE" | "SOURCE_CHANGED" | "SOURCE_UNAVAILABLE" | "CONSENT_REQUIRED" | "PLAN_EXPIRED" | "QUOTA_EXCEEDED" | "BUDGET_BLOCKED" | "SERVICE_DISABLED" | "RESULT_UNKNOWN" | "OUTPUT_INVALID" | "STORAGE_UNAVAILABLE" | "CAPACITY_EXCEEDED" | "CURSOR_EXPIRED" | "INCOMPATIBLE_CLIENT" | "MFA_REQUIRED" | "REAUTH_REQUIRED" | "INVITATION_UNAVAILABLE" | "SECRET_ALREADY_ISSUED" | "AUDIO_EXPIRED" | "AUDIO_DELETED" | "QUOTA_SESSION_EXCEEDED" | "QUOTA_MONTH_EXCEEDED" | "CLASS_LANGUAGE_LOCKED" | "BILLING_UNAVAILABLE" | "CONFIRMATION_REQUIRED" | "CONTEXT_BUDGET_EXCEEDED" | "CONTEXT_EMPTY" | "CONTEXT_INSUFFICIENT" | "CONTEXT_LIMIT" | "INVALID_CONTEXT_BUDGET" | "INVALID_QUESTION" | "INVALID_REVIEW_REQUEST" | "INVALID_SCOPE" | "PLAN_CHANGED" | "RESULT_UNAVAILABLE" | "SOURCE_LIMIT" | "SOURCE_TIME_UNALIGNED" | "SOURCE_TIME_UNAVAILABLE" | "TASK_CONFLICT" | "UNSUPPORTED_SCOPE";
                 message: string;
                 /** Format: uuid */
                 request_id: string;
@@ -2517,7 +2521,7 @@ export interface components {
             schema_revision: string;
             minimum_client_build: string;
             /** @constant */
-            contract_version: "0.4.0";
+            contract_version: "0.5.0";
             /** Format: date-time */
             server_time: string;
             features: {
@@ -2531,9 +2535,13 @@ export interface components {
                 max_upload_bytes: number;
                 max_archive_entries: number;
                 max_audio_chunk_bytes: number;
-                capture_lease_seconds: number;
-                heartbeat_seconds: number;
+                /** @description 当前可发布的服务端租约时长。未启用或未配置时可以为 null。 */
+                capture_lease_seconds: number | null;
+                /** @description 部署配置的事件连接心跳周期；没有可发布的值时为 null。采集续租周期以具体租约响应为准。 */
+                heartbeat_seconds: number | null;
             };
+            /** @description 当前 capture_policy 的三项版本及各自的不可变授权原文。策略未启用、未配置或任何文本缺失时整体为 null。 */
+            capture_consents: components["schemas"]["CaptureConsentNotices"] | null;
         };
         /** @description Invitation-only Student registration; no client role field. Local password policy/list and PR-03a capacity/invitation atomicity remain server-authoritative. */
         RegisterRequest: {
@@ -2817,7 +2825,10 @@ export interface components {
             semester_id: string;
             name: string;
             english_name?: string;
-            /** @enum {string} */
+            /**
+             * @default auto
+             * @enum {string}
+             */
             language?: "auto" | "zh" | "en" | "mixed";
             teacher?: string;
             room?: string;
@@ -2828,6 +2839,7 @@ export interface components {
             base_revision: number;
             /** Format: uuid */
             semester_id?: string;
+            /** @description 至少含一个非空白字符，由服务端逐项判定。updateCourse 返回 422；同步批次只拒绝该条操作，其余操作照常处理。 */
             name?: string;
             english_name?: string;
             /** @enum {string} */
@@ -2875,7 +2887,10 @@ export interface components {
             course_id: string;
             syllabus: string;
             glossary: components["schemas"]["GlossaryTerm"][];
-            /** @enum {string} */
+            /**
+             * @description 本不可变材料版本的语言，写入时同步为后续新课堂的课程默认语言。
+             * @enum {string}
+             */
             language: "auto" | "zh" | "en" | "mixed";
             content_sha256: string;
         };
@@ -2909,7 +2924,10 @@ export interface components {
             /** Format: uuid */
             course_id: string;
             title: string;
-            /** @enum {string} */
+            /**
+             * @description 课堂独立识别语言 auto/zh/en/mixed；采集和转写工作使用此值。历史行按创建时绑定的材料版本语言回填。
+             * @enum {string}
+             */
             language: "auto" | "zh" | "en" | "mixed";
             started_at: string | null;
             capture_ended_at: string | null;
@@ -2925,7 +2943,10 @@ export interface components {
             /** Format: uuid */
             course_id: string;
             title: string;
-            /** @enum {string} */
+            /**
+             * @description 省略时复制创建事务中所属 Course.language；显式 auto 保留 auto。
+             * @enum {string}
+             */
             language?: "auto" | "zh" | "en" | "mixed";
         };
         ClassSessionPatch: {
@@ -2933,14 +2954,20 @@ export interface components {
             /** Format: uuid */
             course_id?: string;
             title?: string;
-            /** @enum {string} */
+            /**
+             * @description 仅准备阶段可更改。存在采集或转写历史后修改到不同值返回 409 CLASS_LANGUAGE_LOCKED。
+             * @enum {string}
+             */
             language?: "auto" | "zh" | "en" | "mixed";
         };
         CaptureAcquire: {
             /** Format: uuid */
             device_id: string;
+            /** @description 用户确认的 getMeta.capture_consents.microphone.version。 */
             microphone_consent_version: string;
+            /** @description 用户确认的 getMeta.capture_consents.recovery.version。 */
             recovery_consent_version: string;
+            /** @description 用户确认的 getMeta.capture_consents.asr.version。 */
             asr_consent_version: string;
             confirm_takeover: boolean;
             expected_lease_id?: string | null;
@@ -3067,6 +3094,7 @@ export interface components {
             /** Format: uuid */
             capture_epoch_id: string;
             fence_token: number;
+            /** @description 用户已确认且仍匹配现行 capture_policy 的 asr 授权版本。 */
             consent_version: string;
             source_chunk_ids: string[];
             /** @enum {string} */
@@ -3154,7 +3182,7 @@ export interface components {
         };
         SourceRef: {
             /** @enum {string} */
-            kind: "transcript_segment" | "slide_version" | "mark";
+            kind: "transcript_segment" | "slide_version" | "mark" | "course_material_version";
             /** Format: uuid */
             id: string;
             /** Format: uuid */
@@ -3168,12 +3196,13 @@ export interface components {
             class_session_id: string;
             snapshot_sha256: string;
             source_refs: components["schemas"]["SourceRef"][];
-            start_ms: number;
-            end_ms: number;
+            start_ms: number | null;
+            end_ms: number | null;
             scope_complete: boolean;
             missing_reasons: string[];
             /** Format: date-time */
             created_at: string;
+            items: (components["schemas"]["QaSourceItem"] | components["schemas"]["SlideSourceItem"])[];
         };
         MediaUploadCreate: {
             /** @enum {string} */
@@ -3308,6 +3337,7 @@ export interface components {
             note?: string;
             understood?: boolean;
         };
+        /** @description ai_explanation 为单次按需解释，省略 question。服务端冻结显示用问题、prompt 版本、实际来源和额度。课件模式须显式包含图片。 */
         GenerationPlanRequest: {
             /** @enum {string} */
             kind: "ai_question" | "ai_explanation" | "review_summary" | "asr_retranscribe";
@@ -3322,7 +3352,12 @@ export interface components {
             card_types?: ("concept" | "derivation" | "example" | "pitfall")[];
             english_answer?: boolean;
             accept_partial_scope: boolean;
-        };
+            /** Format: uuid */
+            target_document_id?: string;
+            base_revision?: number;
+            /** @enum {string} */
+            granularity?: "concise" | "standard" | "detailed";
+        } & (unknown & unknown & unknown);
         Destination: {
             provider: string;
             model: string;
@@ -3391,6 +3426,7 @@ export interface components {
             completed_units: number;
             total_units: number | null;
             error_code: string | null;
+            /** @description ai_question 与 ai_explanation 成功时指向同课堂 Question.id；review_summary 根任务成功时指向总结 ReviewDocument.id。结果读取需重新授权。 */
             result_id: string | null;
             source_snapshot_id: string | null;
             /** @enum {string} */
@@ -3399,7 +3435,14 @@ export interface components {
             maximum_cost_microyuan: string;
             settled_cost_microyuan: string | null;
             may_have_charged: boolean;
-        } & unknown;
+            batch_tasks?: {
+                batch_index: number;
+                task_id: string | null;
+                /** @enum {string} */
+                state: "planned" | "queued" | "running" | "succeeded" | "failed" | "unknown" | "cancel_requested" | "cancelled";
+                source_ids: string[];
+            }[];
+        } & (unknown & unknown);
         RawProviderOutput: {
             /** Format: uuid */
             task_id: string;
@@ -3414,8 +3457,12 @@ export interface components {
         };
         RetryTask: {
             reason: string;
+            /** @description 原尝试已收费、可能收费或结果未知时须明确确认为 true，缺少必要确认返回 422 VALIDATION_FAILED。 */
             confirm_duplicate_billing: boolean;
-            /** Format: uuid */
+            /**
+             * Format: uuid
+             * @description 拟重试的确切 attempt UUID。多批总结对根任务发请求，使用失败/未知批次的 attempt_id（从该批任务 GET 取得）。
+             */
             original_attempt_id: string;
         };
         TaskReconcile: {
@@ -3492,7 +3539,9 @@ export interface components {
             body_markdown: string;
             structured_content: components["schemas"]["ReviewModelOutput"] | null;
             personal_note: string;
-        };
+            /** @description Root generation task for GET /tasks/{task_id}/raw-output. Personal revisions expose null. */
+            generation_task_id?: string | null;
+        } & unknown;
         PersonalRevisionWrite: {
             base_revision: number;
             base_content_revision_id: string | null;
@@ -3533,7 +3582,9 @@ export interface components {
             /** @enum {string} */
             state: "queued" | "running" | "succeeded" | "failed" | "unknown" | "cancel_requested" | "cancelled";
             understood: boolean;
-        };
+            /** @description 同一 source_snapshot_id 中已验证的 S1–S12 别名。历史数据没有引用证据时返回空数组。 */
+            cited_source_ids: string[];
+        } & unknown;
         QuestionPatch: {
             base_revision: number;
             understood: boolean;
@@ -3940,7 +3991,7 @@ export interface components {
             class_session_id: string | null;
             capture_epoch_id: string | null;
             fence_token: number | null;
-        };
+        } & unknown;
         WsTicket: {
             ticket: string;
             /** Format: date-time */
@@ -4431,6 +4482,60 @@ export interface components {
         CacheDeviceId: components["schemas"]["CanonicalUuidV4"];
         /** Format: uuid */
         CanonicalUuidV4: string;
+        QaSourceItem: {
+            alias: string;
+            /** @enum {string} */
+            kind: "transcript_segment" | "course_material_version";
+            /** Format: uuid */
+            source_id: string;
+            /** Format: uuid */
+            fragment_id: string;
+            /** Format: uuid */
+            object_id: string;
+            /** Format: uuid */
+            revision_id: string;
+            /** Format: uuid */
+            class_session_id: string;
+            content_sha256: string;
+            excerpt_sha256: string;
+            excerpt: string;
+            excerpt_start: number;
+            excerpt_end: number;
+            start_ms: number | null;
+            end_ms: number | null;
+            /** Format: date-time */
+            visible_at: string;
+            origin: string;
+        } & unknown;
+        CaptureConsentNotice: {
+            version: string;
+            /** @description 服务端发布的对应版本授权纯文本，按原文展示。 */
+            text: string;
+        };
+        CaptureConsentNotices: {
+            microphone: components["schemas"]["CaptureConsentNotice"];
+            recovery: components["schemas"]["CaptureConsentNotice"];
+            asr: components["schemas"]["CaptureConsentNotice"];
+        };
+        /** @description 按需解释中冻结的课件图片。source_id 为 Slide.id，revision_id 为不可变 Slide.version_id；asset_id、方向、时间及图像字节 SHA-256 取该版本。取图须重新授权。 */
+        SlideSourceItem: {
+            alias: string;
+            /** Format: uuid */
+            class_session_id: string;
+            /** Format: uuid */
+            source_id: string;
+            /** Format: uuid */
+            revision_id: string;
+            content_sha256: string;
+            start_ms: number;
+            end_ms: number | null;
+            /** @constant */
+            kind: "slide_version";
+            /** Format: uuid */
+            asset_id: string;
+            /** @enum {string} */
+            rotation: "0" | "90" | "180" | "270";
+        };
     };
     responses: never;
     parameters: {
@@ -5809,6 +5914,7 @@ export interface operations {
     getSemester: {
         parameters: {
             query?: {
+                /** @description Exact committed revision for bootstrap hydration; absent returns latest. Tombstone/authorization still checked. Missing historical revision returns 409, never substitutes newer content. */
                 revision?: number;
             };
             header?: never;
@@ -8072,7 +8178,7 @@ export interface operations {
                     "application/json": components["schemas"]["Task"];
                 };
             };
-            /** @description For asr_retranscribe admission, QUOTA_SESSION_EXCEEDED means another class operation needs approval. QUOTA_MONTH_EXCEEDED means insufficient monthly retranscription duration. Other conflicts and budget codes retain their existing meanings. Do not automatically resubmit. */
+            /** @description For asr_retranscribe admission, QUOTA_SESSION_EXCEEDED means another class operation needs approval. QUOTA_MONTH_EXCEEDED means insufficient monthly retranscription duration. Other conflicts and budget codes retain their existing meanings. Do not automatically resubmit. AI 任务状态不允许重试、有并发后继或原 attempt 已被替换时返回 REVISION_CONFLICT。来源或同意失效、额度或预算不足按对应错误返回。 */
             409: {
                 headers: {
                     "Cache-Control"?: "no-store";
@@ -8199,6 +8305,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["QuestionPage"];
+                };
+            };
+            /** @description Typed failure; no private content in error messages. */
+            default: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getQuestion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                question_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Question"];
                 };
             };
             /** @description Typed failure; no private content in error messages. */

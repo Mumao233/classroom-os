@@ -17,7 +17,7 @@ function harness() {
   let key = 0;
   const call = (account: MockAccountKey, method: string, path: string, body?: unknown, query = '', idempotencyKey?: string) =>
     backend.handle(account, method, path, q(query), body, idempotencyKey ?? (method === 'GET' ? null : `00000000-0000-4000-8000-${String(++key).padStart(12, '0')}`))!;
-  const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'm', recovery_consent_version: 'r', asr_consent_version: 'a', confirm_takeover: false, expected_lease_id: null };
+  const acquire = { device_id: 'a2000000-0000-4000-8000-000000000001', microphone_consent_version: 'mock-microphone-1', recovery_consent_version: 'mock-recovery-1', asr_consent_version: 'mock-asr-1', confirm_takeover: false, expected_lease_id: null };
   const newClass = (account: MockAccountKey = 'A', course: string = mockIds.la) => call(account, 'POST', '/class-sessions', { course_id: course, title: '第 6 讲', language: 'zh' }).body as S['ClassSession'];
   const start = (classId: string) => call('A', 'POST', `/class-sessions/${classId}/capture/acquire`, acquire).body as S['CaptureLease'];
   const stopBody = (lease: S['CaptureLease'], lastSeq = 3) => ({ capture_epoch_id: lease.capture_epoch_id, fence_token: lease.fence_token, last_local_seq: lastSeq, last_sample: lastSeq * 16000, client_monotonic_ms: 1, manifest_sha256: SHA, known_gaps: [] });
@@ -340,7 +340,7 @@ describe('PR-10a review round 2 regressions', () => {
 
   it('time scopes only freeze wholly contained finals; marked uses marked sources; whole class includes untimed finals', () => {
     const { backend, call } = harness();
-    const request = (scope: string) => ({ kind: 'ai_explanation', scope, seen_sources: [], include_images: false, accept_partial_scope: false });
+    const request = (scope: string) => ({ kind: 'ai_question', question: '为什么？', scope, seen_sources: [], include_images: false, accept_partial_scope: false });
     const recent = call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, request('recent30')).body as S['GenerationPlan'];
     const segments = backend.classroomStore('A').segments;
     for (const ref of recent.source_snapshot!.source_refs) {
@@ -380,7 +380,7 @@ describe('PR-10a review round 2 regressions', () => {
 
   it('a newer transcript revision keeps the frozen one resolvable for an explicit original-snapshot send', () => {
     const { backend, call } = harness();
-    const plan = call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, { kind: 'ai_explanation', scope: 'all', seen_sources: [], include_images: false, accept_partial_scope: false }).body as S['GenerationPlan'];
+    const plan = call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, { kind: 'ai_explanation', scope: 'recent120', seen_sources: [], include_images: false, accept_partial_scope: false }).body as S['GenerationPlan'];
     const ref = plan.source_snapshot!.source_refs.find(item => item.kind === 'transcript_segment')!;
     const segment = backend.classroomStore('A').segments.find(item => item.id === ref.id)!;
     backend.persistFinal('A', { classId: ENDED, streamId: '5e000000-0000-4000-8000-000000000031', segmentId: segment.id, segmentRevisionId: '5e000000-0000-4000-8000-000000000033', versionId: segment.transcript_version_id, text: '修订', startMs: segment.start_ms, endMs: segment.end_ms, revision: segment.revision + 1 });
@@ -433,7 +433,7 @@ describe('PR-10a review round 3 regressions', () => {
     let resumes = 0;
     const bindLease = (lease: CaptureBinding) => { state.captureEpochId = lease.captureEpochId; state.fenceToken = lease.fenceToken; state.lastSeq = 0; state.lastSample = 0; return true; };
     const shell = {
-      deviceId: h.acquire.device_id, consent: { microphone: 'm', recovery: 'r', asr: 'a' }, now: () => 1,
+      deviceId: h.acquire.device_id, consent: { microphone: 'mock-microphone-1', recovery: 'mock-recovery-1', asr: 'mock-asr-1' }, now: () => 1,
       capture: {
         bound: () => state.captureEpochId ? { classId: state.classId, captureEpochId: state.captureEpochId, fenceToken: state.fenceToken, active: state.active, flows: { ...created.flows, capture: state.active ? (state.paused ? 'paused' : 'recording') : 'ended' }, leaseLost: false, classroomRevoked: false, lastSeq: state.lastSeq, lastSample: state.lastSample } : null,
         start: (_classId: string, lease: CaptureBinding) => { bindLease(lease); state.active = true; state.paused = false; return true; },
@@ -518,7 +518,7 @@ describe('PR-10a review round 3 regressions', () => {
     const { backend, call } = harness();
     const bucket = () => ({ ...(call('A', 'GET', '/me/quota').body as S['QuotaView']).buckets.find(item => item.kind === 'interactive_month_count')! });
     const execute = () => {
-      const plan = call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, { kind: 'ai_explanation', scope: 'all', seen_sources: [], include_images: false, accept_partial_scope: false }).body as S['GenerationPlan'];
+      const plan = call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, { kind: 'ai_explanation', scope: 'recent120', seen_sources: [], include_images: false, accept_partial_scope: false }).body as S['GenerationPlan'];
       return call('A', 'POST', `/generation-plans/${plan.id}/execute`, { plan_sha256: plan.plan_sha256, confirmed_destination_revision: plan.destination.configuration_revision, confirm_send: true, confirm_images: false, confirm_original_snapshot: false, confirm_partial_scope: false }).body as S['Task'];
     };
     const start = bucket();
@@ -537,7 +537,7 @@ describe('PR-10a review round 3 regressions', () => {
 
   it('source references carry the digest of the immutable revision they name (P2)', () => {
     const { backend, call } = harness();
-    const plan = () => call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, { kind: 'ai_explanation', scope: 'all', seen_sources: [], include_images: false, accept_partial_scope: false }).body as S['GenerationPlan'];
+    const plan = () => call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, { kind: 'ai_explanation', scope: 'recent120', seen_sources: [], include_images: false, accept_partial_scope: false }).body as S['GenerationPlan'];
     const first = plan().source_snapshot!.source_refs.find(item => item.kind === 'transcript_segment')!;
     const segment = backend.classroomStore('A').segments.find(item => item.id === first.id)!;
     expect(first.content_sha256).toBe(sha256Hex(segment.text));

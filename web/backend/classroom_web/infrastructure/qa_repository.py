@@ -327,6 +327,8 @@ class PgQaRepository:
         row = self._snapshot_row(snapshot_id)
         selection = self._selection(snapshot_id)
         items = [self._item_dto(entry) for entry in selection.entries]
+        if _hash(dict(scope=row['scope'], items=items, coverage=row['coverage'])) != row['snapshot_hash']:
+            raise QaRejected('SOURCE_UNAVAILABLE', 409)
         starts = [item['start_ms'] for item in items if item['start_ms'] is not None]
         ends = [item['end_ms'] for item in items if item['end_ms'] is not None]
         return dict(id=str(row['id']), class_session_id=str(row['class_session_id']),
@@ -476,14 +478,25 @@ class PgQaRepository:
             id=row['id'], answer=answer, citations=_json(citations))
 
     def question(self, question_id):
+        task = self.tx.tasks.get(self._one('questions', question_id)['task_id'])
+        # The answer commits together with the task state, so the question is read after it.
         row = self._one('questions', question_id)
-        self._snapshot_row(row['snapshot_id'])
-        task = self.tx.tasks.get(row['task_id'])
+        published = task.state == 'succeeded'
+        snapshot = self._snapshot_row(row['snapshot_id'])
+        if published:
+            # The frozen text itself is verified when the snapshot is opened; here its record must be whole.
+            frozen = self._rows('''SELECT source_key,source_id FROM source_items
+                WHERE owner_id=:owner AND snapshot_id=:id''', id=row['snapshot_id']).all()
+            keys = {item['source_key'] for item in frozen}
+            if (keys != {f'S{n}' for n in range(1, len(frozen) + 1)}
+                    or {item['source_id'] for item in frozen} != set(snapshot['source_ids'])
+                    or not set(row['cited_source_ids'] or ()) <= keys):
+                raise QaRejected('SOURCE_UNAVAILABLE', 409)
         return dict(id=str(row['id']), revision=row['revision'], created_at=_stamp(row['created_at']),
             updated_at=_stamp(row['updated_at']), class_session_id=str(row['class_session_id']),
             task_id=str(row['task_id']), source_snapshot_id=str(row['snapshot_id']), question=row['prompt'],
-            answer_markdown=row['answer_markdown'], state=task.state, understood=row['understood'],
-            cited_source_ids=row['cited_source_ids'])
+            answer_markdown=row['answer_markdown'] if published else None, state=task.state,
+            understood=row['understood'], cited_source_ids=row['cited_source_ids'] if published else [])
 
     def questions(self, class_id, limit=50, cursor=None):
         if type(limit) is not int or not 1 <= limit <= 100:

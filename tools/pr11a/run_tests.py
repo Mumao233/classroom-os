@@ -26,6 +26,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pg-bin', type=Path, required=True)
     parser.add_argument('--suite', choices=('billing', 'backend', 'integration'), default='billing')
+    parser.add_argument('--validation-deps', type=Path, help='Isolated schema-validation packages for contract tests')
     parser.add_argument('--test-target', action='append', help='explicit pytest node ID; repeat for a targeted regression')
     args = parser.parse_args()
     if os.name != 'nt':
@@ -45,7 +46,10 @@ def main():
     guard_module = importlib.util.module_from_spec(guard_spec)
     guard_spec.loader.exec_module(guard_module)
     (work/'guard/sitecustomize.py').write_text(guard_module.NETWORK_GUARD, encoding='utf-8')
-    env['PYTHONPATH'] = os.pathsep.join((str(work/'guard'),str(ROOT/'web/backend')))
+    test_paths = [work/'guard', ROOT/'web/backend']
+    if args.validation_deps:
+        test_paths.append(args.validation_deps.resolve(strict=True))
+    env['PYTHONPATH'] = os.pathsep.join(map(str, test_paths))
     commands = []
 
     def run(name, arguments, timeout=120, cwd=ROOT):

@@ -104,9 +104,9 @@ function seedA(dataset: MockDataset): Store {
       { ...base(uuid('e0000000', 4), '2026-10-25T05:00:00Z'), class_session_id: s(4), kind: 'summary', title: '红黑树的插入 · 候选总结', adopted_revision_id: null, latest_personal_revision_id: null, candidate_revision_ids: [uuid('e1000000', 4)], understood: false, source_status: 'new_material_not_included' },
     ],
     questions: [
-      { ...base(uuid('f0000000', 1), '2026-10-27T06:40:00Z'), class_session_id: s(1), task_id: uuid('f1000000', 1), source_snapshot_id: uuid('f2000000', 1), question: '为什么特征向量不唯一？', answer_markdown: '合成回答：任意非零倍数仍满足定义。', state: 'succeeded', understood: false },
-      { ...base(uuid('f0000000', 2), '2026-10-27T06:50:00Z'), class_session_id: s(1), task_id: uuid('f1000000', 2), source_snapshot_id: uuid('f2000000', 2), question: '特征值可以是复数吗？', answer_markdown: '合成回答：可以。', state: 'succeeded', understood: true },
-      { ...base(uuid('f0000000', 3), '2026-10-10T02:10:00Z'), class_session_id: s(7), task_id: uuid('f1000000', 3), source_snapshot_id: uuid('f2000000', 3), question: '高斯面为什么可以任意选？', answer_markdown: '合成回答：只要包围同样的电荷。', state: 'succeeded', understood: false },
+      { ...base(uuid('f0000000', 1), '2026-10-27T06:40:00Z'), class_session_id: s(1), task_id: uuid('f1000000', 1), source_snapshot_id: uuid('f2000000', 1), question: '为什么特征向量不唯一？', answer_markdown: '合成回答：任意非零倍数仍满足定义。', state: 'succeeded', understood: false, cited_source_ids: [] },
+      { ...base(uuid('f0000000', 2), '2026-10-27T06:50:00Z'), class_session_id: s(1), task_id: uuid('f1000000', 2), source_snapshot_id: uuid('f2000000', 2), question: '特征值可以是复数吗？', answer_markdown: '合成回答：可以。', state: 'succeeded', understood: true, cited_source_ids: [] },
+      { ...base(uuid('f0000000', 3), '2026-10-10T02:10:00Z'), class_session_id: s(7), task_id: uuid('f1000000', 3), source_snapshot_id: uuid('f2000000', 3), question: '高斯面为什么可以任意选？', answer_markdown: '合成回答：只要包围同样的电荷。', state: 'succeeded', understood: false, cited_source_ids: [] },
     ],
     notifications: [
       { id: uuid('90000000', 1), kind: 'task_completed', severity: 'info', object_id: null, read_at: null, resolved_at: '2026-10-27T08:00:00Z', created_at: '2026-10-27T08:00:00Z', message_code: 'review_summary.completed' },
@@ -405,6 +405,8 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
       newCaptureEnabled: () => admin.switches().new_capture_enabled,
       service: switch_ => admin.serviceEnabled(switch_),
       addQuestion: question => { store.questions = [...store.questions, question]; },
+      questionOf: taskId => store.questions.find(item => item.task_id === taskId),
+      freezeSnapshot: snapshot => { if (!reviews[account].snapshots.some(item => item.id === snapshot.id)) reviews[account].snapshots.push(snapshot); },
       updateQuestion: (taskId, change) => { store.questions = store.questions.map(item => item.task_id === taskId ? { ...item, ...change, revision: item.revision + 1, updated_at: now() } : item); },
       addDocument: document => { store.documents = [...store.documents, document]; },
       document: id => store.documents.find(item => item.id === id),
@@ -652,11 +654,6 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
         const next = touch({ ...found, ...change }) as S['ClassSession'];
         store.sessions = store.sessions.map(item => item.id === id ? next : item);
         return ok(next);
-      }
-      case 'GET /questions': {
-        const sessionId = query.get('class_session_id');
-        const sessions = new Set(liveSessions(store).filter(item => findCourse(store, item.course_id)).map(item => item.id));
-        return page(store.questions.filter(item => sessions.has(item.class_session_id) && (!sessionId || item.class_session_id === sessionId)));
       }
       default: return handleReview(reviews[account], reviewHost(account), reviewHelpers(account), method, route, id, query, body, key)
         ?? handleClassroom(classrooms[account], classroomHost(account), classroomHelpers(account), method, route, id, query, body, key);
