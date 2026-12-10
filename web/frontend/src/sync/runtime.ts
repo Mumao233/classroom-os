@@ -36,6 +36,8 @@ export interface SyncCache extends EventTarget {
   read(reference: CacheReference): Promise<Uint8Array | null>;
   acknowledgeDraft(reference: CacheReference, operationId: string): Promise<void>;
   applyDeletion(notice: DeletionNotice, options: { retainDrafts: true; completeFence?: boolean }): Promise<void>;
+  /** Purposes that currently hold a key and their wall-clock deadlines (TrustedCache provides it). */
+  unlockedScopes?(): Array<{ scope: string; classSessionId: string | null; expiresAt: number }>;
 }
 
 export class SyncError extends Error {
@@ -107,6 +109,29 @@ export class OfflineSyncRuntime extends EventTarget {
     this.dispatchEvent(new Event('locked'));
     this.changed();
   };
+  /** One purpose's window closed: drop only that purpose's in-memory state, keep the other running. */
+  private readonly onExpired = (event: Event) => {
+    const detail = (event as CustomEvent<{ scope: string; classSessionId: string | null; expiresAt: number }>).detail;
+    if (detail?.scope === 'learning' && this.scopes.has('learning')) {
+      this.scopes.delete('learning');
+      this.learningEpoch++;
+    } else if (detail?.scope === 'drafts' && this.scopes.has('drafts')) {
+      this.epoch++;
+      this.unlocked = false;
+      this.scopes.delete('drafts');
+      this.exactAuthority.clear();
+      this.protectedDocuments.clear();
+      this.rows.clear();
+      this.bindings.clear();
+      this.resolutionOutcomes.clear();
+    } else return;
+    this.dispatchEvent(new CustomEvent('expired', { detail }));
+    this.changed();
+  };
+  private readonly onExpiring = (event: Event) => {
+    const detail = (event as CustomEvent<{ scope: string }>).detail;
+    if (detail?.scope === 'learning' || detail?.scope === 'drafts') this.dispatchEvent(new CustomEvent('expiring', { detail }));
+  };
   private readonly onOnline = () => { this.cache.lock(); };
 
   constructor(
@@ -116,6 +141,8 @@ export class OfflineSyncRuntime extends EventTarget {
   ) {
     super();
     cache.addEventListener('locked', this.onLocked);
+    cache.addEventListener('expired', this.onExpired);
+    cache.addEventListener('expiring', this.onExpiring);
     if (options.enabled && typeof window !== 'undefined') {
       window.addEventListener('online', this.onOnline);
       this.timer = setInterval(() => { void this.pollChanges(); }, options.pollIntervalMs ?? 5000);
@@ -124,6 +151,12 @@ export class OfflineSyncRuntime extends EventTarget {
 
   snapshot(): { unlocked: boolean; unlockedScopes: Array<'drafts' | 'learning'>; cursor: string | null; pending: PendingDraft[] } {
     return { unlocked: this.unlocked, unlockedScopes: [...this.scopes], cursor: this.cursor, pending: structuredClone([...this.rows.values()]) };
+  }
+
+  /** Open offline windows of this runtime's purposes, for display. */
+  windows(): Array<{ scope: 'drafts' | 'learning'; expiresAt: number }> {
+    return (this.cache.unlockedScopes?.() ?? []).flatMap(window =>
+      (window.scope === 'drafts' || window.scope === 'learning') && this.scopes.has(window.scope) ? [{ scope: window.scope, expiresAt: window.expiresAt }] : []);
   }
 
   private changed() { this.dispatchEvent(new Event('change')); }
@@ -1136,6 +1169,8 @@ export class OfflineSyncRuntime extends EventTarget {
     if (typeof window !== 'undefined') window.removeEventListener('online', this.onOnline);
     if (this.timer) clearInterval(this.timer);
     this.cache.removeEventListener('locked', this.onLocked);
+    this.cache.removeEventListener('expired', this.onExpired);
+    this.cache.removeEventListener('expiring', this.onExpiring);
     this.onLocked(); this.cache.close();
   }
 }

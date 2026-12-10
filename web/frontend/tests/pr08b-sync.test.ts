@@ -861,3 +861,38 @@ describe('PR-08b encrypted operation queue', () => {
     expect(await f.runtime.readConflictDrafts(f.reference)).toMatchObject([{ body: 'RACING UNIQUE INPUT', note: 'RACING UNIQUE NOTE' }]);
   });
 });
+
+describe('INT-7 per-purpose expiry', () => {
+  const expire = (cache: EventTarget, scope: string) =>
+    cache.dispatchEvent(new CustomEvent('expired', { detail: { scope, classSessionId: null, expiresAt: Date.now() } }));
+
+  it('INT-7: a closed learning window leaves the draft window open', async () => {
+    const f = fixture();
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    const seen: string[] = [];
+    f.runtime.addEventListener('expired', event => seen.push((event as CustomEvent<{ scope: string }>).detail.scope));
+    expire(f.cache, 'learning');
+    expect(f.runtime.snapshot()).toMatchObject({ unlocked: true, unlockedScopes: ['drafts'] });
+    expect(seen).toEqual(['learning']);
+    await expect(f.runtime.enqueue(operation(), ancestry, 1)).resolves.toBeTruthy();
+  });
+
+  it('INT-7: a closed draft window stops editing but keeps learning open', async () => {
+    const f = fixture();
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    expire(f.cache, 'drafts');
+    expect(f.runtime.snapshot()).toMatchObject({ unlocked: false, unlockedScopes: ['learning'] });
+    await expect(f.runtime.enqueue(operation(), ancestry, 1)).rejects.toMatchObject({ code: 'LOCKED' });
+    expect(f.cache.events).not.toContain('delete');
+  });
+
+  it('INT-7: forwards the pre-expiry warning of its own purposes only', async () => {
+    const f = fixture();
+    await f.runtime.unlock('');
+    const seen: string[] = [];
+    f.runtime.addEventListener('expiring', event => seen.push((event as CustomEvent<{ scope: string }>).detail.scope));
+    for (const scope of ['drafts', 'recording_recovery'])
+      f.cache.dispatchEvent(new CustomEvent('expiring', { detail: { scope, classSessionId: null, expiresAt: Date.now() } }));
+    expect(seen).toEqual(['drafts']);
+  });
+});

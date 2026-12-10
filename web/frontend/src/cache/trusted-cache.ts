@@ -17,7 +17,10 @@ const aad = (header: CacheHeader) => encoder.encode(canonicalize(header) ?? '');
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const slot = (scope: CacheScope, classroom: string | null) => JSON.stringify([scope, scope === 'recording_recovery' ? classroom : null]);
 const recordingId = (descriptor: AudioDescriptor) => JSON.stringify([descriptor.class_session_id, descriptor.capture_epoch_id, descriptor.seq]);
-type MemoryKey = { key: CryptoKey; id: string; version: number; deadline: number; wallDeadline: number; generation: number; recoveryGeneration: number };
+type MemoryKey = { key: CryptoKey; slot: string; id: string; version: number; deadline: number; wallDeadline: number; generation: number; recoveryGeneration: number };
+/** Each purpose warns this long before its own window closes (half the window when shorter). */
+export const EXPIRY_WARNING_MS = 5 * 60 * 1000;
+export type CacheExpiryDetail = { scope: CacheScope; classSessionId: string | null; expiresAt: number };
 type Authorized = { localGeneration: number; namespace: string; identity: CacheIdentity; key: MemoryKey };
 type KnownDeletion = { deletionId: string; kind: string; objectId: string; retainDrafts: boolean };
 type OrdinaryDeletion = KnownDeletion & { token: string };
@@ -40,9 +43,9 @@ export class TrustedCache extends EventTarget {
   private localGeneration = 0;
   private keys = new Map<string, MemoryKey>();
   private unlockAttempts = new Map<string, number>();
-  private transactions = new Set<IDBTransaction>();
+  private transactions = new Map<IDBTransaction, string>();
   private channel: BroadcastChannel | null = null;
-  private timer: ReturnType<typeof setTimeout> | null = null;
+  private timers = new Map<string, Array<ReturnType<typeof setTimeout>>>();
   private barrier: Promise<void> = Promise.resolve();
   private deletionLocks = new Set<string>();
   private activeServerDeletions = new Set<string>();
@@ -100,9 +103,9 @@ export class TrustedCache extends EventTarget {
   lock() {
     this.localGeneration++;
     this.keys.clear();
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = null;
-    for (const tx of this.transactions) {
+    for (const slotTimers of this.timers.values()) slotTimers.forEach(clearTimeout);
+    this.timers.clear();
+    for (const tx of this.transactions.keys()) {
       try { tx.abort(); } catch { /* The transaction may already have completed. */ }
     }
     this.dispatchEvent(new Event('locked'));
@@ -191,10 +194,12 @@ export class TrustedCache extends EventTarget {
 
   close() { this.lock(); this.channel?.close(); this.channel = null; window.removeEventListener('pagehide', this.hide); }
 
-  private track = (tx: IDBTransaction) => {
-    this.transactions.add(tx);
-    return () => this.transactions.delete(tx);
-  };
+  private trackFor(auth: Authorized) {
+    return (tx: IDBTransaction) => {
+      this.transactions.set(tx, auth.key.slot);
+      return () => this.transactions.delete(tx);
+    };
+  }
 
   private async namespaceState(namespace: string): Promise<NamespaceState | undefined> {
     return cacheTransaction<NamespaceState | undefined>(this.databaseName, 'readonly', (tx, done) => {
@@ -249,29 +254,65 @@ export class TrustedCache extends EventTarget {
     if (latestState?.pendingDeletionIds?.length) throw new CacheError('LOCKED');
     if ((latestState?.generation ?? 0) !== persistedGeneration) throw new CacheError('STALE_OPERATION');
     if (generation !== this.localGeneration || this.unlockAttempts.get(keySlot) !== attempt) throw new CacheError('STALE_OPERATION');
-    this.keys.set(keySlot, { key, id: grant.key_id, version: grant.key_epoch, deadline, wallDeadline, generation: persistedGeneration, recoveryGeneration });
+    this.keys.set(keySlot, { key, slot: keySlot, id: grant.key_id, version: grant.key_epoch, deadline, wallDeadline, generation: persistedGeneration, recoveryGeneration });
     this.activeServerDeletions.clear();
-    this.scheduleExpiry();
+    this.scheduleExpiry(keySlot);
     this.dispatchEvent(new Event('unlocked'));
   }
 
-  private scheduleExpiry() {
-    if (this.timer) clearTimeout(this.timer);
-    const deadline = Math.min(...[...this.keys.values()].map(key => key.deadline));
-    this.timer = setTimeout(() => this.lock(), Math.max(0, Math.min(deadline - performance.now(), 2_147_483_647)));
+  /** Each purpose keeps its own window: a warning before it closes, then only that key is dropped. */
+  private scheduleExpiry(keySlot: string) {
+    this.timers.get(keySlot)?.forEach(clearTimeout);
+    const key = this.keys.get(keySlot);
+    if (!key) { this.timers.delete(keySlot); return; }
+    const remaining = key.deadline - performance.now();
+    const delay = (ms: number) => Math.max(0, Math.min(ms, 2_147_483_647));
+    const warnAt = remaining - Math.min(EXPIRY_WARNING_MS, remaining / 2);
+    this.timers.set(keySlot, [
+      setTimeout(() => { if (this.keys.get(keySlot) === key) this.dispatchEvent(new CustomEvent<CacheExpiryDetail>('expiring', { detail: this.expiryDetail(keySlot, key) })); }, delay(warnAt)),
+      setTimeout(() => { if (this.keys.get(keySlot) === key) this.expire(keySlot); }, delay(remaining)),
+    ]);
+  }
+
+  private expiryDetail(keySlot: string, key: MemoryKey): CacheExpiryDetail {
+    const [scope, classSessionId] = JSON.parse(keySlot) as [CacheScope, string | null];
+    return { scope, classSessionId, expiresAt: key.wallDeadline };
+  }
+
+  /** Expiry stops decryption and editing for one purpose only; ciphertext in IndexedDB is kept. */
+  private expire(keySlot: string) {
+    const key = this.keys.get(keySlot);
+    if (!key) return;
+    this.keys.delete(keySlot);
+    this.timers.get(keySlot)?.forEach(clearTimeout);
+    this.timers.delete(keySlot);
+    for (const [tx, owner] of this.transactions) {
+      if (owner !== keySlot) continue;
+      try { tx.abort(); } catch { /* The transaction may already have completed. */ }
+    }
+    this.dispatchEvent(new CustomEvent<CacheExpiryDetail>('expired', { detail: this.expiryDetail(keySlot, key) }));
+  }
+
+  /** Purposes that currently hold a key, with their wall-clock deadlines. */
+  unlockedScopes(): CacheExpiryDetail[] {
+    return [...this.keys.entries()].map(([keySlot, key]) => this.expiryDetail(keySlot, key));
   }
 
   private authorized(scope: CacheScope, classroom: string | null): Authorized {
     this.enabled(scope);
-    const key = this.keys.get(slot(scope, classroom));
+    const keySlot = slot(scope, classroom);
+    const key = this.keys.get(keySlot);
     if (!this.identity || !key) throw new CacheError('LOCKED');
-    if (performance.now() >= key.deadline || Date.now() >= key.wallDeadline) { this.lock(); throw new CacheError('LOCKED'); }
+    if (performance.now() >= key.deadline || Date.now() >= key.wallDeadline) { this.expire(keySlot); throw new CacheError('LOCKED'); }
     return { localGeneration: this.localGeneration, namespace: namespaceOf(this.identity), identity: { ...this.identity }, key };
   }
 
   private check(auth: Authorized) {
     if (auth.localGeneration !== this.localGeneration || !this.identity || namespaceOf(this.identity) !== auth.namespace) throw new CacheError('STALE_OPERATION');
-    if (performance.now() >= auth.key.deadline || Date.now() >= auth.key.wallDeadline) { this.lock(); throw new CacheError('LOCKED'); }
+    if (performance.now() >= auth.key.deadline || Date.now() >= auth.key.wallDeadline) { this.expire(auth.key.slot); throw new CacheError('LOCKED'); }
+    const current = this.keys.get(auth.key.slot);
+    if (!current) throw new CacheError('LOCKED');
+    if (current !== auth.key) throw new CacheError('STALE_OPERATION');
   }
 
   private guardNamespace(tx: IDBTransaction, auth: Authorized, next: () => void, fail: (error: CacheError) => void) {
@@ -494,7 +535,7 @@ export class TrustedCache extends EventTarget {
           };
         };
       }, fail);
-    }, this.track);
+    }, this.trackFor(auth));
     this.check(auth);
     if (existing) {
       if (canonicalize(existing.header) !== canonicalize(header)) throw new CacheError('REVISION_CONFLICT');
@@ -585,7 +626,7 @@ export class TrustedCache extends EventTarget {
           done(value);
         }, fail);
       };
-    }, this.track);
+    }, this.trackFor(auth));
     let record: CipherRecord | null;
     try { record = await loadRecord(snapshot.scope === 'learning' ? 'readwrite' : 'readonly'); }
     catch (error) {
@@ -619,7 +660,7 @@ export class TrustedCache extends EventTarget {
     const plain = await this.decrypt(record, auth);
     try {
       this.requireRecordAuthority(record.header, plain);
-      await cacheTransaction<void>(this.databaseName, 'readonly', (tx, done, fail) => this.guard(tx, auth, record.header, () => done(), fail), this.track);
+      await cacheTransaction<void>(this.databaseName, 'readonly', (tx, done, fail) => this.guard(tx, auth, record.header, () => done(), fail), this.trackFor(auth));
       this.check(auth);
       return plain;
     } catch (error) { plain.fill(0); throw error; }
@@ -631,7 +672,7 @@ export class TrustedCache extends EventTarget {
       this.guardNamespace(tx, auth, () => {
         const request = tx.objectStore('metadata').index('pool').getAll([auth.namespace, scope]);
         request.onsuccess = () => done((request.result as CacheMetadata[]).filter(value => scope !== 'recording_recovery' || value.header.ancestry.classSessionId === classroom));
-      }, fail), this.track);
+      }, fail), this.trackFor(auth));
     const result: CacheWrite[] = [];
     for (const record of records) {
       try {
@@ -681,7 +722,7 @@ export class TrustedCache extends EventTarget {
           deleteCacheRecord(tx, value.id); done();
         }, fail);
       };
-    }, this.track);
+    }, this.trackFor(auth));
     this.check(auth);
   }
 
@@ -814,7 +855,7 @@ export class TrustedCache extends EventTarget {
       this.guardNamespace(tx, auth, () => {
         const request = tx.objectStore('metadata').index('pool').getAll([auth.namespace, 'drafts']);
         request.onsuccess = () => done((request.result as CacheMetadata[]).map(value => structuredClone(value.header)));
-      }, fail), this.track);
+      }, fail), this.trackFor(auth));
     this.check(auth);
     return references;
   }
@@ -879,7 +920,7 @@ export class TrustedCache extends EventTarget {
           putCacheRecord(tx, replacement); done();
         };
       }, fail);
-    }, this.track);
+    }, this.trackFor(auth));
     this.check(auth);
   }
 
@@ -940,7 +981,7 @@ export class TrustedCache extends EventTarget {
       const range = IDBKeyRange.bound([...prefix, 0, 0], [...prefix, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]);
       const request = tx.objectStore('metadata').index('objectVersion').openCursor(range, 'prev');
       request.onsuccess = () => done((request.result?.value as CacheMetadata | undefined) ?? null);
-    }, this.track);
+    }, this.trackFor(auth));
     this.check(auth);
     return current ? this.read(current.header, classSessionId) : null;
   }
