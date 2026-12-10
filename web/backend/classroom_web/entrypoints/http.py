@@ -104,7 +104,9 @@ def failure(error,request_id):
         headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
 
 
-def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admission=None,cache=None,media=None,media_spool_directory=None,billing=None,billing_admin=None,qa=None,review=None,deletion=None,capture=None,sync=None,portable=None,portable_transfers=None,portable_jobs=None,asr=None,asr_worker=None,filetrans=None,filetrans_worker=None,operations=None,classroom=False,catalog=None):
+def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admission=None,cache=None,media=None,media_spool_directory=None,billing=None,billing_admin=None,qa=None,review=None,deletion=None,capture=None,sync=None,portable=None,portable_transfers=None,portable_jobs=None,asr=None,asr_worker=None,filetrans=None,filetrans_worker=None,operations=None,classroom=False,catalog=None,trust_device=False,account_deletion=False):
+    if account_deletion and (deletion is None or deletion.auth is not auth):
+        raise ValueError('account deletion requires the shared authenticated deletion service')
     parsed=urlsplit(origin)
     if parsed.scheme!='https' or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:raise ValueError('one exact HTTPS origin is required')
     if contract.get('info', {}).get('version') != '0.5.0':
@@ -293,6 +295,9 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         if path == '/imports/preview' and portable is not None:
             return portable.preview(ctx, key, body)
         if path in sync_paths:return sync.dispatch(operation_id,ctx,body,key,params)
+        if path=='/me/devices/trust':return auth.trust_device(ctx,body,key)
+        if path=='/me/deletion-preview':return AuthReply(deletion.preview(ctx,'account',None))
+        if path=='/me/delete':return AuthReply(deletion.submit_account(ctx,key,body))
         if path in deletion_routes:return deletion.handle(path,method,ctx,body,key,params)
         if path in review_paths:
             return review.dispatch(operation_id,ctx,body,key,params,billing_fallback=billing)
@@ -319,6 +324,8 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         if path=='/auth/reauth':
             if body['operation']['purpose'].startswith('admin'):
                 return auth.reauthenticate(ctx,body,admin_reauth=billing_admin)
+            if body['operation']['purpose'] in ('trustDevice','deleteAccount'):
+                return auth.reauthenticate(ctx,body,trust_device=trust_device,account_deletion=account_deletion)
             return auth.reauthenticate(ctx,body)
         if path in changes:return auth.change(ctx,body,key,changes[path])
         if path.startswith('/me/sessions/') and path.endswith('/revoke'):return auth.change(ctx,body,key,'revokeSession',target_id=params['session_id'])
@@ -372,6 +379,8 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         admin_paths.update(('/admin/users', '/admin/users/{user_id}', '/admin/invitations', '/admin/invitations/{invitation_id}/revoke',
                             '/admin/invitations/{invitation_id}/reissue'))
     selected.update(admin_paths)
+    if trust_device:selected.add('/me/devices/trust')
+    if account_deletion:selected.update(('/me/deletion-preview','/me/delete'))
     selected.update(deletion_routes)
     if cache is not None:
         selected.add('/me/cache-unlock')
@@ -448,7 +457,7 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                             if not 1 <= len(value) <= 512:
                                 raise AuthRejected('VALIDATION_FAILED', 422)
                             params[name] = value
-                if (path in ('/me/quota','/admin/switches','/admin/users/{user_id}/quota') or path in deletion_routes) and method=='get' and request.url.query:
+                if (path in ('/me/deletion-preview','/me/quota','/admin/switches','/admin/users/{user_id}/quota') or path in deletion_routes) and method=='get' and request.url.query:
                     raise AuthRejected('VALIDATION_FAILED',422)
                 if path=='/admin/usage':
                     pairs=list(request.query_params.multi_items())

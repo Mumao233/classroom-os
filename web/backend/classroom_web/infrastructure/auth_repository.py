@@ -10,7 +10,7 @@ from .auth_deadlines import remaining
 
 VERIFIER={'locate_auth','verify_auth','verify_factor'}
 SESSION={'validate_session','establish_session','protocol_context','revoke_session','issue_reauth',
-         'apply_account_change','manage_email_action','list_security_context','redeem_auto_recovery',
+         'trust_current_device','apply_account_change','manage_email_action','list_security_context','redeem_auto_recovery',
          'manage_ws_ticket','authentication_budget','issue_control_reauth','verify_control_bridge','queue_auth_mail'}
 
 

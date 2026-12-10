@@ -206,7 +206,7 @@ class AuthService:
         self._need(self._call('revoke_session',dict(token_hash=digest('session',ctx.session),audit_id=str(uuid4()))))
         return AuthReply({})
 
-    def reauthenticate(self,ctx,body,*,admin_reauth=_CONFIGURED_ADMIN_REAUTH):
+    def reauthenticate(self,ctx,body,*,admin_reauth=_CONFIGURED_ADMIN_REAUTH,trust_device=False,account_deletion=False):
         s=self.require_csrf(ctx,'session');operation=body['operation'];purpose=operation['purpose']
         # Direct callers use the service default. Each HTTP app supplies its mounted consumer, including None.
         admin_handler = self.admin_reauth if admin_reauth is _CONFIGURED_ADMIN_REAUTH else admin_reauth
@@ -217,7 +217,7 @@ class AuthService:
                 raise AuthRejected('SERVICE_DISABLED', 503)
             admin_handler.validate_operation(s['owner_id'], operation)
         # Unsupported cross-package/control operations remain explicitly closed.
-        if purpose in ('trustDevice','deleteAccount') or (purpose.startswith('student_recovery_') and self.control_deployment_id is None):raise AuthRejected('SERVICE_DISABLED',503)
+        if (purpose=='trustDevice' and not trust_device) or (purpose=='deleteAccount' and not account_deletion) or (purpose.startswith('student_recovery_') and self.control_deployment_id is None):raise AuthRejected('SERVICE_DISABLED',503)
         row=self._need(self._call('locate_auth',dict(lookup='session',token_hash=digest('session',ctx.session)),verifier=True))
         self.check_current_password(row,body['password'],ctx.source)
         commitment=self.crypto.commitment('operation',operation)
@@ -234,6 +234,17 @@ class AuthService:
         token=random_token();value=self._need(self._call('issue_reauth',dict(token_hash=digest('session',ctx.session),proof_hash=proof,id=str(uuid4()),reauth_hash=digest('reauth',token),
             purpose=purpose,target_kind=operation['target']['kind'],target_id=operation['target']['id'],commitment=commitment,operation_key=operation['candidate_parameters']['idempotency_key'])))
         return AuthReply(dict(reauth_token=token,expires_at=value['expires_at']))
+
+    def bound_proof(self,ctx,body,key,purpose,kind,target):
+        if not ctx.reauth:raise AuthRejected('REAUTH_REQUIRED',403)
+        operation=dict(purpose=purpose,target=dict(kind=kind,id=str(target)),candidate_parameters=dict(idempotency_key=str(key),body=body))
+        return dict(token_hash=digest('session',ctx.session),reauth_hash=digest('reauth',ctx.reauth),
+                    operation_key=str(key),commitment=self.crypto.commitment('operation',operation))
+
+    def trust_device(self,ctx,body,key):
+        session=self.require_csrf(ctx,'session')
+        payload=self.bound_proof(ctx,body,key,'trustDevice','device',session['device_id'])
+        return AuthReply(self._need(self._call('trust_current_device',dict(payload,device_name=body['device_name']))))
 
     def change(self,ctx,body,key,purpose,*,target_id=None):
         s=self.require_csrf(ctx,'session')

@@ -24,7 +24,7 @@ from classroom_web.infrastructure.review_repository import PgReviewRepository
 from deletion_support import POLICY, SECRET_KEY, deploy, services
 from test_auth_browser import _certificate
 from test_authentication import PASSWORD, auth
-from test_cache_keys import cache, cache_schema, pg
+from test_cache_keys import cache, pg
 from test_pr08b_sync import build_partial_revocation_conflict
 
 
@@ -76,7 +76,7 @@ def test_actual_browser_offline_recovery_conflict_and_deletion(cache, deploy, tm
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
     origin = f'https://127.0.0.1:{port}'
-    app = create_app(auth=cache.a.service, contract=contract, origin=origin,
+    app = create_app(auth=cache.a.service, contract=contract, origin=origin, trust_device=True,
                      cache=cache.service, review=review, sync=sync, deletion=deletion)
     app.add_api_route('/', lambda: HTMLResponse('<!doctype html><title>PR08b actual sync</title>'), methods=['GET'])
     app.add_api_route('/sync.js', lambda: Response((output / 'sync.js').read_bytes(), media_type='text/javascript'), methods=['GET'])
@@ -109,13 +109,7 @@ def test_actual_browser_offline_recovery_conflict_and_deletion(cache, deploy, tm
             process = subprocess.Popen([node, str(ROOT / 'tools/pr08b/formal-browser.mjs')],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env,
                 text=True, encoding='utf-8', start_new_session=os.name != 'nt')
-            ready = process.stdout.readline()
-            assert ready, stderr_path.read_text(encoding='utf-8')
-            device = json.loads(ready)['device_id']
-            with cache.a.pg.admin.begin() as connection:
-                connection.execute(sa.text('UPDATE devices SET trusted=true WHERE owner_id=:owner AND id=:device'),
-                                   {'owner': cache.a.uid, 'device': device})
-            stdout, _ = process.communicate('synthetic device ready\n', timeout=120)
+            stdout, _ = process.communicate(timeout=120)
         assert process.returncode == 0, stderr_path.read_text(encoding='utf-8')
         result = json.loads(stdout.strip().splitlines()[-1])
         assert result['public_contract'] == contract['info']['version']

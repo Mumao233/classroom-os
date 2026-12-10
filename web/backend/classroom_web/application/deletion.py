@@ -27,6 +27,7 @@ from ..domain.deletion import (CATALOG_SCOPES, Clock, DeletionIntent, DeletionPo
 from ..domain.identity import AuthorizationDenied
 from ..domain.media import ObjectUnavailable
 from ..domain.tasks import IdempotencyMismatch
+from ..infrastructure.auth_crypto import digest as token_digest
 from ..infrastructure.auth_deadlines import remaining
 from ..infrastructure.deletion_repository import PgDeletionRepository
 
@@ -103,12 +104,12 @@ class DeletionService:
 
     # -- request path ------------------------------------------------------------
     @contextmanager
-    def transaction(self, ctx, *, write=False):
+    def transaction(self, ctx, *, write=False, account_write=False):
         try:
             if write:
                 self.auth.require_csrf(ctx, 'session')
             principal = self.auth.principal(ctx)
-            with self.database.authorized_transaction(principal, activity=True) as tx:
+            with self.database.authorized_transaction(principal, activity=True, **({'profile_write': True} if account_write else {})) as tx:
                 yield PgDeletionRepository(tx, principal.user_id), principal
         except NotFound:
             raise AuthRejected('NOT_FOUND', 404) from None
@@ -130,6 +131,7 @@ class DeletionService:
         message = canonical(dict(owner=str(principal.user_id), session=str(principal.session_id), scope_type=scope_type,
                                  scope_id=str(scope_id), revision=impact['revision'], sessions=impact['class_session_count'],
                                  bytes=impact['media_bytes'], expires=expires,
+                                 **({'extent': impact['extent']} if scope_type == 'account' else {}),
                                  # Every record as shown: a rename or another move needs a fresh preview.
                                  moved=[[str(room['id']), room['title'], str(room['course_id'])]
                                         for room in impact['moved_class_sessions']]))
@@ -149,9 +151,10 @@ class DeletionService:
             raise AuthRejected('VALIDATION_FAILED', 422)
 
     def preview(self, ctx, scope_type, scope_id):
-        scope = identifier(scope_id)
         with self.transaction(ctx) as (repo, principal):
-            impact = repo.impact(scope_type, scope)
+            scope = principal.user_id if scope_type == 'account' else identifier(scope_id)
+            options = {'session_hash': token_digest('session', ctx.session)} if scope_type == 'account' else {}
+            impact = repo.impact(scope_type, scope, **options)
             expires_at = self.clock.now() + self.policy.confirmation_lifetime
             expires = int(expires_at.timestamp())
             value = dict(scope_type=scope_type, scope_id=str(scope), revision=impact['revision'],
@@ -242,6 +245,29 @@ class DeletionService:
             # Committed: access stays revoked. Only the confirmed detail is refused.
             raise AuthRejected('STORAGE_UNAVAILABLE', 503) from None
 
+    def submit_account(self, ctx, key, body):
+        if not self.ready:
+            raise AuthRejected('SERVICE_DISABLED', 503)
+        key = identifier(key)
+        if key.version != 4:
+            raise AuthRejected('VALIDATION_FAILED', 422)
+        with self.transaction(ctx, write=True, account_write=True) as (repo, principal):
+            owner = principal.user_id
+            proof = self.auth.bound_proof(ctx, body, key, 'deleteAccount', 'account', owner)
+            repo.tx.receipts.lock_and_get('deleteAccount', key, proof['commitment'])
+            intent = DeletionIntent.for_scope(owner, 'account', owner)
+            repo.lock(intent)
+            impact = repo.impact('account', owner, session_hash=proof['token_hash'])
+            if impact['revision'] != body['base_revision']:
+                raise AuthRejected('REVISION_CONFLICT', 409)
+            self._confirm(principal, 'account', owner, impact, body['confirmation_token'])
+            if not repo.confirm_account(proof):
+                raise AuthRejected('REAUTH_REQUIRED', 403)
+            try:
+                return deletion_dto(self.erase_account(OwnerContext(owner), repo=repo, receipt=(key, proof['commitment'])))
+            except (LedgerUnavailable, LedgerCorrupt, LedgerConflict):
+                raise AuthRejected('STORAGE_UNAVAILABLE', 503) from None
+
     def status(self, ctx, deletion_id):
         with self.transaction(ctx) as (repo, _):
             row = repo.request(identifier(deletion_id))
@@ -275,9 +301,8 @@ class DeletionService:
         with self.database.transaction(OwnerContext(intent.owner_id)) as tx:
             PgDeletionRepository(tx, intent.owner_id).apply(intent, generation, self.settle_seconds)
 
-    def erase_account(self, owner: OwnerContext):
-        """Internal account erasure port. No HTTP route reaches it in this package:
-        deleteAccount re-authentication remains disabled until it is separately approved.
+    def erase_account(self, owner: OwnerContext, *, repo=None, receipt=None):
+        """Ledger-first account erasure; authenticated callers supply their locked transaction.
 
         Unlike other scopes there is no local-only revocation: a sealed account could not
         retry, so an unavailable ledger leaves the account untouched and raises.
@@ -290,6 +315,9 @@ class DeletionService:
         except (LedgerCorrupt, LedgerConflict):
             self._close()
             raise
+        if repo is not None:
+            repo.remember('deleteAccount', receipt[0], receipt[1], intent.request_id)
+            return repo.apply(intent, generation, self.settle_seconds)
         try:
             self._apply(intent, generation)
         except InactiveOwner:

@@ -77,13 +77,33 @@ class PgDeletionRepository:
         return courses, tuple(self.execute(
             f'SELECT s.id FROM class_sessions s WHERE s.owner_id=:owner AND {where} ORDER BY s.id', scope=scope_id).scalars())
 
-    def impact(self, scope_type, scope_id, *, lock=False):
+    def confirm_account(self, proof):
+        return self.execute('SELECT classroom_web_confirm_account_erasure(CAST(:proof AS jsonb))',
+                            proof=json.dumps(proof)).scalar_one()
+
+    def impact(self, scope_type, scope_id, *, lock=False, session_hash=None):
         """Current version and extent of a deletion; raises NotFound or Gone like any read.
 
         With ``lock`` the target, its descendants and their media stay locked until the
         transaction ends, so the confirmed version and extent are what gets revoked:
         an edit, a move, a new classroom or a new upload has to wait.
         """
+        if scope_type == 'account':
+            if scope_id != self.owner_id:
+                raise NotFound()
+            revision = self.execute("SELECT (classroom_web_catalog_me(:token)->>'revision')::bigint",
+                                    token=session_hash).scalar_one()
+            if revision is None:
+                raise NotFound()
+            return dict(self.execute(f'''WITH scope AS (
+                SELECT 'semester' AS kind,id,0 AS bytes FROM semesters WHERE owner_id=:owner AND deleted_at IS NULL
+                UNION ALL SELECT 'course',id,0 FROM courses WHERE owner_id=:owner AND deleted_at IS NULL
+                UNION ALL SELECT 'session',id,0 FROM class_sessions WHERE owner_id=:owner AND deleted_at IS NULL
+                UNION ALL SELECT 'media',id,size_bytes FROM media_assets WHERE owner_id=:owner AND status IN {_LIVE})
+                SELECT count(*) FILTER(WHERE kind='session') AS class_session_count,
+                  coalesce(sum(bytes),0)::bigint AS media_bytes,
+                  encode(sha256(convert_to(coalesce(string_agg(kind||id::text||':'||bytes::text,',' ORDER BY kind,id),''),'UTF8')),'hex') AS extent FROM scope''').mappings().one(),
+                        revision=revision, moved_class_sessions=())
         if scope_type == 'semester':
             resource = Resource.SEMESTER
             sessions = '''s.course_id IN (SELECT c.id FROM courses c WHERE c.owner_id=:owner AND c.semester_id=:scope)'''
