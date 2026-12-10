@@ -38,6 +38,8 @@ export interface SyncCache extends EventTarget {
   applyDeletion(notice: DeletionNotice, options: { retainDrafts: true; completeFence?: boolean }): Promise<void>;
   /** Purposes that currently hold a key and their wall-clock deadlines (TrustedCache provides it). */
   unlockedScopes?(): Array<{ scope: string; classSessionId: string | null; expiresAt: number }>;
+  /** Closes one purpose's window and leaves the others open (TrustedCache provides it). */
+  closeScope?(scope: 'drafts' | 'learning'): void;
 }
 
 export class SyncError extends Error {
@@ -76,6 +78,8 @@ export class OfflineSyncRuntime extends EventTarget {
   private unlocked = false;
   private scopes = new Set<'drafts' | 'learning'>();
   private learningEpoch = 0;
+  /** Counts draft windows that closed on their own, so work they interrupted is not mistaken for lost authority. */
+  private draftExpiries = 0;
   private epoch = 0;
   private closing = false;
   private refreshInProgress = false;
@@ -116,11 +120,12 @@ export class OfflineSyncRuntime extends EventTarget {
       this.scopes.delete('learning');
       this.learningEpoch++;
     } else if (detail?.scope === 'drafts' && this.scopes.has('drafts')) {
+      // Draft work in flight stops here. Server authority (verified revisions, protected documents) still
+      // backs the open learning window, so it is kept.
       this.epoch++;
+      this.draftExpiries++;
       this.unlocked = false;
       this.scopes.delete('drafts');
-      this.exactAuthority.clear();
-      this.protectedDocuments.clear();
       this.rows.clear();
       this.bindings.clear();
       this.resolutionOutcomes.clear();
@@ -153,6 +158,33 @@ export class OfflineSyncRuntime extends EventTarget {
     return { unlocked: this.unlocked, unlockedScopes: [...this.scopes], cursor: this.cursor, pending: structuredClone([...this.rows.values()]) };
   }
 
+  /**
+   * The learning reference of one review document as the last authority snapshot describes it: its revision,
+   * its ancestry from the parent chain, and the content revision to cache or read (the adopted one by default).
+   * Null while learning is locked or the snapshot does not list the document.
+   */
+  reviewReference(documentId: string, contentRevisionId?: string | null): LearningReference | null {
+    const projection = this.projections.get(documentId);
+    if (!this.scopes.has('learning') || projection?.object_type !== 'review_document') return null;
+    const content = contentRevisionId ?? projection.adopted_revision_id;
+    if (!content) return null;
+    return { scope: 'learning', objectType: 'review_document', objectId: documentId, revision: projection.revision, generation: 1, contentRevisionId: content, ancestry: this.ancestryOf(documentId) };
+  }
+
+  /** Semester, course and classroom above an object, from the parent chain of the last authority snapshot. */
+  ancestryOf(objectId: string): CacheAncestry {
+    const ancestry: CacheAncestry = { semesterId: null, courseId: null, classSessionId: null };
+    const seen = new Set<string>();
+    for (let parent = this.projections.get(objectId)?.parent_id ?? null; parent && !seen.has(parent); parent = this.projections.get(parent)?.parent_id ?? null) {
+      seen.add(parent);
+      const kind = this.projections.get(parent)?.object_type;
+      if (kind === 'class_session') ancestry.classSessionId = parent;
+      else if (kind === 'course') ancestry.courseId = parent;
+      else if (kind === 'semester') ancestry.semesterId = parent;
+    }
+    return ancestry;
+  }
+
   /** Open offline windows of this runtime's purposes, for display. */
   windows(): Array<{ scope: 'drafts' | 'learning'; expiresAt: number }> {
     return (this.cache.unlockedScopes?.() ?? []).flatMap(window =>
@@ -173,20 +205,22 @@ export class OfflineSyncRuntime extends EventTarget {
     this.enabled();
     if (this.refreshInProgress) throw new SyncError('SYNC_BUSY');
     this.refreshInProgress = true;
-    this.identity = this.options.identity?.();
-    this.cache.lock();
+    // An open learning window of the same session survives a draft unlock; anything else starts from a clean lock.
+    const keepLearning = this.scopes.has('learning') && !!this.cache.closeScope
+      && (!this.options.identity || this.options.identity() === this.identity);
+    if (!keepLearning) { this.identity = this.options.identity?.(); this.cache.lock(); }
     try {
       if (this.flushing) await this.flushing.catch(() => undefined);
       if (this.polling) await this.polling;
-      try { await this.refreshAuthority(); }
-      catch (error) { if (errorCode(error) !== 'CURSOR_EXPIRED') throw error; await this.refreshAuthority(); }
+      try { await this.refreshAuthority(keepLearning); }
+      catch (error) { if (errorCode(error) !== 'CURSOR_EXPIRED') throw error; await this.refreshAuthority(keepLearning); }
       const epoch = this.epoch;
       await this.cache.unlockScope('drafts', password, mfaCode);
       this.sameEpoch(epoch);
       this.unlocked = true;
       this.scopes.add('drafts');
       await this.restore();
-    } catch (error) { this.cache.lock(); throw error; }
+    } catch (error) { if (keepLearning) this.cache.closeScope!('drafts'); else this.cache.lock(); throw error; }
     finally { this.refreshInProgress = false; }
   }
 
@@ -196,6 +230,7 @@ export class OfflineSyncRuntime extends EventTarget {
     if (this.refreshInProgress) throw new SyncError('SYNC_BUSY');
     this.refreshInProgress = true;
     if (!this.scopes.size) this.identity = this.options.identity?.();
+    const keepDrafts = this.scopes.has('drafts') && !!this.cache.closeScope;
     try {
       if (this.flushing) await this.flushing;
       if (this.polling) await this.polling;
@@ -205,7 +240,7 @@ export class OfflineSyncRuntime extends EventTarget {
       this.sameEpoch(epoch);
       this.scopes.add('learning');
       this.changed();
-    } catch (error) { this.cache.lock(); throw error; }
+    } catch (error) { if (keepDrafts) this.cache.closeScope!('learning'); else this.cache.lock(); throw error; }
     finally { this.refreshInProgress = false; }
   }
 
@@ -771,9 +806,12 @@ export class OfflineSyncRuntime extends EventTarget {
   pollChanges(): Promise<void> {
     if (this.polling) return this.polling;
     if (!this.scopes.size || !this.cursor || this.flushing || this.refreshInProgress || this.closing) return Promise.resolve();
+    const expiries = this.draftExpiries;
     this.polling = this.consumeChanges(this.cursor).then(async () => {
       if (this.scopes.size && this.metadataDirty) await this.refreshChangedMetadata();
     }).catch(error => {
+      // The draft window closed under this poll: the other purpose stays open and the next poll resumes from the cursor.
+      if (errorCode(error) === 'LOCKED' && expiries !== this.draftExpiries && this.scopes.size) return;
       // A transport outage retains the existing deadline. Definitive failures require a fresh unlock.
       if (!['STORAGE_UNAVAILABLE', 'RESULT_UNKNOWN'].includes(errorCode(error))) this.cache.lock();
     }).finally(() => { this.polling = null; });

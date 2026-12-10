@@ -178,15 +178,20 @@ function Content(host: WorkspaceHost) {
     wasOnline.current = online;
   }, [online]);
   // INT-7: one offline runtime per session, kept while the user moves between pages.
-  const [offline] = useState(() => OFFLINE_ENABLED ? client.createOfflineSync({ enabled: true }) : null);
-  useEffect(() => () => offline?.close(), [offline]);
+  const [offline, setOffline] = useState<OfflineSyncRuntime | null>(null);
+  useEffect(() => {
+    if (!OFFLINE_ENABLED) return;
+    const runtime = client.createOfflineSync({ enabled: true });
+    setOffline(runtime);
+    return () => { setOffline(current => current === runtime ? null : current); runtime.close(); };
+  }, [client]);
   const adminReauth = useMemo(() => createHttpAdminReauth(api, () => session.user.role === 'admin' ? session.user.id : null), [api, session.user.role, session.user.id]);
 
   const appData: AppData = {
     api, accountKey, online, now: () => Date.now(),
     capture: { active: bound?.active === true, classSessionId: bound?.active ? bound.classId : null, title: null },
     localRisk: null, dataSourceLabel: null, accountPath: ACCOUNT_PATH,
-    classroom, revocation, adminReauth,
+    classroom, revocation, adminReauth, offline,
   };
   return <AppDataProvider value={appData}><Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>{security}{offline && <OfflinePanel runtime={offline} online={online}/>}</SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} /></AppDataProvider>;
 }

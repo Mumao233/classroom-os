@@ -895,4 +895,52 @@ describe('INT-7 per-purpose expiry', () => {
       f.cache.dispatchEvent(new CustomEvent('expiring', { detail: { scope, classSessionId: null, expiresAt: Date.now() } }));
     expect(seen).toEqual(['drafts']);
   });
+
+  const closable = () => {
+    const f = fixture();
+    (f.cache as SyncCache).closeScope = scope => { f.cache.events.push(`close:${scope}`); expire(f.cache, scope); };
+    return f;
+  };
+
+  it('INT-7: a closed draft window keeps the revision authority behind open learning content', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    const reference: LearningReference = { scope: 'learning', objectType: 'review_document', objectId: id(100), revision: 1, generation: 1, contentRevisionId: id(800), ancestry };
+    await f.runtime.cacheLearning(reference, async () => ({ objectId: id(100), revision: 1, contentRevisionId: id(800), bytes: new TextEncoder().encode('note') }));
+    expire(f.cache, 'drafts');
+    // Offline now: a second revision check would fail.
+    f.transport.reviewRevision = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+    expect(new TextDecoder().decode((await f.runtime.readLearning(reference))!)).toBe('note');
+  });
+
+  it('INT-7: a draft window closing under a poll leaves learning open', async () => {
+    const f = fixture();
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    const locks = f.cache.events.filter(event => event === 'lock').length;
+    f.transport.changes = async () => { expire(f.cache, 'drafts'); return { items: [], next_cursor: 'after', has_more: false }; };
+    await f.runtime.pollChanges();
+    expect(f.cache.events.filter(event => event === 'lock').length).toBe(locks);
+    expect(f.runtime.snapshot().unlockedScopes).toEqual(['learning']);
+  });
+
+  it('INT-7: unlocking drafts keeps an open learning window, and a refused draft unlock closes only drafts', async () => {
+    const f = closable();
+    await f.runtime.unlockLearning('');
+    const locks = f.cache.events.filter(event => event === 'lock').length;
+    await f.runtime.unlock('');
+    expect(f.runtime.snapshot().unlockedScopes.sort()).toEqual(['drafts', 'learning']);
+    f.cache.unlockScope = async () => { throw new SyncError('REAUTH_REQUIRED'); };
+    await expect(f.runtime.unlock('')).rejects.toMatchObject({ code: 'REAUTH_REQUIRED' });
+    expect(f.runtime.snapshot().unlockedScopes).toEqual(['learning']);
+    expect(f.cache.events.filter(event => event === 'lock').length).toBe(locks);
+    expect(f.cache.events).toContain('close:drafts');
+  });
+
+  it('INT-7: a refused learning unlock closes only learning', async () => {
+    const f = closable();
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    f.cache.unlockScope = async () => { throw new SyncError('REAUTH_REQUIRED'); };
+    await expect(f.runtime.unlockLearning('')).rejects.toMatchObject({ code: 'REAUTH_REQUIRED' });
+    expect(f.runtime.snapshot()).toMatchObject({ unlocked: true, unlockedScopes: ['drafts'] });
+  });
 });

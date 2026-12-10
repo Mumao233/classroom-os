@@ -270,7 +270,7 @@ export class TrustedCache extends EventTarget {
     const warnAt = remaining - Math.min(EXPIRY_WARNING_MS, remaining / 2);
     this.timers.set(keySlot, [
       setTimeout(() => { if (this.keys.get(keySlot) === key) this.dispatchEvent(new CustomEvent<CacheExpiryDetail>('expiring', { detail: this.expiryDetail(keySlot, key) })); }, delay(warnAt)),
-      setTimeout(() => { if (this.keys.get(keySlot) === key) this.expire(keySlot); }, delay(remaining)),
+      setTimeout(() => this.expire(keySlot, key), delay(remaining)),
     ]);
   }
 
@@ -280,9 +280,9 @@ export class TrustedCache extends EventTarget {
   }
 
   /** Expiry stops decryption and editing for one purpose only; ciphertext in IndexedDB is kept. */
-  private expire(keySlot: string) {
-    const key = this.keys.get(keySlot);
-    if (!key) return;
+  /** Closes one purpose's window, but only while `key` still occupies the slot: a stale reader never closes a renewed lease. */
+  private expire(keySlot: string, key: MemoryKey | undefined = this.keys.get(keySlot)) {
+    if (!key || this.keys.get(keySlot) !== key) return;
     this.keys.delete(keySlot);
     this.timers.get(keySlot)?.forEach(clearTimeout);
     this.timers.delete(keySlot);
@@ -292,6 +292,9 @@ export class TrustedCache extends EventTarget {
     }
     this.dispatchEvent(new CustomEvent<CacheExpiryDetail>('expired', { detail: this.expiryDetail(keySlot, key) }));
   }
+
+  /** Closes one purpose's window now, as if it had expired; the other purposes stay open. */
+  closeScope(scope: CacheScope, classroom: string | null = null) { this.expire(slot(scope, classroom)); }
 
   /** Purposes that currently hold a key, with their wall-clock deadlines. */
   unlockedScopes(): CacheExpiryDetail[] {
@@ -303,16 +306,16 @@ export class TrustedCache extends EventTarget {
     const keySlot = slot(scope, classroom);
     const key = this.keys.get(keySlot);
     if (!this.identity || !key) throw new CacheError('LOCKED');
-    if (performance.now() >= key.deadline || Date.now() >= key.wallDeadline) { this.expire(keySlot); throw new CacheError('LOCKED'); }
+    if (performance.now() >= key.deadline || Date.now() >= key.wallDeadline) { this.expire(keySlot, key); throw new CacheError('LOCKED'); }
     return { localGeneration: this.localGeneration, namespace: namespaceOf(this.identity), identity: { ...this.identity }, key };
   }
 
   private check(auth: Authorized) {
     if (auth.localGeneration !== this.localGeneration || !this.identity || namespaceOf(this.identity) !== auth.namespace) throw new CacheError('STALE_OPERATION');
-    if (performance.now() >= auth.key.deadline || Date.now() >= auth.key.wallDeadline) { this.expire(auth.key.slot); throw new CacheError('LOCKED'); }
     const current = this.keys.get(auth.key.slot);
     if (!current) throw new CacheError('LOCKED');
     if (current !== auth.key) throw new CacheError('STALE_OPERATION');
+    if (performance.now() >= auth.key.deadline || Date.now() >= auth.key.wallDeadline) { this.expire(auth.key.slot, auth.key); throw new CacheError('LOCKED'); }
   }
 
   private guardNamespace(tx: IDBTransaction, auth: Authorized, next: () => void, fail: (error: CacheError) => void) {

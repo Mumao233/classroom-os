@@ -1,7 +1,8 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { Link } from 'react-router';
 import type { OfflineSyncRuntime } from '../sync/runtime';
-import { ConflictRecoveryList } from '../sync/ConflictPanel';
+import { ConflictPanel, ConflictRecoveryList } from '../sync/ConflictPanel';
+import { useOfflineState } from '../features/offline-review';
 import { Button, Input, Panel, StatusBadge } from '../ui';
 
 /** INT-7: off unless the build enables it for a deployment whose server has trusted devices and cache keys on. */
@@ -9,7 +10,7 @@ export const OFFLINE_ENABLED = import.meta.env.VITE_OFFLINE === 'enabled';
 
 type Purpose = 'drafts' | 'learning';
 const LABEL: Record<Purpose, string> = { drafts: '草稿', learning: '学习缓存' };
-type Notice = { kind: 'expiring' | 'expired'; scope: Purpose } | null;
+type Notice = { kind: 'expiring' | 'expired'; scope: Purpose } | { kind: 'reconnect' } | null;
 
 const failure = (error: unknown) => {
   const code = (error as { code?: string }).code;
@@ -20,6 +21,7 @@ const failure = (error: unknown) => {
   if (code === 'LOCKED') return '登录状态已变化，请重新登录后再解锁。';
   return '暂时无法解锁，请联网后重试。';
 };
+const STATE: Record<string, string> = { local_only: '待提交', syncing: '正在提交', synced: '已提交', conflict: '有冲突', failed: '提交失败', restricted: '无权提交' };
 const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
 /** Re-renders on runtime changes and once a minute, so the remaining time stays current. */
@@ -41,15 +43,25 @@ export function OfflineNotice({ runtime, accountPath, className }: { runtime: Of
       if (scope === 'drafts' || scope === 'learning') setNotice({ kind, scope });
     };
     const expiring = listen('expiring'), expired = listen('expired');
+    // Reconnecting locks every window. Drafts saved offline wait, encrypted, until drafts are unlocked again.
+    let waiting = false;
+    const change = () => { waiting = runtime.snapshot().pending.length > 0; };
+    const locked = () => { if (waiting) setNotice({ kind: 'reconnect' }); waiting = false; };
     runtime.addEventListener('expiring', expiring);
     runtime.addEventListener('expired', expired);
-    return () => { runtime.removeEventListener('expiring', expiring); runtime.removeEventListener('expired', expired); };
+    runtime.addEventListener('change', change);
+    runtime.addEventListener('locked', locked);
+    return () => {
+      runtime.removeEventListener('expiring', expiring); runtime.removeEventListener('expired', expired);
+      runtime.removeEventListener('change', change); runtime.removeEventListener('locked', locked);
+    };
   }, [runtime]);
   if (!notice) return null;
-  const text = notice.kind === 'expiring'
+  const text = notice.kind === 'reconnect' ? '已重新联网。离线保存的修改仍加密保留在本设备，在账号与安全页解锁草稿后会提交。'
+    : notice.kind === 'expiring'
     ? `${LABEL[notice.scope]}的离线使用即将到期。到期后内容仍保留在本设备上，联网重新验证即可继续。`
     : `${LABEL[notice.scope]}的离线使用已到期，已关闭。内容仍保留在本设备上，联网后在账号与安全页重新解锁。`;
-  return <div className={className} role={notice.kind === 'expired' ? 'alert' : 'status'}>
+  return <div className={className} role={notice.kind === 'expiring' ? 'status' : 'alert'}>
     <p>{text} <Link to={accountPath}>前往解锁</Link></p>
     <Button variant="ghost" onClick={() => setNotice(null)}>知道了</Button>
   </div>;
@@ -58,6 +70,7 @@ export function OfflineNotice({ runtime, accountPath, className }: { runtime: Of
 /** Account page section: unlock each purpose for offline use and see when each window closes. */
 export function OfflinePanel({ runtime, online }: { runtime: OfflineSyncRuntime; online: boolean }) {
   const windows = JSON.parse(useWindows(runtime)) as Array<{ scope: Purpose; expiresAt: number }>;
+  const pending = useOfflineState(runtime)?.pending ?? [];
   const [password, setPassword] = useState('');
   const [mfa, setMfa] = useState('');
   const [busy, setBusy] = useState(false);
@@ -71,12 +84,17 @@ export function OfflinePanel({ runtime, online }: { runtime: OfflineSyncRuntime;
       if (scope === 'drafts') await runtime.unlock(password, mfa || undefined);
       else await runtime.unlockLearning(password, mfa || undefined);
       setMessage(`${LABEL[scope]}已解锁。`);
+      // Identity, authority and tombstones were just checked by the unlock: send what was saved offline.
+      if (scope === 'drafts' && runtime.snapshot().pending.length) {
+        try { await runtime.flush(); setMessage('草稿已解锁，离线保存的修改已提交。有冲突的请在下方处理。'); }
+        catch { setMessage('草稿已解锁，但离线修改暂未全部提交。内容仍加密保留，稍后会再试。'); }
+      }
     } catch (error) { setMessage(failure(error)); }
     finally { setPassword(''); setMfa(''); setBusy(false); }
   };
   return <Panel>
     <h2>离线使用</h2>
-    <p>草稿和学习缓存分别解锁。每种内容解锁后，断网时最多继续使用 30 分钟，到期时间各自计算。重新解锁草稿会同时关闭学习缓存，需要的话再解锁一次学习缓存。</p>
+    <p>草稿和学习缓存分别解锁。每种内容解锁后，断网时最多继续使用 30 分钟，到期时间各自计算，一种到期不影响另一种。</p>
     <ul>
       {(['drafts', 'learning'] as const).map(scope => {
         const window = open(scope);
@@ -93,6 +111,14 @@ export function OfflinePanel({ runtime, online }: { runtime: OfflineSyncRuntime;
     </form>
     {!online && <p>解锁需要联网。</p>}
     {message && <p role="status">{message}</p>}
+    {open('drafts') && pending.length > 0 && <>
+      <h3>离线保存的修改</h3>
+      <ul>{pending.map(row => <li key={`${row.reference.objectId}:${row.reference.operationId}`}>
+        {row.reference.objectType === 'personal_revision' ? '个人稿' : '修改'} · {STATE[row.state] ?? row.state}
+        {row.state === 'conflict' && <ConflictPanel runtime={runtime} reference={row.reference} generation={row.reference.generation + 1} />}
+      </li>)}</ul>
+      <Button variant="secondary" disabled={busy || !online} onClick={() => { setMessage(''); void runtime.flush().catch(() => setMessage('暂未全部提交，内容仍加密保留。')); }}>立即提交</Button>
+    </>}
     {open('drafts') && <ConflictRecoveryList runtime={runtime} />}
   </Panel>;
 }

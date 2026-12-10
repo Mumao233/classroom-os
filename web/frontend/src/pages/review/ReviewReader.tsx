@@ -15,6 +15,7 @@ import { isDefinitiveRejection, useClassSession, useClassroomShell, useDraft, us
 import { useClassSegments, useReadingMemory, useReviewDocument, useReviewRevisions, useSourceSnapshot } from '../../features/review';
 import { DataSourceNote, OfflineBanner } from '../common';
 import { FeedbackLink } from '../../features/feedback/FeedbackLink';
+import { useOfflineReview, useOfflineState, type OfflineReviewCopy } from '../../features/offline-review';
 import pages from '../pages.module.css';
 import styles from './review.module.css';
 
@@ -74,6 +75,8 @@ export function ReviewReader() {
   const opening = doc ? readingRevision(doc, list) : null;
   const shown = list.find(item => item.id === selectedId) ?? opening?.revision ?? null;
   const back = (location.state as { from?: string } | null)?.from;
+  // INT-7: keep what is shown in the encrypted learning cache; read it back when the server is away.
+  const offlineCopy = useOfflineReview(app.offline, { documentId, document: doc ?? undefined, shown, reachable: app.online && !document.isError, linkedRevision });
 
   const understoodKey = useRef<{ fingerprint: string; key: string } | null>(null);
   const understood = useMutation({
@@ -102,6 +105,7 @@ export function ReviewReader() {
   });
 
   if (document.isPending) return <main id="main-content" className={styles.page}><p role="status" className={pages.muted}>正在读取复习资料…</p></main>;
+  if (!doc && offlineCopy) return <OfflineCopy copy={offlineCopy} />;
   if (!doc) return <main id="main-content" className={styles.page}><div className={`${pages.banner} ${pages.bannerDanger}`} role="alert"><div>{describeError(document.error)} <Link to="/review">返回复习</Link></div></div></main>;
 
   const role = shown ? revisionRole(doc, shown) : null;
@@ -149,7 +153,7 @@ export function ReviewReader() {
 
     {editorAccess === 'checking' ? <div className={pages.empty} data-testid="editor-checking"><p role="status">正在读取版本，个人稿编辑稍后可用。</p></div> :
     editorAccess !== 'open' ? <div className={pages.empty} data-testid="editor-hidden"><h3>个人稿编辑暂不可用</h3><p>{editorAccess === 'denied' ? '版本来源已不可访问，从版本复制的内容不再显示。' : '版本暂时无法读取，从版本复制的内容不显示。'}你写的草稿保留在本机，恢复访问后可继续编辑。</p></div> :
-    <PersonalEditor doc={doc} basis={shown} onSaved={revision => { setSelectedId(revision.id); setNotice({ tone: 'success', text: '个人稿已保存为新版本；采用版本和 AI 候选保持不变。' }); }}
+    <PersonalEditor doc={doc} basis={shown} onQueued={() => setNotice({ tone: 'success', text: '个人稿已加密保存在本设备。联网后在账号与安全页解锁草稿，即会提交为新的个人版本。' })} onSaved={revision => { setSelectedId(revision.id); setNotice({ tone: 'success', text: '个人稿已保存为新版本；采用版本和 AI 候选保持不变。' }); }}
       onConflict={() => { void document.refetch(); void revisions.refetch(); setNotice({ tone: 'warning', text: '这份资料已在其他地方更新。你提交的内容已另存为未生效的个人稿（见版本列表），编辑框里的草稿也保留；看过最新版本后，可以选择基于最新版本再保存。' }); }} />}</ReadOnlyWhile>
   </main>;
 }
@@ -214,6 +218,19 @@ function ReadingArea({ area, doc, revision, role, showSources, setShowSources, m
     </section>
     {showSources && <SourcePanel revision={revision} session={session} classId={doc.class_session_id} />}
   </div>;
+}
+
+/** INT-7: a review document read from the encrypted learning cache while the server is away. Read-only. */
+function OfflineCopy({ copy }: { copy: OfflineReviewCopy }) {
+  const { document: doc, revision } = copy;
+  return <main id="main-content" className={styles.page}>
+    <div className={pages.heading}><div className={pages.wrap}>
+      <p>{kindLabel[doc.kind]} · 本机离线副本</p>
+      <h1 tabIndex={-1}>{doc.title || '未命名'}</h1>
+    </div><div className={pages.row}><Link className={pages.buttonGhost} to="/review">返回复习</Link></div></div>
+    <div className={`${pages.banner} ${pages.bannerWarning}`} role="status" data-testid="offline-copy">暂时无法连接服务。这是本设备加密保存的{roleLabel[revisionRole(doc, revision)]}，只能阅读；联网后显示最新内容。</div>
+    <section className={pages.panel}><Markdown blocks={markdownBlocks(revision.body_markdown)} /></section>
+  </main>;
 }
 
 function Markdown({ blocks }: { blocks: Block[] }) {
@@ -338,8 +355,11 @@ function parseMeta(raw: string): DraftBase | null {
 }
 
 /** Personal revision editor: the draft survives navigation; saving never overwrites other versions. */
-function PersonalEditor({ doc, basis, onSaved, onConflict }: { doc: Doc; basis: Revision | null; onSaved: (revision: Revision) => void; onConflict: () => void }) {
+function PersonalEditor({ doc, basis, onSaved, onConflict, onQueued }: { doc: Doc; basis: Revision | null; onSaved: (revision: Revision) => void; onConflict: () => void; onQueued: () => void }) {
   const app = useAppData();
+  // INT-7: offline with the draft window open, a save goes to the encrypted queue and is sent after reconnecting.
+  const offlineState = useOfflineState(app.offline);
+  const canQueue = !app.online && !!app.offline && offlineState?.unlocked === true;
   const invalidate = useInvalidateAccount();
   const [open, setOpen] = useState(false);
   const [body, setBody] = useDraft(doc.class_session_id, `review:${doc.id}:body`);
@@ -377,6 +397,22 @@ function PersonalEditor({ doc, basis, onSaved, onConflict }: { doc: Doc; basis: 
     },
     onError: error => { if (answered(error)) { keyRef.current = null; if (meta) setMetaRaw(JSON.stringify({ ...meta, key: undefined })); } if (isConflict(error)) { setConflicted(true); onConflict(); } },
   });
+  const queue = useMutation({
+    mutationFn: async () => {
+      const pinned = meta ?? { content: basis?.id ?? null, revision: doc.revision, draft: crypto.randomUUID() };
+      if (!meta) setMetaRaw(JSON.stringify(pinned));
+      const payload: S['PersonalRevisionWrite'] = { base_revision: pinned.revision, base_content_revision_id: pinned.content, draft_id: pinned.draft, body_markdown: body, personal_note: note };
+      submitted.current = { body, note };
+      await app.offline!.enqueue({ op_id: crypto.randomUUID(), object_type: 'personal_revision', object_id: doc.id, draft_id: pinned.draft, base_revision: pinned.revision, payload },
+        app.offline!.ancestryOf(doc.id), Date.now());
+    },
+    onSuccess: () => {
+      // The queue now holds the text, encrypted; the page draft is cleared only if it still holds exactly that.
+      const unchanged = submitted.current && drafts.get(doc.class_session_id, `review:${doc.id}:body`) === submitted.current.body && drafts.get(doc.class_session_id, `review:${doc.id}:note`) === submitted.current.note;
+      if (unchanged) { setBody(''); setNote(''); setMetaRaw(''); setOpen(false); }
+      submitted.current = null; onQueued();
+    },
+  });
   const start = () => {
     if (!body && basis) { setBody(basis.body_markdown); if (!note) setNote(basis.personal_note); }
     if (!meta) setMetaRaw(JSON.stringify({ content: basis?.id ?? null, revision: doc.revision, draft: crypto.randomUUID() }));
@@ -386,10 +422,10 @@ function PersonalEditor({ doc, basis, onSaved, onConflict }: { doc: Doc; basis: 
   const rebase = () => { setMetaRaw(JSON.stringify({ content: basis?.id ?? null, revision: doc.revision, draft: crypto.randomUUID() })); setConflicted(false); keyRef.current = null; };
   return <section className={pages.panel} aria-labelledby="personal-heading">
     <div className={pages.sectionHead}><h2 id="personal-heading">个人稿</h2>
-      {!open && <button type="button" className={pages.buttonSecondary} onClick={start} disabled={!app.online} data-testid="edit-personal">{body ? '继续编辑草稿' : '基于当前版本写个人稿'}</button>}</div>
-    {open && <form className={pages.form} style={{ maxWidth: 'none' }} onSubmit={event => { event.preventDefault(); save.mutate(); }}>
+      {!open && <button type="button" className={pages.buttonSecondary} onClick={start} disabled={!app.online && !canQueue} data-testid="edit-personal">{body ? '继续编辑草稿' : '基于当前版本写个人稿'}</button>}</div>
+    {open && <form className={pages.form} style={{ maxWidth: 'none' }} onSubmit={event => { event.preventDefault(); if (canQueue) queue.mutate(); else save.mutate(); }}>
       {/* Locked while saving, so nothing typed after submitting can be lost when the draft is cleared. */}
-      <fieldset disabled={save.isPending} className={pages.stack} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+      <fieldset disabled={save.isPending || queue.isPending} className={pages.stack} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
       <div className={pages.field}><label htmlFor="personal-body">正文</label><textarea id="personal-body" value={body} maxLength={120000} onChange={event => setBody(event.target.value)} /></div>
       <div className={pages.field}><label htmlFor="personal-note">备注（可选）</label><textarea id="personal-note" value={note} maxLength={12000} style={{ minHeight: 60 }} onChange={event => setNote(event.target.value)} /></div>
       </fieldset>
@@ -397,7 +433,8 @@ function PersonalEditor({ doc, basis, onSaved, onConflict }: { doc: Doc; basis: 
       {conflicted && <div className={`${pages.banner} ${pages.bannerWarning}`} role="alert" data-testid="draft-conflict"><div className={pages.stack}><span>保存时资料已在其他地方更新，这次没有生效；提交的内容已另存在版本列表中。</span>
         <div><button type="button" className={pages.buttonSecondary} onClick={rebase}>基于最新版本继续编辑</button></div></div></div>}
       {save.isError && !isConflict(save.error) && <p role="alert" className={pages.error}>{save.error instanceof ApiClientError && save.error.kind === 'network' ? '无法连接服务，草稿仍保留，联网后再保存。' : describeError(save.error)}</p>}
-      <div className={pages.row}><button type="submit" className={pages.button} disabled={!app.online || save.isPending || !body.trim()}>{save.isPending ? '正在保存…' : '保存为个人稿'}</button>
+      {queue.isError && <p role="alert" className={pages.error}>没有存入本设备：{(queue.error as { code?: string }).code === 'LOCKED' ? '离线草稿已到期或未解锁，请联网后在账号与安全页解锁草稿。' : '请检查内容后重试，草稿仍保留在页面上。'}</p>}
+      <div className={pages.row}><button type="submit" className={pages.button} disabled={(!app.online && !canQueue) || save.isPending || queue.isPending || !body.trim()}>{save.isPending || queue.isPending ? '正在保存…' : canQueue ? '加密保存在本设备' : '保存为个人稿'}</button>
         <button type="button" className={pages.buttonGhost} onClick={() => setOpen(false)}>收起（保留草稿）</button></div>
     </form>}
   </section>;

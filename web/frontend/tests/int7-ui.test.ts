@@ -96,11 +96,40 @@ describe('INT-7 account page',()=>{
   });
 });
 
+describe('INT-7 lost erasure answer',()=>{
+  it('asks the server whether the session survived when the erasure answer is lost',async()=>{
+    let sessionReads=0,deletes=0;
+    const preview={scope_type:'account',scope_id:user.id,revision:7,class_session_count:0,media_bytes:0,confirmation_token:'t'.repeat(43),expires_at:'2026-12-10T00:10:00Z',moved_class_sessions:[]};
+    vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
+      const path=String(url);
+      // The erasure committed: after it the cookie no longer names a session.
+      if(path.endsWith('/auth/session'))return ++sessionReads===1||!deletes?Response.json(session):Response.json({error:{code:'UNAUTHENTICATED'}},{status:401});
+      if(path.endsWith('/auth/csrf'))return Response.json({csrf_token:'e'.repeat(43),expires_at:'2026-12-11T00:00:00Z'});
+      if(path.endsWith('/me/deletion-preview'))return Response.json(preview);
+      if(path.endsWith('/auth/reauth'))return Response.json({reauth_token:'r'.repeat(43),expires_at:'2026-12-10T00:02:00Z'});
+      if(path.endsWith('/me/delete')){deletes++;throw new TypeError('connection reset');}
+      throw new Error('unexpected route '+path);
+    }));
+    const AuthWorkbench=await workbench({VITE_ACCOUNT_DELETION:'enabled'});
+    render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
+    fireEvent.click(screen.getByRole('button',{name:'查看注销影响'}));await screen.findByText(/将删除 0 节课堂/);
+    enter('当前密码','synthetic-password');fireEvent.click(screen.getByLabelText('我了解注销后无法恢复'));
+    fireEvent.click(screen.getByRole('button',{name:'注销账户'}));
+    await screen.findByRole('heading',{name:'登录课间'});
+    expect(screen.queryByRole('heading',{name:user.email})).toBeNull();
+    expect(sessionReads).toBeGreaterThan(1);
+  });
+});
+
 describe('INT-7 offline windows',()=>{
   class FakeRuntime extends EventTarget {
     open:Array<{scope:'drafts'|'learning';expiresAt:number}>=[];
     unlocked:string[]=[];
+    flushed=0;
+    pending:Array<{reference:{objectId:string;operationId:string;objectType:string;generation:number};state:string;conflictId:null;error:null}>=[];
     windows(){return this.open;}
+    snapshot(){return {unlocked:this.open.some(w=>w.scope==='drafts'),unlockedScopes:this.open.map(w=>w.scope),cursor:null,pending:this.pending};}
+    async flush(){this.flushed++;this.pending=this.pending.map(row=>({...row,state:'synced'}));this.dispatchEvent(new Event('change'));}
     async unlock(){this.unlocked.push('drafts');this.open=[{scope:'drafts',expiresAt:Date.parse('2026-12-10T08:30:00')}];this.dispatchEvent(new Event('change'));}
     async unlockLearning(){this.unlocked.push('learning');}
     async listConflictDraftSources(){return [];}
@@ -126,5 +155,54 @@ describe('INT-7 offline windows',()=>{
     await screen.findByText(/草稿的离线使用即将到期/);
     runtime.dispatchEvent(new CustomEvent('expired',{detail:{scope:'learning'}}));
     expect((await screen.findByRole('alert')).textContent).toMatch(/学习缓存的离线使用已到期/);
+  });
+
+  it('sends what was saved offline right after drafts are unlocked, and says so when reconnecting locked it',async()=>{
+    const {OfflinePanel,OfflineNotice}=await import('../src/app/OfflinePanel');
+    const {MemoryRouter}=await import('react-router');
+    const runtime=new FakeRuntime();
+    runtime.pending=[{reference:{objectId:crypto.randomUUID(),operationId:crypto.randomUUID(),objectType:'personal_revision',generation:1},state:'local_only',conflictId:null,error:null}];
+    render(createElement(MemoryRouter,null,
+      createElement(OfflineNotice,{runtime:runtime as never,accountPath:'/account/security'}),
+      createElement(OfflinePanel,{runtime:runtime as never,online:true})));
+    // Reconnecting locks every window while a draft waits.
+    runtime.dispatchEvent(new Event('change'));runtime.dispatchEvent(new Event('locked'));
+    expect((await screen.findByRole('alert')).textContent).toMatch(/离线保存的修改仍加密保留/);
+    enter('当前密码','synthetic-password');
+    fireEvent.click(screen.getByRole('button',{name:'解锁草稿'}));
+    await screen.findByText(/离线保存的修改已提交/);
+    expect(runtime.flushed).toBe(1);
+    expect(screen.getByText(/个人稿 · 已提交/)).toBeDefined();
+  });
+});
+
+describe('INT-7 review reader port',()=>{
+  const documentId=crypto.randomUUID(),revisionId=crypto.randomUUID();
+  const doc={id:documentId,revision:3,created_at:'2026-12-10T00:00:00Z',updated_at:'2026-12-10T00:00:00Z',class_session_id:crypto.randomUUID(),kind:'note',title:'Synthetic note',
+    adopted_revision_id:revisionId,latest_personal_revision_id:null,candidate_revision_ids:[],understood:false,source_status:'unchanged'};
+  const revision={id:revisionId,document_id:documentId,revision:1,kind:'personal',created_at:'2026-12-10T00:00:00Z',updated_at:'2026-12-10T00:00:00Z',
+    parent_revision_id:null,source_snapshot_id:null,raw_output_ref:null,body_markdown:'SYNTHETIC BODY',structured_content:null,personal_note:''};
+  class FakeRuntime extends EventTarget {
+    stored=new Map<string,Uint8Array>();learning=true;
+    snapshot(){return {unlocked:false,unlockedScopes:this.learning?['learning']:[],cursor:null,pending:[]};}
+    reviewReference(id:string,content?:string|null){return this.learning?{scope:'learning',objectType:'review_document',objectId:id,revision:3,generation:1,contentRevisionId:content??revisionId,ancestry:{semesterId:null,courseId:null,classSessionId:null}}:null;}
+    async cacheLearning(reference:{contentRevisionId:string},hydrate:()=>Promise<{bytes:Uint8Array}>){this.stored.set(reference.contentRevisionId,new Uint8Array((await hydrate()).bytes));}
+    async readLearning(reference:{contentRevisionId:string}){const value=this.stored.get(reference.contentRevisionId);return value?new Uint8Array(value):null;}
+  }
+  it('keeps the shown revision while reachable and reads it back when the server is away',async()=>{
+    const {useOfflineReview}=await import('../src/features/offline-review');
+    const runtime=new FakeRuntime();
+    function Probe(props:{reachable:boolean;loaded:boolean}){
+      const copy=useOfflineReview(runtime as never,{documentId,document:props.loaded?doc as never:undefined,shown:props.loaded?revision as never:null,reachable:props.reachable,linkedRevision:null});
+      return createElement('p',null,copy?`copy:${copy.revision.body_markdown}`:'no copy');
+    }
+    const {rerender}=render(createElement(Probe,{reachable:true,loaded:true}));
+    await vi.waitFor(()=>expect(runtime.stored.has(revisionId)).toBe(true));
+    expect(screen.getByText('no copy')).toBeDefined();
+    rerender(createElement(Probe,{reachable:false,loaded:false}));
+    await screen.findByText('copy:SYNTHETIC BODY');
+    // A closed learning window takes the text off the screen.
+    runtime.learning=false;runtime.dispatchEvent(new Event('change'));
+    await screen.findByText('no copy');
   });
 });

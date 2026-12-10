@@ -343,7 +343,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
             <Button disabled={busy} variant="secondary" onClick={()=>void run(async()=>{setErasureAck(false);setErasure(await client().request<S['DeletionPreview']>('/me/deletion-preview'));})}>查看注销影响</Button></>
           :<><p>将删除 {erasure.class_session_count} 节课堂和 {bytes(erasure.media_bytes)} 媒体文件。此确认在 {new Date(erasure.expires_at).toLocaleTimeString()} 前有效，过期后请重新查看。</p>
             <label className={styles.check}><input type="checkbox" checked={erasureAck} onChange={e=>setErasureAck(e.target.checked)}/>我了解注销后无法恢复</label>
-            <div className={styles.actions}><Button disabled={busy||!password||!erasureAck} variant="danger" onClick={()=>void run(async()=>{await sensitive('deleteAccount',{confirmation_token:erasure.confirmation_token,base_revision:erasure.revision},'/me/delete');setErasure(null);await loggedOut();setMessage('注销已受理，账户访问已关闭。');})}>注销账户</Button>
+            <div className={styles.actions}><Button disabled={busy||!password||!erasureAck} variant="danger" onClick={()=>void run(async()=>{await sensitive('deleteAccount',{confirmation_token:erasure.confirmation_token,base_revision:erasure.revision},'/me/delete');setErasure(null);if(await loggedOut()!=='other')setMessage('注销已受理，账户访问已关闭。');})}>注销账户</Button>
               <Button disabled={busy} variant="ghost" onClick={()=>{setErasure(null);setErasureAck(false);}}>取消</Button></div></>}
         </div>}
       </>:<>
