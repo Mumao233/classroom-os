@@ -16,6 +16,84 @@ REVOKE ALL ON FUNCTION public.int7_untrust_revoked() FROM PUBLIC;
 CREATE TRIGGER int7_untrust_revoked BEFORE UPDATE OF revoked_at ON public.devices FOR EACH ROW EXECUTE FUNCTION public.int7_untrust_revoked();
 GRANT SELECT(owner_id,revoked_at,key_epoch,revision),UPDATE(revoked_at,key_epoch,revision,updated_at) ON public.devices TO classroom_web_eraser;
 CREATE POLICY eraser_revoke_devices ON public.devices TO classroom_web_eraser USING(owner_id=nullif(current_setting('app.owner_id',true),'')::uuid);
+-- An independent commit before the ledger PUT survives a crash or a failed seal.
+-- No foreign key: the authorizing transaction already holds the user's write lock.
+CREATE TABLE pr11c_feedback.account_append_guards (
+  owner_id uuid PRIMARY KEY,
+  request_id uuid NOT NULL,
+  submitting_xid xid8 NOT NULL,
+  server_started_at timestamptz NOT NULL DEFAULT pg_postmaster_start_time()
+);
+GRANT SELECT, INSERT, DELETE ON pr11c_feedback.account_append_guards TO classroom_web_eraser;
+
+CREATE FUNCTION public.classroom_web_guard_account_append(target uuid, request uuid, submitting xid8, armed boolean)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $guard$
+BEGIN
+  IF armed IS NULL OR pg_xact_status(submitting) IS DISTINCT FROM 'in progress' THEN
+    RAISE EXCEPTION 'live submitting transaction required' USING ERRCODE='42501';
+  END IF;
+  IF armed THEN
+    INSERT INTO pr11c_feedback.account_append_guards(owner_id,request_id,submitting_xid)
+      VALUES(target,request,submitting);
+  ELSE
+    -- Only the known non-append can cancel this attempt before its proof rolls back.
+    -- Once the submitting transaction ends, this interface cannot reopen admission.
+    DELETE FROM pr11c_feedback.account_append_guards
+      WHERE owner_id=target AND request_id=request AND submitting_xid=submitting
+        AND server_started_at=pg_postmaster_start_time();
+    IF NOT FOUND THEN RAISE EXCEPTION 'account append guard missing'; END IF;
+  END IF;
+END
+$guard$;
+
+CREATE FUNCTION public.classroom_web_unsealed_account_append() RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $guard$
+  SELECT EXISTS (SELECT FROM pr11c_feedback.account_append_guards g
+    WHERE g.server_started_at<>pg_postmaster_start_time()
+       OR pg_visible_in_snapshot(g.submitting_xid,pg_current_snapshot()))
+$guard$;
+GRANT CREATE ON SCHEMA public TO classroom_web_eraser;
+ALTER FUNCTION public.classroom_web_guard_account_append(uuid,uuid,xid8,boolean) OWNER TO classroom_web_eraser;
+ALTER FUNCTION public.classroom_web_unsealed_account_append() OWNER TO classroom_web_eraser;
+REVOKE CREATE ON SCHEMA public FROM classroom_web_eraser;
+REVOKE ALL ON FUNCTION public.classroom_web_guard_account_append(uuid,uuid,xid8,boolean),
+  public.classroom_web_unsealed_account_append() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.classroom_web_guard_account_append(uuid,uuid,xid8,boolean),
+  public.classroom_web_unsealed_account_append() TO classroom_web_deletion_worker;
+-- Match the existing feedback projection's direct admission subquery. Its owner
+-- can inspect only xid/startup; readers of the view need no additional function grants.
+GRANT SELECT (submitting_xid,server_started_at) ON pr11c_feedback.account_append_guards TO classroom_web_feedback_projection;
+CREATE POLICY feedback_account_append_guard ON public.feedback_reports AS RESTRICTIVE
+  FOR SELECT TO classroom_web_feedback_projection USING (NOT EXISTS (
+    SELECT 1 FROM pr11c_feedback.account_append_guards g WHERE g.server_started_at<>pg_postmaster_start_time()
+       OR pg_visible_in_snapshot(g.submitting_xid,pg_current_snapshot())));
+
+-- Both opening a gate and using the resulting admission check the same durable guard.
+-- A request in progress owns its account lock; its marker stays invisible to this check
+-- until its transaction ends. Seal + marker removal commit together.
+CREATE OR REPLACE FUNCTION public.classroom_web_open_deletion_gate(verification xid8) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $gate$
+BEGIN
+    LOCK TABLE pr11c_feedback.deletion_admission IN SHARE ROW EXCLUSIVE MODE;
+    IF public.classroom_web_unsealed_account_append() OR current_setting('transaction_isolation') <> 'read committed' OR pg_is_in_recovery() OR NOT EXISTS (
+        SELECT FROM pr11c_feedback.deletion_admission a JOIN pg_database d ON d.oid=a.database_oid
+        WHERE d.datname=current_database() AND a.gate_relation_oid=0 AND a.server_started_at=pg_postmaster_start_time()
+          AND a.admitted_xid=verification AND a.xmin=a.admitted_xid::xid) THEN
+        RETURN false;
+    END IF;
+    PERFORM public.classroom_web_feedback_admit(true);
+    RETURN true;
+END
+$gate$;
+
+CREATE OR REPLACE FUNCTION public.classroom_web_deletion_admission() RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $gate$
+    SELECT a.admitted_xid::text FROM pr11c_feedback.deletion_admission a JOIN pg_database d ON d.oid=a.database_oid
+     WHERE NOT public.classroom_web_unsealed_account_append() AND current_setting('transaction_isolation')='read committed' AND NOT pg_is_in_recovery()
+       AND d.datname=current_database() AND a.gate_relation_oid='pr11c_feedback.deletion_admission'::regclass::oid
+       AND a.server_started_at=pg_postmaster_start_time() AND a.xmin=a.admitted_xid::xid
+$gate$;
+
 CREATE OR REPLACE FUNCTION public.classroom_web_seal_account(request uuid) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE target uuid := nullif(current_setting('app.owner_id', true), '')::uuid;
@@ -34,6 +112,7 @@ BEGIN
   UPDATE public.devices SET revoked_at=n,key_epoch=key_epoch+1,revision=revision+1,updated_at=n
     WHERE owner_id=target AND revoked_at IS NULL;
   PERFORM identity_api.revoke_derived(target);
+  DELETE FROM pr11c_feedback.account_append_guards WHERE owner_id=target AND request_id=request;
 END
 $fn$;
 CREATE OR REPLACE FUNCTION public.classroom_web_authorize_cache_key(p jsonb) RETURNS jsonb
@@ -108,7 +187,13 @@ END $f$;
 
 DO $$ BEGIN
   IF NOT EXISTS(SELECT FROM pg_roles WHERE rolname='classroom_web_trust_writer') THEN
-    CREATE ROLE classroom_web_trust_writer NOLOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE classroom_web_trust_writer NOLOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
+  END IF;
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname='classroom_web_trust_writer' AND
+       (rolcanlogin OR rolinherit OR rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication))
+     OR EXISTS (SELECT FROM pg_roles r JOIN pg_auth_members m ON r.oid IN (m.roleid,m.member)
+                 WHERE r.rolname='classroom_web_trust_writer') THEN
+    RAISE EXCEPTION 'trust function owner must be an isolated NOLOGIN role';
   END IF;
 END $$;
 GRANT USAGE ON SCHEMA public TO classroom_web_trust_writer;
@@ -126,20 +211,24 @@ DECLARE s jsonb;answer jsonb;r public.reauth_proofs%ROWTYPE;receipt public.preau
 BEGIN
   s:=identity_api.lock_account(p);IF s IS NULL THEN RETURN NULL;END IF;
   PERFORM id FROM public.devices WHERE id=(s->>'device_id')::uuid FOR UPDATE;
-  SELECT * INTO receipt FROM public.preauth_receipts WHERE operation='trustDevice' AND context_hash=p->>'token_hash' AND operation_key=(p->>'operation_key')::uuid;
-  IF FOUND AND receipt.commitment IS DISTINCT FROM p->>'commitment' THEN RETURN jsonb_build_object('error','IDEMPOTENCY_MISMATCH');END IF;
   SELECT * INTO r FROM public.reauth_proofs WHERE token_hash=p->>'reauth_hash' FOR UPDATE;
   n:=clock_timestamp();
   IF r.id IS NULL OR r.purpose<>'trustDevice' OR r.owner_id<>(s->>'owner_id')::uuid OR r.session_id<>(s->>'session_id')::uuid
     OR r.device_id<>(s->>'device_id')::uuid OR r.target_id<>r.device_id OR r.security_epoch<>(s->>'epoch')::bigint
     OR r.commitment IS DISTINCT FROM p->>'commitment' OR r.operation_key IS DISTINCT FROM (p->>'operation_key')::uuid
     OR n>=(s->>'expires_at')::timestamptz THEN RETURN jsonb_build_object('error','REAUTH_REQUIRED');END IF;
-  IF receipt.result IS NOT NULL THEN RETURN receipt.result;END IF;
+  -- lock_account serializes every session of this owner. The commitment includes the target device.
+  SELECT * INTO receipt FROM public.preauth_receipts WHERE operation='trustDevice'
+    AND context_hash=s->>'owner_id' AND operation_key=r.operation_key;
+  IF FOUND THEN
+    IF receipt.commitment IS DISTINCT FROM r.commitment THEN RETURN jsonb_build_object('error','IDEMPOTENCY_MISMATCH');END IF;
+    RETURN receipt.result;
+  END IF;
   IF r.consumed_at IS NOT NULL OR n>=r.expires_at THEN RETURN jsonb_build_object('error','REAUTH_REQUIRED');END IF;
   UPDATE public.devices d SET trusted=true,device_name=p->>'device_name',updated_at=n,revision=revision+1
     WHERE id=r.device_id AND owner_id=r.owner_id AND revoked_at IS NULL RETURNING to_jsonb(d)-'owner_id'-'last_seen' INTO STRICT answer;
   UPDATE public.reauth_proofs SET consumed_at=n WHERE id=r.id;
-  INSERT INTO public.preauth_receipts(context_hash,operation,operation_key,commitment,result) VALUES(p->>'token_hash','trustDevice',r.operation_key,r.commitment,answer);
+  INSERT INTO public.preauth_receipts(context_hash,operation,operation_key,commitment,result) VALUES(s->>'owner_id','trustDevice',r.operation_key,r.commitment,answer);
   RETURN answer;
 END $$;
 ALTER FUNCTION identity_api.trust_current_device(jsonb) OWNER TO classroom_web_trust_writer;
@@ -161,8 +250,15 @@ BEGIN
   UPDATE public.reauth_proofs SET consumed_at=n WHERE id=r.id;
   RETURN true;
 END $$;
+CREATE FUNCTION public.classroom_web_trusted_cache_enabled() RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+  SELECT EXISTS (SELECT FROM identity_control.cache_policy WHERE singleton AND enabled)
+$$;
 GRANT CREATE ON SCHEMA public TO classroom_web_session_writer;
 ALTER FUNCTION public.classroom_web_confirm_account_erasure(jsonb) OWNER TO classroom_web_session_writer;
+ALTER FUNCTION public.classroom_web_trusted_cache_enabled() OWNER TO classroom_web_session_writer;
 REVOKE CREATE ON SCHEMA public FROM classroom_web_session_writer;
 REVOKE ALL ON FUNCTION public.classroom_web_confirm_account_erasure(jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.classroom_web_trusted_cache_enabled() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.classroom_web_confirm_account_erasure(jsonb) TO classroom_web_runtime;
+GRANT EXECUTE ON FUNCTION public.classroom_web_trusted_cache_enabled() TO classroom_web_runtime;

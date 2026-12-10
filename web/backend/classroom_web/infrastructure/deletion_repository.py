@@ -11,11 +11,12 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from ..domain.data import Gone, NotFound, Resource
 from ..domain.deletion import (CATALOG_SCOPES, MOVED_CLASS_SESSIONS_LIMIT, MOVED_SCOPES, DeletionIntent, LedgerConflict,
                                MovedListTooLong, ScopeExpanded, SettleWindowOpen, StaleDeletionFence)
+from .auth_deadlines import remaining
 
 _LIVE = "('staging','verified','committed')"
 _ROW = '''SELECT d.id,d.created_at,d.scope_type,d.scope_id,d.state,d.access_revoked_at,d.completed_at,d.last_error_code,
@@ -334,9 +335,48 @@ class _SystemIdentity:
         self.engine.dispose()
 
 
+class AccountGuardCommitUncertain(Exception):
+    """The separate guard transaction could have committed before its connection failed."""
+
+
 class PgDeletionQueue(_SystemIdentity):
     """Lease-fenced physical deletion queue; sees identifiers and object keys only."""
     GROUP = 'classroom_web_deletion_worker'
+
+    def __init__(self, url):
+        super().__init__(url)
+        # A guard connection is reserved before acquiring the owner's lock. Keeping
+        # this small pool separate leaves admission and reconciliation slots free.
+        self.guard_engine = create_engine(url, pool_size=2, max_overflow=0, pool_timeout=0.5,
+            pool_pre_ping=True, hide_parameters=True, connect_args={'connect_timeout': 2,
+            'options': '-c statement_timeout=500 -c lock_timeout=250'})
+
+    def dispose(self):
+        self.guard_engine.dispose()
+        super().dispose()
+
+    @contextmanager
+    def account_append_guard(self):
+        """Reserve a connection now; each marker change commits independently."""
+        with self.guard_engine.connect() as connection:
+            with connection.begin():
+                self._check(connection)
+            def mark(intent, submitting_xid, *, armed):
+                left = remaining()
+                ms = 500 if left is None else max(1, min(500, int(left * 1000)))
+                connection.execute(text("""SELECT set_config('statement_timeout',:statement,true),
+                    set_config('lock_timeout',:lock,true)"""), {'statement': str(ms), 'lock': str(min(ms, 250))})
+                connection.execute(text('''SELECT public.classroom_web_guard_account_append(
+                    :owner,:request,CAST(:xid AS xid8),:armed)'''),
+                    dict(owner=intent.owner_id, request=intent.request_id, xid=submitting_xid, armed=armed))
+                try:
+                    connection.commit()
+                except SQLAlchemyError:
+                    raise AccountGuardCommitUncertain('account append guard commit was not confirmed') from None
+            yield mark
+
+    def unsealed_account_append(self):
+        return self._call('SELECT public.classroom_web_unsealed_account_append() AS pending')[0]['pending']
 
     def close_admission(self):
         with self._session() as connection:

@@ -10,8 +10,9 @@ from .auth_deadlines import remaining
 
 VERIFIER={'locate_auth','verify_auth','verify_factor'}
 SESSION={'validate_session','establish_session','protocol_context','revoke_session','issue_reauth',
-         'trust_current_device','apply_account_change','manage_email_action','list_security_context','redeem_auto_recovery',
+         'apply_account_change','manage_email_action','list_security_context','redeem_auto_recovery',
          'manage_ws_ticket','authentication_budget','issue_control_reauth','verify_control_bridge','queue_auth_mail'}
+TRUST_SESSION={'trust_current_device'}
 
 
 class PgAuthRepository:
@@ -58,7 +59,7 @@ class PgAuthRepository:
         except sa.exc.TimeoutError:raise AuthRejected('RATE_LIMITED',429) from None
 
     def call(self,operation,payload,*,verifier=False,before_commit=None):
-        if operation not in (VERIFIER if verifier else SESSION):raise ValueError('unsupported fixed authentication operation')
+        if operation not in (VERIFIER if verifier else SESSION | TRUST_SESSION):raise ValueError('unsupported fixed authentication operation')
         remaining()
         with self.transaction(verifier=verifier) as connection:
             result=connection.scalar(sa.text(f'SELECT identity_api.{operation}(CAST(:payload AS jsonb))'),

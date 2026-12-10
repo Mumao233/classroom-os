@@ -1,10 +1,14 @@
 """PR-08a default-closed trust guard on fresh and upgraded PostgreSQL databases."""
 from uuid import uuid4
 
+from alembic import command
 from alembic.script import ScriptDirectory
 import pytest
 import sqlalchemy as sa
 
+from classroom_web.entrypoints.runtime_config import ConfigurationError
+from classroom_web.entrypoints.runtime_http import check_authentication_grants
+from conftest import migration_config
 from test_authentication import auth
 from test_task_migrations import previous_schema, upgrade, version
 
@@ -84,3 +88,53 @@ def test_routes_off_by_default(auth):
     paths = {route.path for route in auth.client.app.routes}
     assert all(not any(path.endswith(suffix) for path in paths)
                for suffix in ('/me/devices/trust', '/me/deletion-preview', '/me/delete'))
+
+
+def test_upgrade_rejects_unsafe_existing_trust_owner(previous_schema):
+    database = previous_schema
+    upgrade(database, '0024_deletion_followups')
+    # The cluster also hosts the pg fixture already upgraded to head. Keep each synthetic
+    # role alteration uncommitted so no other database observes it.
+    role = 'classroom_web_trust_writer'
+    other = 'pr02a_guard_' + uuid4().hex
+    attributes = ['LOGIN', 'INHERIT', 'SUPERUSER', 'BYPASSRLS', 'CREATEDB', 'CREATEROLE', 'REPLICATION']
+    cases = [f'ALTER ROLE {role} {attribute}' for attribute in attributes]
+    cases.extend([f'GRANT {other} TO {role}', f'GRANT {role} TO {other}'])
+    for statement in cases:
+        cfg = migration_config(database.url.render_as_string(hide_password=False))
+        with pytest.raises(sa.exc.DBAPIError) as caught, database.engine.begin() as c:
+            c.exec_driver_sql(f'CREATE ROLE {other} NOLOGIN NOINHERIT')
+            c.exec_driver_sql(statement)
+            cfg.attributes['connection'] = c
+            command.upgrade(cfg, '0025_int7_offline')
+        assert caught.value.orig.diag.message_primary == 'trust function owner must be an isolated NOLOGIN role'
+        assert version(database) == '0024_deletion_followups'
+    upgrade(database, '0025_int7_offline')
+
+
+def test_optional_session_grants_and_erasure_runtime(auth):
+    repository = auth.repository
+    session = repository.engines['session'].url.username
+    verifier = repository.engines['verifier'].url.username
+    check_authentication_grants(repository, trust_device=False)
+    with pytest.raises(ConfigurationError):
+        check_authentication_grants(repository, trust_device=True)
+
+    grant_trust = 'GRANT EXECUTE ON FUNCTION identity_api.trust_current_device(jsonb)'
+    with auth.pg.admin.begin() as c:
+        c.exec_driver_sql(f'{grant_trust} TO "{session}"')
+        for login in (session, verifier):
+            assert c.scalar(sa.text("""SELECT has_function_privilege(:login,
+                'public.classroom_web_confirm_account_erasure(jsonb)','EXECUTE')"""), {'login': login}) is False
+        assert c.scalar(sa.text("""SELECT has_function_privilege(:login,
+            'identity_api.trust_current_device(jsonb)','EXECUTE')"""), {'login': auth.pg.login}) is False
+    for enabled in (True, False):
+        check_authentication_grants(repository, trust_device=enabled)
+    with auth.pg.db._runtime_connection() as c:
+        assert c.scalar(sa.text("SELECT public.classroom_web_confirm_account_erasure('{}'::jsonb)")) is False
+        assert c.scalar(sa.text('SELECT public.classroom_web_trusted_cache_enabled()')) is False
+    with auth.pg.admin.begin() as c:
+        c.exec_driver_sql(f'{grant_trust} TO "{verifier}"')
+    for enabled in (True, False):
+        with pytest.raises(ConfigurationError):
+            check_authentication_grants(repository, trust_device=enabled)

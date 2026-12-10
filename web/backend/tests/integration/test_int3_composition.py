@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 import httpx
 import pyotp
 import pytest
+from sqlalchemy import text
 
 from classroom_web.domain.data import OwnerContext
 from classroom_web.domain.portable import PackageLimits
@@ -28,15 +29,24 @@ from classroom_web.infrastructure.qa_repository import PgQaRepository
 
 
 # Exact operation IDs, never a path prefix: PATCH and GET can have different owners.
-PENDING = {
-    'D4': {'listSecurityEvents', 'correctTranscript', 'adoptTranscriptCorrection', 'setAutomaticExplanation'},
-    'INT-7': {'trustDevice', 'previewAccountDeletion', 'deleteAccount'},
-}
+PENDING = {'listSecurityEvents', 'correctTranscript', 'adoptTranscriptCorrection', 'setAutomaticExplanation'}
 
 
 @pytest.fixture(scope='module')
 def runtime():
     return RuntimeConfig.load(Path(os.environ['INT3_RUNTIME_CONFIG']))
+
+
+@pytest.fixture
+def trusted_cache_enabled(runtime):
+    if not runtime.features.trust_device:
+        return False
+    db = Database(runtime.database['runtime'])
+    try:
+        with db._runtime_connection() as connection:
+            return connection.scalar(text('SELECT public.classroom_web_trusted_cache_enabled()'))
+    finally:
+        db.dispose()
 
 
 @pytest.fixture(scope='module')
@@ -49,18 +59,22 @@ def admin(runtime):
         yield client
 
 
-@pytest.mark.parametrize(('off', 'asr', 'ai'), [
-    ((), True, True), (('billing',), False, False), (('asr_streaming',), True, True),
-    (('asr_streaming', 'asr_filetrans'), False, True), (('ai_interaction', 'ai_summary'), True, False)])
-def test_meta_offers_only_what_the_operator_allows_now(runtime, off, asr, ai):
+@pytest.mark.parametrize(('off', 'asr', 'ai', 'trust', 'cache_policy'), [
+    ((), True, True, True, True), (('billing',), False, False, True, True),
+    (('asr_streaming',), True, True, True, False),
+    (('asr_streaming', 'asr_filetrans'), False, True, False, True),
+    (('ai_interaction', 'ai_summary'), True, False, False, False)])
+def test_meta_offers_only_what_the_operator_allows_now(runtime, off, asr, ai, trust, cache_policy):
     flags = {name: name not in off for name in
              ('registration', 'billing', 'asr_streaming', 'asr_filetrans', 'ai_interaction', 'ai_summary')}
-    replies = iter(['synthetic', {'flags': flags}])
+    replies = iter(['synthetic', {'flags': flags}, cache_policy])
     connection = SimpleNamespace(scalar=lambda statement: next(replies))
     shared = SimpleNamespace(database=SimpleNamespace(_runtime_connection=lambda: nullcontext(connection)),
                              media=SimpleNamespace(policy=SimpleNamespace(max_bytes=1)))
-    features = deployment_meta(runtime, shared)()['features']
+    config = replace(runtime, features=replace(runtime.features, trust_device=trust))
+    features = deployment_meta(config, shared)()['features']
     assert (features['asr'], features['ai']) == (asr, ai)
+    assert features['trusted_cache'] is (trust and cache_policy)
 
 
 def test_a_configured_consent_text_must_be_the_one_the_database_shows(runtime):
@@ -129,8 +143,12 @@ def test_every_formal_operation_is_mounted_once_or_explicitly_pending(runtime):
     assert contract == json.loads(runtime.contract.read_text(encoding='utf8'))
     operations = {(method.upper(), PREFIX + path): op for path, methods in contract['paths'].items()
                   for method, op in methods.items() if 'operationId' in op}
-    assert {op['operationId'] for op in operations.values() if op.get('x-alpha-enabled') is False} == PENDING['D4']
-    omitted = set.union(*PENDING.values())
+    assert {op['operationId'] for op in operations.values() if op.get('x-alpha-enabled') is False} == PENDING
+    omitted = PENDING.copy()
+    if not runtime.features.trust_device:
+        omitted.add('trustDevice')
+    if not runtime.features.account_deletion:
+        omitted.update(('previewAccountDeletion', 'deleteAccount'))
     assert omitted <= {op['operationId'] for op in operations.values()}
     with ExitStack() as resources:
         app = build_app(runtime, resources)
@@ -163,6 +181,49 @@ def sign_in(client, origin, account):
     return value['csrf_token']
 
 
+def test_deployed_offline_features_use_the_configured_gates(runtime, trusted_cache_enabled):
+    account = json.loads(Path(os.environ['INT3_ACCOUNTS_FILE']).read_text(encoding='utf8'))['student']
+    tls = ssl.create_default_context(cafile=os.environ['INT3_TEST_CA'])
+    with httpx.Client(base_url=runtime.origin, verify=tls, trust_env=False, timeout=15) as client:
+        csrf = sign_in(client, runtime.origin, account)
+        device = client.get(PREFIX + '/auth/session').json()['device_id']
+
+        def proof(purpose, kind, target, body, enabled):
+            key = str(uuid4())
+            operation = dict(purpose=purpose, target=dict(kind=kind, id=target),
+                             candidate_parameters=dict(idempotency_key=key, body=body))
+            response = client.post(PREFIX + '/auth/reauth', headers=headers(runtime.origin, csrf),
+                                   json=dict(password=account['password'], operation=operation))
+            if enabled:
+                assert response.status_code == 200
+                return {**headers(runtime.origin, csrf, key), 'X-Reauth-Token': response.json()['reauth_token']}
+            assert response.status_code == 503 and response.json()['error']['code'] == 'SERVICE_DISABLED'
+            return {**headers(runtime.origin, csrf, key), 'X-Reauth-Token': 'A' * 43}
+
+        trust = runtime.features.trust_device
+        consent = dict(device_name='INT7 synthetic browser', consent_version='tbd03-20261209', trust_confirmed=True)
+        receipt = client.post(PREFIX + '/me/devices/trust', json=consent,
+                              headers=proof('trustDevice', 'device', device, consent, trust))
+        assert receipt.status_code == (201 if trust else 404)
+        if trust:
+            assert receipt.json()['id'] == device and receipt.json()['trusted'] is True
+        unlock = dict(device_id=device, key_epoch=1, scope='drafts', class_session_id=None)
+        release = client.post(PREFIX + '/me/cache-unlock', json=unlock,
+                              headers=proof('unlockCache', 'device', device, unlock, trusted_cache_enabled))
+        assert release.status_code == (200 if trusted_cache_enabled else 503)
+        if trusted_cache_enabled:
+            assert release.json()['scope'] == 'drafts'
+        else:
+            assert release.json()['error']['code'] == 'SERVICE_DISABLED'
+
+        enabled = runtime.features.account_deletion
+        preview = client.get(PREFIX + '/me/deletion-preview')
+        assert preview.status_code == (200 if enabled else 404)
+        body = (dict(base_revision=preview.json()['revision'], confirmation_token=preview.json()['confirmation_token'])
+                if enabled else dict(base_revision=1, confirmation_token='synthetic'))
+        proof('deleteAccount', 'account', account['id'], body, enabled)
+
+
 def generate(client, origin, csrf, classroom, **request):
     reply = client.post(PREFIX + f'/class-sessions/{classroom}/generation-plans',
                         json=dict(scope='all', seen_sources=[], include_images=False,
@@ -186,7 +247,7 @@ def generate(client, origin, csrf, classroom, **request):
     pytest.fail('synthetic generation worker did not publish before the deadline')
 
 
-def test_catalog_and_classroom_routes_serve_the_deployed_configuration(runtime, admin):
+def test_catalog_and_classroom_routes_serve_the_deployed_configuration(runtime, admin, trusted_cache_enabled):
     accounts = json.loads(Path(os.environ['INT3_ACCOUNTS_FILE']).read_text(encoding='utf8'))
     tls = ssl.create_default_context(cafile=os.environ['INT3_TEST_CA'])
     marker = 'INT3 ' + uuid4().hex
@@ -194,7 +255,8 @@ def test_catalog_and_classroom_routes_serve_the_deployed_configuration(runtime, 
         meta = student.get(PREFIX + '/meta').json()
         assert meta['schema_revision'] == '0025_int7_offline'
         assert meta['minimum_client_build'] == runtime.minimum_client_build
-        assert meta['features'] == dict(registration=True, asr=True, ai=True, persistent_recovery=False, trusted_cache=False)
+        assert meta['features'] == dict(registration=True, asr=True, ai=True, persistent_recovery=False,
+                                        trusted_cache=trusted_cache_enabled)
         assert meta['limits'] == dict(max_upload_bytes=16_000_000, max_archive_entries=PackageLimits().files, max_audio_chunk_bytes=32_000,
                                       capture_lease_seconds=30, heartbeat_seconds=None)
         assert meta['capture_consents'] == {kind: dict(version=value['version'], text=value['text'])

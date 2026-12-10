@@ -322,10 +322,15 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         if path=='/auth/login/mfa':return auth.login_mfa(ctx,body,key)
         if path=='/auth/logout':return auth.logout(ctx)
         if path=='/auth/reauth':
-            if body['operation']['purpose'].startswith('admin'):
+            purpose=body['operation']['purpose']
+            if purpose.startswith('admin'):
                 return auth.reauthenticate(ctx,body,admin_reauth=billing_admin)
-            if body['operation']['purpose'] in ('trustDevice','deleteAccount'):
+            if purpose in ('trustDevice','deleteAccount'):
                 return auth.reauthenticate(ctx,body,trust_device=trust_device,account_deletion=account_deletion)
+            if purpose in ('unlockCache','recoverCache') and (
+                    cache is None or not cache.enabled or (purpose=='recoverCache' and '/me/cache-recover' not in selected)):
+                auth.require_csrf(ctx,'session')
+                raise AuthRejected('SERVICE_DISABLED',503)
             return auth.reauthenticate(ctx,body)
         if path in changes:return auth.change(ctx,body,key,changes[path])
         if path.startswith('/me/sessions/') and path.endswith('/revoke'):return auth.change(ctx,body,key,'revokeSession',target_id=params['session_id'])

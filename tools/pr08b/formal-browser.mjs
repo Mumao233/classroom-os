@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
-import { createInterface } from 'node:readline';
 
 const { chromium } = await import(pathToFileURL(process.env.PR08B_PLAYWRIGHT_MODULE).href);
 const browser = await chromium.launch({
@@ -9,7 +8,6 @@ const browser = await chromium.launch({
 });
 const first = await browser.newContext();
 const second = await browser.newContext();
-const input = createInterface({ input: process.stdin });
 const scenario = JSON.parse(process.env.PR08B_SCENARIO);
 const credentials = { email: process.env.PR08B_EMAIL, password: process.env.PR08B_PASSWORD };
 
@@ -35,10 +33,14 @@ async function initialize(page, login) {
       return response;
     });
     await window.auth.bootstrap();
-    if (login) {
-      await window.auth.login({ ...credentials, remember_me: false, device_name: 'PR08b actual browser device' });
-    }
+    const device_name = 'PR08b actual browser device';
+    if (login) await window.auth.login({ ...credentials, remember_me: false, device_name });
     window.session = await window.auth.bootstrap();
+    if (login) {
+      const trusted = await window.auth.change('trustDevice', { kind: 'device', id: window.session.device_id },
+        { device_name, consent_version: 'tbd03-20261209', trust_confirmed: true }, credentials.password, undefined, '/me/devices/trust');
+      if (trusted.id !== window.session.device_id || trusted.trusted !== true) throw new Error('Current device trust was not recorded');
+    }
     window.sync = window.auth.createOfflineSync({ enabled: true, databaseName: 'pr08b-formal',
       limits: { draftBytes: 2_000_000, draftOperations: 30, recordingBytes: 1_000_000 } });
     return window.session.device_id;
@@ -59,8 +61,6 @@ try {
   const page = await first.newPage();
   await page.goto(process.env.PR08B_ORIGIN);
   const device = await initialize(page, true);
-  console.log(JSON.stringify({ phase: 'device-ready', device_id: device }));
-  await input[Symbol.asyncIterator]().next();
   await page.evaluate(password => window.sync.unlock(password), credentials.password);
   const openedRevision = await page.evaluate(note => window.sync.readReviewRevision(note.id,
     note.latest_personal_revision_id), scenario.note);
@@ -308,9 +308,30 @@ try {
   }, credentials.password);
   assert.equal(await page.evaluate(() => window.sync.snapshot().unlocked), false);
   await page.evaluate(() => window.sync.close());
+  // Device B remains authenticated. Shorten only the disposable database policy for these last two grants.
+  const learningDeadline = await other.evaluate(async password => {
+    window.sync.close();
+    const policy = await fetch('/test/shorten-unlock-window', { method: 'POST' });
+    if (!policy.ok) throw new Error('Failed to set the synthetic unlock window');
+    window.sync = window.auth.createOfflineSync({ enabled: true, databaseName: 'pr08b-purpose-expiry' });
+    await window.sync.unlockLearning(password);
+    return window.sync.windows().find(w => w.scope === 'learning').expiresAt;
+  }, credentials.password);
+  await other.waitForFunction(deadline => Date.now() >= deadline - 6_000, learningDeadline, { timeout: 12_000 });
+  const windows = await other.evaluate(async password => {
+    await window.sync.unlock(password);
+    return window.sync.windows();
+  }, credentials.password);
+  assert.equal(windows.find(w => w.scope === 'learning')?.expiresAt, learningDeadline);
+  assert(windows.find(w => w.scope === 'drafts')?.expiresAt > learningDeadline);
+  await second.setOffline(true);
+  await other.waitForFunction(() => !window.sync.snapshot().unlockedScopes.includes('learning'), null, { timeout: 12_000 });
+  assert.deepEqual(await other.evaluate(() => window.sync.snapshot().unlockedScopes), ['drafts']);
+  await other.waitForFunction(() => !window.sync.snapshot().unlockedScopes.length, null, { timeout: 12_000 });
   await other.evaluate(() => window.sync.close());
   console.log(JSON.stringify({ phase: 'complete', browser: browser.version(), public_contract: scenario.contract_version,
-    actual_http_postgres: true, native_crypto_indexeddb: true, two_authenticated_devices: true,
+    actual_http_postgres: true, native_crypto_indexeddb: true, two_authenticated_devices: true, both_devices_self_trusted: true,
+    independent_postgres_unlock_deadlines: true,
     offline_refresh_recovery: true, lost_ack_idempotency: true, cas_conflict_preserved: true,
     explicit_resolution: true, actual_conflict_panel: true,
     recovered_conflict_from_original_frozen_request: true,
@@ -321,7 +342,5 @@ try {
     deletion_scope_outage_locks_and_retries: true,
     deletion_blocks_replay: true, device_revocation_locks: true }));
 } finally {
-  input.close();
-  process.stdin.pause();
   await browser.close();
 }

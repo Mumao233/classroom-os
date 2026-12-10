@@ -38,11 +38,11 @@ def checking(setting):
         raise ConfigurationError(f'{setting} verification failed ({type(error).__name__})') from None
 
 
-def section(value, name, fields):
+def section(value, name, fields, *, optional=()):
     if not isinstance(value, dict):
         raise ConfigurationError(f'{name} must be an object')
     for key in fields:
-        if key not in value:
+        if key not in value and key not in optional:
             raise ConfigurationError(f'{name}.{key} is required')
     if value.keys() - set(fields):
         raise ConfigurationError(f'{name} contains an unknown setting')
@@ -66,6 +66,22 @@ class Features:
     capture: bool
     asr: bool
     filetrans: bool
+    trust_device: bool = False
+    account_deletion: bool = False
+
+    @classmethod
+    def from_settings(cls, settings):
+        flags = section(settings, 'features', cls.__dataclass_fields__,
+                        optional=('trust_device', 'account_deletion'))
+        for key, value in flags.items():
+            if type(value) is not bool:
+                raise ConfigurationError(f'features.{key} must be a boolean')
+        features = cls(**flags)
+        if features.sync and not features.review:
+            raise ConfigurationError('features.sync requires features.review')
+        if (features.filetrans or features.asr) and not features.capture:
+            raise ConfigurationError('features.filetrans and features.asr require features.capture when enabled')
+        return features
 
 
 @dataclass(frozen=True)
@@ -209,15 +225,7 @@ class RuntimeConfig:
         except (TypeError, ValueError):
             raise ConfigurationError('password_policy.expires_at requires an unexpired timestamp with offset') from None
 
-        flags = section(raw['features'], 'features', Features.__dataclass_fields__)
-        for key, value in flags.items():
-            if type(value) is not bool:
-                raise ConfigurationError(f'features.{key} must be a boolean')
-        features = Features(**flags)
-        if features.sync and not features.review:
-            raise ConfigurationError('features.sync requires features.review')
-        if (features.filetrans or features.asr) and not features.capture:
-            raise ConfigurationError('features.filetrans and features.asr require features.capture when enabled')
+        features = Features.from_settings(raw['features'])
         def identifier(value, name):
             try:
                 return UUID(str(value))

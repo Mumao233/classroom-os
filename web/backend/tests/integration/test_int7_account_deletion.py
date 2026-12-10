@@ -1,15 +1,18 @@
-from types import SimpleNamespace
+from contextlib import ExitStack, contextmanager
 import hashlib
+import time
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
+from botocore.exceptions import ClientError, ReadTimeoutError
 from fastapi.testclient import TestClient
 
-from classroom_web.domain.auth import BrowserContext
+from classroom_web.domain.auth import AuthRejected, BrowserContext
 from classroom_web.domain.data import OwnerContext
-from classroom_web.domain.deletion import LedgerUnavailable
+from classroom_web.domain.deletion import DeletionIntent
 from classroom_web.infrastructure.deletion_repository import PgDeletionRepository
-from deletion_support import BASE, auth, build, deploy, login, pg, seed_legacy_package_upload, services
+from deletion_support import BASE, auth, build, deploy, ledger_store, login, pg, seed_legacy_package_upload, services
 from test_authentication import post
 from test_cache_keys import bound_headers
 
@@ -35,7 +38,8 @@ def account(auth, deploy, tmp_path):
         assert value['class_session_count'] == 1 and value['media_bytes'] == 2
         body = dict(base_revision=value['revision'], confirmation_token=value['confirmation_token'])
         headers = bound_headers(auth, session, 'deleteAccount', 'account', auth.uid, body)
-        yield SimpleNamespace(a=auth, service=built.deletion, session=session, body=body, headers=headers)
+        yield SimpleNamespace(a=auth, service=built.deletion, worker=built.worker,
+                              session=session, body=body, headers=headers)
 
 
 def submit(account):
@@ -79,29 +83,250 @@ def test_scope_change_requires_new_preview(account):
 
 
 def test_ledger_unavailable_keeps_same_proof_retryable(account, monkeypatch):
-    def unavailable(intent):
-        raise LedgerUnavailable()
+    def rejected(**kwargs):
+        raise ClientError({'Error': {'Code': 'AccessDenied'},
+                           'ResponseMetadata': {'HTTPStatusCode': 403}}, 'PutObject')
 
     with monkeypatch.context() as patch:
-        patch.setattr(account.service.ledger, 'append', unavailable)
+        patch.setattr(account.service.ledger._bounded, 'put_object', rejected)
         response = submit(account)
     assert response.status_code == 503 and response.json()['error']['code'] == 'STORAGE_UNAVAILABLE'
+    assert response.json()['error']['retryable'] is True
     assert state(account) == ('active', 1, 1, 0)
     assert submit(account).status_code == 202
 
 
-def test_reconcile_after_append_before_database_commit(account, monkeypatch):
-    attempted = []
+def test_ledger_mutex_obeys_http_deadline_and_releases_account_lock(account):
+    ledger = account.service.ledger
+    # Hold the mutex until after the response. A detached worker waiting past
+    # HTTP timeout could otherwise still consume the proof and erase the account.
+    with ledger._lock:
+        response = submit(account)
+        assert response.status_code == 503 and response.json()['error']['code'] == 'STORAGE_UNAVAILABLE'
+        with account.a.pg.admin.begin() as connection:
+            assert connection.scalar(sa.text('SELECT id FROM users WHERE id=:uid FOR UPDATE NOWAIT'),
+                                     {'uid': account.a.uid}) == account.a.uid
+    assert state(account) == ('active', 1, 1, 0)
+    assert submit(account).status_code == 202
 
-    def interrupt(repo, intent, generation, settle_seconds):
-        attempted.append((intent.request_id, generation))
-        raise RuntimeError('synthetic stop after append')
+
+@pytest.mark.parametrize('failure', ['lost_reply_after_put', 'lost_reply_without_put', 'deadline_after_put', 'server_error'])
+def test_uncertain_append_fences_authorized_account_until_reconcile(account, deploy, tmp_path, monkeypatch, failure):
+    ledger = account.service.ledger
+    put_object = ledger._bounded.put_object
+    landed = failure in ('lost_reply_after_put', 'deadline_after_put')
+
+    def uncertain(**kwargs):
+        if landed:
+            reply = put_object(**kwargs)
+            if failure == 'deadline_after_put':
+                ledger._local.deadline = time.monotonic()
+                return reply
+        if failure == 'server_error':
+            raise ClientError({'Error': {'Code': 'InternalError'},
+                               'ResponseMetadata': {'HTTPStatusCode': 500}}, 'PutObject')
+        raise ReadTimeoutError(endpoint_url=ledger.endpoint)
 
     with monkeypatch.context() as patch:
-        patch.setattr(PgDeletionRepository, 'apply', interrupt)
-        assert submit(account).status_code == 503
+        patch.setattr(ledger._bounded, 'put_object', uncertain)
+        response = submit(account)
+    assert response.status_code == 503 and response.json()['error']['code'] == 'RESULT_UNKNOWN'
+    assert response.json()['error']['retryable'] is False
+    assert state(account) == ('erasing', 0, 0, 1)
+    assert account.a.client.get(BASE + '/auth/session').status_code == 401
+    intent = DeletionIntent.for_scope(account.a.uid, 'account', account.a.uid)
+
+    def execution():
+        return [row['ledger_generation'] for row in account.service.queue.ledger_state()
+                if row['intent_id'] == intent.intent_id]
+
+    assert execution() == [None]
+    assert len([e for e in ledger.entries() if e.intent == intent]) == int(landed)
+    account.worker.drain()
+    assert state(account) == ('erasing', 0, 0, 1)
+
+    # A new adapter and a new service start with no process-local knowledge of the PUT.
+    fresh_ledger = ledger_store(deploy.services, deploy.ledger_bucket)
+    restarted = build(account.a, deploy, tmp_path, ledger=fresh_ledger, reconcile=False).deletion
+    assert not restarted.ready
+    assert restarted.reconcile()['unresolved'] == [] and restarted.ready
+    entry, = [e for e in fresh_ledger.entries() if e.intent == intent]
+    assert execution() == [entry.generation]
+    assert restarted.reconcile()['unresolved'] == []
+    account.worker.drain()
+    assert state(account)[0] == 'erased'
+
+
+@pytest.mark.parametrize('failure', ['apply', 'commit'])
+def test_reconcile_after_append_before_database_commit(account, monkeypatch, failure):
+    authorized = account.service.database.authorized_transaction
+
+    def interrupt(repo, intent, generation, settle_seconds):
+        raise RuntimeError('synthetic stop after append')
+
+    @contextmanager
+    def failed_commit(*args, **kwargs):
+        with authorized(*args, **kwargs) as tx:
+            yield tx
+            raise RuntimeError('synthetic stop before commit')
+
+    with monkeypatch.context() as patch:
+        if failure == 'apply':
+            patch.setattr(PgDeletionRepository, 'apply', interrupt)
+        else:
+            patch.setattr(account.service.database, 'authorized_transaction', failed_commit)
+        response = submit(account)
+    assert response.status_code == 503 and response.json()['error']['code'] == 'RESULT_UNKNOWN'
     assert state(account) == ('active', 1, 1, 0)
+    assert account.service.queue.admission() is None
+    assert account.a.client.get(BASE + '/auth/session').status_code == 503
+    entry, = [e for e in account.service.ledger.entries() if e.intent.owner_id == account.a.uid]
     account.service.reconcile()
     assert state(account) == ('erasing', 0, 0, 1)
     with account.a.pg.admin.connect() as connection:
-        assert connection.execute(sa.text("SELECT d.id,x.ledger_generation FROM deletion_requests d JOIN deletion_executions x ON x.request_id=d.id WHERE d.owner_id=:uid AND d.scope_type='account'"), {'uid': account.a.uid}).all() == attempted
+        assert connection.execute(sa.text("SELECT d.id,x.ledger_generation FROM deletion_requests d JOIN deletion_executions x ON x.request_id=d.id WHERE d.owner_id=:uid AND d.scope_type='account'"), {'uid': account.a.uid}).all() == [(entry.intent.request_id, entry.generation)]
+
+
+@pytest.mark.parametrize(('local_failure', 'close_fails'), [('apply', False), ('commit', False), ('commit', True)])
+def test_late_put_and_failed_local_fence_stay_closed_across_restart(account, deploy, tmp_path, monkeypatch,
+                                                                   local_failure, close_fails):
+    ledger = account.service.ledger
+    restarted = build(account.a, deploy, tmp_path,
+                      ledger=ledger_store(deploy.services, deploy.ledger_bucket), reconcile=False).deletion
+    intent = DeletionIntent.for_scope(account.a.uid, 'account', account.a.uid)
+    delayed, reached = {}, []
+    authorized = account.service.database.authorized_transaction
+
+    def lost_reply(**kwargs):
+        delayed.update(kwargs)
+        # A verifier may see the marker while the original transaction still owns
+        # the account lock. Other accounts can keep using its verification.
+        assert restarted.reconcile()['unresolved'] == [] and restarted.ready
+        with account.a.pg.admin.connect() as connection:
+            reached.append(connection.scalar(sa.text(
+                'SELECT submitting_xid::text FROM pr11c_feedback.account_append_guards WHERE request_id=:request'),
+                {'request': intent.request_id}))
+        raise ReadTimeoutError(endpoint_url=ledger.endpoint)
+
+    def failed_seal(repo, local_intent, generation, settle):
+        assert local_intent == intent and generation is None
+        reached.append('apply')
+        raise RuntimeError('synthetic failure installing local seal')
+
+    @contextmanager
+    def failed_commit(*args, **kwargs):
+        with authorized(*args, **kwargs) as tx:
+            yield tx
+            reached.append('commit')
+            raise RuntimeError('synthetic rollback after installing local seal')
+
+    close = account.service.queue.close_admission
+    observed = []
+    original_submit = account.service.submit_account
+
+    def close_after_failure():
+        if len(reached) == 2:
+            observed.append('close_failed')
+            raise sa.exc.OperationalError(None, None, OSError('synthetic gate database unavailable'))
+        return close()
+
+    def observe_service_result(*args, **kwargs):
+        # The response middleware can independently replace a write reply after a closure.
+        try:
+            return original_submit(*args, **kwargs)
+        except AuthRejected as error:
+            observed.append(error.code)
+            raise
+
+    with monkeypatch.context() as patch:
+        if close_fails:
+            patch.setattr(account.service.queue, 'close_admission', close_after_failure)
+        patch.setattr(account.service, 'submit_account', observe_service_result)
+        patch.setattr(ledger._bounded, 'put_object', lost_reply)
+        if local_failure == 'apply':
+            patch.setattr(PgDeletionRepository, 'apply', failed_seal)
+        else:
+            patch.setattr(account.service.database, 'authorized_transaction', failed_commit)
+        response = submit(account)
+    assert len(reached) == 2 and reached[0] and reached[1] == local_failure
+    assert observed == (['close_failed', 'RESULT_UNKNOWN'] if close_fails else ['RESULT_UNKNOWN'])
+    assert not account.service.ready
+    assert response.status_code == 503 and response.json()['error']['code'] == 'RESULT_UNKNOWN'
+    assert state(account) == ('active', 1, 1, 0)
+    assert account.a.client.get(BASE + '/auth/session').status_code == 503
+
+    # The earlier verification finished before the PUT. Starting another verification,
+    # even repeatedly, cannot reopen on an empty read or erase solely on the guard.
+    assert restarted.queue.admission() is None
+    for _ in range(2):
+        assert restarted.reconcile()['unresolved'] == [dict(generation=None, reason='UnconfirmedAccountAppend')]
+        assert not restarted.ready and restarted.queue.admission() is None
+    with restarted.queue.account_append_guard() as mark, pytest.raises(sa.exc.DBAPIError):
+        mark(intent, reached[0], armed=False)
+    assert state(account) == ('active', 1, 1, 0)
+    assert all(e.intent != intent for e in restarted.ledger.entries())
+
+    # The original conditional PUT finally lands. The ledger alone now authorizes
+    # replay; the same transaction seals the user and removes the surviving guard.
+    ledger.client.put_object(**delayed)
+    assert restarted.reconcile()['unresolved'] == [] and restarted.ready
+    assert not restarted.queue.unsealed_account_append()
+    assert state(account) == ('erasing', 0, 0, 1)
+    entry, = [e for e in restarted.ledger.entries() if e.intent == intent]
+    assert [r['ledger_generation'] for r in restarted.queue.ledger_state()
+            if r['intent_id'] == intent.intent_id] == [entry.generation]
+
+
+@pytest.mark.parametrize('blocked', ['guard_connections', 'guard_table'])
+def test_account_guard_wait_leaves_owner_available_and_proof_retryable(account, blocked):
+    queue = account.service.queue
+    with account.a.pg.admin.begin() as observer, ExitStack() as occupied:
+        if blocked == 'guard_connections':
+            # Hold every checkout in the dedicated pool until after the response.
+            for _ in range(queue.guard_engine.pool.size()):
+                occupied.enter_context(queue.account_append_guard())
+        else:
+            # SHARE permits admission's reads but blocks the guard INSERT.
+            observer.exec_driver_sql('LOCK TABLE pr11c_feedback.account_append_guards IN SHARE MODE')
+        response = submit(account)
+        assert response.status_code == 503 and response.json()['error']['code'] == 'STORAGE_UNAVAILABLE'
+        assert observer.scalar(sa.text('SELECT id FROM users WHERE id=:uid FOR UPDATE NOWAIT'),
+                               {'uid': account.a.uid}) == account.a.uid
+        assert not queue.unsealed_account_append() and account.service.ready
+    assert state(account) == ('active', 1, 1, 0)
+    assert submit(account).status_code == 202
+
+
+def test_guard_commit_reply_lost_before_ledger_put_is_not_retryable(account, monkeypatch):
+    queue = account.service.queue
+    ledger = account.service.ledger
+    commit = queue.guard_engine.dialect.do_commit
+    attempted = []
+    owner = {'uid': account.a.uid}
+    has_marker = sa.text('SELECT EXISTS(SELECT FROM pr11c_feedback.account_append_guards WHERE owner_id=:uid)')
+
+    def lose_marker_ack(dbapi_connection):
+        commit(dbapi_connection)
+        with account.a.pg.admin.connect() as observer:
+            if observer.scalar(has_marker, owner):
+                attempted.append('marker_committed')
+                raise sa.exc.OperationalError(None, None, OSError('synthetic lost PostgreSQL commit reply'))
+
+    def unexpected_put(**kwargs):
+        attempted.append('ledger_put')
+        raise AssertionError('PUT before guard confirmation')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue.guard_engine.dialect, 'do_commit', lose_marker_ack)
+        patch.setattr(ledger._bounded, 'put_object', unexpected_put)
+        response = submit(account)
+    assert attempted == ['marker_committed']
+    assert response.status_code == 503 and response.json()['error']['code'] == 'RESULT_UNKNOWN'
+    assert response.json()['error']['retryable'] is False
+    assert state(account) == ('active', 1, 1, 0) and queue.unsealed_account_append()
+
+    # Fixture isolation: this fault intercepted the commit before a PUT could be sent.
+    with account.a.pg.admin.begin() as operator:
+        assert operator.execute(sa.text('DELETE FROM pr11c_feedback.account_append_guards WHERE owner_id=:uid'),
+                                owner).rowcount == 1
+    assert account.service.reconcile()['unresolved'] == []

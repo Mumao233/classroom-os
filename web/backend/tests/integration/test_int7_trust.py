@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
-from test_authentication import PASSWORD, auth, login, post
+from test_authentication import BASE, PASSWORD, auth, login, other_session, post
 from test_cache_keys import TRUST_BODY, bound_headers, cache, pg, reauthorized, request_body, unlock
 
 
@@ -59,6 +59,43 @@ def test_concurrent_trust_is_one_mutation(cache):
     with cache.a.pg.admin.connect() as connection:
         assert connection.scalar(sa.text('SELECT revision FROM devices WHERE id=:id'), {'id': cache.session['device_id']}) == before + 1
         assert connection.scalar(sa.text('SELECT consumed_at FROM reauth_proofs WHERE operation_key=:key'), {'key': headers['Idempotency-Key']})
+
+
+def test_operation_key_cannot_trust_another_device_after_new_login(cache):
+    first = proof(cache)
+    original = trust(cache, first)
+    assert original.status_code == 201
+    cache.a.client.cookies.clear()
+    cache.session = login(cache.a)
+    new_device = cache.session['device_id']
+    assert new_device != original.json()['id']
+    assert trust(cache, first).status_code == 403
+    key = first['Idempotency-Key']
+    fresh = bound_headers(cache.a, cache.session, 'trustDevice', 'device', new_device, TRUST_BODY, key=key)
+    conflict = trust(cache, fresh)
+    assert conflict.status_code == 409 and conflict.json()['error']['code'] == 'IDEMPOTENCY_MISMATCH'
+    with cache.a.pg.admin.connect() as c:
+        assert c.scalar(sa.text('SELECT trusted FROM devices WHERE id=:id'), {'id': new_device}) is False
+        receipts = c.execute(sa.text("""SELECT context_hash,result->>'id' FROM preauth_receipts
+            WHERE operation='trustDevice' AND operation_key=:key"""), {'key': key}).all()
+        assert receipts == [(str(cache.a.uid), original.json()['id'])]
+    assert trust(cache, proof(cache)).status_code == 201
+
+
+def test_distinct_owners_can_use_the_same_trust_operation_key(cache):
+    first = proof(cache)
+    assert trust(cache, first).status_code == 201
+    cookie, _ = other_session(cache.a)
+    cache.a.client.cookies.clear()
+    cache.a.client.cookies.set('__Host-classroom_session', cookie)
+    response = cache.a.client.get(BASE + '/auth/session')
+    assert response.status_code == 200
+    cache.session = response.json()
+    assert cache.session['user']['id'] != str(cache.a.uid)
+    key = first['Idempotency-Key']
+    headers = bound_headers(cache.a, cache.session, 'trustDevice', 'device', cache.session['device_id'], TRUST_BODY, key=key)
+    trusted = trust(cache, headers)
+    assert trusted.status_code == 201 and trusted.json()['id'] == cache.session['device_id']
 
 
 def test_unlock_lease_outlives_single_use_proof(cache):

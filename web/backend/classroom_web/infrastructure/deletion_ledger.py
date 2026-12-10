@@ -28,9 +28,9 @@ from uuid import uuid4
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, ConnectTimeoutError, EndpointConnectionError
 
-from ..domain.deletion import (DeletionIntent, LedgerConflict, LedgerCorrupt, LedgerEntry,
+from ..domain.deletion import (DeletionIntent, LedgerAppendUncertain, LedgerConflict, LedgerCorrupt, LedgerEntry,
                                LedgerUnavailable, canonical)
 
 PREFIX = 'ledger/v1/'
@@ -178,7 +178,7 @@ class S3DeletionLedger:
                         raise LedgerCorrupt('ledger generation gap')
                     return found
                 token = dict(ContinuationToken=reply['NextContinuationToken'])
-        except (ClientError, BotoCoreError, KeyError):
+        except (ClientError, BotoCoreError, OSError, KeyError):
             raise LedgerUnavailable('ledger listing failed') from None
 
     def _extend(self, chain, by_intent, etags):
@@ -265,13 +265,21 @@ class S3DeletionLedger:
 
     def _append(self, intent):
         for _ in range(32):
-            self._extend(self._chain, self._by_intent, self._etags)
+            try:
+                self._extend(self._chain, self._by_intent, self._etags)
+            except LedgerUnavailable:
+                if intent.intent_id in self._by_intent:
+                    raise LedgerAppendUncertain('previously observed intent could not be verified') from None
+                raise
             known = self._by_intent.get(intent.intent_id)
             if known is not None:
                 if known.intent.identity() != intent.identity():
                     raise LedgerConflict('intent identity recorded with different content')
                 # The cached entry is evidence only while the store still holds it.
-                raw = self._get(known.generation)
+                try:
+                    raw = self._get(known.generation)
+                except LedgerUnavailable:
+                    raise LedgerAppendUncertain('previously observed intent could not be verified') from None
                 if raw is None or hashlib.sha256(raw).hexdigest() != known.entry_hash:
                     raise LedgerCorrupt('ledger history changed')
                 return known
@@ -285,13 +293,32 @@ class S3DeletionLedger:
                 store.put_object(Bucket=self.bucket, Key=self._name(generation), Body=raw,
                                        ContentLength=len(raw), IfNoneMatch='*')
             except ClientError as error:
-                if _status(error) == 412:
+                status = _status(error)
+                if status == 412:
                     continue  # another writer took this generation; re-read and append after it
-                raise LedgerUnavailable('ledger append failed') from None
-            except BotoCoreError:
-                # The write may or may not have landed. The caller retries with the
-                # same intent, and the next read of the chain settles which it was.
-                raise LedgerUnavailable('ledger append outcome unknown') from None
-            if self._get(generation) != raw:
-                raise LedgerUnavailable('ledger append could not be confirmed')
+                # A named S3 rejection confirms that the conditional write failed.
+                # A gateway's timeout or unrecognized error does not establish that.
+                code = error.response.get('Error', {}).get('Code')
+                if status in (400, 401, 403, 404, 409, 413) and code in (
+                        'AccessDenied', 'InvalidAccessKeyId', 'SignatureDoesNotMatch', 'ExpiredToken',
+                        'InvalidArgument', 'InvalidRequest', 'BadDigest', 'NoSuchBucket',
+                        'ConditionalRequestConflict', 'EntityTooLarge'):
+                    raise LedgerUnavailable('ledger append rejected') from None
+                raise LedgerAppendUncertain('ledger append outcome unknown') from None
+            except (EndpointConnectionError, ConnectTimeoutError):
+                raise LedgerUnavailable('ledger connection unavailable before write') from None
+            except (BotoCoreError, OSError):
+                raise LedgerAppendUncertain('ledger append outcome unknown') from None
+            # From a successful PUT onwards even an expired read-back budget cannot
+            # establish a non-append. Verify the new bytes and their place in the chain.
+            try:
+                self._extend(self._chain, self._by_intent, self._etags)
+            except LedgerUnavailable:
+                raise LedgerAppendUncertain('ledger append could not be confirmed') from None
+            if len(self._chain) < generation:
+                raise LedgerAppendUncertain('ledger append could not be confirmed')
+            entry = self._chain[generation - 1]
+            if entry.entry_hash != hashlib.sha256(raw).hexdigest():
+                raise LedgerCorrupt('written ledger entry changed')
+            return entry
         raise LedgerUnavailable('ledger head contention')

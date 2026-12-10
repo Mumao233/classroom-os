@@ -55,6 +55,7 @@ def test_actual_browser_offline_recovery_conflict_and_deletion(cache, deploy, tm
     # The fixture's existing product policy uses a short synthetic window. This test
     # also exercises browser refresh and user-driven conflict resolution within it.
     with cache.a.pg.admin.begin() as connection:
+        original_window = connection.scalar(sa.text('SELECT unlock_window_seconds FROM identity_control.cache_policy'))
         connection.execute(sa.text('UPDATE identity_control.cache_policy SET unlock_window_seconds=120'))
         # Model a known conflict receipt whose exact comparison has not been
         # backfilled. Preserve both Review branches and the two original receipts.
@@ -87,6 +88,12 @@ def test_actual_browser_offline_recovery_conflict_and_deletion(cache, deploy, tm
             PgQaRepository(tx).revoke_source(UUID(partial['revoked_source_id']))
         return {'revoked': True}
     app.add_api_route('/test/revoke-partial-source', revoke_partial_source, methods=['POST'])
+
+    def shorten_unlock_window():
+        with cache.a.pg.admin.begin() as connection:
+            connection.execute(sa.text('UPDATE identity_control.cache_policy SET unlock_window_seconds=10'))
+        return {'unlock_window_seconds': 10}
+    app.add_api_route('/test/shorten-unlock-window', shorten_unlock_window, methods=['POST'])
     server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port,
         ssl_certfile=str(cert), ssl_keyfile=str(key), access_log=False, log_level='warning',
         ws='none', timeout_graceful_shutdown=3))
@@ -107,12 +114,14 @@ def test_actual_browser_offline_recovery_conflict_and_deletion(cache, deploy, tm
         stderr_path = output / 'formal-browser-stderr.log'
         with stderr_path.open('w', encoding='utf-8') as stderr:
             process = subprocess.Popen([node, str(ROOT / 'tools/pr08b/formal-browser.mjs')],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr, env=env,
                 text=True, encoding='utf-8', start_new_session=os.name != 'nt')
-            stdout, _ = process.communicate(timeout=120)
+            stdout, _ = process.communicate(timeout=140)
         assert process.returncode == 0, stderr_path.read_text(encoding='utf-8')
         result = json.loads(stdout.strip().splitlines()[-1])
         assert result['public_contract'] == contract['info']['version']
+        assert result['both_devices_self_trusted']
+        assert result['independent_postgres_unlock_deadlines']
         assert result['actual_http_postgres'] and result['offline_refresh_recovery']
         assert result['lost_ack_idempotency'] and result['cas_conflict_preserved']
         assert result['explicit_resolution'] and result['actual_conflict_panel']
@@ -138,5 +147,7 @@ def test_actual_browser_offline_recovery_conflict_and_deletion(cache, deploy, tm
                 assert not thread.is_alive()
         finally:
             with cache.a.pg.admin.begin() as connection:
+                connection.execute(sa.text('UPDATE identity_control.cache_policy SET unlock_window_seconds=:window'),
+                                   {'window': original_window})
                 connection.execute(sa.text("UPDATE tasks SET not_before=clock_timestamp()+interval '365 days' WHERE owner_id=:owner"),
                                    {'owner': cache.a.uid})

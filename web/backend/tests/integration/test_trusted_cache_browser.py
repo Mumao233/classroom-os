@@ -13,7 +13,6 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-import sqlalchemy as sa
 import uvicorn
 from fastapi.responses import HTMLResponse, Response
 
@@ -136,11 +135,12 @@ def test_formal_authclient_encrypted_cache_and_revocation(cache, tmp_path):
     try:
         with (output / 'formal-browser-stderr.log').open('w', encoding='utf-8') as stderr:
             process = subprocess.Popen([str(node), str(ROOT / 'tools/pr08a/formal-browser.mjs')],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env, text=True, encoding='utf-8', start_new_session=os.name != 'nt')
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr, env=env, text=True, encoding='utf-8', start_new_session=os.name != 'nt')
             stdout, _ = process.communicate(timeout=45)
         assert process.returncode == 0, (output / 'formal-browser-stderr.log').read_text(encoding='utf-8')
         result = json.loads(stdout.strip().splitlines()[-1])
         assert result['public_contract'] == contract['info']['version']
+        assert result['browser_trusted_current_device']
         assert result['actual_authclient_login_reauth_unlock'] and result['actual_device_revocation']
         (output / 'formal-browser.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     finally:

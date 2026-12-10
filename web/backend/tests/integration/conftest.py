@@ -26,6 +26,7 @@ if os.environ.get("PR04A_OBJECT_INTEGRATION") != "1":
     collect_ignore.append("test_media_stream_lifecycle.py")
 # PR-04b's runner owns two object services (media and the independent ledger) and enables these.
 if os.environ.get("PR04B_DELETION_INTEGRATION") != "1":
+    collect_ignore.append("test_int7_account_deletion.py")
     collect_ignore.append("test_deletion_lifecycle.py")
     collect_ignore.append("test_deletion_restore.py")
     collect_ignore.append("test_int3_deletion_admission.py")

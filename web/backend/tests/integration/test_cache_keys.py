@@ -32,11 +32,11 @@ def pg():
         yield database
 
 
-TRUST_BODY = dict(device_name='Synthetic device', consent_version='synthetic-v1', trust_confirmed=True)
+TRUST_BODY = dict(device_name='Synthetic device', consent_version='tbd03-20261209', trust_confirmed=True)
 
 
-def bound_headers(auth, session, purpose, kind, target, body, mfa_code=None):
-    key = str(uuid4())
+def bound_headers(auth, session, purpose, kind, target, body, mfa_code=None, *, key=None):
+    key = key or str(uuid4())
     operation = dict(purpose=purpose, target=dict(kind=kind, id=str(target)),
                      candidate_parameters=dict(idempotency_key=key, body=body))
     parameters = dict(password=PASSWORD, operation=operation)
@@ -58,6 +58,8 @@ def trust_current(auth, session, mfa_code=None):
 def cache(auth):
     a = auth
     with a.pg.admin.begin() as connection:
+        session_login = a.repository.engines['session'].url.username
+        connection.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION identity_api.trust_current_device(jsonb) TO "{session_login}"')
         connection.execute(sa.text("""
             UPDATE identity_control.cache_policy SET enabled=true,history_enabled=true,
               policy_revision='synthetic-candidate-only',reauth_window_seconds=120
@@ -116,13 +118,22 @@ def unlock(cache, body=None, headers=None, *, recovery=False):
 
 def test_default_service_and_database_gates_are_closed(cache):
     body = request_body(cache)
+    headers = reauthorized(cache, body)
+    operation = dict(purpose='unlockCache', target=dict(kind='device', id=body['device_id']),
+                     candidate_parameters=dict(idempotency_key=str(uuid4()), body=body))
+
+    def assert_closed():
+        proof = post(cache.a, '/auth/reauth', dict(password=PASSWORD, operation=operation), cache.session['csrf_token'])
+        assert proof.status_code == 503 and proof.json()['error']['code'] == 'SERVICE_DISABLED'
+        release = unlock(cache, body, headers)
+        assert release.status_code == 503 and release.json()['error']['code'] == 'SERVICE_DISABLED'
+
     cache.service.enabled = False
-    response = unlock(cache, body)
-    assert response.status_code == 503 and response.json()["error"]["code"] == "SERVICE_DISABLED"
+    assert_closed()
     cache.service.enabled = True
     with cache.a.pg.admin.begin() as connection:
         connection.execute(sa.text("UPDATE identity_control.cache_policy SET enabled=false"))
-    assert unlock(cache, body, {"Idempotency-Key": str(uuid4()), "X-Reauth-Token": "A" * 43}).status_code == 503
+    assert_closed()
 
 
 def test_cache_reauth_rechecks_verified_expiry_after_policy_lock(cache):
@@ -467,12 +478,12 @@ def test_real_tls_browser_cookie_cache_unlock_and_device_revocation(cache, tmp_p
     try:
         with (tmp_path / 'browser-stderr.log').open('w', encoding='utf-8') as stderr:
             process = subprocess.Popen([node,
-                str(ROOT / 'tools/pr05a/formal/browser.mjs')], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                str(ROOT / 'tools/pr05a/formal/browser.mjs')], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=stderr, env=env, text=True, encoding='utf-8', start_new_session=os.name != 'nt')
             stdout, _ = process.communicate(timeout=25)
         assert process.returncode == 0, (tmp_path / 'browser-stderr.log').read_text(encoding='utf-8')
         result = json.loads(stdout.strip().splitlines()[-1])
-        assert result['real_device_revoke_blocks_old_unlock']
+        assert result['browser_trusted_current_device'] and result['real_device_revoke_blocks_old_unlock']
         (output / 'browser.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     finally:
         if process is not None and process.poll() is None:
