@@ -181,7 +181,8 @@ function Content(host: WorkspaceHost) {
   const [offline, setOffline] = useState<OfflineSyncRuntime | null>(null);
   useEffect(() => {
     if (!OFFLINE_ENABLED) return;
-    const runtime = client.createOfflineSync({ enabled: true });
+    // Signed draft outbox budget (05-SECURITY-OFFLINE, TBD-03/06): 20,000,000 bytes and 2,000 operations. Recording stays off here.
+    const runtime = client.createOfflineSync({ enabled: true, limits: { draftBytes: 20_000_000, draftOperations: 2_000, recordingBytes: 1_000_000_000 } });
     setOffline(runtime);
     return () => { setOffline(current => current === runtime ? null : current); runtime.close(); };
   }, [client]);

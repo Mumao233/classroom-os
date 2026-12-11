@@ -22,6 +22,15 @@ const failure = (error: unknown) => {
   return '暂时无法解锁，请联网后重试。';
 };
 const STATE: Record<string, string> = { local_only: '待提交', syncing: '正在提交', synced: '已提交', conflict: '有冲突', failed: '提交失败', restricted: '无权提交' };
+/** What a send achieved, from the rows themselves: only a server receipt counts as submitted. */
+export function flushSummary(rows: ReadonlyArray<{ state: string }>): string {
+  const count = (state: string) => rows.filter(row => row.state === state).length;
+  const synced = count('synced'), conflict = count('conflict'), refused = count('restricted') + count('failed');
+  const waiting = rows.length - synced - conflict - refused;
+  const parts = [synced && `${synced} 条已提交`, conflict && `${conflict} 条有冲突，请在下方处理`, refused && `${refused} 条未被接受，内容仍加密保留`,
+    waiting && `${waiting} 条尚未确认，内容仍加密保留，稍后会再试`].filter(Boolean);
+  return parts.length ? `离线保存的修改：${parts.join('；')}。` : '没有待提交的离线修改。';
+}
 const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
 /** Re-renders on runtime changes and once a minute, so the remaining time stays current. */
@@ -86,7 +95,7 @@ export function OfflinePanel({ runtime, online }: { runtime: OfflineSyncRuntime;
       setMessage(`${LABEL[scope]}已解锁。`);
       // Identity, authority and tombstones were just checked by the unlock: send what was saved offline.
       if (scope === 'drafts' && runtime.snapshot().pending.length) {
-        try { await runtime.flush(); setMessage('草稿已解锁，离线保存的修改已提交。有冲突的请在下方处理。'); }
+        try { await runtime.flush(); setMessage(`草稿已解锁。${flushSummary(runtime.snapshot().pending)}`); }
         catch { setMessage('草稿已解锁，但离线修改暂未全部提交。内容仍加密保留，稍后会再试。'); }
       }
     } catch (error) { setMessage(failure(error)); }
@@ -117,7 +126,7 @@ export function OfflinePanel({ runtime, online }: { runtime: OfflineSyncRuntime;
         {row.reference.objectType === 'personal_revision' ? '个人稿' : '修改'} · {STATE[row.state] ?? row.state}
         {row.state === 'conflict' && <ConflictPanel runtime={runtime} reference={row.reference} generation={row.reference.generation + 1} />}
       </li>)}</ul>
-      <Button variant="secondary" disabled={busy || !online} onClick={() => { setMessage(''); void runtime.flush().catch(() => setMessage('暂未全部提交，内容仍加密保留。')); }}>立即提交</Button>
+      <Button variant="secondary" disabled={busy || !online} onClick={() => { setMessage(''); void runtime.flush().then(() => setMessage(flushSummary(runtime.snapshot().pending)), () => setMessage('暂未全部提交，内容仍加密保留。')); }}>立即提交</Button>
     </>}
     {open('drafts') && <ConflictRecoveryList runtime={runtime} />}
   </Panel>;

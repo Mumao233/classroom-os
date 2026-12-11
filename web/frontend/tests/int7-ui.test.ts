@@ -170,7 +170,7 @@ describe('INT-7 offline windows',()=>{
     expect((await screen.findByRole('alert')).textContent).toMatch(/离线保存的修改仍加密保留/);
     enter('当前密码','synthetic-password');
     fireEvent.click(screen.getByRole('button',{name:'解锁草稿'}));
-    await screen.findByText(/离线保存的修改已提交/);
+    await screen.findByText(/离线保存的修改：1 条已提交。/);
     expect(runtime.flushed).toBe(1);
     expect(screen.getByText(/个人稿 · 已提交/)).toBeDefined();
   });
@@ -204,5 +204,31 @@ describe('INT-7 review reader port',()=>{
     // A closed learning window takes the text off the screen.
     runtime.learning=false;runtime.dispatchEvent(new Event('change'));
     await screen.findByText('no copy');
+  });
+});
+
+describe('INT-7 flush summary',()=>{
+  it('counts only acknowledged rows as submitted',async()=>{
+    const {flushSummary}=await import('../src/app/OfflinePanel');
+    expect(flushSummary([{state:'synced'},{state:'conflict'},{state:'failed'},{state:'local_only'}])).toBe('离线保存的修改：1 条已提交；1 条有冲突，请在下方处理；1 条未被接受，内容仍加密保留；1 条尚未确认，内容仍加密保留，稍后会再试。');
+    expect(flushSummary([{state:'failed'}])).not.toMatch(/已提交/);
+  });
+});
+
+describe('INT-7 reader refusal',()=>{
+  it('drops the document grants and shows no cached copy after the server refuses it',async()=>{
+    const {useOfflineReview}=await import('../src/features/offline-review');
+    const revoked:string[]=[];
+    const runtime=Object.assign(new EventTarget(),{
+      snapshot:()=>({unlocked:false,unlockedScopes:['learning'],cursor:null,pending:[]}),
+      reviewReference:()=>({scope:'learning',objectType:'review_document',objectId:'d',revision:1,generation:2,contentRevisionId:'r',ancestry:{semesterId:null,courseId:null,classSessionId:null}}),
+      readLearning:async()=>new TextEncoder().encode(JSON.stringify({document:{id:'d'},revision:{id:'r',body_markdown:'SECRET'}})),
+      revokeDocument:(id:string)=>{revoked.push(id);},
+      rememberDefaultRevision:()=>undefined,cacheLearning:async()=>undefined,
+    });
+    function Probe(){const copy=useOfflineReview(runtime as never,{documentId:'d',document:undefined,shown:null,reachable:false,denied:true,linkedRevision:null,openingRevisionId:null});return createElement('p',null,copy?'copy':'no copy');}
+    render(createElement(Probe));
+    await vi.waitFor(()=>expect(revoked).toEqual(['d']));
+    expect(screen.getByText('no copy')).toBeDefined();
   });
 });

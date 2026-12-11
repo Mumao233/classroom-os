@@ -26,31 +26,37 @@ export function useOfflineState(runtime: OfflineSyncRuntime | null | undefined) 
 /**
  * INT-7 reader port. While learning is unlocked and the server answered, the revision on screen is kept in the
  * encrypted learning cache. When the server cannot be reached and nothing was loaded on this page, the cached
- * copy of the document's adopted revision (or of the revision linked here) is read back.
+ * copy of the revision the reader opens by default (or of the revision linked here) is read back. Only a
+ * transport failure falls back: a refusal by the server (`denied`) drops this document's grants and shows nothing.
  */
 export function useOfflineReview(runtime: OfflineSyncRuntime | null | undefined, input: {
-  documentId: string; document: S['ReviewDocument'] | undefined; shown: S['ReviewRevision'] | null; reachable: boolean; linkedRevision: string | null;
+  documentId: string; document: S['ReviewDocument'] | undefined; shown: S['ReviewRevision'] | null; reachable: boolean; denied: boolean;
+  linkedRevision: string | null; openingRevisionId: string | null;
 }): OfflineReviewCopy | null {
   const state = useOfflineState(runtime);
   const learning = state?.unlockedScopes.includes('learning') ?? false;
-  const { documentId, document, shown, reachable, linkedRevision } = input;
+  const { documentId, document, shown, reachable, denied, linkedRevision, openingRevisionId } = input;
   const [copy, setCopy] = useState<OfflineReviewCopy | null>(null);
 
   // Keep what the server just showed. A write that is already cached, or a failure, changes nothing on screen.
   useEffect(() => {
     if (!runtime || !learning || !reachable || !document || !shown || shown.document_id !== document.id) return;
+    if (shown.id === openingRevisionId) runtime.rememberDefaultRevision(document.id, document.revision, shown.id);
     const reference = runtime.reviewReference(document.id, shown.id);
     if (!reference || reference.revision !== document.revision) return;
     void runtime.cacheLearning(reference, async () => ({
       objectId: document.id, revision: document.revision, contentRevisionId: shown.id,
       bytes: encoder.encode(JSON.stringify({ document, revision: shown } satisfies OfflineReviewCopy)),
     })).catch(() => undefined);
-  }, [runtime, learning, reachable, document, shown]);
+  }, [runtime, learning, reachable, document, shown, openingRevisionId]);
+
+  // The server refused this document: nothing cached for it may be shown again in this session.
+  useEffect(() => { if (runtime && denied) runtime.revokeDocument(documentId); }, [runtime, denied, documentId]);
 
   // Nothing loaded and the server is away: read the cached copy instead.
   useEffect(() => {
     setCopy(null);
-    if (!runtime || !learning || reachable || document) return;
+    if (!runtime || !learning || reachable || denied || document) return;
     const reference = runtime.reviewReference(documentId, linkedRevision);
     if (!reference) return;
     let current = true;
@@ -62,8 +68,8 @@ export function useOfflineReview(runtime: OfflineSyncRuntime | null | undefined,
       } finally { bytes.fill(0); }
     }).catch(() => undefined);
     return () => { current = false; };
-  }, [runtime, learning, reachable, document, documentId, linkedRevision]);
+  }, [runtime, learning, reachable, denied, document, documentId, linkedRevision]);
 
-  // A closed learning window takes the plaintext off the screen.
-  return learning ? copy : null;
+  // A closed learning window or a refusal takes the plaintext off the screen.
+  return learning && !denied ? copy : null;
 }

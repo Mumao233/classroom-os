@@ -936,6 +936,60 @@ describe('INT-7 per-purpose expiry', () => {
     expect(f.cache.events).toContain('close:drafts');
   });
 
+  const reviewSetup = async () => {
+    const f = closable();
+    f.setProjections([projection(id(101), 'class_session'), { ...projection(id(100), 'review_document'), parent_id: id(101), adopted_revision_id: null }]);
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    return f;
+  };
+
+  it('INT-7: each content revision of one document version is its own learning record, and the default one is found offline', async () => {
+    const f = await reviewSetup();
+    const first = f.runtime.reviewReference(id(100), id(800))!, second = f.runtime.reviewReference(id(100), id(801))!;
+    expect(first.generation).not.toBe(second.generation);
+    expect(first.ancestry.classSessionId).toBe(id(101));
+    for (const [reference, text] of [[first, 'one'], [second, 'two']] as const)
+      await f.runtime.cacheLearning(reference, async () => ({ objectId: id(100), revision: 1, contentRevisionId: reference.contentRevisionId, bytes: new TextEncoder().encode(text) }));
+    // No adopted revision: without a remembered default there is nothing to open by default.
+    expect(f.runtime.reviewReference(id(100))).toBeNull();
+    f.runtime.rememberDefaultRevision(id(100), 1, id(801));
+    f.transport.reviewRevision = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+    expect(new TextDecoder().decode((await f.runtime.readLearning(f.runtime.reviewReference(id(100))!))!)).toBe('two');
+    expect(new TextDecoder().decode((await f.runtime.readLearning(first))!)).toBe('one');
+  });
+
+  it('INT-7: a refused document loses its grants at once', async () => {
+    const f = await reviewSetup();
+    const reference = f.runtime.reviewReference(id(100), id(800))!;
+    await f.runtime.cacheLearning(reference, async () => ({ objectId: id(100), revision: 1, contentRevisionId: id(800), bytes: new TextEncoder().encode('one') }));
+    f.runtime.revokeDocument(id(100));
+    f.transport.reviewRevision = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+    await expect(f.runtime.readLearning(reference)).rejects.toBeTruthy();
+  });
+
+  it('INT-7: a base primed online lets an offline edit queue without a server read', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    await f.runtime.unlock('');
+    let reads = 0;
+    const original = f.transport.reviewRevision;
+    f.transport.reviewRevision = async revisionId => { reads++; return original(revisionId); };
+    await f.runtime.primeEditorBase(id(100), id(800));
+    expect(reads).toBe(1);
+    f.transport.reviewRevision = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+    await expect(f.runtime.enqueue(personalOperation(), ancestry, 1)).resolves.toBeTruthy();
+  });
+
+  it('INT-7: a cursor gap while unlocking drafts closes learning too and rebuilds from a clean lock', async () => {
+    const f = closable();
+    await f.runtime.unlockLearning('');
+    let first = true;
+    f.transport.changes = async () => { if (first) { first = false; throw new SyncError('CURSOR_EXPIRED'); } return { items: [], next_cursor: 'after', has_more: false }; };
+    const locks = f.cache.events.filter(event => event === 'lock').length;
+    await f.runtime.unlock('');
+    expect(f.cache.events.filter(event => event === 'lock').length).toBeGreaterThan(locks);
+    expect(f.runtime.snapshot().unlockedScopes).toEqual(['drafts']);
+  });
+
   it('INT-7: a refused learning unlock closes only learning', async () => {
     const f = closable();
     await f.runtime.unlock(''); await f.runtime.unlockLearning('');

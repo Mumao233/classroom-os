@@ -8,7 +8,7 @@ import {
   type Block, type Doc, type Revision,
 } from '../../domain/review';
 import { coverageNotes } from '../../domain/classroom';
-import { describeError, isConflict, readableCache, ReadOnlyWhile, useAppData, useCourse, useInvalidateAccount, usePreferences } from '../../features/data';
+import { describeError, isConflict, isTransportFailure, readableCache, ReadOnlyWhile, useAppData, useCourse, useInvalidateAccount, usePreferences } from '../../features/data';
 import { personalEditorAccess } from '../../features/revocation';
 import { Citations } from '../Citations';
 import { isDefinitiveRejection, useClassSession, useClassroomShell, useDraft, useMarks, useSlides } from '../../features/classroom';
@@ -76,7 +76,8 @@ export function ReviewReader() {
   const shown = list.find(item => item.id === selectedId) ?? opening?.revision ?? null;
   const back = (location.state as { from?: string } | null)?.from;
   // INT-7: keep what is shown in the encrypted learning cache; read it back when the server is away.
-  const offlineCopy = useOfflineReview(app.offline, { documentId, document: doc ?? undefined, shown, reachable: app.online && !document.isError, linkedRevision });
+  const offlineCopy = useOfflineReview(app.offline, { documentId, document: doc ?? undefined, shown, reachable: app.online && !document.isError,
+    denied: document.isError && !isTransportFailure(document.error), linkedRevision, openingRevisionId: opening?.revision.id ?? null });
 
   const understoodKey = useRef<{ fingerprint: string; key: string } | null>(null);
   const understood = useMutation({
@@ -191,9 +192,7 @@ function ReadingArea({ area, doc, revision, role, showSources, setShowSources, m
     onSuccess: updated => client.setQueryData(['account', app.accountKey, 'preferences'], updated),
     onError: () => void preferences.refetch(),
   });
-  const structured = revision.structured_content;
-  const sections = structured?.notes ?? [];
-  const cards = structured?.cards ?? [];
+  const sections = revision.structured_content?.notes ?? [];
   return <div className={styles.readerLayout} data-sources={showSources ? 'open' : 'closed'}>
     <section ref={area} aria-labelledby="reading-heading" className={pages.stack} style={{ minWidth: 0 }}>
       <div className={pages.spread}>
@@ -207,17 +206,26 @@ function ReadingArea({ area, doc, revision, role, showSources, setShowSources, m
       </div>
       {role === 'candidate' && <p className={`${pages.small} ${pages.warning}`} data-testid="candidate-warning">这是尚未采用的 AI 候选。阅读不会改变采用状态。</p>}
       {sections.length > 1 && <nav aria-label="目录"><ul className={styles.toc}>{sections.map((section, index) => <li key={index}><a href={`#section-${index}`} onClick={event => { event.preventDefault(); reader.current?.querySelector(`#section-${index}`)?.scrollIntoView({ block: 'start' }); }}>{section.title}</a></li>)}</ul></nav>}
-      <div ref={reader} className={styles.reader} style={{ fontSize: font }} tabIndex={0} role="region" aria-label="正文" onScroll={onScroll} data-testid="reader">
-        {sections.length > 0 ? sections.map((section, index) => <section key={index} id={`section-${index}`}>
-          <h2>{section.title}</h2><p>{section.body}</p>{section.supplement && <p className={pages.muted}>{section.supplement}</p>}
-          <SourceLabels revision={revision} ids={section.source_ids} missing={section.missing} />
-        </section>) : <Markdown blocks={markdownBlocks(revision.body_markdown)} />}
-        {revision.personal_note && <p className={pages.muted}>备注：{revision.personal_note}</p>}
-      </div>
-      {cards.length > 0 && <CardDeck doc={doc} revision={revision} cards={cards} />}
+      <RevisionBody doc={doc} revision={revision} reader={reader} fontSize={font} onScroll={onScroll} />
     </section>
     {showSources && <SourcePanel revision={revision} session={session} classId={doc.class_session_id} />}
   </div>;
+}
+
+/** The text of one revision: structured sections or Markdown, the personal note, and its study cards. Shared by the online reader and the offline copy. */
+function RevisionBody({ doc, revision, reader, fontSize, onScroll }: { doc: Doc; revision: Revision; reader?: RefObject<HTMLDivElement | null>; fontSize?: number; onScroll?: (event: UIEvent<HTMLDivElement>) => void }) {
+  const sections = revision.structured_content?.notes ?? [];
+  const cards = revision.structured_content?.cards ?? [];
+  return <>
+    <div ref={reader} className={styles.reader} style={fontSize ? { fontSize } : undefined} tabIndex={0} role="region" aria-label="正文" onScroll={onScroll} data-testid="reader">
+      {sections.length > 0 ? sections.map((section, index) => <section key={index} id={`section-${index}`}>
+        <h2>{section.title}</h2><p>{section.body}</p>{section.supplement && <p className={pages.muted}>{section.supplement}</p>}
+        <SourceLabels revision={revision} ids={section.source_ids} missing={section.missing} />
+      </section>) : <Markdown blocks={markdownBlocks(revision.body_markdown)} />}
+      {revision.personal_note && <p className={pages.muted}>备注：{revision.personal_note}</p>}
+    </div>
+    {cards.length > 0 && <CardDeck doc={doc} revision={revision} cards={cards} />}
+  </>;
 }
 
 /** INT-7: a review document read from the encrypted learning cache while the server is away. Read-only. */
@@ -229,7 +237,8 @@ function OfflineCopy({ copy }: { copy: OfflineReviewCopy }) {
       <h1 tabIndex={-1}>{doc.title || '未命名'}</h1>
     </div><div className={pages.row}><Link className={pages.buttonGhost} to="/review">返回复习</Link></div></div>
     <div className={`${pages.banner} ${pages.bannerWarning}`} role="status" data-testid="offline-copy">暂时无法连接服务。这是本设备加密保存的{roleLabel[revisionRole(doc, revision)]}，只能阅读；联网后显示最新内容。</div>
-    <section className={pages.panel}><Markdown blocks={markdownBlocks(revision.body_markdown)} /></section>
+    {/* Read-only: every server write below (card marks and the like) is disabled as when offline. */}
+    <ReadOnlyWhile stale><section className={pages.panel}><RevisionBody doc={doc} revision={revision} /></section></ReadOnlyWhile>
   </main>;
 }
 
@@ -402,8 +411,12 @@ function PersonalEditor({ doc, basis, onSaved, onConflict, onQueued }: { doc: Do
       const pinned = meta ?? { content: basis?.id ?? null, revision: doc.revision, draft: crypto.randomUUID() };
       if (!meta) setMetaRaw(JSON.stringify(pinned));
       const payload: S['PersonalRevisionWrite'] = { base_revision: pinned.revision, base_content_revision_id: pinned.content, draft_id: pinned.draft, body_markdown: body, personal_note: note };
+      // The same intent keeps its key: an online save whose answer was lost is replayed under the same id, never as a second write.
+      const fingerprint = JSON.stringify(payload);
+      const opId = pinned.key?.fingerprint === fingerprint ? pinned.key.key : crypto.randomUUID();
+      setMetaRaw(JSON.stringify({ ...pinned, key: { fingerprint, key: opId } }));
       submitted.current = { body, note };
-      await app.offline!.enqueue({ op_id: crypto.randomUUID(), object_type: 'personal_revision', object_id: doc.id, draft_id: pinned.draft, base_revision: pinned.revision, payload },
+      await app.offline!.enqueue({ op_id: opId, object_type: 'personal_revision', object_id: doc.id, draft_id: pinned.draft, base_revision: pinned.revision, payload },
         app.offline!.ancestryOf(doc.id), Date.now());
     },
     onSuccess: () => {
@@ -413,6 +426,30 @@ function PersonalEditor({ doc, basis, onSaved, onConflict, onQueued }: { doc: Do
       submitted.current = null; onQueued();
     },
   });
+  // While online with drafts unlocked, the base this draft starts from is authorized now, so an offline save needs no server read.
+  const draftsOpen = offlineState?.unlocked === true;
+  const baseId = meta?.content ?? basis?.id ?? null;
+  useEffect(() => {
+    if (app.online && app.offline && draftsOpen && open) void app.offline.primeEditorBase(doc.id, baseId).catch(() => undefined);
+  }, [app.online, app.offline, draftsOpen, open, doc.id, baseId]);
+  // Editing offline under the draft window: when it is about to close, the draft is queued, and once it has closed the
+  // editor is suspended (its text stays in this page session, out of sight) until drafts are unlocked again.
+  const [offlineEditing, setOfflineEditing] = useState(false);
+  if (canQueue && open && !offlineEditing) setOfflineEditing(true);
+  if (app.online && offlineEditing) setOfflineEditing(false);
+  const suspended = open && offlineEditing && !canQueue;
+  const latest = useRef({ canQueue, body, pending: queue.isPending, mutate: queue.mutate });
+  useEffect(() => { latest.current = { canQueue, body, pending: queue.isPending, mutate: queue.mutate }; });
+  useEffect(() => {
+    const runtime = app.offline;
+    if (!runtime) return;
+    const expiring = (event: Event) => {
+      const { canQueue: queueable, body: text, pending, mutate } = latest.current;
+      if ((event as CustomEvent<{ scope: string }>).detail?.scope === 'drafts' && queueable && text.trim() && !pending) mutate();
+    };
+    runtime.addEventListener('expiring', expiring);
+    return () => runtime.removeEventListener('expiring', expiring);
+  }, [app.offline]);
   const start = () => {
     if (!body && basis) { setBody(basis.body_markdown); if (!note) setNote(basis.personal_note); }
     if (!meta) setMetaRaw(JSON.stringify({ content: basis?.id ?? null, revision: doc.revision, draft: crypto.randomUUID() }));
@@ -423,7 +460,8 @@ function PersonalEditor({ doc, basis, onSaved, onConflict, onQueued }: { doc: Do
   return <section className={pages.panel} aria-labelledby="personal-heading">
     <div className={pages.sectionHead}><h2 id="personal-heading">个人稿</h2>
       {!open && <button type="button" className={pages.buttonSecondary} onClick={start} disabled={!app.online && !canQueue} data-testid="edit-personal">{body ? '继续编辑草稿' : '基于当前版本写个人稿'}</button>}</div>
-    {open && <form className={pages.form} style={{ maxWidth: 'none' }} onSubmit={event => { event.preventDefault(); if (canQueue) queue.mutate(); else save.mutate(); }}>
+    {suspended && <div className={`${pages.banner} ${pages.bannerWarning}`} role="alert" data-testid="editor-suspended">离线草稿的使用时间已到，编辑已暂停。尚未存入本设备的内容仍保留在本页面会话中，联网并在账号与安全页解锁草稿后可继续编辑。</div>}
+    {open && !suspended && <form className={pages.form} style={{ maxWidth: 'none' }} onSubmit={event => { event.preventDefault(); if (canQueue) queue.mutate(); else save.mutate(); }}>
       {/* Locked while saving, so nothing typed after submitting can be lost when the draft is cleared. */}
       <fieldset disabled={save.isPending || queue.isPending} className={pages.stack} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
       <div className={pages.field}><label htmlFor="personal-body">正文</label><textarea id="personal-body" value={body} maxLength={120000} onChange={event => setBody(event.target.value)} /></div>
