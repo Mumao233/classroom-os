@@ -6,6 +6,7 @@ import secrets
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 from typing import Literal
 from uuid import uuid4
 
+import httpx
 import sqlalchemy as sa
 import uvicorn
 
@@ -27,6 +29,7 @@ from classroom_web.entrypoints.http import create_app
 from classroom_web.entrypoints.runtime_config import Features
 from classroom_web.entrypoints.runtime_http import deployment_meta
 from classroom_web.entrypoints.runtime_static import FrontendFiles, SameOriginHeaders
+from classroom_web.infrastructure.billing_schema import candidate_ddl, integration_ddl
 from classroom_web.infrastructure.cache_key_crypto import CacheKeyCrypto
 from classroom_web.infrastructure.cache_key_repository import PgCacheKeyRepository
 from deletion_support import POLICY, SECRET_KEY, auth, contract, deploy, pg, services
@@ -45,6 +48,8 @@ def _workspace_app(account, deployment, origin, dist, spool):
     database.cursor_secret = secrets.token_bytes(32)
     session_login = account.repository.engines['session'].url.username
     with account.pg.admin.begin() as connection:
+        # The deployment's billing switches are installed separately from Alembic.
+        connection.exec_driver_sql(candidate_ddl() + integration_ddl(), execution_options={'no_parameters': True})
         connection.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION identity_api.trust_current_device(jsonb) TO "{session_login}"')
         connection.execute(sa.text("""UPDATE identity_control.cache_policy SET enabled=true,
             history_enabled=false, policy_revision='tbd03-20261209',
@@ -145,6 +150,11 @@ def test_production_workspace_offline_and_account_deletion(auth, deploy, tmp_pat
             while thread.is_alive() and not server.started and time.monotonic() < deadline:
                 time.sleep(0.02)
             assert server.started, 'owned loopback HTTPS listener did not start'
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            tls.load_verify_locations(cafile=cert)
+            meta = httpx.get(f'{origin}/api/web/v1/meta', verify=tls, trust_env=False, timeout=10)
+            assert meta.status_code == 200, meta.status_code
+            assert meta.json()['features']['trusted_cache'] is True
             exit_code = _run_driver(
                 node, dict(origin=origin, spki=spki, playwrightModule=str(playwright), email=auth.email,
                            password=PASSWORD, output=str(output)),

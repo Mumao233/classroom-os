@@ -82,10 +82,10 @@ def test_scope_change_requires_new_preview(account):
     assert state(account) == ('active', 1, 1, 0)
 
 
-def test_ledger_unavailable_keeps_same_proof_retryable(account, monkeypatch):
+@pytest.mark.parametrize(('status', 'code'), [(403, 'AccessDenied'), (400, 'InvalidDigest'), (405, 'MethodNotAllowed')])
+def test_ledger_unavailable_keeps_same_proof_retryable(account, monkeypatch, status, code):
     def rejected(**kwargs):
-        raise ClientError({'Error': {'Code': 'AccessDenied'},
-                           'ResponseMetadata': {'HTTPStatusCode': 403}}, 'PutObject')
+        raise ClientError({'Error': {'Code': code}, 'ResponseMetadata': {'HTTPStatusCode': status}}, 'PutObject')
 
     with monkeypatch.context() as patch:
         patch.setattr(account.service.ledger._bounded, 'put_object', rejected)
@@ -110,7 +110,9 @@ def test_ledger_mutex_obeys_http_deadline_and_releases_account_lock(account):
     assert submit(account).status_code == 202
 
 
-@pytest.mark.parametrize('failure', ['lost_reply_after_put', 'lost_reply_without_put', 'deadline_after_put', 'server_error'])
+@pytest.mark.parametrize('failure', [
+    'lost_reply_after_put', 'lost_reply_without_put', 'deadline_after_put', 'server_error', 'service_unavailable',
+])
 def test_uncertain_append_fences_authorized_account_until_reconcile(account, deploy, tmp_path, monkeypatch, failure):
     ledger = account.service.ledger
     put_object = ledger._bounded.put_object
@@ -122,9 +124,9 @@ def test_uncertain_append_fences_authorized_account_until_reconcile(account, dep
             if failure == 'deadline_after_put':
                 ledger._local.deadline = time.monotonic()
                 return reply
-        if failure == 'server_error':
-            raise ClientError({'Error': {'Code': 'InternalError'},
-                               'ResponseMetadata': {'HTTPStatusCode': 500}}, 'PutObject')
+        if failure in ('server_error', 'service_unavailable'):
+            status, code = (500, 'InternalError') if failure == 'server_error' else (503, 'SlowDown')
+            raise ClientError({'Error': {'Code': code}, 'ResponseMetadata': {'HTTPStatusCode': status}}, 'PutObject')
         raise ReadTimeoutError(endpoint_url=ledger.endpoint)
 
     with monkeypatch.context() as patch:

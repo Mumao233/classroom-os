@@ -88,3 +88,10 @@ PostgreSQL 实际升级、对象存储故障与对账、真实浏览器和完整
 **访客机归档与预算。** `prepare.py r1 --batches foundation` 收入新增驱动及用例。r1 已设置原生 Chromium、删除服务和同步集成开关。驱动直接写入 `outputs/pr11b-backend/int7-workspace/<run-id>/`，访客脚本的 `finally` 将其归入 `evidence.zip` 的 `int7-workspace/<run-id>/`，无需增加复制步骤。`result.json` 逐场景保存结论、耗时、观测值或错误，各场景子目录保存关键画面以及成功或失败截图。Vite 上限 90 秒，Node 驱动上限 360 秒。参考上次 foundation 的 15 分 25 秒及本次 45 秒真实到期等待，预计新增约 2–4 分钟。该组 pytest 的 20 分钟上限和完整 broker 的 60 分钟上限仍适用。
 
 **本轮验证范围。** 在 Windows 宿主用 Python 3.12.14 对新增 pytest 及其 `conftest.py` 运行 `compileall`，用 Node 24.19.0 对上述三个驱动模块逐个运行 `node --check`。本轮未运行 Vite、PostgreSQL、对象服务或 Chromium，尚无本次运行的截图、回执或五场景通过记录。关页重开、切换账号、双设备冲突和录音恢复也不属于这五个工作区场景。
+
+## 第四轮修复（基线 `7132e1a`）
+
+- 条件 PUT 收到带 S3 错误码的 4xx 拒写时，账户注销回滚并返回可重试的 `503 STORAGE_UNAVAILABLE`。例如 `400 InvalidDigest` 和 `405 MethodNotAllowed` 均可用原证明重试。412 仍重读账本。408、429 可能由已转发 PUT 的网关返回，与 5xx、读超时、缺少状态或无法解析的写入结果一样，按结果不明封存账户。建立连接前失败仍可重试。
+- 浏览器夹具在模块专用合成库中复用 INT-3 的计费 DDL。启动 Chromium 前，用本轮证书通过 HTTPS 请求 `/api/web/v1/meta`，断言返回 200 且 `features.trusted_cache` 为 `true`。
+
+Windows 宿主沿用上轮 Python 3.12.14，4 个改动的 Python 文件通过 `compileall`。定向单测 43 项通过，其中新增 18 项无网络账本用例，覆盖明确拒写、结果不明，以及 PUT 前后 GET 或列表响应解析失败时的分流。两个集成测试文件共收集 22 项；原证明重试、会话封存和浏览器五个场景仍待 VMware 实跑。

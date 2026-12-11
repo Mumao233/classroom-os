@@ -29,6 +29,7 @@ from uuid import uuid4
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, ConnectTimeoutError, EndpointConnectionError
+from botocore.parsers import ResponseParserError
 
 from ..domain.deletion import (DeletionIntent, LedgerAppendUncertain, LedgerConflict, LedgerCorrupt, LedgerEntry,
                                LedgerUnavailable, canonical)
@@ -141,7 +142,7 @@ class S3DeletionLedger:
             if _status(error) == 404:
                 return None, None
             raise LedgerUnavailable('ledger entry unreadable') from None
-        except (BotoCoreError, OSError, KeyError):
+        except (BotoCoreError, OSError, KeyError, ResponseParserError):
             raise LedgerUnavailable('ledger entry unreadable') from None
         if len(raw) > self.max_entry_bytes:
             raise LedgerCorrupt('ledger entry exceeds its bound')
@@ -178,7 +179,7 @@ class S3DeletionLedger:
                         raise LedgerCorrupt('ledger generation gap')
                     return found
                 token = dict(ContinuationToken=reply['NextContinuationToken'])
-        except (ClientError, BotoCoreError, OSError, KeyError):
+        except (ClientError, BotoCoreError, OSError, KeyError, ResponseParserError):
             raise LedgerUnavailable('ledger listing failed') from None
 
     def _extend(self, chain, by_intent, etags):
@@ -296,18 +297,16 @@ class S3DeletionLedger:
                 status = _status(error)
                 if status == 412:
                     continue  # another writer took this generation; re-read and append after it
-                # A named S3 rejection confirms that the conditional write failed.
-                # A gateway's timeout or unrecognized error does not establish that.
                 code = error.response.get('Error', {}).get('Code')
-                if status in (400, 401, 403, 404, 409, 413) and code in (
-                        'AccessDenied', 'InvalidAccessKeyId', 'SignatureDoesNotMatch', 'ExpiredToken',
-                        'InvalidArgument', 'InvalidRequest', 'BadDigest', 'NoSuchBucket',
-                        'ConditionalRequestConflict', 'EntityTooLarge'):
+                # Botocore uses the numeric HTTP status as Code when it cannot parse an S3 error.
+                # A timeout or throttle (408/429) may come from a gateway after it forwarded the PUT.
+                if (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
+                        and isinstance(code, str) and code.strip() and not code.strip().isdecimal()):
                     raise LedgerUnavailable('ledger append rejected') from None
                 raise LedgerAppendUncertain('ledger append outcome unknown') from None
             except (EndpointConnectionError, ConnectTimeoutError):
                 raise LedgerUnavailable('ledger connection unavailable before write') from None
-            except (BotoCoreError, OSError):
+            except (BotoCoreError, OSError, ResponseParserError):
                 raise LedgerAppendUncertain('ledger append outcome unknown') from None
             # From a successful PUT onwards even an expired read-back budget cannot
             # establish a non-append. Verify the new bytes and their place in the chain.
