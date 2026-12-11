@@ -129,7 +129,7 @@ describe('INT-7 offline windows',()=>{
     pending:Array<{reference:{objectId:string;operationId:string;objectType:string;generation:number};state:string;conflictId:null;error:null}>=[];
     windows(){return this.open;}
     snapshot(){return {unlocked:this.open.some(w=>w.scope==='drafts'),unlockedScopes:this.open.map(w=>w.scope),cursor:null,pending:this.pending};}
-    async flush(){this.flushed++;this.pending=this.pending.map(row=>({...row,state:'synced'}));this.dispatchEvent(new Event('change'));}
+    async flush(){this.flushed++;this.pending=[];this.dispatchEvent(new Event('change'));}
     async unlock(){this.unlocked.push('drafts');this.open=[{scope:'drafts',expiresAt:Date.parse('2026-12-10T08:30:00')}];this.dispatchEvent(new Event('change'));}
     async unlockLearning(){this.unlocked.push('learning');}
     async listConflictDraftSources(){return [];}
@@ -172,7 +172,8 @@ describe('INT-7 offline windows',()=>{
     fireEvent.click(screen.getByRole('button',{name:'解锁草稿'}));
     await screen.findByText(/离线保存的修改：1 条已提交。/);
     expect(runtime.flushed).toBe(1);
-    expect(screen.getByText(/个人稿 · 已提交/)).toBeDefined();
+    // The acknowledged draft has left the queue, so the list is gone.
+    expect(screen.queryByText(/个人稿 ·/)).toBeNull();
   });
 });
 
@@ -210,8 +211,13 @@ describe('INT-7 review reader port',()=>{
 describe('INT-7 flush summary',()=>{
   it('counts only acknowledged rows as submitted',async()=>{
     const {flushSummary}=await import('../src/app/OfflinePanel');
-    expect(flushSummary([{state:'synced'},{state:'conflict'},{state:'failed'},{state:'local_only'}])).toBe('离线保存的修改：1 条已提交；1 条有冲突，请在下方处理；1 条未被接受，内容仍加密保留；1 条尚未确认，内容仍加密保留，稍后会再试。');
-    expect(flushSummary([{state:'failed'}])).not.toMatch(/已提交/);
+    const row=(objectId:string,state='local_only')=>({reference:{objectId,operationId:objectId},state});
+    const before={unlocked:true,pending:[row('a'),row('b'),row('c'),row('d')]};
+    // 'a' was acknowledged and left the queue; the others report their own state.
+    expect(flushSummary(before,{unlocked:true,pending:[row('b','conflict'),row('c','failed'),row('d')]})).toBe('离线保存的修改：1 条已提交；1 条有冲突，请在下方处理；1 条未被接受，内容仍加密保留；1 条尚未确认，内容仍加密保留，稍后会再试。');
+    expect(flushSummary({unlocked:true,pending:[row('c')]},{unlocked:true,pending:[row('c','failed')]})).not.toMatch(/已提交/);
+    // Rows cleared because drafts locked are not submissions.
+    expect(flushSummary(before,{unlocked:false,pending:[]})).toMatch(/提交结果尚未确认/);
   });
 });
 

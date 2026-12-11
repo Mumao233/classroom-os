@@ -22,11 +22,21 @@ const failure = (error: unknown) => {
   return '暂时无法解锁，请联网后重试。';
 };
 const STATE: Record<string, string> = { local_only: '待提交', syncing: '正在提交', synced: '已提交', conflict: '有冲突', failed: '提交失败', restricted: '无权提交' };
-/** What a send achieved, from the rows themselves: only a server receipt counts as submitted. */
-export function flushSummary(rows: ReadonlyArray<{ state: string }>): string {
+type Row = { reference: { objectId: string; operationId?: string }; state: string };
+type QueueView = { unlocked: boolean; pending: ReadonlyArray<Row> };
+const rowKey = (row: Row) => JSON.stringify([row.reference.objectId, row.reference.operationId ?? null]);
+/**
+ * What a send achieved, from the queue before and after it. The runtime drops a row once the server acknowledged
+ * it, so a row that left the queue while drafts stayed unlocked was submitted; anything else is reported as it is.
+ */
+export function flushSummary(before: QueueView, after: QueueView): string {
+  if (!after.unlocked) return '草稿已锁定，提交结果尚未确认。内容仍加密保留，重新解锁后会再核对。';
+  const remaining = new Set(after.pending.map(rowKey));
+  const rows = after.pending.filter(row => before.pending.some(item => rowKey(item) === rowKey(row)));
   const count = (state: string) => rows.filter(row => row.state === state).length;
-  const synced = count('synced'), conflict = count('conflict'), refused = count('restricted') + count('failed');
-  const waiting = rows.length - synced - conflict - refused;
+  const synced = before.pending.filter(row => !remaining.has(rowKey(row))).length + count('synced');
+  const conflict = count('conflict'), refused = count('restricted') + count('failed');
+  const waiting = rows.length - count('synced') - conflict - refused;
   const parts = [synced && `${synced} 条已提交`, conflict && `${conflict} 条有冲突，请在下方处理`, refused && `${refused} 条未被接受，内容仍加密保留`,
     waiting && `${waiting} 条尚未确认，内容仍加密保留，稍后会再试`].filter(Boolean);
   return parts.length ? `离线保存的修改：${parts.join('；')}。` : '没有待提交的离线修改。';
@@ -95,7 +105,8 @@ export function OfflinePanel({ runtime, online }: { runtime: OfflineSyncRuntime;
       setMessage(`${LABEL[scope]}已解锁。`);
       // Identity, authority and tombstones were just checked by the unlock: send what was saved offline.
       if (scope === 'drafts' && runtime.snapshot().pending.length) {
-        try { await runtime.flush(); setMessage(`草稿已解锁。${flushSummary(runtime.snapshot().pending)}`); }
+        const before = runtime.snapshot();
+        try { await runtime.flush(); setMessage(`草稿已解锁。${flushSummary(before, runtime.snapshot())}`); }
         catch { setMessage('草稿已解锁，但离线修改暂未全部提交。内容仍加密保留，稍后会再试。'); }
       }
     } catch (error) { setMessage(failure(error)); }
@@ -126,7 +137,7 @@ export function OfflinePanel({ runtime, online }: { runtime: OfflineSyncRuntime;
         {row.reference.objectType === 'personal_revision' ? '个人稿' : '修改'} · {STATE[row.state] ?? row.state}
         {row.state === 'conflict' && <ConflictPanel runtime={runtime} reference={row.reference} generation={row.reference.generation + 1} />}
       </li>)}</ul>
-      <Button variant="secondary" disabled={busy || !online} onClick={() => { setMessage(''); void runtime.flush().then(() => setMessage(flushSummary(runtime.snapshot().pending)), () => setMessage('暂未全部提交，内容仍加密保留。')); }}>立即提交</Button>
+      <Button variant="secondary" disabled={busy || !online} onClick={() => { setMessage(''); const before = runtime.snapshot(); void runtime.flush().then(() => setMessage(flushSummary(before, runtime.snapshot())), () => setMessage('暂未全部提交，内容仍加密保留。')); }}>立即提交</Button>
     </>}
     {open('drafts') && <ConflictRecoveryList runtime={runtime} />}
   </Panel>;
