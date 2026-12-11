@@ -231,14 +231,19 @@ function RevisionBody({ doc, revision, reader, fontSize, onScroll }: { doc: Doc;
 /** INT-7: a review document read from the encrypted learning cache while the server is away. Read-only. */
 function OfflineCopy({ copy }: { copy: OfflineReviewCopy }) {
   const { document: doc, revision } = copy;
+  const [notice, setNotice] = useState<string | null>(null);
   return <main id="main-content" className={styles.page}>
     <div className={pages.heading}><div className={pages.wrap}>
       <p>{kindLabel[doc.kind]} · 本机离线副本</p>
       <h1 tabIndex={-1}>{doc.title || '未命名'}</h1>
     </div><div className={pages.row}><Link className={pages.buttonGhost} to="/review">返回复习</Link></div></div>
-    <div className={`${pages.banner} ${pages.bannerWarning}`} role="status" data-testid="offline-copy">暂时无法连接服务。这是本设备加密保存的{roleLabel[revisionRole(doc, revision)]}，只能阅读；联网后显示最新内容。</div>
+    <div className={`${pages.banner} ${pages.bannerWarning}`} role="status" data-testid="offline-copy">暂时无法连接服务。这是本设备加密保存的{roleLabel[revisionRole(doc, revision)]}，联网后显示最新内容。草稿已解锁时，可以基于它写个人稿并加密保存在本设备。</div>
+    {notice && <div className={pages.banner} role="status" data-testid="review-notice">{notice}</div>}
     {/* Read-only: every server write below (card marks and the like) is disabled as when offline. */}
     <ReadOnlyWhile stale><section className={pages.panel}><RevisionBody doc={doc} revision={revision} /></section></ReadOnlyWhile>
+    {/* Offline, the editor can only queue (and only with drafts unlocked); every other write stays disabled. */}
+    <PersonalEditor doc={doc} basis={revision} onSaved={() => undefined} onConflict={() => undefined}
+      onQueued={() => setNotice('个人稿已加密保存在本设备。联网后在账号与安全页解锁草稿，即会提交为新的个人版本。')} />
   </main>;
 }
 
@@ -437,7 +442,8 @@ function PersonalEditor({ doc, basis, onSaved, onConflict, onQueued }: { doc: Do
   const [offlineEditing, setOfflineEditing] = useState(false);
   if (canQueue && open && !offlineEditing) setOfflineEditing(true);
   if (app.online && offlineEditing) setOfflineEditing(false);
-  const suspended = open && offlineEditing && !canQueue;
+  // Also after an automatic queue closed the form: the window that allowed offline editing has ended.
+  const suspended = offlineEditing && !canQueue;
   const latest = useRef({ canQueue, body, pending: queue.isPending, mutate: queue.mutate });
   useEffect(() => { latest.current = { canQueue, body, pending: queue.isPending, mutate: queue.mutate }; });
   useEffect(() => {
