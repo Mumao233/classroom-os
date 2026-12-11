@@ -6,6 +6,23 @@ type S = components['schemas'];
 /** What the learning cache keeps for one review document: the document and the one revision cached with it. */
 export type OfflineReviewCopy = { document: S['ReviewDocument']; revision: S['ReviewRevision'] };
 
+/**
+ * The server refused this document if either read was refused (anything but a transport failure): it checks the
+ * revisions' source access apart from the document's, so a refused revision list withholds the cached copy too.
+ */
+export function readerDenied(reads: ReadonlyArray<{ isError: boolean; error: unknown }>, transportFailure: (error: unknown) => boolean): boolean {
+  return reads.some(read => read.isError && !transportFailure(read.error));
+}
+
+/**
+ * Whether the editor saves the draft to the encrypted queue on the user's behalf at an expiry event: before the
+ * draft window closes, and (when opened on the offline copy, which leaves the screen with learning) before the
+ * learning window closes. Only a changed draft is saved: text copied from the version and left as it was is no edit.
+ */
+export function autoQueueOn(scope: string | undefined, draft: { fromCopy: boolean; canQueue: boolean; body: string; untouched: boolean; pending: boolean }): boolean {
+  return (scope === 'drafts' || (draft.fromCopy && scope === 'learning')) && draft.canQueue && draft.body.trim() !== '' && !draft.untouched && !draft.pending;
+}
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -35,7 +52,9 @@ export function useOfflineReview(runtime: OfflineSyncRuntime | null | undefined,
 }): OfflineReviewCopy | null {
   const state = useOfflineState(runtime);
   const learning = state?.unlockedScopes.includes('learning') ?? false;
-  const { documentId, document, shown, reachable, denied, linkedRevision, openingRevisionId } = input;
+  const { document, shown, reachable, denied, linkedRevision, openingRevisionId } = input;
+  // The route may spell the UUID in any case; the cache and its grants use the server's canonical form.
+  const documentId = input.documentId.toLowerCase();
   const [copy, setCopy] = useState<OfflineReviewCopy | null>(null);
 
   // Keep what the server just showed. A write that is already cached, or a failure, changes nothing on screen.

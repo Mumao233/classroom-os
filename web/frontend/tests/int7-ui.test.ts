@@ -238,3 +238,45 @@ describe('INT-7 reader refusal',()=>{
     expect(screen.getByText('no copy')).toBeDefined();
   });
 });
+
+describe('INT-7 reader decisions',()=>{
+  it('withholds the cached copy when either read is refused, but not after a transport failure',async()=>{
+    const {readerDenied}=await import('../src/features/offline-review');
+    const network={kind:'network'},refused={kind:'http',status:403};
+    const transport=(error:unknown)=>(error as {kind?:string}).kind==='network';
+    const ok={isError:false,error:null},down={isError:true,error:network},no={isError:true,error:refused};
+    expect(readerDenied([down,down],transport)).toBe(false);
+    expect(readerDenied([down,no],transport)).toBe(true);
+    expect(readerDenied([no,ok],transport)).toBe(true);
+    expect(readerDenied([ok,ok],transport)).toBe(false);
+  });
+  it('saves only a changed draft on the user\'s behalf, and on the offline copy also before learning closes',async()=>{
+    const {autoQueueOn}=await import('../src/features/offline-review');
+    const draft={fromCopy:false,canQueue:true,body:'edited',untouched:false,pending:false};
+    expect(autoQueueOn('drafts',draft)).toBe(true);
+    expect(autoQueueOn('learning',draft)).toBe(false);
+    expect(autoQueueOn('learning',{...draft,fromCopy:true})).toBe(true);
+    expect(autoQueueOn('drafts',{...draft,untouched:true})).toBe(false);
+    expect(autoQueueOn('drafts',{...draft,body:'  '})).toBe(false);
+    expect(autoQueueOn('drafts',{...draft,canQueue:false})).toBe(false);
+    expect(autoQueueOn('drafts',{...draft,pending:true})).toBe(false);
+  });
+  it('reads the cached copy through any spelling of the document UUID',async()=>{
+    const {useOfflineReview}=await import('../src/features/offline-review');
+    const lower='abcdef00-0000-4000-8000-000000000001',revisionId='abcdef00-0000-4000-8000-000000000002';
+    const revoked:string[]=[];
+    const runtime=Object.assign(new EventTarget(),{
+      snapshot:()=>({unlocked:false,unlockedScopes:['learning'],cursor:null,pending:[]}),
+      reviewReference:(id:string)=>({scope:'learning',objectType:'review_document',objectId:id,revision:1,generation:2,contentRevisionId:revisionId,ancestry:{semesterId:null,courseId:null,classSessionId:null}}),
+      readLearning:async()=>new TextEncoder().encode(JSON.stringify({document:{id:lower,kind:'note'},revision:{id:revisionId,body_markdown:'BODY'}})),
+      revokeDocument:(id:string)=>{revoked.push(id);},
+      rememberDefaultRevision:()=>undefined,cacheLearning:async()=>undefined,
+    });
+    function Probe(props:{denied:boolean}){const copy=useOfflineReview(runtime as never,{documentId:lower.toUpperCase(),document:undefined,shown:null,reachable:false,denied:props.denied,linkedRevision:null,openingRevisionId:null});return createElement('p',null,copy?'copy':'no copy');}
+    const {rerender}=render(createElement(Probe,{denied:false}));
+    await screen.findByText('copy');
+    rerender(createElement(Probe,{denied:true}));
+    await vi.waitFor(()=>expect(revoked).toEqual([lower]));
+    expect(screen.getByText('no copy')).toBeDefined();
+  });
+});

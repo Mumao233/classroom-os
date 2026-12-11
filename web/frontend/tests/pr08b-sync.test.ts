@@ -967,6 +967,50 @@ describe('INT-7 per-purpose expiry', () => {
     await expect(f.runtime.readLearning(reference)).rejects.toBeTruthy();
   });
 
+  it('INT-7: a revision read in flight when the document is refused grants nothing', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    await f.runtime.unlock('');
+    const original = f.transport.reviewRevision;
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    f.transport.reviewRevision = async revisionId => { await gate; return original(revisionId); };
+    const priming = f.runtime.primeEditorBase(id(100), id(800));
+    f.runtime.revokeDocument(id(100));
+    open();
+    await expect(priming).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
+    // No grant survived: the next prime has to ask the server again.
+    let reads = 0;
+    f.transport.reviewRevision = async revisionId => { reads++; return original(revisionId); };
+    await f.runtime.primeEditorBase(id(100), id(800));
+    expect(reads).toBe(1);
+  });
+
+  it('INT-7: a refusal through any spelling of the UUID drops the canonical grants', async () => {
+    const f = fixture();
+    const upper = 'ABCDEF00-0000-4000-8000-000000000100', lower = upper.toLowerCase();
+    f.setProjections([projection(lower, 'review_document')]);
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    f.transport.reviewRevision = async revisionId => ({ ...(await (fixture().transport.reviewRevision(revisionId))), document_id: lower });
+    await f.runtime.primeEditorBase(upper, id(800));
+    f.runtime.rememberDefaultRevision(upper, 1, id(800));
+    expect(f.runtime.reviewReference(upper)?.objectId).toBe(lower);
+    f.runtime.revokeDocument(upper);
+    expect(f.runtime.reviewReference(lower)).toBeNull();
+    let reads = 0;
+    f.transport.reviewRevision = async revisionId => { reads++; return { ...(await (fixture().transport.reviewRevision(revisionId))), document_id: lower }; };
+    await f.runtime.primeEditorBase(lower, id(800));
+    expect(reads).toBe(1);
+  });
+
+  it('INT-7: an applied write is announced so pages read server data again', async () => {
+    const f = fixture(); await f.runtime.unlock('');
+    const applied: string[] = [];
+    f.runtime.addEventListener('applied', event => applied.push((event as CustomEvent<{ objectId: string }>).detail.objectId));
+    await f.runtime.enqueue(operation(), ancestry, 1);
+    await f.runtime.flush();
+    expect(applied).toEqual([operation().object_id]);
+  });
+
   it('INT-7: a base primed online lets an offline edit queue without a server read', async () => {
     const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
     await f.runtime.unlock('');

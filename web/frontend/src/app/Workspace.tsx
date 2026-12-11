@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/reac
 import type { components } from '../generated/openapi';
 import type { AuthClient } from '../api/auth-client';
 import { createApiClient } from '../api/client';
-import { AppDataProvider, useMe, type AppData } from '../features/data';
+import { AppDataProvider, useAppData, useMe, type AppData } from '../features/data';
 import { createHttpAdminReauth } from '../features/admin';
 import { createRevocationLedger } from '../features/revocation';
 import { forgetFeedbackContexts } from '../features/feedback/context';
@@ -205,6 +205,15 @@ function Frame({ session, security, noticeToken, onVerify, offline }: { session:
   // Search results are private to one account: neither the palette nor its shortcut outlives a foreign answer.
   const palette = useSearchPalette(!foreign);
   useEffect(() => { if (foreign) onVerify(); }, [foreign, onVerify]);
+  // A queued offline write the server applied (sent from any page) makes the account's server data stale.
+  const client = useQueryClient();
+  const { accountKey } = useAppData();
+  useEffect(() => {
+    if (!offline) return;
+    const stale = () => { void client.invalidateQueries({ queryKey: ['account', accountKey] }); };
+    offline.addEventListener('applied', stale);
+    return () => offline.removeEventListener('applied', stale);
+  }, [offline, client, accountKey]);
   const { pathname } = useLocation();
   const nav = navigation(me.data ? me.data.role === 'admin' && !me.isError : session.user.role === 'admin');
   const bound = useClassroomShell().capture.bound();

@@ -15,7 +15,7 @@ import { isDefinitiveRejection, useClassSession, useClassroomShell, useDraft, us
 import { useClassSegments, useReadingMemory, useReviewDocument, useReviewRevisions, useSourceSnapshot } from '../../features/review';
 import { DataSourceNote, OfflineBanner } from '../common';
 import { FeedbackLink } from '../../features/feedback/FeedbackLink';
-import { useOfflineReview, useOfflineState, type OfflineReviewCopy } from '../../features/offline-review';
+import { autoQueueOn, readerDenied, useOfflineReview, useOfflineState, type OfflineReviewCopy } from '../../features/offline-review';
 import pages from '../pages.module.css';
 import styles from './review.module.css';
 
@@ -76,8 +76,10 @@ export function ReviewReader() {
   const shown = list.find(item => item.id === selectedId) ?? opening?.revision ?? null;
   const back = (location.state as { from?: string } | null)?.from;
   // INT-7: keep what is shown in the encrypted learning cache; read it back when the server is away.
+  // A refusal of either read counts: the server checks the revisions' source access apart from the document's.
+  const denied = readerDenied([document, revisions], isTransportFailure);
   const offlineCopy = useOfflineReview(app.offline, { documentId, document: doc ?? undefined, shown, reachable: app.online && !document.isError,
-    denied: document.isError && !isTransportFailure(document.error), linkedRevision, openingRevisionId: opening?.revision.id ?? null });
+    denied, linkedRevision, openingRevisionId: opening?.revision.id ?? null });
 
   const understoodKey = useRef<{ fingerprint: string; key: string } | null>(null);
   const understood = useMutation({
@@ -242,7 +244,7 @@ function OfflineCopy({ copy }: { copy: OfflineReviewCopy }) {
     {/* Read-only: every server write below (card marks and the like) is disabled as when offline. */}
     <ReadOnlyWhile stale><section className={pages.panel}><RevisionBody doc={doc} revision={revision} /></section></ReadOnlyWhile>
     {/* Offline, the editor can only queue (and only with drafts unlocked); every other write stays disabled. */}
-    <PersonalEditor doc={doc} basis={revision} onSaved={() => undefined} onConflict={() => undefined}
+    <PersonalEditor doc={doc} basis={revision} fromCopy onSaved={() => undefined} onConflict={() => undefined}
       onQueued={() => setNotice('个人稿已加密保存在本设备。联网后在账号与安全页解锁草稿，即会提交为新的个人版本。')} />
   </main>;
 }
@@ -369,7 +371,7 @@ function parseMeta(raw: string): DraftBase | null {
 }
 
 /** Personal revision editor: the draft survives navigation; saving never overwrites other versions. */
-function PersonalEditor({ doc, basis, onSaved, onConflict, onQueued }: { doc: Doc; basis: Revision | null; onSaved: (revision: Revision) => void; onConflict: () => void; onQueued: () => void }) {
+function PersonalEditor({ doc, basis, fromCopy = false, onSaved, onConflict, onQueued }: { doc: Doc; basis: Revision | null; fromCopy?: boolean; onSaved: (revision: Revision) => void; onConflict: () => void; onQueued: () => void }) {
   const app = useAppData();
   // INT-7: offline with the draft window open, a save goes to the encrypted queue and is sent after reconnecting.
   const offlineState = useOfflineState(app.offline);
@@ -444,18 +446,23 @@ function PersonalEditor({ doc, basis, onSaved, onConflict, onQueued }: { doc: Do
   if (app.online && offlineEditing) setOfflineEditing(false);
   // Also after an automatic queue closed the form: the window that allowed offline editing has ended.
   const suspended = offlineEditing && !canQueue;
-  const latest = useRef({ canQueue, body, pending: queue.isPending, mutate: queue.mutate });
-  useEffect(() => { latest.current = { canQueue, body, pending: queue.isPending, mutate: queue.mutate }; });
+  // Only a draft the user changed is saved on their behalf: text copied from the version and left as it was is no edit.
+  const untouched = !!basis && meta?.content === basis.id && body === basis.body_markdown && note === basis.personal_note;
+  const latest = useRef({ canQueue, body, untouched, pending: queue.isPending, mutate: queue.mutate });
+  useEffect(() => { latest.current = { canQueue, body, untouched, pending: queue.isPending, mutate: queue.mutate }; });
   useEffect(() => {
     const runtime = app.offline;
     if (!runtime) return;
-    const expiring = (event: Event) => {
-      const { canQueue: queueable, body: text, pending, mutate } = latest.current;
-      if ((event as CustomEvent<{ scope: string }>).detail?.scope === 'drafts' && queueable && text.trim() && !pending) mutate();
+    // Queued before the draft window closes. Opened on the offline copy, also before the learning window closes:
+    // the copy, and this editor with it, leaves the screen then, while drafts may still be open to keep the text.
+    const save = (event: Event) => {
+      const { mutate, ...draft } = latest.current;
+      if (autoQueueOn((event as CustomEvent<{ scope: string }>).detail?.scope, { ...draft, fromCopy })) mutate();
     };
-    runtime.addEventListener('expiring', expiring);
-    return () => runtime.removeEventListener('expiring', expiring);
-  }, [app.offline]);
+    runtime.addEventListener('expiring', save);
+    runtime.addEventListener('expired', save);
+    return () => { runtime.removeEventListener('expiring', save); runtime.removeEventListener('expired', save); };
+  }, [app.offline, fromCopy]);
   const start = () => {
     if (!body && basis) { setBody(basis.body_markdown); if (!note) setNote(basis.personal_note); }
     if (!meta) setMetaRaw(JSON.stringify({ content: basis?.id ?? null, revision: doc.revision, draft: crypto.randomUUID() }));
