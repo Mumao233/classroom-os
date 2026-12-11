@@ -95,3 +95,30 @@ PostgreSQL 实际升级、对象存储故障与对账、真实浏览器和完整
 - 浏览器夹具在模块专用合成库中复用 INT-3 的计费 DDL。启动 Chromium 前，用本轮证书通过 HTTPS 请求 `/api/web/v1/meta`，断言返回 200 且 `features.trusted_cache` 为 `true`。
 
 Windows 宿主沿用上轮 Python 3.12.14，4 个改动的 Python 文件通过 `compileall`。定向单测 43 项通过，其中新增 18 项无网络账本用例，覆盖明确拒写、结果不明，以及 PUT 前后 GET 或列表响应解析失败时的分流。两个集成测试文件共收集 22 项；原证明重试、会话封存和浏览器五个场景仍待 VMware 实跑。
+
+## Offline-authorization hardening (stacked on PR #55)
+
+This package closes what PR #55 listed as known open after Astra rounds 3 and 4.
+
+**Revisions withdrawn from a successful list.** The reader passes each complete revision list to `listedRevisions()`. A revision the server no longer lists loses its exact grant and its default place, and reads in flight for it grant nothing (the per-document generation advances).
+
+**Last window closing.** When no purpose holds a live window any more, `exactAuthority`, `protectedDocuments` and the remembered defaults are dropped, as on a lock. The next unlock therefore checks every exact revision again.
+
+**Clock skew.** `windowDeadlines()` caps the monotonic and wall deadlines for drafts and learning at 30 minutes from the start of the unlock request (TBD-03). An earlier server or session deadline still wins.
+
+**After a reload.** An online learning unlock calls `learningHeaders()` (metadata only) and re-reads the exact revision of up to 50 retained review copies, most recently shown first. Each successful read grants that copy again. For a document without an adopted revision, the copy shown last becomes its default again. A refused revision stays unreadable.
+
+**Offline-copy editor.** It is queue-only even after workspace reachability returns. Only a fresh server read of the document replaces the copy and restores online saving.
+
+**Revision-only outage.** When the document read succeeds but the revisions read fails in transport, the reader falls back to the encrypted copy.
+
+**API-only reconnect.** The workspace's own offline→online transition calls `reconnected()`, which closes every window as the browser `online` event does.
+
+**Learning reads during draft expiry.** Learning reads are fenced by a lock epoch that draft expiry does not advance, so an in-flight read survives a draft window closing.
+
+**Unconfirmed sends.** A failed row whose error does not establish the server's outcome (lost answer, unavailable service or receipt lookup) is shown as 待确认 ("awaiting confirmation") and counted as awaiting confirmation, not as not accepted.
+
+**Erasure wording.** The text now states what happens:
+- access, sessions and devices are revoked at once;
+- media and identity are erased afterwards;
+- course and note records are disabled and stay inaccessible until the cleanup process removes them.

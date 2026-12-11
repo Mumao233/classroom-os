@@ -49,10 +49,14 @@ export function useOfflineState(runtime: OfflineSyncRuntime | null | undefined) 
 export function useOfflineReview(runtime: OfflineSyncRuntime | null | undefined, input: {
   documentId: string; document: S['ReviewDocument'] | undefined; shown: S['ReviewRevision'] | null; reachable: boolean; denied: boolean;
   linkedRevision: string | null; openingRevisionId: string | null;
+  /** Nothing from the server can be shown: no document, or no revision after the revisions read failed in transport. */
+  missing: boolean;
+  /** The server's complete, current revision list for this document, when its last read succeeded. */
+  listed: ReadonlyArray<{ id: string }> | null;
 }): OfflineReviewCopy | null {
   const state = useOfflineState(runtime);
   const learning = state?.unlockedScopes.includes('learning') ?? false;
-  const { document, shown, reachable, denied, linkedRevision, openingRevisionId } = input;
+  const { document, shown, reachable, denied, linkedRevision, openingRevisionId, missing, listed } = input;
   // The route may spell the UUID in any case; the cache and its grants use the server's canonical form.
   const documentId = input.documentId.toLowerCase();
   const [copy, setCopy] = useState<OfflineReviewCopy | null>(null);
@@ -71,11 +75,13 @@ export function useOfflineReview(runtime: OfflineSyncRuntime | null | undefined,
 
   // The server refused this document: nothing cached for it may be shown again in this session.
   useEffect(() => { if (runtime && denied) runtime.revokeDocument(documentId); }, [runtime, denied, documentId]);
+  // A revision the server no longer lists is withdrawn too, even though the document itself stays readable.
+  useEffect(() => { if (runtime && listed) runtime.listedRevisions(documentId, listed.map(item => item.id)); }, [runtime, listed, documentId]);
 
-  // Nothing loaded and the server is away: read the cached copy instead.
+  // Nothing to show from the server, which could not be reached: read the cached copy instead.
   useEffect(() => {
     setCopy(null);
-    if (!runtime || !learning || reachable || denied || document) return;
+    if (!runtime || !learning || denied || !missing) return;
     const reference = runtime.reviewReference(documentId, linkedRevision);
     if (!reference) return;
     let current = true;
@@ -87,7 +93,7 @@ export function useOfflineReview(runtime: OfflineSyncRuntime | null | undefined,
       } finally { bytes.fill(0); }
     }).catch(() => undefined);
     return () => { current = false; };
-  }, [runtime, learning, reachable, denied, document, documentId, linkedRevision]);
+  }, [runtime, learning, denied, missing, documentId, linkedRevision]);
 
   // A closed learning window or a refusal takes the plaintext off the screen.
   return learning && !denied ? copy : null;

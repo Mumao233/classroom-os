@@ -22,7 +22,15 @@ const failure = (error: unknown) => {
   return '暂时无法解锁，请联网后重试。';
 };
 const STATE: Record<string, string> = { local_only: '待提交', syncing: '正在提交', synced: '已提交', conflict: '有冲突', failed: '提交失败', restricted: '无权提交' };
-type Row = { reference: { objectId: string; operationId?: string }; state: string };
+type Row = { reference: { objectId: string; operationId?: string }; state: string; error?: string | null };
+/**
+ * Failures that do not establish what the server did (a lost answer, an unavailable service or receipt lookup):
+ * the write may already be applied, so the row awaits confirmation instead of being reported as not accepted.
+ */
+const UNCONFIRMED = new Set(['SYNC_FAILED', 'RESULT_UNKNOWN', 'RESULT_UNAVAILABLE', 'STORAGE_UNAVAILABLE', 'RATE_LIMITED', 'SERVICE_DISABLED',
+  'CAPACITY_EXCEEDED', 'INVALID_RECEIPT', 'LOCKED']);
+const unconfirmed = (row: Row) => row.state === 'failed' && UNCONFIRMED.has(row.error ?? 'SYNC_FAILED');
+const rowState = (row: Row) => unconfirmed(row) ? '待确认' : STATE[row.state] ?? row.state;
 type QueueView = { unlocked: boolean; pending: ReadonlyArray<Row> };
 const rowKey = (row: Row) => JSON.stringify([row.reference.objectId, row.reference.operationId ?? null]);
 /**
@@ -35,7 +43,7 @@ export function flushSummary(before: QueueView, after: QueueView): string {
   const rows = after.pending.filter(row => before.pending.some(item => rowKey(item) === rowKey(row)));
   const count = (state: string) => rows.filter(row => row.state === state).length;
   const synced = before.pending.filter(row => !remaining.has(rowKey(row))).length + count('synced');
-  const conflict = count('conflict'), refused = count('restricted') + count('failed');
+  const conflict = count('conflict'), refused = count('restricted') + rows.filter(row => row.state === 'failed' && !unconfirmed(row)).length;
   const waiting = rows.length - count('synced') - conflict - refused;
   const parts = [synced && `${synced} 条已提交`, conflict && `${conflict} 条有冲突，请在下方处理`, refused && `${refused} 条未被接受，内容仍加密保留`,
     waiting && `${waiting} 条尚未确认，内容仍加密保留，稍后会再试`].filter(Boolean);
@@ -134,7 +142,7 @@ export function OfflinePanel({ runtime, online }: { runtime: OfflineSyncRuntime;
     {open('drafts') && pending.length > 0 && <>
       <h3>离线保存的修改</h3>
       <ul>{pending.map(row => <li key={`${row.reference.objectId}:${row.reference.operationId}`}>
-        {row.reference.objectType === 'personal_revision' ? '个人稿' : '修改'} · {STATE[row.state] ?? row.state}
+        {row.reference.objectType === 'personal_revision' ? '个人稿' : '修改'} · {rowState(row)}
         {row.state === 'conflict' && <ConflictPanel runtime={runtime} reference={row.reference} generation={row.reference.generation + 1} />}
       </li>)}</ul>
       <Button variant="secondary" disabled={busy || !online} onClick={() => { setMessage(''); const before = runtime.snapshot(); void runtime.flush().then(() => setMessage(flushSummary(before, runtime.snapshot())), () => setMessage('暂未全部提交，内容仍加密保留。')); }}>立即提交</Button>
