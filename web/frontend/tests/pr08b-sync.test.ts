@@ -1137,6 +1137,47 @@ describe('INT-7 per-purpose expiry', () => {
     expect(f.runtime.reviewReference(id(100))?.contentRevisionId).toBe(id(800));
   });
 
+  it('INT-hardening r2: a cached read overlapping a refused restore is discarded, not returned', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    (f.cache as SyncCache).learningHeaders = async () => [...f.cache.records.values()].filter(value => value.reference.scope === 'learning').map(value => structuredClone(value.reference));
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    await f.runtime.cacheLearning(f.runtime.reviewReference(id(100), id(800))!, async () => ({ objectId: id(100), revision: 1, contentRevisionId: id(800), bytes: new TextEncoder().encode('copy') }));
+    f.cache.lock(); await f.runtime.unlock('');
+    const original = f.transport.reviewRevision;
+    let refuse!: () => void, restoring!: () => void, release!: () => void, reading!: () => void;
+    const refusal = new Promise<void>(resolve => { refuse = resolve; });
+    const restoreStarted = new Promise<void>(resolve => { restoring = resolve; });
+    const readGate = new Promise<void>(resolve => { release = resolve; });
+    const readStarted = new Promise<void>(resolve => { reading = resolve; });
+    let calls = 0;
+    // The restore's read is refused late; the overlapping read's own server check succeeds at once.
+    f.transport.reviewRevision = async revisionId => {
+      if (++calls === 1) { restoring(); await refusal; throw new SyncError('FORBIDDEN'); }
+      return original(revisionId);
+    };
+    const unlocking = f.runtime.unlockLearning('');
+    await restoreStarted;
+    const read = f.cache.read.bind(f.cache);
+    f.cache.read = async reference => { reading(); await readGate; return read(reference); };
+    const overlapping = f.runtime.readLearning(f.runtime.reviewReference(id(100), id(800))!);
+    await readStarted;
+    refuse();
+    await unlocking;
+    release();
+    await expect(overlapping).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
+  });
+
+  it('INT-hardening r2: a revision list read at an older document version does not reject a newer revision', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    await f.runtime.unlock('');
+    f.runtime.listedRevisions(id(100), [id(800)]);
+    await expect(f.runtime.primeEditorBase(id(100), id(801))).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
+    // Another tab added revision 801, so the document moved to version 2; this tab unlocks against the new snapshot.
+    f.setProjections([{ ...projection(id(100), 'review_document'), revision: 2 }]);
+    f.cache.lock(); await f.runtime.unlock('');
+    await f.runtime.primeEditorBase(id(100), id(801));
+  });
+
   it('INT-hardening: a restored default follows the reader rule (newest personal revision, else newest candidate)', async () => {
     const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
     (f.cache as SyncCache).learningHeaders = async () => [...f.cache.records.values()].filter(value => value.reference.scope === 'learning').map(value => structuredClone(value.reference));

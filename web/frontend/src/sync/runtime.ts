@@ -91,8 +91,11 @@ export class OfflineSyncRuntime extends EventTarget {
   private lockEpoch = 0;
   /** Advances only when the learning window closes (expiry, lock), unlike learningEpoch, which metadata changes advance too. */
   private learningWindow = 0;
-  /** Per document: the revisions the server's latest complete list named. A revision outside it is never granted again. */
-  private listed = new Map<string, Set<string>>();
+  /**
+   * Per document: the revisions the server's latest complete list named, and the document version it was read at.
+   * Within that version a revision outside the list is never granted again; a newer version makes the list stale.
+   */
+  private listed = new Map<string, { version: number | undefined; ids: Set<string> }>();
   /** Counts draft windows that closed on their own, so work they interrupted is not mistaken for lost authority. */
   private draftExpiries = 0;
   private defaultRevisions = new Map<string, { revision: number; contentRevisionId: string }>();
@@ -235,7 +238,7 @@ export class OfflineSyncRuntime extends EventTarget {
     documentId = canonical(documentId);
     const listed = new Set(revisionIds.map(canonical));
     // Kept even when nothing was granted yet: a read already in flight for an omitted revision is refused on arrival.
-    this.listed.set(documentId, listed);
+    this.listed.set(documentId, { version: this.projections.get(documentId)?.revision, ids: listed });
     let dropped = false;
     for (const key of [...this.exactAuthority]) {
       const [kind, document, revision] = JSON.parse(key) as unknown[];
@@ -259,8 +262,13 @@ export class OfflineSyncRuntime extends EventTarget {
 
   /** The server's latest complete list for this document does not name this revision. */
   private unlisted(documentId: string, revisionId: string) {
-    const listed = this.listed.get(canonical(documentId));
-    return !!listed && !listed.has(canonical(revisionId));
+    documentId = canonical(documentId);
+    const listed = this.listed.get(documentId);
+    if (!listed) return false;
+    // A list read at another document version (e.g. before another tab added a revision) no longer decides: the
+    // normal exact server read does.
+    if (listed.version === undefined || listed.version !== this.projections.get(documentId)?.revision) { this.listed.delete(documentId); return false; }
+    return !listed.ids.has(canonical(revisionId));
   }
 
   /** While online, grants the base an offline edit of this document will start from, so a later offline save needs no server read. */
@@ -397,13 +405,9 @@ export class OfflineSyncRuntime extends EventTarget {
       // Withdrawn first, so a refusal ends the grant rather than locking every window.
       this.exactAuthority.delete(key);
       let revision: S['ReviewRevision'];
-      try { revision = await this.exactRevision(documentId, header.contentRevisionId!, () => this.learningOpen(lock, windowId)); }
-      catch (error) {
-        if (errorCode(error) === 'LOCKED') throw error;
-        // A definitive refusal also fences reads of this document already in flight, so none can grant it back.
-        if (errorCode(error) === 'AUTHORITY_UNAVAILABLE') this.revokeRevision(documentId, header.contentRevisionId!);
-        continue;
-      }
+      // A definitive refusal withdraws the revision and fences reads of this document already in flight.
+      try { revision = await this.exactRevision(documentId, header.contentRevisionId!, () => this.learningOpen(lock, windowId), true); }
+      catch (error) { if (errorCode(error) === 'LOCKED') throw error; continue; }
       confirmed.set(documentId, [...(confirmed.get(documentId) ?? []), { header, revision }]);
     }
     for (const [documentId, copies] of confirmed) {
@@ -674,7 +678,7 @@ export class OfflineSyncRuntime extends EventTarget {
    * One exact revision read from the server, granting it on success. `check` is the caller's own fence: draft work
    * uses the draft epoch, learning work its learning window, so a draft window closing does not stop a learning read.
    */
-  private async exactRevision(documentId: string, revisionId: string, check: () => void): Promise<S['ReviewRevision']> {
+  private async exactRevision(documentId: string, revisionId: string, check: () => void, withdrawOnRefusal = false): Promise<S['ReviewRevision']> {
     this.enabled();
     const generation = this.documentGeneration(documentId);
     check();
@@ -683,7 +687,13 @@ export class OfflineSyncRuntime extends EventTarget {
     this.protectedDocuments.add(documentId);
     let revision: S['ReviewRevision'];
     try { revision = await this.transport.reviewRevision(revisionId); }
-    catch (error) { check(); this.authorizationFailure(error, key); }
+    catch (error) {
+      check();
+      // A restore's refusal withdraws this revision only (fencing reads of it in flight), even if one of them granted
+      // it meanwhile; elsewhere a refusal of a held grant locks every window.
+      if (withdrawOnRefusal && ['NOT_FOUND', 'FORBIDDEN', 'GONE'].includes(errorCode(error))) { this.revokeRevision(documentId, revisionId); throw new SyncError('AUTHORITY_UNAVAILABLE'); }
+      this.authorizationFailure(error, key);
+    }
     check();
     this.sameDocument(documentId, generation);
     // A complete list that arrived meanwhile and omits this revision withdraws it.
@@ -963,11 +973,19 @@ export class OfflineSyncRuntime extends EventTarget {
     // A draft window closing meanwhile does not discard this read: only a lock or learning's own change does.
     const lock = this.lockEpoch, windowId = this.learningWindow;
     const learningEpoch = this.learningEpoch;
-    this.learningAllowed(frozen, lock, learningEpoch);
-    if (frozen.objectType === 'review_document') await this.authorizeLearningRevision(frozen.objectId, frozen.contentRevisionId!, lock, windowId, learningEpoch);
-    this.learningAllowed(frozen, lock, learningEpoch);
+    // A refusal or withdrawal of this document's revision meanwhile (e.g. by a restore) advances its generation:
+    // the plaintext read under the old grant is then discarded, not returned.
+    const review = frozen.objectType === 'review_document', documentId = canonical(frozen.objectId);
+    const generation = review ? this.documentGeneration(documentId) : 0;
+    const current = () => {
+      this.learningAllowed(frozen, lock, learningEpoch);
+      if (review && this.documentGeneration(documentId) !== generation) throw new SyncError('AUTHORITY_UNAVAILABLE');
+    };
+    current();
+    if (review) await this.authorizeLearningRevision(frozen.objectId, frozen.contentRevisionId!, lock, windowId, learningEpoch);
+    current();
     const bytes = await this.cache.read(frozen);
-    try { this.learningAllowed(frozen, lock, learningEpoch); return bytes; }
+    try { current(); return bytes; }
     catch (error) { bytes?.fill(0); throw error; }
   }
 
