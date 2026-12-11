@@ -41,7 +41,7 @@ export async function draftExpiry(run) {
   await spa(account);
   await expect(panel.getByRole('listitem').filter({ hasText: /^草稿：/ })).toContainText('未解锁');
   await expect(panel.getByRole('listitem').filter({ hasText: /^学习缓存：/ })).toContainText('已解锁');
-  await spa(`/review/${doc.id}`);
+  await spa(`/review/items/${doc.id}`);
   await expect(page.getByTestId('offline-copy')).toBeVisible();
   await expect(page.getByText(seedBody, { exact: true })).toBeVisible();
   await shot('expiry-learning-readable');
@@ -145,7 +145,7 @@ export async function refusal(run) {
   try {
     const [response] = await Promise.all([
       page.waitForResponse(result => documentUrl(new URL(result.url())) && result.request().method() === 'GET'),
-      spa(`/review/${doc.id}`),
+      spa(`/review/items/${doc.id}`),
     ]);
     assert.equal(response.status(), authoritative.status(), 'the reader must receive the same denial as this session');
     const code = (await response.json()).error.code;

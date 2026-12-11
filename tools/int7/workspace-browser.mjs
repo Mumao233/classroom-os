@@ -103,13 +103,13 @@ async function openCachedOffline(run) {
   // route spelling, but keys its encrypted copy by the canonical UUID returned by the API.
   const warm = doc.id.toUpperCase();
   assert.notEqual(warm, doc.id);
-  await run.spa('/review/' + warm);
+  await run.spa('/review/items/' + warm);
   await expect(page.getByTestId('reader')).toContainText(seedBody);
   await waitForCachedRevision(page, doc);
   await run.context.setOffline(true);
   await run.spa(accountPath);
   await expect(run.panel.getByRole('heading', { name: '离线使用' })).toBeVisible();
-  const coldPath = '/review/' + doc.id;
+  const coldPath = '/review/items/' + doc.id;
   const [failed] = await Promise.all([
     page.waitForEvent('requestfailed', { predicate: r =>
       r.method() === 'GET' && r.url() === origin + prefix + '/review-documents/' + doc.id }),

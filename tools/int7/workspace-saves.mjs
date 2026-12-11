@@ -130,7 +130,7 @@ async function loseOnlineAnswer(run) {
 export async function lostAnswer(run) {
   const before = await readVersions(run);
   await run.unlock('drafts');
-  await run.spa(`/review/${run.doc.id}`);
+  await run.spa(`/review/items/${run.doc.id}`);
   await run.expect(run.page.getByText(run.seedBody, { exact: true })).toBeVisible();
   const basis = before.document.adopted_revision_id ?? before.document.latest_personal_revision_id;
   // Opening the production editor primes the exact revision grant before the network is cut.
