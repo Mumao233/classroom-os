@@ -56,6 +56,8 @@ export class AuthClient {
    * memory-only receiver key (for example after a reload), so the flow cannot continue here. */
   orphanedRecovery = false;
   private generation = 0;
+  /** Server clock minus this browser's clock, from the HTTP Date header of the latest answer (null without one). */
+  private clockOffset: number | null = null;
   private receiver?: CryptoKeyPair;
   private recovery?: Recovery;
   private session: S['SessionContext'] | null = null;
@@ -94,6 +96,9 @@ export class AuthClient {
       this.clear(); throw new AuthError('AUTH_CONTEXT_EXPIRED',401);
     }
   }
+  /** Server time minus local time as of the latest answer, so a server deadline can be read on this browser's clock. */
+  serverClockOffset(): number | null { return this.clockOffset; }
+
   async request<T>(path: string, body?: unknown, options: { key?: string; reauth?: string; method?: 'POST' | 'PATCH' } = {}): Promise<T> {
     const generation = this.generation;
     const sentCsrf = this.csrf;
@@ -108,6 +113,8 @@ export class AuthClient {
       throw new AuthError(body === undefined ? 'STORAGE_UNAVAILABLE' : 'RESULT_UNKNOWN');
     }
     if (generation !== this.generation) throw new AuthError('STALE_ACCOUNT');
+    const date = Date.parse(response.headers?.get?.('Date') ?? '');
+    if (Number.isFinite(date)) this.clockOffset = date - Date.now();
     let value: unknown;
     try { value = await response.json(); } catch {
       // Same for an unreadable body, unless the status is a definitive client rejection.

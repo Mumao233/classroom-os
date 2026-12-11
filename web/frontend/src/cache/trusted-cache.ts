@@ -14,9 +14,9 @@ const scopes: CacheScope[] = ['learning', 'drafts', 'recording_recovery'];
 /** Longest offline window per purpose (TBD-03 signoff 2026-12-09: 30 minutes for drafts and learning). */
 const WINDOW_CAP_MS: Partial<Record<CacheScope, number>> = { drafts: 30 * 60_000, learning: 30 * 60_000 };
 /**
- * When an unlocked window closes, on the monotonic clock and on this browser's wall clock. The server's deadline is
- * carried over as a duration from the request start; drafts and learning are also capped at 30 minutes from that start,
- * so a browser clock behind the server's cannot stretch the window, while an earlier server or session deadline wins.
+ * When an unlocked window closes, on the monotonic clock and on this browser's wall clock. `serverExpiresAt` is the
+ * server's deadline already read on this browser's clock (AuthenticatedCache converts it with the answer's Date header),
+ * carried over as a duration from the request start; drafts and learning are also capped at 30 minutes from that start.
  */
 export function windowDeadlines(scope: CacheScope, started: number, startedWall: number, serverExpiresAt: number) {
   const cap = WINDOW_CAP_MS[scope] ?? Infinity;

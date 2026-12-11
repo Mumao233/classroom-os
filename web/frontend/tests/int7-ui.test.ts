@@ -217,7 +217,7 @@ describe('INT-7 flush summary',()=>{
     expect(flushSummary(before,{unlocked:true,pending:[row('b','conflict'),row('c','failed','VALIDATION_FAILED'),row('d')]})).toBe('离线保存的修改：1 条已提交；1 条有冲突，请在下方处理；1 条未被接受，内容仍加密保留；1 条尚未确认，内容仍加密保留，稍后会再试。');
     expect(flushSummary({unlocked:true,pending:[row('c')]},{unlocked:true,pending:[row('c','failed','VALIDATION_FAILED')]})).not.toMatch(/已提交/);
     // A lost answer or an unavailable receipt lookup says nothing about the server: the write awaits confirmation.
-    for (const error of [null,'RESULT_UNKNOWN','STORAGE_UNAVAILABLE'])
+    for (const error of [null,'RESULT_UNKNOWN','STORAGE_UNAVAILABLE','PENDING'])
       expect(flushSummary({unlocked:true,pending:[row('e')]},{unlocked:true,pending:[row('e','failed',error)]})).toBe('离线保存的修改：1 条尚未确认，内容仍加密保留，稍后会再试。');
     // Rows cleared because drafts locked are not submissions.
     expect(flushSummary(before,{unlocked:false,pending:[]})).toMatch(/提交结果尚未确认/);

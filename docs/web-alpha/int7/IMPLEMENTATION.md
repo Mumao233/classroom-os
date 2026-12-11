@@ -100,25 +100,27 @@ Windows 宿主沿用上轮 Python 3.12.14，4 个改动的 Python 文件通过 `
 
 This package closes what PR #55 listed as known open after Astra rounds 3 and 4.
 
-**Revisions withdrawn from a successful list.** The reader passes each complete revision list to `listedRevisions()`. A revision the server no longer lists loses its exact grant and its default place, and reads in flight for it grant nothing (the per-document generation advances).
+**Revisions withdrawn from a successful list.** The reader passes each complete revision list to `listedRevisions()`, before it caches the revision on screen. The runtime keeps the latest list per document. A revision the list omits loses its exact grant and its default place. It is not granted again, not even by a fresh read or one already in flight, until a later list names it.
 
 **Last window closing.** When no purpose holds a live window any more, `exactAuthority`, `protectedDocuments` and the remembered defaults are dropped, as on a lock. The next unlock therefore checks every exact revision again.
 
-**Clock skew.** `windowDeadlines()` caps the monotonic and wall deadlines for drafts and learning at 30 minutes from the start of the unlock request (TBD-03). An earlier server or session deadline still wins.
+**Clock skew.** `AuthenticatedCache` uses the unlock answer's HTTP `Date` header (`onLocalClock`) to read the server deadline on the browser clock. `windowDeadlines()` then caps drafts and learning at 30 minutes from the request start (TBD-03). A slow browser clock can therefore neither stretch a 30-minute window nor outlast a shorter server or session deadline. Without a `Date` header the deadline is used as sent.
 
-**After a reload.** An online learning unlock calls `learningHeaders()` (metadata only) and re-reads the exact revision of up to 50 retained review copies, most recently shown first. Each successful read grants that copy again. For a document without an adopted revision, the copy shown last becomes its default again. A refused revision stays unreadable.
+**After a reload or renewal.** An online learning unlock calls `learningHeaders()` (metadata only). It then re-reads from the server the exact revision of up to 50 retained review copies, even where a draft grant is still held, and a refusal ends that grant.
+
+The restore runs after the refresh guard is released, so polls and sends continue meanwhile. The unlock reports success only if its learning window is still open. For a document without an adopted revision, the default follows the reader's rule among the confirmed copies: the newest personal revision, else the newest candidate. Exact reads for learning are fenced by the learning window, not the draft epoch.
 
 **Offline-copy editor.** It is queue-only even after workspace reachability returns. Only a fresh server read of the document replaces the copy and restores online saving.
 
-**Revision-only outage.** When the document read succeeds but the revisions read fails in transport, the reader falls back to the encrypted copy.
+**Revision-only outage.** When the document read succeeds but the revisions read fails in transport, the reader falls back to the encrypted copy. It does so only for a copy of the document version the server just returned, and of the revision that version opens (the link, else the adopted one).
 
-**API-only reconnect.** The workspace's own offline→online transition calls `reconnected()`, which closes every window as the browser `online` event does.
+**API-only reconnect.** The workspace's own offline→online transition calls `reconnected()`, which closes every window as the browser `online` event does. The Chromium refusal scenario now checks this lock. It also checks a refusal with stable reachability: online with learning unlocked, the refusal alone hides the copy.
 
 **Learning reads during draft expiry.** Learning reads are fenced by a lock epoch that draft expiry does not advance, so an in-flight read survives a draft window closing.
 
-**Unconfirmed sends.** A failed row whose error does not establish the server's outcome (lost answer, unavailable service or receipt lookup) is shown as 待确认 ("awaiting confirmation") and counted as awaiting confirmation, not as not accepted.
+**Unconfirmed sends.** A failed row whose error does not establish the server's outcome is shown as 待确认 ("awaiting confirmation") and counted as awaiting confirmation, not as not accepted. This covers a lost answer, an unavailable service or receipt lookup, and a `PENDING` receipt.
 
 **Erasure wording.** The text now states what happens:
 - access, sessions and devices are revoked at once;
 - media and identity are erased afterwards;
-- course and note records are disabled and stay inaccessible until the cleanup process removes them.
+- course and note records stay disabled and inaccessible, and are **not** physically deleted, because no worker erases relational content yet.

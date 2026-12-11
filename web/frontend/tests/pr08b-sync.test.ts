@@ -1025,8 +1025,91 @@ describe('INT-7 per-purpose expiry', () => {
     f.transport.reviewRevision = async revisionId => { reads++; return original(revisionId); };
     await f.runtime.primeEditorBase(id(100), id(801));
     expect(reads).toBe(0);
+    // Until a later list names it again, the withdrawn revision is not granted, even by a fresh read.
+    await expect(f.runtime.primeEditorBase(id(100), id(800))).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
+    expect(reads).toBe(0);
+    f.runtime.listedRevisions(id(100), [id(800), id(801)]);
     await f.runtime.primeEditorBase(id(100), id(800));
     expect(reads).toBe(1);
+  });
+
+  it('INT-hardening: a read in flight for a revision a newer list omits grants nothing, even with no grant to drop', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    await f.runtime.unlock('');
+    const original = f.transport.reviewRevision;
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    f.transport.reviewRevision = async revisionId => { await gate; return original(revisionId); };
+    const priming = f.runtime.primeEditorBase(id(100), id(800));
+    f.runtime.listedRevisions(id(100), [id(801)]);
+    open();
+    await expect(priming).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
+  });
+
+  it('INT-hardening: a learning read needing a server check survives the draft window closing meanwhile', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    const reference = f.runtime.reviewReference(id(100), id(800))!;
+    await f.runtime.cacheLearning(reference, async () => ({ objectId: id(100), revision: 1, contentRevisionId: id(800), bytes: new TextEncoder().encode('note') }));
+    f.cache.lock(); await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    const original = f.transport.reviewRevision;
+    f.transport.reviewRevision = async revisionId => { expire(f.cache, 'drafts'); return original(revisionId); };
+    expect(new TextDecoder().decode((await f.runtime.readLearning(f.runtime.reviewReference(id(100), id(800))!))!)).toBe('note');
+  });
+
+  it('INT-hardening: renewing learning re-reads retained copies even while a draft grant is held, and a refusal ends it', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    (f.cache as SyncCache).learningHeaders = async () => [...f.cache.records.values()].filter(value => value.reference.scope === 'learning').map(value => structuredClone(value.reference));
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    const reference = f.runtime.reviewReference(id(100), id(800))!;
+    await f.runtime.cacheLearning(reference, async () => ({ objectId: id(100), revision: 1, contentRevisionId: id(800), bytes: new TextEncoder().encode('copy') }));
+    expire(f.cache, 'learning');
+    // Drafts still hold the exact grant; the source has since been revoked.
+    f.transport.reviewRevision = async () => { throw new SyncError('FORBIDDEN'); };
+    await f.runtime.unlockLearning('');
+    f.transport.reviewRevision = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+    await expect(f.runtime.readLearning(f.runtime.reviewReference(id(100), id(800))!)).rejects.toBeTruthy();
+  });
+
+  it('INT-hardening: restoring copies holds up neither polls nor the window check before reporting success', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    (f.cache as SyncCache).learningHeaders = async () => [...f.cache.records.values()].filter(value => value.reference.scope === 'learning').map(value => structuredClone(value.reference));
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    const reference = f.runtime.reviewReference(id(100), id(800))!;
+    await f.runtime.cacheLearning(reference, async () => ({ objectId: id(100), revision: 1, contentRevisionId: id(800), bytes: new TextEncoder().encode('copy') }));
+    f.cache.lock();
+    await f.runtime.unlock('');
+    const original = f.transport.reviewRevision;
+    let open!: () => void, started!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    const reading = new Promise<void>(resolve => { started = resolve; });
+    f.transport.reviewRevision = async revisionId => { started(); await gate; return original(revisionId); };
+    const unlocking = f.runtime.unlockLearning('');
+    await reading;
+    let polled = false;
+    const changes = f.transport.changes;
+    f.transport.changes = async (...args) => { polled = true; return changes(...args); };
+    await f.runtime.pollChanges();
+    expect(polled).toBe(true);
+    // The window closes while the restore waits: the unlock does not report success.
+    f.cache.lock();
+    open();
+    await expect(unlocking).rejects.toMatchObject({ code: 'LOCKED' });
+  });
+
+  it('INT-hardening: a restored default follows the reader rule (newest personal revision, else newest candidate)', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    (f.cache as SyncCache).learningHeaders = async () => [...f.cache.records.values()].filter(value => value.reference.scope === 'learning').map(value => structuredClone(value.reference));
+    const original = f.transport.reviewRevision;
+    f.transport.reviewRevision = async revisionId => ({ ...(await original(revisionId)), kind: revisionId === id(801) ? 'personal' : 'ai_candidate' });
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    for (const content of [id(801), id(800)]) {
+      const reference = f.runtime.reviewReference(id(100), content)!;
+      await f.runtime.cacheLearning(reference, async () => ({ objectId: id(100), revision: 1, contentRevisionId: content, bytes: new TextEncoder().encode(content) }));
+    }
+    f.cache.lock();
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    expect(f.runtime.reviewReference(id(100))?.contentRevisionId).toBe(id(801));
   });
 
   it('INT-hardening: the last window closing drops the shared server authority, as a lock does', async () => {
@@ -1136,5 +1219,19 @@ describe('INT-hardening offline window deadlines', () => {
     expect(windowDeadlines('drafts', started, wall, wall + 10 * minute)).toEqual({ deadline: started + 10 * minute, wallDeadline: wall + 10 * minute });
     // Recording recovery is not an offline unlock window and keeps the server's deadline.
     expect(windowDeadlines('recording_recovery', started, wall, wall + 90 * minute).deadline).toBe(started + 90 * minute);
+  });
+});
+
+describe('INT-hardening server deadline on the local clock', () => {
+  it('reads the server deadline on this browser clock, so a slow clock cannot lengthen a short lease', async () => {
+    const { onLocalClock } = await import('../src/cache/auth-cache');
+    const { windowDeadlines } = await import('../src/cache/trusted-cache');
+    const minute = 60_000;
+    // The server's session ends in 2 minutes; this browser's clock is 10 minutes behind (server - local = +10 min).
+    const serverNow = Date.parse('2026-12-11T12:00:00Z'), local = serverNow - 10 * minute;
+    const local_expiry = Date.parse(onLocalClock(new Date(serverNow + 2 * minute).toISOString(), 10 * minute));
+    expect(local_expiry).toBe(local + 2 * minute - 1000);
+    expect(windowDeadlines('learning', 0, local, local_expiry).deadline).toBe(2 * minute - 1000);
+    expect(onLocalClock('2026-12-11T12:00:00.000Z', null)).toBe('2026-12-11T12:00:00.000Z');
   });
 });

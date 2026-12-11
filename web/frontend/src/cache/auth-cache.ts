@@ -6,6 +6,16 @@ import type { CacheGrant, CacheOptions, CacheScope } from './types';
 
 type S = components['schemas'];
 
+/**
+ * A server deadline read on this browser's clock, given the server-minus-local offset from the answer's Date header
+ * (whole seconds, so one more second is taken off). A browser clock behind the server's then cannot lengthen a window,
+ * however short the server made it. Without an offset the deadline is kept as sent.
+ */
+export function onLocalClock(expiresAt: string, offset: number | null): string {
+  const expires = Date.parse(expiresAt);
+  return offset === null || !Number.isFinite(expires) ? expiresAt : new Date(expires - offset - 1000).toISOString();
+}
+
 /** AuthClient is the sole source of online identity and purpose-bound key release. */
 export class AuthenticatedCache extends TrustedCache {
   private unsubscribe: () => void;
@@ -43,6 +53,7 @@ export class AuthenticatedCache extends TrustedCache {
     await this.unlock(scope, classSessionId, async () => {
       const grant = await this.auth.change('unlockCache', { kind: 'device', id: session.device_id }, body, password, mfaCode, '/me/cache-unlock') as CacheGrant;
       if (grant.key_epoch !== device.key_epoch) { grant.key_material_b64 = ''; throw new CacheError('INVALID_GRANT'); }
+      grant.expires_at = onLocalClock(grant.expires_at, this.auth.serverClockOffset?.() ?? null);
       return grant;
     });
     if (generation !== this.generation || this.session?.session_id !== session.session_id) throw new CacheError('STALE_OPERATION');

@@ -61,6 +61,10 @@ export function useOfflineReview(runtime: OfflineSyncRuntime | null | undefined,
   const documentId = input.documentId.toLowerCase();
   const [copy, setCopy] = useState<OfflineReviewCopy | null>(null);
 
+  // A revision the server no longer lists is withdrawn too, even though the document itself stays readable. Applied
+  // first (effects run in order), so withdrawing one revision does not cancel the caching of the one shown next.
+  useEffect(() => { if (runtime && listed) runtime.listedRevisions(documentId, listed.map(item => item.id)); }, [runtime, listed, documentId]);
+
   // Keep what the server just showed. A write that is already cached, or a failure, changes nothing on screen.
   useEffect(() => {
     if (!runtime || !learning || !reachable || !document || !shown || shown.document_id !== document.id) return;
@@ -75,25 +79,26 @@ export function useOfflineReview(runtime: OfflineSyncRuntime | null | undefined,
 
   // The server refused this document: nothing cached for it may be shown again in this session.
   useEffect(() => { if (runtime && denied) runtime.revokeDocument(documentId); }, [runtime, denied, documentId]);
-  // A revision the server no longer lists is withdrawn too, even though the document itself stays readable.
-  useEffect(() => { if (runtime && listed) runtime.listedRevisions(documentId, listed.map(item => item.id)); }, [runtime, listed, documentId]);
 
   // Nothing to show from the server, which could not be reached: read the cached copy instead.
   useEffect(() => {
     setCopy(null);
     if (!runtime || !learning || denied || !missing) return;
-    const reference = runtime.reviewReference(documentId, linkedRevision);
+    // With the document just read from the server (only the revisions read failed), the copy must be of that very
+    // document version and of the revision it opens (the link, else the adopted one): never an older adoption.
+    const reference = runtime.reviewReference(documentId, linkedRevision ?? document?.adopted_revision_id ?? null);
     if (!reference) return;
     let current = true;
     void runtime.readLearning(reference).then(bytes => {
       if (!bytes) return;
       try {
         const value = JSON.parse(decoder.decode(bytes)) as OfflineReviewCopy;
-        if (current && value.document?.id === documentId && value.revision?.id === reference.contentRevisionId) setCopy(value);
+        if (current && value.document?.id === documentId && value.revision?.id === reference.contentRevisionId
+          && (!document || value.document.revision === document.revision)) setCopy(value);
       } finally { bytes.fill(0); }
     }).catch(() => undefined);
     return () => { current = false; };
-  }, [runtime, learning, denied, missing, documentId, linkedRevision]);
+  }, [runtime, learning, denied, missing, document, documentId, linkedRevision]);
 
   // A closed learning window or a refusal takes the plaintext off the screen.
   return learning && !denied ? copy : null;
