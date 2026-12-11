@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { components } from '../src/generated/openapi';
 import type { CacheAncestry, CacheReference, CacheWrite, DeletionNotice } from '../src/cache/types';
 import { syncFingerprint } from '../src/sync/client';
@@ -1097,6 +1097,46 @@ describe('INT-7 per-purpose expiry', () => {
     await expect(unlocking).rejects.toMatchObject({ code: 'LOCKED' });
   });
 
+  it('INT-hardening r1: a refusal during restore fences an earlier read of that copy still in flight', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    (f.cache as SyncCache).learningHeaders = async () => [...f.cache.records.values()].filter(value => value.reference.scope === 'learning').map(value => structuredClone(value.reference));
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    await f.runtime.cacheLearning(f.runtime.reviewReference(id(100), id(800))!, async () => ({ objectId: id(100), revision: 1, contentRevisionId: id(800), bytes: new TextEncoder().encode('copy') }));
+    f.cache.lock(); await f.runtime.unlock('');
+    const original = f.transport.reviewRevision;
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    // An earlier draft read is answered late; the restore's own read is refused.
+    f.transport.reviewRevision = async revisionId => { await gate; return original(revisionId); };
+    const earlier = f.runtime.primeEditorBase(id(100), id(800));
+    f.transport.reviewRevision = async () => { throw new SyncError('FORBIDDEN'); };
+    await f.runtime.unlockLearning('');
+    open();
+    await expect(earlier).rejects.toBeTruthy();
+    f.transport.reviewRevision = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+    await expect(f.runtime.readLearning(f.runtime.reviewReference(id(100), id(800))!)).rejects.toBeTruthy();
+  });
+
+  it('INT-hardening r1: an unrelated course change seen during restore neither aborts it nor fails the unlock', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document'), projection(id(101), 'course')]);
+    (f.cache as SyncCache).learningHeaders = async () => [...f.cache.records.values()].filter(value => value.reference.scope === 'learning').map(value => structuredClone(value.reference));
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    await f.runtime.cacheLearning(f.runtime.reviewReference(id(100), id(800))!, async () => ({ objectId: id(100), revision: 1, contentRevisionId: id(800), bytes: new TextEncoder().encode('copy') }));
+    f.cache.lock(); await f.runtime.unlock('');
+    const original = f.transport.reviewRevision;
+    let open!: () => void, started!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    const reading = new Promise<void>(resolve => { started = resolve; });
+    f.transport.reviewRevision = async revisionId => { started(); await gate; return original(revisionId); };
+    const unlocking = f.runtime.unlockLearning('');
+    await reading;
+    f.transport.changes = async () => ({ items: [{ event_id: id(701), object_type: 'course', object_id: id(101), revision: 2, deleted: false }], next_cursor: 'course-moved', has_more: false });
+    await f.runtime.pollChanges().catch(() => undefined);
+    open();
+    await unlocking;
+    expect(f.runtime.reviewReference(id(100))?.contentRevisionId).toBe(id(800));
+  });
+
   it('INT-hardening: a restored default follows the reader rule (newest personal revision, else newest candidate)', async () => {
     const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
     (f.cache as SyncCache).learningHeaders = async () => [...f.cache.records.values()].filter(value => value.reference.scope === 'learning').map(value => structuredClone(value.reference));
@@ -1233,5 +1273,26 @@ describe('INT-hardening server deadline on the local clock', () => {
     expect(local_expiry).toBe(local + 2 * minute - 1000);
     expect(windowDeadlines('learning', 0, local, local_expiry).deadline).toBe(2 * minute - 1000);
     expect(onLocalClock('2026-12-11T12:00:00.000Z', null)).toBe('2026-12-11T12:00:00.000Z');
+  });
+
+  it('measures the offset from the request sending, so a slow answer cannot move the deadline later', async () => {
+    const { AuthClient } = await import('../src/api/auth-client');
+    const { onLocalClock } = await import('../src/cache/auth-cache');
+    let now = Date.parse('2026-12-11T12:00:00Z');
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      // Clocks agree; the server stamps its answer at once, which then takes 5 s to arrive.
+      const client = new AuthClient(vi.fn(async () => {
+        const reply = new Response('{}', { status: 200, headers: { Date: new Date(now).toUTCString(), 'Content-Type': 'application/json' } });
+        now += 5_000;
+        return reply;
+      }));
+      await client.request('/meta').catch(() => undefined);
+      const offset = client.serverClockOffset();
+      expect(offset).toBe(0);
+      // A 2-second lease from the server's stamp ends, on this clock, no later than the server's own deadline.
+      const lease = new Date(Date.parse('2026-12-11T12:00:02Z')).toISOString();
+      expect(Date.parse(onLocalClock(lease, offset))).toBeLessThanOrEqual(Date.parse('2026-12-11T12:00:02Z'));
+    } finally { clock.mockRestore(); }
   });
 });

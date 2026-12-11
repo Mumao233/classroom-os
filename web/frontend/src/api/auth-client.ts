@@ -56,7 +56,7 @@ export class AuthClient {
    * memory-only receiver key (for example after a reload), so the flow cannot continue here. */
   orphanedRecovery = false;
   private generation = 0;
-  /** Server clock minus this browser's clock, from the HTTP Date header of the latest answer (null without one). */
+  /** Server clock minus this browser's clock as of the latest request's sending, from its answer's Date header (null without one). */
   private clockOffset: number | null = null;
   private receiver?: CryptoKeyPair;
   private recovery?: Recovery;
@@ -103,6 +103,9 @@ export class AuthClient {
     const generation = this.generation;
     const sentCsrf = this.csrf;
     let response: Response;
+    // Taken before sending: the server stamped its Date after this, so date - sent never understates the offset, and a
+    // deadline converted with it cannot be pushed later by the time the answer spent on its way back.
+    const sent = Date.now();
     try {
       response = await this.transport.call(globalThis, '/api/web/v1' + path, { method: body === undefined ? 'GET' : options.method ?? 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         headers: body === undefined ? {} : { 'Content-Type': 'application/json', 'X-CSRF-Token': sentCsrf, 'Idempotency-Key': options.key ?? crypto.randomUUID(), ...(options.reauth ? {'X-Reauth-Token': options.reauth} : {}) },
@@ -114,7 +117,7 @@ export class AuthClient {
     }
     if (generation !== this.generation) throw new AuthError('STALE_ACCOUNT');
     const date = Date.parse(response.headers?.get?.('Date') ?? '');
-    if (Number.isFinite(date)) this.clockOffset = date - Date.now();
+    if (Number.isFinite(date)) this.clockOffset = date - sent;
     let value: unknown;
     try { value = await response.json(); } catch {
       // Same for an unreadable body, unless the status is a definitive client rejection.
