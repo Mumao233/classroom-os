@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react';
 import type { components } from '../generated/openapi';
 import { ApiClientError, type ApiClient } from '../api/client';
 import type { DraftStore, LiveSegmentInput } from '../domain/classroom';
-import { manifestSha256, type LocalRecording } from '../capture/ports';
+import { manifestSha256, type LocalRecording, type RecordingQueue } from '../capture/ports';
 import { useAccountQuery, useAppData } from './data';
 
 type S = components['schemas'];
@@ -42,6 +42,7 @@ export interface ClassroomCapturePort {
   stopLocal(): void;
   durableSeqs(classId: string, captureEpochId: string): number[];
   pendingChunks(classId: string): number;
+  takeRecording?(classId: string, epochId: string): Promise<RecordingQueue | undefined>;
   liveSegments(classId: string): LiveSegmentInput[];
   /** Transcription this page asks for window by window (the Mock transcribes by itself). */
   transcription?: {

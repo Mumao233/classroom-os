@@ -42,7 +42,8 @@ from test_capture_admission_switch import write_switch
 ROOT = Path(__file__).resolve().parents[4]
 FRONT = ROOT / 'web/frontend'
 BUILD = 'web-alpha-0.1.0-pr09a'
-RECORDINGS = ('recording_memory', 'recording_refresh', 'recording_relogin', 'recording_deleted')
+RECORDINGS = ('recording_memory', 'recording_refresh', 'recording_relogin', 'recording_deleted',
+              'recording_cancel', 'recording_export_deleted')
 SCENARIOS = ('offline_save', 'lost_response', 'draft_expiry', 'refusal', 'recovery_submit', 'recovery_export',
              'shared_exit', 'account_deletion', *RECORDINGS)
 
@@ -203,6 +204,6 @@ def test_production_workspace_offline_and_account_deletion(auth, deploy, tmp_pat
         for name, user in recorders.items():
             assert not connection.scalar(sa.text('SELECT EXISTS(SELECT FROM devices WHERE owner_id=:id AND trusted)'),
                                          dict(id=user.uid))
-            if name == 'recording_memory':
+            if name in ('recording_memory', 'recording_cancel'):
                 assert not connection.scalar(sa.text("SELECT EXISTS(SELECT FROM cache_keys WHERE owner_id=:id AND purpose='recording')"),
                                              dict(id=user.uid))

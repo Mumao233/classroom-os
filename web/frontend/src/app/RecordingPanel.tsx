@@ -4,7 +4,7 @@ import { HistoricalCache } from '../cache/historical-cache';
 import { listRecordings, removeRecording, type LocalRecording } from '../cache/recording-pool';
 import type { TrustedCache } from '../cache/trusted-cache';
 import { CaptureClient } from '../capture/client';
-import { CaptureError, sha256 } from '../capture/ports';
+import { CaptureError, sha256, type RecordingQueue } from '../capture/ports';
 import { exportRecording, uploadRecording } from '../capture/recovery';
 import { useAppData } from '../features/data';
 import type { components } from '../generated/openapi';
@@ -15,7 +15,7 @@ import { recordingOptions } from './RecordingAuthorization';
 import styles from './AuthWorkbench.module.css';
 
 type Session = components['schemas']['SessionContext'];
-type Props = { session: Session; client: AuthClient; transport: typeof fetch };
+type Props = { session: Session; client: AuthClient; transport: typeof fetch; onChange: () => void };
 type Action = 'export' | 'upload' | 'discard';
 const date = (instant: string | number) => new Date(instant).toLocaleString('zh-CN');
 
@@ -63,7 +63,7 @@ async function exclusive(row: LocalRecording, work: () => Promise<string>) {
 
 export function RecordingPanel(props: Props) {
   const { session, client, transport } = props;
-  const { online, api, capture, revocation } = useAppData();
+  const { online, api, capture, classroom, revocation } = useAppData();
   const owner = session.user.id;
   const [rows, setRows] = useState<LocalRecording[]>([]);
   const [selected, setSelected] = useState<LocalRecording | null>(null);
@@ -98,48 +98,61 @@ export function RecordingPanel(props: Props) {
     const { classSessionId, epochId, keyId } = row;
     const current = () => !signal.aborted && client.holds(session);
     const check = () => { if (!current()) throw new CaptureError('STALE_ACCOUNT'); };
+    const sameDevice = row.deviceId === session.device_id;
+    const reportEmpty = () => client.request('/me/cache-pending', {
+      device_id: session.device_id, key_id: keyId, pending_items: 0,
+    }).catch(() => undefined);
+    const processRow = async (queue?: RecordingQueue) => {
+      check();
+      if (action === 'discard') {
+        // Remove only this local snapshot, including when the server already destroyed the envelope.
+        await removeRecording(owner, row);
+        queue?.discarded();
+        if (sameDevice && current()) await reportEmpty();
+        return '已从本浏览器删除本次待传片段。';
+      }
+      const { reader, deadline } = await openReader(props, row, password, mfa, signal);
+      const authorized = (cache: TrustedCache) => {
+        check();
+        if (!cache.recordingReadable(classSessionId, epochId) || revocation?.isClassRevoked(classSessionId)
+          || revocation?.isAudioRevoked(classSessionId, epochId))
+          throw new CaptureError('LOCKED');
+      };
+      authorized(reader);
+      if (action === 'export') {
+        const blob = await exportRecording(reader, classSessionId, epochId);
+        // A readable classroom can outlive its audio. Recheck the exact epoch after assembling the WAV.
+        const verified = await api.checkRecordingExport(classSessionId, epochId, signal);
+        if (verified.class_session_id !== classSessionId || verified.capture_epoch_id !== epochId
+          || Date.parse(verified.recording_destroy_at) !== Date.parse(deadline)) throw new CaptureError('LOCKED');
+        authorized(reader);
+        downloadWav(blob);
+        return `已生成 WAV，仅包含尚未确认上传的片段。请核对下载文件。原片段仍保留，最晚于 ${date(deadline)} 失去解密能力。`;
+      }
+      const uploader = new CaptureClient(client, (input, init) => {
+        authorized(reader);
+        return transport(input, { ...init, signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
+      }, false);
+      const count = await uploadRecording(uploader, reader, classSessionId, epochId, () => client.serverClockOffset(), queue?.acknowledged);
+      check();
+      if ((await listRecordings(owner)).some(item => item.keyId === keyId)) throw new CaptureError('PENDING');
+      check();
+      // ACKs have already cleared the confirmed chunks. An advisory report can never undo them.
+      if (sameDevice) await reportEmpty();
+      else {
+        await client.request(`/me/cache-recovery/${keyId}/resolve`, { outcome: 'synced', resolution_confirmed: true },
+          { key: crypto.randomUUID() }).catch(() => undefined);
+      }
+      return `已确认补传 ${count} 个片段，未发起转写。`;
+    };
     try {
       const result = await exclusive(row, async () => {
         const page = await readExitPage(session.session_id);
         check();
         if (page.audio.active || page.elsewhere !== false) throw new CaptureError('BUSY');
-        if (action === 'discard') {
-          // Remove only this local snapshot, including when the server already destroyed the envelope.
-          await removeRecording(owner, row);
-          return '已从本浏览器删除本次待传片段。';
-        }
-        const { reader, deadline } = await openReader(props, row, password, mfa, signal);
-        const authorized = (cache: TrustedCache) => {
-          check();
-          if (!cache.recordingReadable(classSessionId, epochId) || revocation?.isClassRevoked(classSessionId))
-            throw new CaptureError('LOCKED');
-        };
-        authorized(reader);
-        if (action === 'export') {
-          const blob = await exportRecording(reader, classSessionId, epochId);
-          // Retention of the cloud audio can end earlier than the local export window.
-          const classroom = await api.classSession(classSessionId, signal);
-          if (classroom.id !== classSessionId) throw new CaptureError('STALE_ACCOUNT');
-          authorized(reader);
-          downloadWav(blob);
-          return `已生成 WAV，仅包含尚未确认上传的片段。请核对下载文件。原片段仍保留，最晚于 ${date(deadline)} 失去解密能力。`;
-        }
-        const uploader = new CaptureClient(client, (input, init) => {
-          authorized(reader);
-          return transport(input, { ...init, signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
-        }, false);
-        const count = await uploadRecording(uploader, reader, classSessionId, epochId, () => client.serverClockOffset());
-        check();
-        if ((await listRecordings(owner)).some(item => item.keyId === keyId)) throw new CaptureError('PENDING');
-        check();
-        // ACKs have already cleared the confirmed chunks. An advisory report can never undo them.
-        if (row.deviceId === session.device_id) {
-          await client.request('/me/cache-pending', { device_id: session.device_id, key_id: keyId, pending_items: 0 }).catch(() => undefined);
-        } else {
-          await client.request(`/me/cache-recovery/${keyId}/resolve`, { outcome: 'synced', resolution_confirmed: true },
-            { key: crypto.randomUUID() }).catch(() => undefined);
-        }
-        return `已确认补传 ${count} 个片段，未发起转写。`;
+        const queue = sameDevice ? await classroom?.capture.takeRecording?.(classSessionId, epochId) : undefined;
+        try { return await processRow(queue); }
+        finally { queue?.release(); }
       });
       if (current()) setMessage(result);
     } catch (error) {
@@ -148,6 +161,7 @@ export function RecordingPanel(props: Props) {
         ? '录音仍在进行或其他页面正在处理。请先结束采集，或等待租约失效后再试。'
         : '暂时无法处理录音。请检查验证信息、网络、课堂权限和恢复期限。未确认上传的片段仍保留。');
     } finally {
+      if (current() && action !== 'export') props.onChange();
       controller.abort();
       operation.current = null;
       setBusy(false);

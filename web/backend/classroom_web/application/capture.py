@@ -57,14 +57,14 @@ class CaptureService:
             yield repo, principal, repo.scope(identifier(classroom))
 
     @contextmanager
-    def _authorized_transaction(self, context, *, write):
+    def _authorized_transaction(self, context, *, write, activity=True):
         phase = 'executing'
         try:
             self.available()
             if write:
                 self.auth.require_csrf(context, 'session')
             principal = self.auth.principal(context)
-            with self.database.authorized_transaction(principal, activity=True) as tx:
+            with self.database.authorized_transaction(principal, activity=activity) as tx:
                 repo = PgCaptureRepository(tx, principal.user_id)
                 yield repo, principal
                 self.available()
@@ -280,6 +280,60 @@ class CaptureService:
             items = [self._read_manifest(repo, classroom, epoch_id, policy) for epoch_id in epoch_ids]
             return dict(items=items, next_cursor=next_cursor)
 
+    def recording_key_scope(self, repo, classroom, epoch_id, *, source_device=None):
+        policy = repo.scope(classroom)
+        self.require_persistent_recovery(repo)
+        # Cloud expiry forbids media access but allows local-only export until
+        # the recording key expires. Explicit deletions and revocations still win.
+        epoch = repo.epoch_metadata(epoch_id, classroom)
+        if source_device is not None and epoch['device_id'] != source_device:
+            raise AuthRejected('NOT_FOUND', 404)
+        if not epoch['persistent_recovery']:
+            raise AuthRejected('CONSENT_REQUIRED', 403)
+        repo.consents(epoch, policy)
+        ended = repo.recording_end(epoch)
+        deadline = ended + timedelta(hours=168) if ended is not None else None
+        if deadline is not None and deadline <= repo.now():
+            raise AuthRejected('GONE', 410)
+        return epoch, deadline
+
+    @staticmethod
+    def historical_recording_release(repo, principal, epoch):
+        # A new login has a new device. Releases are bound to one session
+        # and recording, and expire independently of the recording itself.
+        until = repo.execute("""SELECT public.classroom_web_recording_release(
+            :owner,:session,:epoch)""", session=principal.session_id, epoch=epoch['id']).scalar_one()
+        if until is None or until <= repo.now():
+            raise AuthRejected('FORBIDDEN', 403)
+        return until
+
+    def check_recording_export(self, context, classroom, epoch_id):
+        with self._authorized_transaction(context, write=False, activity=False) as (repo, principal):
+            epoch, deadline = self.recording_key_scope(repo, identifier(classroom), identifier(epoch_id))
+            if deadline is None:
+                raise AuthRejected('LEASE_CONFLICT', 409)
+            source = principal.device_id == epoch['device_id']
+            # Lock only the envelope metadata. Do not unwrap a key, consume a
+            # proof, extend a release or seal the manifest on this GET.
+            key = repo.execute("""SELECT destroy_at FROM cache_keys
+                WHERE owner_id=:owner AND capture_epoch_id=:epoch AND purpose='recording'
+                  AND device_id=:device AND (superseded_at IS NULL)=:source
+                  AND revoked_at IS NULL AND resolved_at IS NULL AND destroyed_at IS NULL
+                ORDER BY key_version DESC LIMIT 1 FOR SHARE""",
+                epoch=epoch['id'], device=epoch['device_id'], source=source).mappings().one_or_none()
+            if key is None:
+                raise AuthRejected('FORBIDDEN', 403)
+            if not source:
+                self.historical_recording_release(repo, principal, epoch)
+            deadline = min(deadline, key['destroy_at'] or deadline)
+            now = repo.now()
+            if deadline <= now:
+                raise AuthRejected('GONE', 410)
+            if principal.expires_at <= now:
+                raise AuthRejected()
+            return dict(class_session_id=str(epoch['class_session_id']), capture_epoch_id=str(epoch['id']),
+                        recording_destroy_at=deadline.isoformat())
+
     def recovery_limit(self, repo, principal, epoch, ended):
         if not epoch['persistent_recovery']:
             if principal.device_id != epoch['device_id']:
@@ -290,13 +344,7 @@ class CaptureService:
         if deadline <= repo.now():
             raise AuthRejected('GONE', 410)
         if principal.device_id != epoch['device_id']:
-            # A new login has a new device. A release for another session, key or
-            # capture epoch is never authority to upload into this sealed epoch.
-            until = repo.execute("""SELECT public.classroom_web_recording_release(
-                :owner,:session,:epoch)""", session=principal.session_id, epoch=epoch['id']).scalar_one()
-            if until is None or until <= repo.now():
-                raise AuthRejected('FORBIDDEN', 403)
-            deadline = min(deadline, until)
+            deadline = min(deadline, self.historical_recording_release(repo, principal, epoch))
         return deadline
 
     def recovery(self, context, classroom, key, body):
@@ -510,20 +558,5 @@ class CaptureRecordingAuthorizer:
     def authorize(self, tx, principal, classroom, epoch_id, source_device):
         self.capture.available()
         repo = PgCaptureRepository(tx, principal.user_id)
-        policy = repo.scope(classroom)
-        self.capture.require_persistent_recovery(repo)
-        # An existing envelope may still unlock local-only audio for export
-        # after cloud expiry. Uploads always use epoch() and its hard cutoff.
-        epoch = repo.epoch_metadata(epoch_id, classroom)
-        if epoch['device_id'] != source_device:
-            raise AuthRejected('NOT_FOUND', 404)
-        if not epoch['persistent_recovery']:
-            raise AuthRejected('CONSENT_REQUIRED', 403)
-        repo.consents(epoch, policy)
-        ended = repo.recording_end(epoch)
-        if ended is None:
-            return None, epoch['hard_expire_at'] > repo.now()
-        deadline = ended + timedelta(hours=168)
-        if deadline <= repo.now():
-            raise AuthRejected('GONE', 410)
-        return deadline, False
+        epoch, deadline = self.capture.recording_key_scope(repo, classroom, epoch_id, source_device=source_device)
+        return deadline, deadline is None and epoch['hard_expire_at'] > repo.now()

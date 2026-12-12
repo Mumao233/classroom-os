@@ -4825,6 +4825,182 @@
         }
       }
     },
+    "/class-sessions/{class_session_id}/capture/recording-export": {
+      "get": {
+        "operationId": "checkRecordingExport",
+        "summary": "Revalidate a local recording immediately before export",
+        "tags": [
+          "class-sessions"
+        ],
+        "description": "Read-only check for exactly one ended or expired-lease capture epoch. Requires current classroom and audio access, the original per-epoch opt-in and valid consents, an active recording key on its source device or an unexpired historical key release in the requesting session, and an unexpired local recovery window. Cloud audio expiry alone permits this check. No key, upload or ASR authority is issued. The browser must still enforce its local read window and revocation state. Missing, malformed, repeated or unexpected query parameters fail validation.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordingExportCheck"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Typed failure; no private content in error messages.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "VALIDATION_FAILED. Supply exactly one valid capture_epoch_id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CONSENT_REQUIRED or FORBIDDEN. Consent, key or session-bound release unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NOT_FOUND. Unknown or inaccessible classroom or epoch.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "LEASE_CONFLICT. Recording is still active or paused.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "GONE. Classroom or audio deleted, or the local recording recovery period expired.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "SERVICE_DISABLED or STORAGE_UNAVAILABLE. Recovery is disabled or cannot be checked safely.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "class_session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "capture_epoch_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
     "/class-sessions/{class_session_id}/audio-manifest": {
       "get": {
         "operationId": "getAudioManifest",
@@ -13041,6 +13217,29 @@
           "durable_at",
           "asr_submission",
           "receipt_id"
+        ],
+        "additionalProperties": false
+      },
+      "RecordingExportCheck": {
+        "type": "object",
+        "properties": {
+          "class_session_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "capture_epoch_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
+          },
+          "recording_destroy_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Server deadline for the recording key. This check does not extend the deadline or renew the local 30-minute read window."
+          }
+        },
+        "required": [
+          "class_session_id",
+          "capture_epoch_id",
+          "recording_destroy_at"
         ],
         "additionalProperties": false
       },

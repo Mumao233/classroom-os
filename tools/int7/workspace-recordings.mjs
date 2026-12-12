@@ -58,7 +58,7 @@ function checkRows(run, recording, rows) {
 
 // Let one prepare reach PostgreSQL. For the lost-reply scenario let the PUT reach the object store,
 // then withhold its ACK. A retry on this page must not accidentally acknowledge that chunk before reload.
-async function start(run, { persist = true, loseReply = false } = {}) {
+async function start(run, { persist = true, loseReply = false, cancel = false } = {}) {
   const { page, expect } = run;
   const device = run.session.device_id;
   assert.equal((await run.api('/me/devices')).items.find(item => item.id === device)?.trusted, false);
@@ -114,6 +114,17 @@ async function start(run, { persist = true, loseReply = false } = {}) {
   if (persist) {
     run.record({ stage: 'authorize' });
     const dialog = page.getByRole('dialog', { name: '本次录音恢复' });
+    if (cancel) {
+      const [stopped] = await Promise.all([response(page, room(run) + '/capture/stop'), button(dialog, '取消采集').click()]);
+      assert.equal(stopped.status(), 200);
+      assert.equal(stopped.request().postDataJSON().last_sample, 0);
+      assert.equal((await stopped.json()).capture_epoch_id, epoch);
+      await expect(dialog).toHaveCount(0);
+      assert.equal(unlocks, 0);
+      assert.equal(first, undefined);
+      assert.deepEqual(await recordingRows(page), []);
+      return { stage: 'complete', cancelled: true, unlocks, capturedSamples: 0 };
+    }
     await dialog.getByLabel('录音验证密码', { exact: true }).fill(run.password);
     const [released] = await Promise.all([response(page, '/me/cache-unlock'), button(dialog, '验证并开始采集').click()]);
     assert.equal(released.status(), 200);
@@ -234,6 +245,10 @@ async function upload(run, recording) {
   run.record({ stage: 'complete', confirmedChunks: recording.count, reusedDurableReceipt: !!recording.lost, remainingLocalRecords: 0 });
 }
 
+export async function recordingCancel(run) {
+  return start(run, { cancel: true });
+}
+
 export async function recordingMemory(run) {
   const recording = await start(run, { persist: false });
   await run.closeAndReopen();
@@ -280,6 +295,40 @@ export async function recordingRelogin(run) {
   assert.notEqual(run.session.device_id, recording.device);
   assert.deepEqual(await recordingRows(page), recording.rows);
   await upload(run, recording);
+}
+
+export async function recordingExportDeleted(run) {
+  const recording = await reopen(run, true);
+  const { page, expect, api } = run;
+  const submit = await choose(run, '导出未上传片段');
+  const path = prefix + room(run) + '/capture/recording-export';
+  let downloads = 0;
+  page.on('download', () => { downloads++; });
+  // Let the key reach the browser. Pause just the final authority check before it reaches the real server.
+  let intercept;
+  const intercepted = new Promise(resolve => { intercept = resolve; });
+  await page.route(url => url.pathname === path, route => intercept(route), { times: 1 });
+  await release(run, recording, submit);
+  let timeout;
+  const route = await Promise.race([intercepted, new Promise((_, reject) => {
+    timeout = setTimeout(() => reject(new Error('Missing final recording authority check')), 12_000);
+  })]).finally(() => clearTimeout(timeout));
+  try {
+    assert.equal(route.request().method(), 'GET');
+    assert.equal(new URL(route.request().url()).searchParams.get('capture_epoch_id'), recording.epoch);
+    const preview = await api(room(run) + '/audio-deletion-preview');
+    const removed = await api(room(run) + '/audio/delete', {
+      confirmation_token: preview.confirmation_token, base_revision: preview.revision,
+    }, 202);
+    assert.ok(removed.access_revoked_at);
+    assert.equal((await api(room(run))).id, run.doc.class_session_id);
+  } catch (error) { await route.abort(); throw error; }
+  const [denied] = await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === path), route.continue()]);
+  assert.equal(denied.status(), 410);
+  await expect(page.getByText(/暂时无法处理录音/)).toBeVisible();
+  assert.equal(downloads, 0);
+  assert.deepEqual(await recordingRows(page), recording.rows);
+  return { stage: 'complete', audioOnlyDeletion: true, classroomReadable: true, finalCheck: denied.status(), downloads };
 }
 
 export async function recordingDeleted(run) {

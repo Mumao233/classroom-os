@@ -107,6 +107,7 @@ export function createLiveClassroom(options: {
       stopLocal: () => session.stop(),
       durableSeqs: (_classId, epochId) => session.durableSeqs(epochId),
       pendingChunks: classId => session.pendingChunks(classId),
+      takeRecording: session.takeRecording,
       liveSegments: transcript.of,
       transcription: { waiting: classId => session.transcriptionWaiting(classId), recovered: classId => session.recoveredChunks(classId), submitRecovered: classId => session.submitRecovered(classId),
         blocked: classId => session.transcriptionBlocked(classId), retry: (classId, reason) => session.retryTranscription(classId, reason) },

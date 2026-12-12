@@ -68,12 +68,12 @@ def test_only_published_questions_carry_answer_or_citations(api, state):
     assert not check.is_valid({**question, 'cited_source_ids': ['S1']})
 
 
-@pytest.mark.parametrize('old_version', ['0.2.0', '0.2.1', '0.3.0', '0.3.1', '0.4.0', '0.5.0'])
+@pytest.mark.parametrize('old_version', ['0.2.0', '0.2.1', '0.3.0', '0.3.1', '0.4.0', '0.5.0', '0.6.0'])
 def test_non_current_versions_are_rejected_by_http(old_version):
     from classroom_web.entrypoints.http import create_app
 
     old = {**BASE, 'info': {**BASE['info'], 'version': old_version}}
-    with pytest.raises(ValueError, match=r'approved HTTP contract 0\.6\.0 required'):
+    with pytest.raises(ValueError, match=r'approved HTTP contract 0\.7\.0 required'):
         create_app(auth=None, contract=old, origin='https://testserver')
 
 
@@ -111,6 +111,20 @@ def test_manifest_request_requires_epoch_but_listing_accepts_pagination(api):
     list_params = {p['name']: p for p in api['paths'][path + 's']['get']['parameters']}
     assert list_params['cursor']['schema']['minLength'] == 1
     assert list_params['limit']['schema'] == {'type': 'integer', 'minimum': 1, 'maximum': 100, 'default': 20}
+
+
+def test_recording_export_is_an_epoch_specific_no_store_read(api):
+    path = '/class-sessions/{class_session_id}/capture/recording-export'
+    assert set(api['paths'][path]) == {'get'}
+    check = api['paths'][path]['get']
+    assert check['operationId'] == 'checkRecordingExport' and 'requestBody' not in check
+    assert check['parameters'] == BASE['paths']['/class-sessions/{class_session_id}/audio-manifest']['get']['parameters']
+    assert all(response['headers']['Cache-Control']['schema']['const'] == 'no-store'
+               for response in check['responses'].values())
+    schema = api['components']['schemas']['RecordingExportCheck']
+    assert set(schema['properties']) == set(schema['required']) == {
+        'class_session_id', 'capture_epoch_id', 'recording_destroy_at'}
+    assert schema['additionalProperties'] is False
 
 
 @pytest.mark.parametrize('alias', ['S1', 'S9', 'S10', 'S99', 'S100', 'S499', 'S500', 'S509', 'S510', 'S512'])
@@ -175,6 +189,7 @@ def test_public_write_paths_bind_expected_dtos(api, route, method, request_name,
     ('/questions/{question_id}', 'Question'),
     ('/class-sessions/{class_session_id}/audio-manifest', 'AudioManifest'),
     ('/class-sessions/{class_session_id}/audio-manifests', 'AudioManifestPage'),
+    ('/class-sessions/{class_session_id}/capture/recording-export', 'RecordingExportCheck'),
 ])
 def test_public_read_paths_bind_expected_dtos(api, route, response_name):
     operation = api['paths'][route]['get']

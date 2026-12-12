@@ -1175,6 +1175,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/class-sessions/{class_session_id}/capture/recording-export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Revalidate a local recording immediately before export
+         * @description Read-only check for exactly one ended or expired-lease capture epoch. Requires current classroom and audio access, the original per-epoch opt-in and valid consents, an active recording key on its source device or an unexpired historical key release in the requesting session, and an unexpired local recovery window. Cloud audio expiry alone permits this check. No key, upload or ASR authority is issued. The browser must still enforce its local read window and revocation state. Missing, malformed, repeated or unexpected query parameters fail validation.
+         */
+        get: operations["checkRecordingExport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/class-sessions/{class_session_id}/audio-manifest": {
         parameters: {
             query?: never;
@@ -3151,6 +3171,16 @@ export interface components {
             asr_submission: "not_submitted" | "submitted" | "unknown" | "completed";
             /** Format: uuid */
             receipt_id: string;
+        };
+        RecordingExportCheck: {
+            /** Format: uuid */
+            class_session_id: string;
+            capture_epoch_id: components["schemas"]["CanonicalUuidV4"];
+            /**
+             * Format: date-time
+             * @description Server deadline for the recording key. This check does not extend the deadline or renew the local 30-minute read window.
+             */
+            recording_destroy_at: string;
         };
         AudioManifest: {
             /** Format: uuid */
@@ -7266,6 +7296,101 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RecoveryAuthorizationResult"];
+                };
+            };
+            /** @description Typed failure; no private content in error messages. */
+            default: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    checkRecordingExport: {
+        parameters: {
+            query: {
+                capture_epoch_id: string;
+            };
+            header?: never;
+            path: {
+                class_session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecordingExportCheck"];
+                };
+            };
+            /** @description CONSENT_REQUIRED or FORBIDDEN. Consent, key or session-bound release unavailable. */
+            403: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description NOT_FOUND. Unknown or inaccessible classroom or epoch. */
+            404: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description LEASE_CONFLICT. Recording is still active or paused. */
+            409: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description GONE. Classroom or audio deleted, or the local recording recovery period expired. */
+            410: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description VALIDATION_FAILED. Supply exactly one valid capture_epoch_id. */
+            422: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description SERVICE_DISABLED or STORAGE_UNAVAILABLE. Recovery is disabled or cannot be checked safely. */
+            503: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
             /** @description Typed failure; no private content in error messages. */

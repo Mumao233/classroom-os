@@ -25,6 +25,8 @@ export interface RecordingReader extends Pick<RecordingCachePort, 'readRecording
 export interface RecordingLease extends RecordingReader {
   /** One cache instance per opt-in epoch. Revocation also ends any pending receipt window. */
   close?(): void;
+  /** Advisory only. Sent once after the final input flush and all automatic ACKs, never between live chunks. */
+  reportDrained?(): void;
   putRecordingWithState(descriptor: Descriptor, bytes: Uint8Array, ancestry: Ancestry, fenceToken: number,
     state: Uint8Array, generation: number): Promise<void>;
   renewRecordingLease(lease: Lease): void;
@@ -32,6 +34,13 @@ export interface RecordingLease extends RecordingReader {
   recordingWritable(classSessionId: string, epochId: string): boolean;
   recordingReadable(classSessionId: string, epochId: string): boolean;
   recordingUploadAllowed(descriptor: Descriptor): boolean;
+}
+
+/** A stopped epoch's automatic sender is idle until the recovery panel releases this handle. */
+export interface RecordingQueue {
+  acknowledged(receipt: Receipt): void;
+  discarded(): void;
+  release(): void;
 }
 
 /** Returning null explicitly selects memory for this epoch. A failed unlock must never silently do that. */

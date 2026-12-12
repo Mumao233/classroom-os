@@ -1,11 +1,12 @@
 import { readCheckpoint, verifiedPcm } from './checkpoint';
-import { CaptureError, type CaptureTransport, type RecordingLease, type RecordingReader } from './ports';
+import { CaptureError, type CaptureTransport, type RecordingLease, type RecordingQueue, type RecordingReader } from './ports';
 import { CaptureRuntime } from './runtime';
 
 /** An explicit recovery owns no input, live writer or transcription queue. The server must seal this exact range. */
 export async function uploadRecording(transport: CaptureTransport, cache: RecordingReader & Pick<RecordingLease, 'recordingReadable'>,
-  classId: string, epochId: string, serverClockOffset?: () => number | null): Promise<number> {
-  const runtime = new CaptureRuntime(transport, { reader: cache }, { classSessionId: classId, courseId: null, semesterId: null }, 1_000_000_000);
+  classId: string, epochId: string, serverClockOffset?: () => number | null, acknowledged?: RecordingQueue['acknowledged']): Promise<number> {
+  const runtime = new CaptureRuntime(transport, { reader: cache, acknowledged },
+    { classSessionId: classId, courseId: null, semesterId: null }, 1_000_000_000);
   const key = crypto.randomUUID();
   const assertReadable = () => {
     if (!cache.recordingReadable(classId, epochId)) throw new CaptureError('RECORDING_LOCKED');

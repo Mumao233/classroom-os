@@ -7533,6 +7533,56 @@
         "requires_new_login": false
       },
       "reason": "recording metadata requires an epoch"
+    },
+    {
+      "name": "int7b3_export_check_ended",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/RecordingExportCheck",
+      "expected_valid": true,
+      "value": {
+        "class_session_id": "55555555-5555-4555-8555-555555555555",
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666",
+        "recording_destroy_at": "2026-12-09T08:00:00Z"
+      },
+      "reason": ""
+    },
+    {
+      "name": "int7b3_export_check_active",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/RecordingExportCheck",
+      "expected_valid": false,
+      "value": {
+        "class_session_id": "55555555-5555-4555-8555-555555555555",
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666",
+        "recording_destroy_at": null
+      },
+      "reason": "No export while recording is still active."
+    },
+    {
+      "name": "int7b3_export_check_upload_authority",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/RecordingExportCheck",
+      "expected_valid": false,
+      "value": {
+        "class_session_id": "55555555-5555-4555-8555-555555555555",
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666",
+        "recording_destroy_at": "2026-12-09T08:00:00Z",
+        "recovery_upload_token": "synthetic"
+      },
+      "reason": "This read never issues upload authority."
+    },
+    {
+      "name": "int7b3_export_check_material",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/RecordingExportCheck",
+      "expected_valid": false,
+      "value": {
+        "class_session_id": "55555555-5555-4555-8555-555555555555",
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666",
+        "recording_destroy_at": "2026-12-09T08:00:00Z",
+        "key_material_b64": "c3ludGhldGlj"
+      },
+      "reason": "This read never returns key material."
     }
   ],
   "audio_manifest_request_cases": [

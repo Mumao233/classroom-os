@@ -188,6 +188,7 @@ function Content(host: WorkspaceHost) {
   }, [online]);
   // INT-7: one offline runtime per session, kept while the user moves between pages.
   const [offline, setOffline] = useState<OfflineSyncRuntime | null>(null);
+  const [recordingRevision, setRecordingRevision] = useState(0);
   useEffect(() => registerExitPage(session.session_id, classroom, OFFLINE_ENABLED, offline), [session.session_id, classroom, offline]);
   useEffect(() => {
     if (!OFFLINE_ENABLED) return;
@@ -218,8 +219,8 @@ function Content(host: WorkspaceHost) {
     <Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>
       <ExitWorkspace.Provider value={{ runtime: offline, online }}>{security}</ExitWorkspace.Provider>
       {offline && <OfflinePanel runtime={offline} online={online}/>}
-      {offline && <RecordingPanel client={client} session={session} transport={transport}/>}
-      {offline && <RecoveryPanel client={client} session={session} offline={offline} online={online}/>}
+      {offline && <RecordingPanel client={client} session={session} transport={transport} onChange={() => setRecordingRevision(v => v + 1)}/>}
+      {offline && <RecoveryPanel client={client} session={session} offline={offline} online={online} recordingRevision={recordingRevision}/>}
     </SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} />
   </AppDataProvider>;
 }

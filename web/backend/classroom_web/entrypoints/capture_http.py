@@ -64,12 +64,13 @@ def register_capture(app, *, capture, contract, secure, request_context, check, 
                 if name == 'listAudioManifests':
                     limit, cursor = manifest_page_query(request.query_params.multi_items())
                     result = await blocking(capture.manifests, ctx, params['class_session_id'], limit, cursor)
-                elif name == 'getAudioManifest':
+                elif name in ('getAudioManifest', 'checkRecordingExport'):
                     pairs = list(request.query_params.multi_items())
                     if len(pairs) != 1 or pairs[0][0] != 'capture_epoch_id':
                         raise AuthRejected('VALIDATION_FAILED', 422)
                     epoch_id = identifier(pairs[0][1].lower())
-                    result = await blocking(capture.manifest, ctx, params['class_session_id'], epoch_id)
+                    read = capture.manifest if name == 'getAudioManifest' else capture.check_recording_export
+                    result = await blocking(read, ctx, params['class_session_id'], epoch_id)
                 else:
                     if request.url.query:
                         raise AuthRejected('VALIDATION_FAILED', 422)

@@ -2,7 +2,7 @@ import { CaptureError, manifestSha256, matchesReceipt, sha256 } from './ports';
 import type { Ancestry, CaptureSchemas, CaptureTransport, Lease, PendingChunk, Receipt, RecordingCachePort, RecordingLease, RecordingReader } from './ports';
 import { readCheckpoint, verifiedPcm } from './checkpoint';
 
-type EncryptedStorage = { reader: RecordingReader; writer?: RecordingLease };
+type EncryptedStorage = { reader: RecordingReader; writer?: RecordingLease; acknowledged?: (receipt: Receipt) => void };
 
 export interface CaptureState {
   version: 1;
@@ -43,6 +43,22 @@ export class CaptureRuntime {
   }
 
   clearLiveAudio(): void { for (const seq of this.live.keys()) this.forget(seq); }
+
+  /** The session has joined the automatic sender and input flush. The other reader already committed the IDB change. */
+  reconcileRecording(receipt: Receipt | null): void {
+    const state = this.current();
+    if (!('reader' in this.cache) || !['paused', 'stopped'].includes(state.phase)) throw new CaptureError('BUSY');
+    if (receipt) {
+      const chunk = state.pending.find(item => item.descriptor.seq === receipt.descriptor.seq);
+      if (!chunk || !matchesReceipt(chunk.descriptor, receipt)) throw new CaptureError('INVALID_DURABLE_ACK');
+      this.forget(chunk.descriptor.seq);
+      this.state = { ...state, pending: state.pending.filter(item => item !== chunk) };
+    } else {
+      this.clearLiveAudio();
+      this.state = { ...state, pending: [] };
+    }
+    this.recoveryToken = undefined;
+  }
 
   private serial<T>(action: () => Promise<T>): Promise<T> {
     const result = this.tail.then(action);
@@ -188,6 +204,7 @@ export class CaptureRuntime {
             // If interrupted, replay from the same checkpoint, keys and descriptor.
             await this.cache.reader.acknowledgeRecording(receipt);
             this.state = { ...this.current(), pending: this.current().pending.filter(item => item.descriptor.seq !== chunk.descriptor.seq) };
+            this.cache.acknowledged?.(receipt);
             return;
           }
           // First persist the authoritative receipt progress, then let the cache remove confirmed bytes.

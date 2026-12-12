@@ -222,6 +222,30 @@ describe('INT-7b-3 per-epoch recording storage', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  it('reports an empty epoch once after drain, without sending a stale report after account replacement', async () => {
+    const session = { session_id: identity.sessionId, user: { id: identity.ownerId }, device_id: identity.deviceId };
+    const request = vi.fn(async () => ({ items: [{ id: session.device_id, key_epoch: 1, trusted: false }] }));
+    const holds = vi.fn(() => true);
+    const auth = { subscribeSession: (fn: (value: typeof session) => void) => { fn(session); return () => {}; },
+      bootstrap: async () => session, change: async () => grant(), request, holds } as unknown as AuthClient;
+    for (const stale of [false, true]) {
+      const live = new AuthenticatedCache(auth, options);
+      opened.push(live);
+      await live.unlockScope('recording_recovery', 'synthetic', undefined, classroom, epoch);
+      live.renewRecordingLease(lease());
+      live.endRecordingLease(classroom, epoch);
+      request.mockClear();
+      holds.mockReturnValue(!stale);
+      live.reportDrained();
+      live.reportDrained();
+      expect(request).toHaveBeenCalledTimes(stale ? 0 : 1);
+      if (!stale) expect(request).toHaveBeenCalledWith('/me/cache-pending', {
+        device_id: session.device_id, key_id: keyId, pending_items: 0,
+      });
+      live.close();
+    }
+  });
+
   it('allows an untrusted device only the authorized epoch and historical read-only recovery up to server destruction', async () => {
     const session = { session_id: identity.sessionId, user: { id: identity.ownerId }, device_id: identity.deviceId };
     const change = vi.fn(async () => grant());

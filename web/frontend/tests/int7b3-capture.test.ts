@@ -37,6 +37,7 @@ function store() {
   const chunks = new Map<number, Uint8Array<ArrayBuffer>>();
   const state = { writable: false, readable: true, quota: false, checkpoint: null as Uint8Array<ArrayBuffer> | null };
   const cache: RecordingLease = {
+    reportDrained: vi.fn(), close: vi.fn(),
     renewRecordingLease: vi.fn(() => { state.writable = true; }),
     endRecordingLease: vi.fn(() => { state.writable = false; }),
     recordingWritable: () => state.writable,
@@ -74,14 +75,16 @@ async function recorder() {
 }
 function input(recording: AuthorizeRecording, stepMs = 60000) {
   const server = remote();
-  const audio = { append: (async () => undefined) as Parameters<CaptureSource>[0], opened: 0, closed: 0, draining: Promise.resolve() };
-  const session = createCaptureSession({ transport: server.transport, transcription: { create: vi.fn(), read: vi.fn() },
+  const audio = { append: (async () => undefined) as Parameters<CaptureSource>[0], opened: 0, closed: 0, draining: Promise.resolve(),
+    tail: null as Uint8Array<ArrayBuffer> | null };
+  const transcription = { create: vi.fn(), read: vi.fn() };
+  const session = createCaptureSession({ transport: server.transport, transcription,
     openSource: async append => {
       audio.opened++; audio.append = append;
-      return { failed: () => false, stop: async () => { audio.closed++; await audio.draining; } };
+      return { failed: () => false, stop: async () => { audio.closed++; await audio.draining; if (audio.tail) await append(audio.tail); } };
     }, recording, stepMs, now: Date.now });
   cleanup.push(session.close);
-  return { audio, session, ...server };
+  return { audio, session, transcription, ...server };
 }
 
 describe('INT-7b-3 live recording', () => {
@@ -194,6 +197,136 @@ describe('INT-7b-3 live recording', () => {
     await expect(uploadRecording(r.transport, r.cache, room, r.epoch)).resolves.toBe(1);
     expect(r.recover.mock.calls[0]![1]).toMatchObject({ known_last_seq: 1, known_last_sample: 32000 });
     expect(r.state.checkpoint).toBeNull();
+  });
+});
+
+describe('INT-7b-3 same-page recovery', () => {
+  it('updates each committed ACK in the locked original queue, including a partial failure, without starting ASR', async () => {
+    vi.useFakeTimers();
+    const { cache, state } = store();
+    const { session, audio, upload, transcription } = input(async () => cache);
+    const held = lease(), epoch = held.capture_epoch_id;
+    session.start(room, held, 'asr', true);
+    await session.settled(0);
+    await expect(session.takeRecording(room, epoch)).rejects.toThrow('BUSY');
+    await audio.append(pcm());
+    await audio.append(pcm(2));
+    session.stop();
+    await session.settled(0);
+    state.readable = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(session.pendingChunks()).toBe(2);
+    expect(upload).not.toHaveBeenCalled();
+    const queue = (await session.takeRecording(room, epoch))!;
+    await expect(session.takeRecording(room, epoch)).rejects.toThrow('BUSY');
+    expect(await session.takeRecording(room, crypto.randomUUID())).toBeUndefined();
+    state.readable = true;
+    const server = remote();
+    server.upload.mockImplementationOnce(async chunk => durable(chunk)).mockRejectedValueOnce(new CaptureError('RESULT_UNKNOWN'));
+    await expect(uploadRecording(server.transport, cache, room, epoch, undefined, queue.acknowledged)).rejects.toThrow('RESULT_UNKNOWN');
+    expect(session.durableSeqs(epoch)).toEqual([0]);
+    expect(session.pendingChunks(room)).toBe(1);
+    expect(session.snapshot()?.upload).toBe('uploading');
+    const receipt = durable(server.upload.mock.calls[1]![0]);
+    expect(() => queue.acknowledged({ ...receipt, descriptor: { ...receipt.descriptor, sha256: '0'.repeat(64) } })).toThrow('INVALID_DURABLE_ACK');
+    queue.release();
+    expect(() => queue.discarded()).toThrow('STALE_ACCOUNT');
+    await vi.advanceTimersByTimeAsync(60_000);
+    const next = (await session.takeRecording(room, epoch))!;
+    await expect(uploadRecording(server.transport, cache, room, epoch, undefined, next.acknowledged)).resolves.toBe(1);
+    next.release();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(session.durableSeqs(epoch)).toEqual([0, 1]);
+    expect(session.pendingChunks(room)).toBe(0);
+    expect(session.snapshot()?.upload).toBe('durable');
+    expect(session.recoveredChunks(room)).toBe(0);
+    expect(transcription.create).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+    expect(cache.reportDrained).not.toHaveBeenCalled();
+  });
+
+  it('waits out a pending automatic send before discard and never sends, transcribes or claims the discarded chunk', async () => {
+    vi.useFakeTimers();
+    const { cache, chunks } = store();
+    const { session, audio, upload, transcription } = input(async () => cache, 50);
+    const held = lease(), epoch = held.capture_epoch_id;
+    let started!: () => void, finish!: () => void;
+    const sent = new Promise<void>(resolve => { started = resolve; });
+    const response = new Promise<void>(resolve => { finish = resolve; });
+    upload.mockImplementationOnce(async chunk => { started(); await response; return durable(chunk); });
+    session.start(room, held, 'asr', true);
+    await session.settled(0);
+    await audio.append(pcm());
+    await audio.append(pcm(2));
+    session.stop();
+    await session.settled(0);
+    await vi.advanceTimersByTimeAsync(50);
+    await sent;
+    let acquired = false;
+    const taking = session.takeRecording(room, epoch).then(queue => { acquired = true; return queue!; });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(acquired).toBe(false);
+    finish();
+    const queue = await taking;
+    expect([...chunks.keys()]).toEqual([1]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(upload).toHaveBeenCalledTimes(1);
+    chunks.clear(); // The explicit removal transaction has committed.
+    queue.discarded();
+    queue.release();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cache.close).toHaveBeenCalled();
+    expect(session.pendingChunks()).toBe(0);
+    expect(session.durableSeqs(epoch)).toEqual([0]);
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(cache.reportDrained).not.toHaveBeenCalled();
+    expect(transcription.create).not.toHaveBeenCalled();
+  });
+
+  it('reports automatic drain once only after the source has delivered its last partial second and the ACK commits', async () => {
+    vi.useFakeTimers();
+    const { cache, state } = store();
+    const { session, audio } = input(async () => cache, 50);
+    session.start(room, lease(), 'asr', true);
+    await session.settled(0);
+    await audio.append(pcm());
+    await vi.waitFor(() => expect(session.pendingChunks()).toBe(0));
+    expect(cache.reportDrained).not.toHaveBeenCalled();
+    let finish!: () => void;
+    audio.draining = new Promise<void>(resolve => { finish = resolve; });
+    audio.tail = new Uint8Array(514);
+    session.stop();
+    await vi.advanceTimersByTimeAsync(150);
+    expect(cache.reportDrained).not.toHaveBeenCalled();
+    finish();
+    await session.settled(0);
+    expect(state.writable).toBe(false);
+    expect(session.pendingChunks()).toBe(1);
+    expect(cache.reportDrained).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(cache.reportDrained).toHaveBeenCalledTimes(1));
+    expect(session.pendingChunks()).toBe(0);
+    expect(state.checkpoint).toBeNull();
+    session.stop();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cache.reportDrained).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports automatic retired-epoch recovery without starting a transcription', async () => {
+    vi.useFakeTimers();
+    const { cache } = store();
+    const { session, audio, upload, transcription } = input(async () => cache, 50);
+    upload.mockRejectedValueOnce(new CaptureError('STALE_FENCE'));
+    session.start(room, lease(), 'asr', true);
+    await session.settled(0);
+    await audio.append(pcm());
+    session.stop();
+    await session.settled(0);
+    await vi.waitFor(() => expect(cache.reportDrained).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(upload.mock.calls.map(call => call[3])).toEqual([undefined, 'single-epoch-recovery']);
+    expect(session.recoveredChunks(room)).toBe(1);
+    expect(transcription.create).not.toHaveBeenCalled();
+    expect(session.pendingChunks()).toBe(0);
   });
 });
 

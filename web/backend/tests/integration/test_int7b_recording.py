@@ -17,7 +17,7 @@ from classroom_web.domain.auth import AuthRejected, BrowserContext
 from classroom_web.entrypoints.http import create_app
 from classroom_web.infrastructure.cache_key_crypto import CacheKeyCrypto
 from classroom_web.infrastructure.cache_key_repository import PgCacheKeyRepository
-from deletion_support import auth, d, deploy, pg, services, one
+from deletion_support import as_user, auth, d, deploy, new_user, pg, services, one
 from test_authentication import BASE, post
 from test_cache_keys import ROOT, reauthorized, request_body, unlock
 from test_capture_recovery import CONTENT, acquire, acquire_body, capture, command, headers, prepare, put
@@ -108,6 +108,24 @@ def upload_grant(m, lease):
                          json=body, headers=headers(m))
 
 
+def check_export(m, lease, *, query=None):
+    if query is None:
+        query = {'capture_epoch_id': lease['capture_epoch_id']}
+    response = m.client.get(BASE+f'/class-sessions/{m.classroom.id}/capture/recording-export', params=query)
+    assert response.headers['cache-control'] == 'no-store'
+    return response
+
+
+def assert_export(m, lease, deadline):
+    response = check_export(m, lease)
+    assert response.status_code == 200, (response.status_code, list(m.client.app.state.errors))
+    result = response.json()
+    assert set(result) == {'class_session_id', 'capture_epoch_id', 'recording_destroy_at'}
+    assert result['class_session_id'] == str(m.classroom.id)
+    assert result['capture_epoch_id'] == lease['capture_epoch_id']
+    assert instant(result['recording_destroy_at']) == deadline
+
+
 def expire_lease(m, lease, age):
     with m.pg.admin.begin() as c:
         return c.scalar(sa.text("""UPDATE capture_leases SET expires_at=clock_timestamp()-:age
@@ -130,6 +148,7 @@ def test_disabled_and_unconsented_epochs_never_issue_keys(recording):
     m.capture.persistent_recovery = True
     lease = acquire(m)
     assert_error(unlock(m, recording_body(m, lease)), 403, 'CONSENT_REQUIRED')
+    assert_error(check_export(m, lease), 403, 'CONSENT_REQUIRED')
     with m.pg.admin.begin() as c:
         c.execute(sa.text("UPDATE identity_control.cache_policy SET history_enabled=false"))
         assert not c.scalar(sa.text('SELECT EXISTS(SELECT FROM cache_keys WHERE owner_id=:id)'), dict(id=m.uid))
@@ -164,7 +183,57 @@ def test_untrusted_recording_refresh_resume_epoch_proof_and_envelope_isolation(r
             id=(SELECT recovery_consent_id FROM capture_epoch_state WHERE epoch_id=:epoch)"""),
             dict(epoch=original['capture_epoch_id']))
     assert_error(unlock(m, old_body), 403, 'CONSENT_REQUIRED')
+    assert_error(check_export(m, original), 403, 'CONSENT_REQUIRED')
     assert issue(m, resumed)['key_id'] == other['key_id']
+
+
+def test_export_check_is_read_only_and_scope_bound(recording):
+    m = recording
+    lease = acquire(m, persistent_recovery=True)
+    issue(m, lease)
+    pair = ('capture_epoch_id', lease['capture_epoch_id'])
+    for query in ([], [pair, pair], [('capture_epoch_id', 'invalid')], [pair, ('other', '1')]):
+        assert_error(check_export(m, lease, query=query), 422, 'VALIDATION_FAILED')
+    assert_error(check_export(m, lease, query={'capture_epoch_id': str(uuid4())}), 404, 'NOT_FOUND')
+    assert_error(check_export(m, lease), 409, 'LEASE_CONFLICT')
+    # The lease elapsed, but there is no stop command or manifest. Reading the
+    # export decision must never seal it, mint an upload grant or touch login.
+    deadline = expire_lease(m, lease, timedelta(seconds=1)) + timedelta(hours=168)
+    def state():
+        return one(m, """SELECT s.idle_deadline,e.manifest_sha256,
+               (SELECT count(*) FROM capture_recovery_grants WHERE owner_id=:owner) AS grants,
+               (SELECT count(*) FROM operation_receipts WHERE owner_id=:owner) AS receipts
+            FROM auth_sessions s CROSS JOIN capture_epoch_state e
+            WHERE s.device_id=:device AND s.owner_id=:owner AND s.revoked_at IS NULL AND e.epoch_id=:epoch""",
+            owner=m.uid, device=m.session['device_id'], epoch=lease['capture_epoch_id'])
+    before = state()
+    assert before['grants'] == 0 and before['manifest_sha256'] is None
+    assert_export(m, lease, deadline)
+    assert state() == before
+    m.capture.persistent_recovery = False
+    assert_error(check_export(m, lease), 503, 'SERVICE_DISABLED')
+    m.capture.persistent_recovery = True
+    with m.pg.admin.begin() as c:
+        c.execute(sa.text("UPDATE identity_control.cache_policy SET history_enabled=false"))
+    assert_error(check_export(m, lease), 503, 'SERVICE_DISABLED')
+    with m.pg.admin.begin() as c:
+        c.execute(sa.text("UPDATE identity_control.cache_policy SET history_enabled=true"))
+    as_user(m, new_user(m).email)
+    assert_error(check_export(m, lease), 404, 'NOT_FOUND')
+
+
+def test_export_refuses_missing_or_revoked_recording_key(recording):
+    m = recording
+    lease = acquire(m, persistent_recovery=True)
+    stop(m, lease)
+    assert_error(check_export(m, lease), 403, 'FORBIDDEN')
+    another = acquire(m, persistent_recovery=True)
+    key = issue(m, another)
+    deadline = stop(m, another) + timedelta(hours=168)
+    assert_export(m, another, deadline)
+    with m.pg.admin.begin() as c:
+        c.execute(sa.text("UPDATE cache_keys SET revoked_at=clock_timestamp() WHERE id=:id"), dict(id=key['key_id']))
+    assert_error(check_export(m, another), 403, 'FORBIDDEN')
 
 
 def test_historical_recording_requires_its_exact_classroom_epoch_and_fresh_release(recording):
@@ -187,6 +256,7 @@ def test_historical_recording_requires_its_exact_classroom_epoch_and_fresh_relea
     assert item['class_session_id'] == str(m.classroom.id) and item['scope'] == 'recording_recovery'
     assert instant(item['destroy_at']) == deadline
     assert_error(upload_grant(m, lease), 403, 'FORBIDDEN')
+    assert_error(check_export(m, lease), 403, 'FORBIDDEN')
     assert_error(unlock(m, recording_body(m, lease)), 404, 'NOT_FOUND')
     body = dict(recovery_body(m, source, key['key_id']), scope=item['scope'],
                 class_session_id=item['class_session_id'], capture_epoch_id=item['capture_epoch_id'])
@@ -198,6 +268,7 @@ def test_historical_recording_requires_its_exact_classroom_epoch_and_fresh_relea
     assert recovered['capture_epoch_id'] == lease['capture_epoch_id']
     assert instant(recovered['recording_destroy_at']) == deadline
     assert compare_digest(recovered['key_material_b64'], key['key_material_b64'])
+    assert_export(m, lease, deadline)
     grant = upload_grant(m, lease).json()
     assert instant(grant['expires_at']) <= instant(recovered['expires_at'])
     chunk = prepare(m, lease, token=grant['recovery_upload_token'])
@@ -210,6 +281,7 @@ def test_historical_recording_requires_its_exact_classroom_epoch_and_fresh_relea
         c.execute(sa.text("""UPDATE identity_control.cache_recovery_releases SET expires_at=clock_timestamp()
             WHERE key_id=:id"""), dict(id=key['key_id']))
     assert_error(upload_grant(m, lease), 403, 'FORBIDDEN')
+    assert_error(check_export(m, lease), 403, 'FORBIDDEN')
     assert_error(put(m, chunk, key=idem), 403, 'FORBIDDEN')
 
 
@@ -249,6 +321,7 @@ def test_cloud_cutoff_preserves_local_export_but_never_upload_or_deleted_audio(r
     assert_error(upload_grant(m, lease), 410, 'GONE')
     local = issue(m, lease)
     assert instant(local['recording_destroy_at']) == deadline
+    assert_export(m, lease, deadline)
     assert AESGCM(b64decode(local['key_material_b64'])).decrypt(nonce, encrypted, aad) == CONTENT
     logout(m)
     fresh_login(m)
@@ -258,8 +331,10 @@ def test_cloud_cutoff_preserves_local_export_but_never_upload_or_deleted_audio(r
     result = recover(m, body)
     assert result.status_code == 200
     assert AESGCM(b64decode(result.json()['key_material_b64'])).decrypt(nonce, encrypted, aad) == CONTENT
+    assert_export(m, lease, deadline)
     assert_error(upload_grant(m, lease), 410, 'GONE')
     delete(m, 'audio', m.classroom.id)
+    assert_error(check_export(m, lease), 410, 'GONE')
     assert_error(recover(m, body), 410, 'GONE')
 
 
@@ -270,6 +345,7 @@ def test_seven_days_blocks_unwrap_and_upload_before_worker_erases_envelope(recor
     key = issue(m, lease)
     ended = expire_lease(m, lease, timedelta(hours=168))
     assert_error(unlock(m, recording_body(m, lease)), 410, 'GONE')
+    assert_error(check_export(m, lease), 410, 'GONE')
     assert_error(upload_grant(m, lease), 410, 'GONE')
     if closed:
         with m.pg.admin.begin() as c:
@@ -289,6 +365,7 @@ def test_deleted_audio_or_classroom_prevents_key_and_pending_upload(recording, s
     grant = upload_grant(m, lease).json()
     chunk = prepare(m, lease, token=grant['recovery_upload_token'])
     delete(m, scope, m.classroom.id)
+    assert_error(check_export(m, lease), 410, 'GONE')
     assert_error(unlock(m, recording_body(m, lease)), 410, 'GONE')
     assert_error(upload_grant(m, lease), 410, 'GONE')
     assert put(m, chunk).status_code == 410

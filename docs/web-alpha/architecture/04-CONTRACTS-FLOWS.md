@@ -58,6 +58,7 @@
 | 个人设置/会话/设备 | `/me`、`preferences`、`sessions`、`devices`、`cache-unlock`、`quota` | 设备信任与登录独立；没有平台 Key/BYOK/任意供应商 URL 字段；解锁功能受安全 POC 开关保护 |
 | 学期与课程 | `/semesters`、`/courses`、`/courses/{id}/materials` | 同名允许；语言默认 `auto`；大纲/词表是版本化文本；更改默认不重跑历史模型 |
 | 实际课堂 | `/class-sessions`、`/{id}/capture/*` | 创建课堂不自动开麦/收费；改归属需同 owner 课程且 CAS，不改采集时间和历史快照 |
+| 本机录音导出 | `GET /class-sessions/{class_session_id}/capture/recording-export?capture_epoch_id=…` | 下载前复查已结束录音的同意、当前设备或历史恢复授权、课堂和音频删除状态。仅云端过期时允许在本机恢复期内导出。响应仅含课堂、采集标识和销毁期限，禁止缓存，不授予上传或转写权限。 |
 | 音频/云 ASR | `audio-manifest`、`audio-chunks`、`asr-streams` | 文件持久确认、送供应商和转写 final 三个独立事实；仅 durable chunk 可送云 ASR |
 | 媒体/图片历史 | `/media/uploads`、`/media/{id}/access`、`content`、`/slides` | 私有 staging→校验→可用；旋转产生新版本；普通移除保历史依据；删除类操作按删除政策级联清除。`tbd06-v2` 单图 16,000,000 bytes，Alpha 不提供 PDF/PPT 文档上传 |
 | 转写与版本 | `/transcript-versions`、`/transcript-segments/{id}/corrections`、`adopt` | partial 不进证据；机器版本不可覆写；人工稿与重转写均独立；采用用 CAS |

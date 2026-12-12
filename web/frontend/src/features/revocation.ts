@@ -55,6 +55,7 @@ export type RevocationLedger = {
   applyAmbiguousScopeDeletion(scope: ScopeDeletion, prepared?: PreparedDeletion): void;
   revokeClass(classId: string): void;
   revokeAudio(classId: string, captureEpochId: string): void;
+  isAudioRevoked(classId: string, captureEpochId: string): boolean;
   isClassRevoked(classId: string): boolean;
   /** The data set behind this account was replaced wholesale (Mock fixtures): forget every revocation. */
   reset(): void;
@@ -852,6 +853,7 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
       audio.set(classId, epochs);
       sweep({ strict: null });
     },
+    isAudioRevoked: (classId, epochId) => audio.get(classId)?.has(epochId) === true,
     isClassRevoked: classId => classes.has(classId),
     reset() {
       semesters.clear(); courses.clear(); classes.clear(); documents.clear(); versions.clear(); audio.clear();

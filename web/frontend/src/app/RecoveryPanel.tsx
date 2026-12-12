@@ -58,7 +58,9 @@ export function LeftoverNotice({ session, accountPath, className }: { session: S
 }
 
 /** Account page section: what earlier sign-ins left unsynced, and the way to submit, export or give it up. */
-export function RecoveryPanel({ client, session, offline, online }: { client: AuthClient; session: Session; offline: OfflineSyncRuntime; online: boolean }) {
+export function RecoveryPanel({ client, session, offline, online, recordingRevision }: {
+  client: AuthClient; session: Session; offline: OfflineSyncRuntime; online: boolean; recordingRevision: number;
+}) {
   const owner = session.user.id, device = session.device_id;
   const [listing, setListing] = useState<Listing | null>(null);
   const [opened, setOpened] = useState<HistoricalRecovery | null>(null);
@@ -77,7 +79,9 @@ export function RecoveryPanel({ client, session, offline, online }: { client: Au
       if ((error as { code?: string }).code !== 'SERVICE_DISABLED') throw error;
       disabled = true;
     }
-    return { disabled, entries: keys.map(key => ({ key, local: local.find(value => value.keyId === key.key_id && value.deviceId === key.source_device_id) ?? null })),
+    const entries = keys.map(key => ({ key, local: local.find(value => value.keyId === key.key_id && value.deviceId === key.source_device_id) ?? null }))
+      .filter(({ key, local }) => local || key.scope !== 'recording_recovery' || key.reported_pending !== 0);
+    return { disabled, entries,
       orphans: local.filter(value => value.scope === 'drafts' && !keys.some(key => key.key_id === value.keyId)) };
   }, [client, owner, device]);
   useEffect(() => {
@@ -85,7 +89,7 @@ export function RecoveryPanel({ client, session, offline, online }: { client: Au
     let active = true;
     void load().then(value => { if (active) setListing(value); }, () => { if (active) setMessage('暂时无法读取上次登录留下的内容，请稍后刷新。'); });
     return () => { active = false; };
-  }, [load, online]);
+  }, [load, online, recordingRevision]);
   // The key lives only as long as this view: leaving the page closes the window, also one that is still being unlocked.
   const unlocking = useRef<HistoricalRecovery | null>(null);
   useEffect(() => () => { unlocking.current?.close(); unlocking.current = null; }, []);
