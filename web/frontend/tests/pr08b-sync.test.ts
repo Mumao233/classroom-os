@@ -1345,3 +1345,39 @@ describe('INT-hardening server deadline on the local clock', () => {
     } finally { clock.mockRestore(); }
   });
 });
+
+describe('INT-7b moving a recovered draft into this device\'s queue', () => {
+  it('keeps the original operation ID and removes the old copy only after the new one is stored', async () => {
+    const f = await editableConflict();
+    const target = fixture(); await target.runtime.unlock('');
+    target.cache.denied = true;
+    await expect(f.runtime.moveDraft(f.reference, target.runtime)).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' });
+    expect(f.cache.records.size).toBe(1);
+    expect(f.runtime.snapshot().pending).toHaveLength(1);
+    target.cache.denied = false;
+    await f.runtime.moveDraft(f.reference, target.runtime);
+    expect(f.cache.records.size).toBe(0);
+    expect(f.runtime.snapshot().pending).toEqual([]);
+    expect(target.runtime.snapshot().pending.map(row => row.reference.operationId)).toEqual([id(1)]);
+    // The server already answered this operation: the new queue finds its receipt and sends nothing again.
+    target.receipts.set(id(1), await receipt(operation(), 'conflict'));
+    await target.runtime.flush();
+    expect(target.received).toEqual([]);
+    expect(target.runtime.snapshot().pending[0].state).toBe('conflict');
+  });
+
+  it('refuses to split a saved resolution from the edit it resolves, and exports the merged text', async () => {
+    const f = await editableConflict();
+    f.transport.resolve = async () => { throw new SyncError('RESULT_UNKNOWN'); };
+    const merged: SyncOperation = { op_id: id(7), object_type: 'course', object_id: id(100), draft_id: id(200), base_revision: 2, payload: { base_revision: 2, name: '合并后的名称' } };
+    await f.runtime.resolve(f.reference, { base_revision: 2, resolution: 'edited_merge', merged_operation: merged }, 2).catch(() => undefined);
+    const rows = f.runtime.snapshot().pending;
+    const resolution = rows.find(row => row.reference.resolutionOf)!.reference;
+    const target = fixture(); await target.runtime.unlock('');
+    await expect(f.runtime.moveDraft(f.reference, target.runtime)).rejects.toMatchObject({ code: 'INVALID_RESOLUTION' });
+    await expect(f.runtime.moveDraft(resolution, target.runtime)).rejects.toMatchObject({ code: 'INVALID_RESOLUTION' });
+    expect(target.cache.records.size).toBe(0);
+    expect((await f.runtime.readDraftPayload(resolution)).payload).toMatchObject({ name: '合并后的名称' });
+    expect((await f.runtime.readDraftPayload(f.reference)).payload).toMatchObject({ name: '课程 1' });
+  });
+});

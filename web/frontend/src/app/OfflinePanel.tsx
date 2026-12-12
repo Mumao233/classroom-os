@@ -30,7 +30,7 @@ type Row = { reference: { objectId: string; operationId?: string }; state: strin
 const UNCONFIRMED = new Set(['SYNC_FAILED', 'RESULT_UNKNOWN', 'RESULT_UNAVAILABLE', 'STORAGE_UNAVAILABLE', 'RATE_LIMITED', 'SERVICE_DISABLED',
   'CAPACITY_EXCEEDED', 'INVALID_RECEIPT', 'LOCKED', 'PENDING']);
 const unconfirmed = (row: Row) => row.state === 'failed' && UNCONFIRMED.has(row.error ?? 'SYNC_FAILED');
-const rowState = (row: Row) => unconfirmed(row) ? '待确认' : STATE[row.state] ?? row.state;
+export const rowState = (row: Row) => unconfirmed(row) ? '待确认' : STATE[row.state] ?? row.state;
 type QueueView = { unlocked: boolean; pending: ReadonlyArray<Row> };
 const rowKey = (row: Row) => JSON.stringify([row.reference.objectId, row.reference.operationId ?? null]);
 /**

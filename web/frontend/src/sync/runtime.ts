@@ -180,7 +180,7 @@ export class OfflineSyncRuntime extends EventTarget {
   reconnected() { if (this.scopes.size) this.cache.lock(); }
 
   constructor(
-    private readonly cache: SyncCache,
+    protected readonly cache: SyncCache,
     private readonly transport: SyncTransport,
     private readonly options: { enabled?: boolean; newId?: () => string; pollIntervalMs?: number; identity?: () => string | null } = {},
   ) {
@@ -815,6 +815,35 @@ export class OfflineSyncRuntime extends EventTarget {
     const envelope = await this.load(structuredClone(reference));
     this.current(epoch);
     return structuredClone(envelope.operation);
+  }
+
+  /** What the user wrote in one stored draft: a resolution gives its merged text, anything else its own payload. */
+  async readDraftPayload(reference: CacheWrite): Promise<SyncOperation> {
+    const epoch = this.epoch;
+    this.current(epoch);
+    const envelope = await this.load(structuredClone(reference));
+    this.current(epoch);
+    return structuredClone((envelope.kind === 'resolve' ? envelope.resolution.merged_operation : undefined) ?? envelope.operation);
+  }
+
+  /**
+   * Moves a stored write, unchanged and with its original operation ID, into another runtime's queue. The copy here goes
+   * only after the other one is stored. Both look up the receipt of that ID before sending, so it is applied at most once.
+   */
+  async moveDraft(reference: CacheWrite, target: OfflineSyncRuntime): Promise<void> {
+    const epoch = this.epoch;
+    this.current(epoch);
+    const frozen = structuredClone(reference);
+    if (frozen.resolutionOf || [...this.rows.values()].some(row => resolvesDraft(row.reference, frozen))) throw new SyncError('INVALID_RESOLUTION');
+    const envelope = await this.load(frozen);
+    this.current(epoch);
+    if (envelope.kind !== 'write') throw new SyncError('INVALID_RESOLUTION');
+    await target.enqueue(envelope.operation, frozen.ancestry, frozen.generation);
+    this.current(epoch);
+    await this.cache.acknowledgeDraft(frozen, envelope.operation.op_id);
+    this.current(epoch);
+    this.removeRow(frozen);
+    this.changed();
   }
 
   /** Accept input only while authorized; the cache immediately starts write-only encryption. */
