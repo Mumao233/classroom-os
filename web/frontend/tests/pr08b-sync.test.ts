@@ -1018,18 +1018,16 @@ describe('INT-7 per-purpose expiry', () => {
     await f.runtime.primeEditorBase(id(100), id(801));
     f.runtime.rememberDefaultRevision(id(100), 1, id(800));
     // A source of 800 was revoked: the fresh list still has 801 only.
-    f.runtime.listedRevisions(id(100), [id(801)]);
+    f.runtime.listedRevisions(id(100), [id(801)], Date.now());
     expect(f.runtime.reviewReference(id(100))).toBeNull();
     let reads = 0;
     const original = f.transport.reviewRevision;
     f.transport.reviewRevision = async revisionId => { reads++; return original(revisionId); };
     await f.runtime.primeEditorBase(id(100), id(801));
     expect(reads).toBe(0);
-    // Until a later list names it again, the withdrawn revision is not granted, even by a fresh read.
+    // The withdrawn revision has no grant left: only the server can grant it again, and here it refuses.
+    f.transport.reviewRevision = async () => { reads++; throw new SyncError('FORBIDDEN'); };
     await expect(f.runtime.primeEditorBase(id(100), id(800))).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
-    expect(reads).toBe(0);
-    f.runtime.listedRevisions(id(100), [id(800), id(801)]);
-    await f.runtime.primeEditorBase(id(100), id(800));
     expect(reads).toBe(1);
   });
 
@@ -1041,7 +1039,7 @@ describe('INT-7 per-purpose expiry', () => {
     const gate = new Promise<void>(resolve => { open = resolve; });
     f.transport.reviewRevision = async revisionId => { await gate; return original(revisionId); };
     const priming = f.runtime.primeEditorBase(id(100), id(800));
-    f.runtime.listedRevisions(id(100), [id(801)]);
+    f.runtime.listedRevisions(id(100), [id(801)], Date.now());
     open();
     await expect(priming).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
   });
@@ -1167,15 +1165,25 @@ describe('INT-7 per-purpose expiry', () => {
     await expect(overlapping).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
   });
 
-  it('INT-hardening r2: a revision list read at an older document version does not reject a newer revision', async () => {
+  it('INT-7b: a list still cached from before a revision was added does not withdraw it, whatever the document version', async () => {
     const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
     await f.runtime.unlock('');
-    f.runtime.listedRevisions(id(100), [id(800)]);
-    await expect(f.runtime.primeEditorBase(id(100), id(801))).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
+    const listedAt = Date.now() - 1000;
+    f.runtime.listedRevisions(id(100), [id(800)], listedAt);
     // Another tab added revision 801, so the document moved to version 2; this tab unlocks against the new snapshot.
     f.setProjections([{ ...projection(id(100), 'review_document'), revision: 2 }]);
     f.cache.lock(); await f.runtime.unlock('');
     await f.runtime.primeEditorBase(id(100), id(801));
+    // The reader reopens and hands over the same old list: the grant read after it stands, without a new read.
+    const revocations = f.runtime.snapshot().revocations;
+    f.runtime.listedRevisions(id(100), [id(800)], listedAt);
+    expect(f.runtime.snapshot().revocations).toEqual(revocations);
+    f.transport.reviewRevision = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+    await f.runtime.primeEditorBase(id(100), id(801));
+    // A list that arrives later and omits it does withdraw it.
+    f.runtime.listedRevisions(id(100), [id(800)], Date.now() + 1);
+    await expect(f.runtime.primeEditorBase(id(100), id(801))).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' });
+    expect(f.runtime.snapshot().revocations[id(100)]).toBeGreaterThan(revocations[id(100)] ?? 0);
   });
 
   it('INT-hardening: a restored default follows the reader rule (newest personal revision, else newest candidate)', async () => {

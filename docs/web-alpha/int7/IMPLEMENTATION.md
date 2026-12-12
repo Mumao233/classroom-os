@@ -100,7 +100,7 @@ Windows 宿主沿用上轮 Python 3.12.14，4 个改动的 Python 文件通过 `
 
 This package closes what PR #55 listed as known open after Astra rounds 3 and 4.
 
-**Revisions withdrawn from a successful list.** The reader passes each complete revision list to `listedRevisions()`, before it caches the revision on screen. The runtime keeps the latest list per document, together with the document version it was read at. Within that version, a revision the list omits loses its exact grant and its default place, and is not granted again, not even by a fresh read or one already in flight, until a later list names it. Once the document moves to a newer version (for example, another tab added a revision), the old list no longer decides and the normal exact server read does.
+**Revisions withdrawn from a successful list.** The reader passes each complete revision list to `listedRevisions()`, before it caches the revision on screen. The runtime keeps the latest list per document, together with the time it arrived. A revision the list omits loses its exact grant and its default place, and an exact read already in flight for it grants nothing. An exact read that starts after the list arrived is newer evidence and stands: the server applies the same source check to it as to the list. A list still cached from before another tab added a revision therefore cannot withdraw that revision.
 
 **Last window closing.** When no purpose holds a live window any more, `exactAuthority`, `protectedDocuments` and the remembered defaults are dropped, as on a lock. The next unlock therefore checks every exact revision again.
 
@@ -113,6 +113,8 @@ The restore runs after the refresh guard is released, so polls and sends continu
 **Offline-copy editor.** It is queue-only even after workspace reachability returns. Only a fresh server read of the document replaces the copy and restores online saving.
 
 **Revision-only outage.** When the document read succeeds but the revisions read fails in transport, the reader falls back to the encrypted copy. It does so only for a copy of the document version the server just returned, and of the revision that version opens (the link, else the adopted one).
+
+**Copy on screen after a refusal.** `snapshot().revocations` counts the refusals and withdrawals seen per document. The reader shows a cached copy only under the count it was read at, so a refused restore takes the text off the screen in the same render. It returns only if it can be read again. An unsaved edit started on that copy leaves with it, as it already did when the server refused the document.
 
 **API-only reconnect.** The workspace's own offline→online transition calls `reconnected()`, which closes every window as the browser `online` event does. The Chromium refusal scenario now checks this lock. It also checks a refusal with stable reachability: online with learning unlocked, the refusal alone hides the copy.
 
