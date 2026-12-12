@@ -53,6 +53,7 @@ function review({ online = true, enabled = true, unlocked = true, action = 'logo
   const state = { unlocked, pending: [{ state: 'local_only', reference: { objectId: 'note', operationId: 'edit' } }], revocations: {} };
   const runtime = Object.assign(new EventTarget(), {
     awaitEditorDraftSaves: vi.fn(async () => undefined), retryEditorDraftSaves: vi.fn(async () => undefined),
+    hasUnsavedEditorDrafts: vi.fn(() => false),
     snapshot: () => structuredClone(state),
     unlock: vi.fn(async () => { state.unlocked = true; }),
     flush: vi.fn(async () => { state.pending = []; vi.mocked(readExitInventory).mockResolvedValue(empty); }),
@@ -151,6 +152,15 @@ describe('INT-7b-2 shared-device exit review', () => {
     await click('重新检查');
     expect(runtime.retryEditorDraftSaves).toHaveBeenCalledOnce();
     expect(button(keep).disabled).toBe(false);
+  });
+
+  it('blocks a conflict edit begun while the metadata read was in flight', async () => {
+    vi.mocked(readExitInventory).mockResolvedValue(empty);
+    const { runtime, sent } = review();
+    runtime.hasUnsavedEditorDrafts.mockReturnValue(true);
+    await screen.findByText(/合并稿尚未写入本地/);
+    absent(discard); absent(keep);
+    expect(sent).not.toHaveBeenCalled();
   });
 
   it('keeps the dialog open when flush resolves but a row still lacks a receipt', async () => {

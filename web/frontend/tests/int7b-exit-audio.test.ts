@@ -111,6 +111,19 @@ describe('INT-7b-2 memory recording inventory', () => {
     expect((await readExitPage(session)).edits).toBe(0);
   });
 
+  it('keeps an intentionally emptied note dirty until the editor confirms the save', async () => {
+    vi.stubGlobal('navigator', {});
+    const session = crypto.randomUUID(), room = createViewerClassroomShell('device');
+    cleanup.push(registerExitPage(session, room, true));
+    room.drafts.set('a', 'body', 'unchanged');
+    room.drafts.set('a', 'note', 'old note');
+    room.drafts.set('a', 'note', '', 'doc');
+    expect((await readExitPage(session)).edits).toBe(1);
+    room.drafts.set('a', 'body', '');
+    room.drafts.set('a', 'note', '');
+    expect((await readExitPage(session)).edits).toBe(0);
+  });
+
   it('does not enable page draft prompts in builds without offline drafts', async () => {
     vi.stubGlobal('navigator', {});
     const session = crypto.randomUUID(), room = createViewerClassroomShell('device');

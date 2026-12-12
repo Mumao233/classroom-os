@@ -468,7 +468,7 @@ function PersonalEditor({ doc, basis, fromCopy = false, onSaved, onConflict, onQ
     return () => { runtime.removeEventListener('expiring', save); runtime.removeEventListener('expired', save); };
   }, [app.offline, fromCopy]);
   const start = () => {
-    if (!body && basis) { setBody(basis.body_markdown); if (!note) setNote(basis.personal_note); }
+    if (!meta && !body && basis) { setBody(basis.body_markdown); if (!note) setNote(basis.personal_note); }
     if (!meta) setMetaRaw(JSON.stringify({ content: basis?.id ?? null, revision: doc.revision, draft: crypto.randomUUID() }));
     setOpen(true);
   };

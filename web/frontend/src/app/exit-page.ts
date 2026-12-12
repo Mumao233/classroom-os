@@ -1,5 +1,6 @@
 import { sha256 } from '../capture/ports';
 import type { LiveClassroom } from './live-classroom';
+import type { OfflineSyncRuntime } from '../sync/runtime';
 
 export type ExitPage = { audio: ReturnType<LiveClassroom['exitAudio']>; edits: number; elsewhere: boolean | null; fingerprint: string };
 const pages = new Map<string, { room: LiveClassroom; trackEdits: boolean; close(): void }>();
@@ -12,14 +13,16 @@ function webLocks(): LockManager | undefined {
 }
 
 /** One signed-in workspace per page. No text, recording data or counts are sent to peers or persisted. */
-export function registerExitPage(sessionId: string, room: LiveClassroom, trackEdits: boolean): () => void {
+export function registerExitPage(sessionId: string, room: LiveClassroom, trackEdits: boolean, runtime?: OfflineSyncRuntime | null): () => void {
   pages.get(sessionId)?.close();
   const manager = webLocks();
   let name: string | undefined;
   let release: (() => void) | undefined;
   const update = () => {
     if (!manager || !name) return;
-    if (!room.unsafeToLeave() && !(trackEdits && room.drafts.pendingEdits())) { release?.(); release = undefined; return; }
+    if (!room.unsafeToLeave() && !(trackEdits && room.drafts.pendingEdits()) && !runtime?.hasUnsavedEditorDrafts()) {
+      release?.(); release = undefined; return;
+    }
     if (release) return;
     const held = new Promise<void>(resolve => { release = resolve; });
     const mine = release;
@@ -28,11 +31,13 @@ export function registerExitPage(sessionId: string, room: LiveClassroom, trackEd
   };
   const unsubscribe = room.subscribe(update);
   const unsubscribeEdits = trackEdits ? room.drafts.subscribe(update) : undefined;
+  runtime?.addEventListener('editorrisk', update);
   const close = () => {
     if (pages.get(sessionId)?.close !== close) return;
     pages.delete(sessionId);
     unsubscribe();
     unsubscribeEdits?.();
+    runtime?.removeEventListener('editorrisk', update);
     release?.();
   };
   pages.set(sessionId, { room, trackEdits, close });

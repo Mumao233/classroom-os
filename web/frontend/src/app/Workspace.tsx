@@ -100,7 +100,6 @@ function Content(host: WorkspaceHost) {
   });
   const [classroom] = useState(() => captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client, api: () => apiRef.current, transport, openSource: captureInput.open, readClass, notice: captureInput.notice }) : createViewerClassroomShell(session.device_id));
   useEffect(() => () => classroom.close(), [classroom]);
-  useEffect(() => registerExitPage(session.session_id, classroom, OFFLINE_ENABLED), [session.session_id, classroom]);
   useSyncExternalStore(classroom.subscribe, classroom.version, classroom.version);
   const [revocation] = useState(() => createRevocationLedger({ client: queryClient, accountKey, api, hooks: {
     boundClassId: () => classroom.capture.bound()?.classId ?? null,
@@ -183,6 +182,7 @@ function Content(host: WorkspaceHost) {
   }, [online]);
   // INT-7: one offline runtime per session, kept while the user moves between pages.
   const [offline, setOffline] = useState<OfflineSyncRuntime | null>(null);
+  useEffect(() => registerExitPage(session.session_id, classroom, OFFLINE_ENABLED, offline), [session.session_id, classroom, offline]);
   useEffect(() => {
     if (!OFFLINE_ENABLED) return;
     // Signed draft outbox budget (05-SECURITY-OFFLINE, TBD-03/06): 20,000,000 bytes and 2,000 operations. Recording stays off here.

@@ -351,9 +351,11 @@ export function createDraftStore() {
     get: (classroomId: string, field: string) => values.get(`${classroomId}\u0000${field}`) ?? '',
     set: (classroomId: string, field: string, value: string, editedGroup?: string) => {
       const key = `${classroomId}\u0000${field}`;
-      if ((values.get(key) ?? '') === value) return;
+      // Clearing an existing note is also an edit. A later successful save clears its marker
+      // explicitly, even when the submitted field was already empty.
+      if ((values.get(key) ?? '') === value && (editedGroup || !edits.has(key))) return;
       if (value) values.set(key, value); else values.delete(key);
-      if (value && editedGroup) edits.set(key, classroomId + '\u0000' + editedGroup);
+      if (editedGroup) edits.set(key, classroomId + '\u0000' + editedGroup);
       else edits.delete(key);
       notify();
     },

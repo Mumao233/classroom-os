@@ -5,6 +5,8 @@ import { syncFingerprint } from '../src/sync/client';
 import { AuthError } from '../src/api/auth-client';
 import type { SyncOperation, SyncReceipt, SyncResolution, SyncTransport } from '../src/sync/client';
 import { OfflineSyncRuntime, SyncError } from '../src/sync/runtime';
+import { registerExitPage } from '../src/app/exit-page';
+import { createViewerClassroomShell } from '../src/app/viewer-classroom';
 import type { SyncCache } from '../src/sync/runtime';
 import type { LearningReference } from '../src/sync/runtime';
 
@@ -13,7 +15,7 @@ const id = (value: number) => `10000000-0000-4000-8000-${String(value).padStart(
 const ancestry = { semesterId: null, courseId: null, classSessionId: null };
 const stamp = '2026-11-17T12:00:00Z';
 const key = (reference: CacheReference) => JSON.stringify([reference.scope, reference.objectId, reference.revision, reference.generation]);
-const operation = (number = 1): SyncOperation => ({ op_id: id(number), object_type: 'course', object_id: id(100), draft_id: id(200), base_revision: 1, payload: { base_revision: 1, name: `课程 ${number}` } });
+const operation = (number = 1): Extract<SyncOperation, { object_type: 'course' }> => ({ op_id: id(number), object_type: 'course', object_id: id(100), draft_id: id(200), base_revision: 1, payload: { base_revision: 1, name: `课程 ${number}` } });
 const projection = (objectId = id(100), kind: S['BootstrapProjection']['object_type'] = 'course'): S['BootstrapProjection'] => ({ object_id: objectId, object_type: kind, revision: 1, parent_id: null, adopted_revision_id: null, updated_at: stamp });
 const personalOperation = (contentRevisionId: string | null = id(800)): SyncOperation => ({ op_id: id(1), object_type: 'personal_revision', object_id: id(100), draft_id: id(200), base_revision: 1,
   payload: { base_revision: 1, base_content_revision_id: contentRevisionId, draft_id: id(200), body_markdown: 'SOURCE B PRIVATE DRAFT', personal_note: 'unique note' } });
@@ -58,7 +60,7 @@ class MemoryCache extends EventTarget implements SyncCache {
     if (value && value.reference.operationId !== opId) throw new SyncError('REVISION_CONFLICT');
     this.records.delete(key(reference));
   }
-  async applyDeletion(_notice: DeletionNotice, options: { retainDrafts: true }) { if (!options.retainDrafts) throw new Error('Draft deletion'); this.events.push('delete'); this.lock(); }
+  async applyDeletion(_notice: DeletionNotice, options: { retainDrafts: true; completeFence?: boolean }) { if (!options.retainDrafts) throw new Error('Draft deletion'); this.events.push('delete'); this.lock(); }
 }
 
 async function receipt(op: SyncOperation, status: SyncReceipt['status'] = 'applied'): Promise<SyncReceipt> {
@@ -484,7 +486,7 @@ describe('PR-08b encrypted operation queue', () => {
     f.transport.resolve = async () => { throw new SyncError('REVISION_CONFLICT'); };
     await f.runtime.resolve(reference, { base_revision: 2, resolution: 'edited_merge', merged_operation: { ...operation(3), base_revision: 2, payload: { base_revision: 2, name: 'unique merged draft' } } }, 2);
     expect(f.cache.records.size).toBe(2);
-    let newest = operation();
+    let newest: SyncOperation = operation();
     f.transport.push = async op => { newest = structuredClone(op); const value = await receipt(op, 'conflict'); f.receipts.set(op.op_id, value); return { receipts: [value], cursor: 'hint' }; };
     const conflict = f.transport.conflict;
     f.transport.conflict = async () => ({ ...await conflict(id(300)), local_operation: newest, server_revision: newest.op_id === id(1) ? 2 : 3 });
@@ -846,6 +848,50 @@ describe('PR-08b encrypted operation queue', () => {
     expect(await f.runtime.readConflictDrafts(f.reference)).toMatchObject([{ body: 'saved earlier' }]);
   });
 
+  it('INT-7b-2 holds the peer warning through a failed conflict save and a stale retry until the latest save succeeds', async () => {
+    const f = await editableConflict();
+    const held = new Set<string>();
+    vi.stubGlobal('navigator', { locks: {
+      request: async (name: string, hold: () => Promise<void>) => {
+        held.add(name);
+        try { await hold(); } finally { held.delete(name); }
+      },
+    } });
+    const close = registerExitPage(id(901), createViewerClassroomShell(id(902)), true, f.runtime);
+    try {
+      const cache: SyncCache = f.cache;
+      const save = cache.saveRecoveryDraft.bind(cache);
+      let reject!: (error: unknown) => void;
+      cache.saveRecoveryDraft = () => new Promise<void>((_, fail) => { reject = fail; });
+      const pending = f.runtime.saveConflictDraft(f.reference, 'unique merge text', '', id(900), 2);
+      await vi.waitFor(() => expect(held.size).toBe(1));
+      expect([...held][0]).not.toContain('unique merge text');
+      expect([...held][0]).not.toContain(id(901));
+      reject(new SyncError('QUOTA_EXCEEDED'));
+      await expect(pending).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' });
+      cache.retryRecoveryDrafts = async () => [{ objectId: id(900), generation: 1 }];
+      await expect(f.runtime.retryEditorDraftSaves()).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' });
+      expect(f.runtime.hasUnsavedEditorDrafts()).toBe(true);
+      expect(held.size).toBe(1);
+      cache.saveRecoveryDraft = save;
+      await f.runtime.saveConflictDraft(f.reference, 'unique merge text', '', id(900), 3);
+      await vi.waitFor(() => expect(held.size).toBe(0));
+      expect(f.runtime.hasUnsavedEditorDrafts()).toBe(false);
+    } finally { close(); vi.unstubAllGlobals(); }
+  });
+
+  it('INT-7b-2 keeps the warning for a newer rejected input when an older write finishes', async () => {
+    const f = await editableConflict(personalOperation(id(800)));
+    let finish!: () => void;
+    f.cache.saveRecoveryDraft = () => new Promise<void>(resolve => { finish = resolve; });
+    const pending = f.runtime.saveConflictDraft(f.reference, 'older', '', id(900), 1);
+    expect(() => f.runtime.saveConflictDraft(f.reference, 'newer', '', id(900), 2, null))
+      .toThrow(expect.objectContaining({ code: 'AUTHORITY_UNAVAILABLE' }));
+    finish(); await pending;
+    expect(f.runtime.hasUnsavedEditorDrafts()).toBe(true);
+    await expect(f.runtime.awaitEditorDraftSaves()).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
+  });
+
   it('tracks write-only encrypted recovery completion across a lock without reopening the view', async () => {
     const f = await editableConflict();
     const save = f.cache.saveRecoveryDraft.bind(f.cache);
@@ -948,8 +994,11 @@ describe('INT-7 per-purpose expiry', () => {
     const first = f.runtime.reviewReference(id(100), id(800))!, second = f.runtime.reviewReference(id(100), id(801))!;
     expect(first.generation).not.toBe(second.generation);
     expect(first.ancestry.classSessionId).toBe(id(101));
-    for (const [reference, text] of [[first, 'one'], [second, 'two']] as const)
-      await f.runtime.cacheLearning(reference, async () => ({ objectId: id(100), revision: 1, contentRevisionId: reference.contentRevisionId, bytes: new TextEncoder().encode(text) }));
+    for (const [reference, text] of [[first, 'one'], [second, 'two']] as const) {
+      const contentRevisionId = reference.contentRevisionId;
+      if (!contentRevisionId) throw new Error('Expected the cached review revision to be identified');
+      await f.runtime.cacheLearning(reference, async () => ({ objectId: id(100), revision: 1, contentRevisionId, bytes: new TextEncoder().encode(text) }));
+    }
     // No adopted revision: without a remembered default there is nothing to open by default.
     expect(f.runtime.reviewReference(id(100))).toBeNull();
     f.runtime.rememberDefaultRevision(id(100), 1, id(801));

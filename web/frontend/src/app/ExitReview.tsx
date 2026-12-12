@@ -33,6 +33,7 @@ async function inspect(session: Session, runtime: OfflineSyncRuntime | null, ena
   }
   const drafts = enabled ? await readExitInventory(session.user.id, session.device_id).catch(() => null) : empty;
   const page = await readExitPage(session.session_id).catch(() => null);
+  if (enabled && runtime?.hasUnsavedEditorDrafts()) unsaved = true;
   return { drafts, page, unsaved };
 }
 

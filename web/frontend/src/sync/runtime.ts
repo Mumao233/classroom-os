@@ -32,7 +32,7 @@ export interface SyncCache extends EventTarget {
   pendingDraftReferences(): Promise<CacheWrite[]>;
   put(write: CacheWrite, plaintext: Uint8Array, replacement?: RejectedResolutionReplacement): Promise<void>;
   saveRecoveryDraft(write: CacheWrite, plaintext: Uint8Array): Promise<void>;
-  retryRecoveryDrafts(): Promise<Array<{ objectId: string; error?: unknown }>>;
+  retryRecoveryDrafts(): Promise<Array<{ objectId: string; generation: number; error?: unknown }>>;
   read(reference: CacheReference): Promise<Uint8Array | null>;
   acknowledgeDraft(reference: CacheReference, operationId: string): Promise<void>;
   applyDeletion(notice: DeletionNotice, options: { retainDrafts: true; completeFence?: boolean }): Promise<void>;
@@ -850,7 +850,13 @@ export class OfflineSyncRuntime extends EventTarget {
   saveConflictDraft(source: CacheWrite, body: string, note: string, editorId: string, generation: number,
     contentRevisionId?: string | null): Promise<CacheWrite> {
     try { return this.startConflictDraft(source, body, note, editorId, generation, contentRevisionId); }
-    catch (error) { this.editorErrors.set(editorId, error); throw error; }
+    catch (error) {
+      // A rejected edit can precede encryption. A late success for an earlier generation cannot clear it.
+      if (positive(generation) && generation > (this.editorGenerations.get(editorId) ?? 0)) this.editorGenerations.set(editorId, generation);
+      this.editorErrors.set(editorId, error);
+      this.editorRiskChanged();
+      throw error;
+    }
   }
 
   private startConflictDraft(source: CacheWrite, body: string, note: string, editorId: string, generation: number,
@@ -880,17 +886,22 @@ export class OfflineSyncRuntime extends EventTarget {
       sourceHash: binding.requestHash, body, note, ...revisionAuthority } satisfies EditorEnvelope));
     let writing: Promise<void>;
     try { writing = this.cache.saveRecoveryDraft(reference, bytes); }
-    catch (error) { this.editorErrors.set(editorId, error); throw error; }
+    catch (error) { this.editorErrors.set(editorId, error); this.editorRiskChanged(); throw error; }
     finally { bytes.fill(0); }
     const tracked = writing.then(() => { if (this.editorGenerations.get(editorId) === generation) this.editorErrors.delete(editorId); }, error => {
       if (this.editorGenerations.get(editorId) === generation) this.editorErrors.set(editorId, error);
       throw error;
     });
     this.editorSaves.add(tracked);
-    void tracked.finally(() => this.editorSaves.delete(tracked)).catch(() => undefined);
+    this.editorRiskChanged();
+    void tracked.finally(() => { this.editorSaves.delete(tracked); this.editorRiskChanged(); }).catch(() => undefined);
     // The result contains routing metadata only; ciphertext completion never reopens the view.
     return tracked.then(() => structuredClone(reference));
   }
+
+  /** Only this boolean is needed to guard sign-out in another tab. A lock does not finish an editor write. */
+  hasUnsavedEditorDrafts() { return this.editorSaves.size > 0 || this.editorErrors.size > 0; }
+  private editorRiskChanged() { this.dispatchEvent(new Event('editorrisk')); }
 
   async awaitEditorDraftSaves(): Promise<void> {
     await Promise.all([...this.editorSaves]);
@@ -900,9 +911,11 @@ export class OfflineSyncRuntime extends EventTarget {
   async retryEditorDraftSaves(): Promise<void> {
     await Promise.allSettled([...this.editorSaves]);
     for (const result of await this.cache.retryRecoveryDrafts()) {
+      if (this.editorGenerations.get(result.objectId) !== result.generation) continue;
       if (result.error) this.editorErrors.set(result.objectId, result.error);
       else this.editorErrors.delete(result.objectId);
     }
+    this.editorRiskChanged();
     if (this.editorErrors.size) throw this.editorErrors.values().next().value;
   }
 

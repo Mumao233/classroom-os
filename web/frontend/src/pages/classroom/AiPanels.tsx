@@ -166,7 +166,7 @@ export function QaPanel({ classId, disabled, disabledReason }: { classId: string
   return <div className={styles.stack}>
     <div className={styles.field}>
       <label htmlFor={`question-${classId}`}>向 AI 提问（基于最近 2 分钟的正式字幕）</label>
-      <textarea id={`question-${classId}`} value={draft} maxLength={2000} onChange={event => setDraft(event.target.value, 'question')} disabled={disabled} />
+      <textarea id={`question-${classId}`} value={draft} maxLength={2000} onChange={event => setDraft(event.target.value, event.target.value ? 'question' : undefined)} disabled={disabled} />
       <span className={styles.hint}>草稿只保存在当前页面会话中，切换布局或页面不会丢失。</span>
     </div>
     <div className={styles.row}><button type="button" className={styles.button} disabled={disabled || flow.busy || !draft.trim()} onClick={submit}>准备发送</button></div>

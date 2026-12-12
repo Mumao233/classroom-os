@@ -478,10 +478,11 @@ export class TrustedCache extends EventTarget {
     }
   }
 
-  async retryRecoveryDrafts(): Promise<Array<{ objectId: string; error?: unknown }>> {
+  async retryRecoveryDrafts(): Promise<Array<{ objectId: string; generation: number; error?: unknown }>> {
     return Promise.all([...this.recoveryPending.values()].map(async value => {
-      try { await this.retainRecovery(value); return { objectId: value.record.header.objectId }; }
-      catch (error) { return { objectId: value.record.header.objectId, error }; }
+      const { objectId, generation } = value.record.header;
+      try { await this.retainRecovery(value); return { objectId, generation }; }
+      catch (error) { return { objectId, generation, error }; }
     }));
   }
 
