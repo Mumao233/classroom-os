@@ -272,6 +272,22 @@ def test_expired_lease_bounds_unlock_grants_and_notices_even_without_logout(reco
     assert history(m)['items'] == []
 
 
+@pytest.mark.parametrize('hours', [167, 168])
+def test_reported_empty_recording_still_suppresses_notices_without_delaying_expiry(recording, hours):
+    m = recording
+    lease = acquire(m, persistent_recovery=True)
+    key = issue(m, lease)
+    report = dict(device_id=m.session['device_id'], key_id=key['key_id'], pending_items=0)
+    assert post(m.a, '/me/cache-pending', report, m.session['csrf_token']).status_code == 200
+    ended = expire_lease(m, lease, timedelta(hours=hours))
+    drain(m)
+    row = one(m, 'SELECT * FROM cache_keys WHERE id=:id', id=key['key_id'])
+    assert row['destroy_at'] == ended + timedelta(hours=168)
+    assert (row['wrapped_dek'] is None) == (row['destroyed_at'] is not None) == (hours == 168)
+    assert row['reported_pending'] == 0 and row['last_reminder_day'] is None
+    assert one(m, 'SELECT count(*) AS n FROM notifications WHERE object_id=:id', id=key['key_id'])['n'] == 0
+
+
 def test_cloud_cutoff_preserves_local_export_but_never_upload_or_deleted_audio(recording):
     m = recording
     with m.pg.admin.begin() as c:

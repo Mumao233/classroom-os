@@ -17,7 +17,7 @@ async function workbench(flags:Record<string,string>) {
   vi.resetModules();
   return (await import('../src/app/AuthWorkbench')).default;
 }
-beforeEach(()=>{vi.stubGlobal('crypto',webcrypto);});
+beforeEach(()=>{vi.stubGlobal('crypto',webcrypto);vi.stubGlobal('indexedDB',{databases:async()=>[]});});
 afterEach(()=>{cleanup();vi.unstubAllGlobals();vi.unstubAllEnvs();});
 
 describe('INT-7 account page',()=>{

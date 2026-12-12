@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import {createElement} from 'react';
 import {webcrypto} from 'node:crypto';
-import {afterEach,describe,expect,it,vi} from 'vitest';
+import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {render,screen,fireEvent,waitFor,cleanup} from '@testing-library/react';
 import AuthWorkbench from '../src/app/AuthWorkbench';
 
@@ -11,6 +11,7 @@ const session={user,session_id:crypto.randomUUID(),device_id:crypto.randomUUID()
 const unauthenticated=()=>Response.json({error:{code:'UNAUTHENTICATED'}},{status:401});
 const bootstrap=(value=anonymous)=>Response.json({csrf_token:value,expires_at:'2026-11-12T00:00:00Z'});
 const enter=(label:string,value:string)=>fireEvent.change(screen.getByLabelText(label,{exact:true}),{target:{value}});
+beforeEach(()=>{vi.stubGlobal('indexedDB',{databases:async()=>[]});});
 afterEach(()=>{cleanup();vi.unstubAllGlobals();history.replaceState(null,'','/');});
 
 describe('authentication UI context recovery',()=>{

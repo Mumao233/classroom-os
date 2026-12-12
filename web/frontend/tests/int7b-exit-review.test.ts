@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ExitReview, ExitWorkspace } from '../src/app/ExitReview';
 import { readExitPage } from '../src/app/exit-page';
 import { discardExitInventory, readExitInventory, type ExitInventory } from '../src/cache/exit-inventory';
+import { DATABASE_NAME, DATABASE_VERSION, openCacheDatabase } from '../src/cache/indexed-db';
 import { exportDraftText } from '../src/sync/historical-recovery';
 import type { OfflineSyncRuntime } from '../src/sync/runtime';
 
@@ -36,6 +37,7 @@ const click = async (name: string) => {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.stubGlobal('indexedDB', { databases: async () => [] });
   vi.mocked(readExitInventory).mockResolvedValue(draft);
   vi.mocked(readExitPage).mockResolvedValue(idle);
   vi.mocked(exportDraftText).mockResolvedValue({ items: [{ id: 'edit', title: '个人稿', text: '合成测试' }], withheld: 0 });
@@ -277,6 +279,68 @@ describe('INT-7b-2 shared-device exit review', () => {
     await click(discard);
     await click(confirm);
     expect(sent).toHaveBeenCalledWith(draft);
+  });
+
+  it.each(['logout', 'logoutAll', 'changePassword', 'disableMfa', 'confirmMfa', 'revokeDevice', 'deleteAccount'] as const)(
+    'checks existing ciphertext before %s even when new offline writes are disabled', async action => {
+      vi.stubGlobal('indexedDB', { databases: async () => [{ name: DATABASE_NAME, version: DATABASE_VERSION }] });
+      const existing = { ...draft, historical: 1, recordings: 2 };
+      vi.mocked(readExitInventory).mockResolvedValue(existing);
+      const { sent, approve } = review({ enabled: false, action });
+      await screen.findByText(/本版本未开放离线恢复/);
+      expect(readExitInventory).toHaveBeenCalledWith('owner', 'device', DATABASE_NAME, 'existing');
+      screen.getByText(/上次登录还留下 1 条草稿/);
+      screen.getByText(/2 个加密录音片段/);
+      absent(submit); absent(download);
+      expect(approve).not.toHaveBeenCalled();
+      if (action === 'deleteAccount') {
+        absent(keep);
+        await click(discard);
+        screen.getByText(/未同步草稿和录音将永久无法恢复/);
+        expect(approve).not.toHaveBeenCalled();
+        vi.mocked(readExitInventory).mockResolvedValue({ ...existing, fingerprint: 'another edit' });
+        await click(confirm);
+        expect(sent).not.toHaveBeenCalled();
+        await screen.findByText(/待处理内容已变化/);
+      } else {
+        await click(keep);
+        expect(sent).toHaveBeenCalledWith(undefined);
+      }
+      expect(discardExitInventory).not.toHaveBeenCalled();
+    });
+
+  it.each([undefined, {}, { databases: async () => { throw new Error('denied'); } },
+    ...[DATABASE_VERSION - 1, DATABASE_VERSION + 1].map(version => ({
+      databases: async () => [{ name: DATABASE_NAME, version }],
+    }))])('requires explicit risk confirmation for an uninspectable store %#', async store => {
+    vi.stubGlobal('indexedDB', store);
+    const { approve, sent } = review({ enabled: false, action: 'deleteAccount' });
+    await click('仍要继续');
+    screen.getByText(/注销将销毁全部恢复密钥，未同步的加密草稿和录音将永久无法恢复/);
+    expect(approve).not.toHaveBeenCalled();
+    await click('确认风险并继续');
+    expect(sent).toHaveBeenCalledWith(undefined);
+    expect(readExitInventory).not.toHaveBeenCalled();
+    expect(discardExitInventory).not.toHaveBeenCalled();
+  });
+
+  it('aborts creation or upgrade if the database is replaced after enumeration', async () => {
+    const abort = vi.fn();
+    const request = { transaction: { abort } } as unknown as IDBOpenDBRequest;
+    vi.stubGlobal('indexedDB', { open: () => request });
+    const reading = openCacheDatabase(DATABASE_NAME, 'existing');
+    request.onupgradeneeded!.call(request, { oldVersion: 0 } as IDBVersionChangeEvent);
+    expect(abort).toHaveBeenCalledOnce();
+    request.onerror!.call(request, new Event('error'));
+    await expect(reading).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' });
+  });
+
+  it('stops if a store appears after a confirmed empty inventory', async () => {
+    const databases = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([{ name: DATABASE_NAME, version: DATABASE_VERSION }]);
+    vi.stubGlobal('indexedDB', { databases });
+    const { sent } = review({ enabled: false, action: 'deleteAccount' });
+    await screen.findByText(/待处理内容已变化/);
+    expect(sent).not.toHaveBeenCalled();
   });
 
   it('checks memory-only audio even while offline drafts are disabled', async () => {

@@ -120,7 +120,7 @@ def test_points_outage_empty_and_learning(workers, make_owner):
         by_id = {row['id']: row for row in rows}
         notices = list(db.execute(sa.text("""SELECT object_id,message_code,dedupe_key,kind FROM notifications
             WHERE owner_id=:uid"""), dict(uid=uid)))
-        assert len(notices) == len(points) + 2
+        assert len(notices) == len(points) + 4
         for day, (kid, ended) in keys.items():
             row = by_id[kid]
             assert row['superseded_at'] == ended and row['destroy_at']-ended == timedelta(days=180)
@@ -130,7 +130,9 @@ def test_points_outage_empty_and_learning(workers, make_owner):
         assert (revoked_due, 'CACHE_KEY_DESTROYED', f'cache-key:{revoked_due}:180', 'security') in notices
         assert by_id[revoked]['superseded_at'] is not None and by_id[revoked]['last_reminder_day'] is None
         assert by_id[revoked]['wrapped_dek'] is not None
-        assert by_id[just_before]['wrapped_dek'] is not None and by_id[just_before]['last_reminder_day'] is None
+        assert by_id[just_before]['wrapped_dek'] is not None and by_id[just_before]['last_reminder_day'] == 179
+        assert (just_before, 'CACHE_KEY_RECOVERY_DUE', f'cache-key:{just_before}:179', 'security') in notices
+        assert (empty_due, 'CACHE_KEY_DESTROYED', f'cache-key:{empty_due}:180', 'security') in notices
         for kid in (due, empty_due, learning, revoked_due):
             assert by_id[kid]['destroyed_at'] is not None and by_id[kid]['wrapped_dek'] is None
         # Exact microsecond boundary separately from the wall time taken by this test.
@@ -139,6 +141,37 @@ def test_points_outage_empty_and_learning(workers, make_owner):
                 public.int7b_reminder_point(n,n+:day*interval '24 hours'-interval '1 microsecond'),
                 public.int7b_reminder_point(n,n+:day*interval '24 hours') FROM (SELECT now() n) t"""),
                 dict(day=day)).one() == (before, day)
+
+
+def test_zero_before_offline_work_preserves_draft_notices_and_digest_until_resolved(workers, make_owner, tmp_path):
+    uid = make_owner()
+    points = (0, 30, 60, 90, 120, 150, 173, 179)
+    keys = {day: historical_key(workers, uid, timedelta(days=day), count=0) for day in points}
+    handled, _ = historical_key(workers, uid, timedelta(days=179, hours=1), count=0)
+    with workers.pg.admin.begin() as db:
+        # History was already listed after the source session ended. No further
+        # count can arrive, and the worker must select the key by reminder time.
+        db.execute(sa.text("""SELECT public.classroom_web_mark_cache_device(owner_id,device_id,id)
+            FROM cache_keys WHERE owner_id=:uid"""), dict(uid=uid))
+        db.execute(sa.text("""UPDATE cache_keys SET resolved_at=clock_timestamp(),resolution_outcome='exported'
+            WHERE id=:kid"""), dict(kid=handled))
+    drain(workers, batch=1)
+    assert workers.queue.sweep_cache_keys(100) == 0
+    with workers.pg.admin.connect() as db:
+        rows = db.execute(sa.text("""SELECT id,reported_pending,last_reminder_day FROM cache_keys
+            WHERE owner_id=:uid"""), dict(uid=uid)).all()
+        assert set(rows) == {(kid, 0, day) for day, (kid, _) in keys.items()} | {(handled, 0, None)}
+        notices = db.execute(sa.text("""SELECT object_id,dedupe_key FROM notifications WHERE owner_id=:uid
+            AND message_code='CACHE_KEY_RECOVERY_DUE' AND resolved_at IS NULL"""), dict(uid=uid)).all()
+        assert len(notices) == len(points)
+        assert set(notices) == {(kid, f'cache-key:{kid}:{day}') for day, (kid, _) in keys.items()}
+    dispatcher = CacheDigestDispatcher(workers.repo, workers.cipher, SyntheticMailbox(tmp_path, 'https://testserver'))
+    assert dispatcher.dispatch_once() == dict(claimed=1, sent=1, discarded=0, failed=0)
+    message, = tmp_path.glob('*.json')
+    assert json.loads(message.read_bytes()) == {
+        'email': str(uid)+'@example.test', 'purpose': 'cache_recovery',
+        'body': {'count': len(points)-1,
+                 'earliest_deadline': (keys[179][1]+timedelta(days=180)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')}}
 
 
 def test_interrupted_batch_and_two_real_worker_connections(workers, make_owner):

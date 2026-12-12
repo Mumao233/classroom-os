@@ -46,11 +46,12 @@ function inventory(ownerId: string, deviceId: string, metadata: CacheMetadata[])
 }
 
 /** Counts ciphertext while locked. Learning copies are replaceable and never part of the decision. */
-export async function readExitInventory(ownerId: string, deviceId: string, databaseName = DATABASE_NAME): Promise<ExitInventory> {
+export async function readExitInventory(ownerId: string, deviceId: string, databaseName = DATABASE_NAME,
+  schema: 'upgrade' | 'existing' = 'upgrade'): Promise<ExitInventory> {
   const records = await cacheTransaction<CacheMetadata[]>(databaseName, 'readonly', (tx, done) => {
     const request = accountMetadata(tx, ownerId);
     request.onsuccess = () => done(request.result);
-  });
+  }, undefined, schema);
   return inventory(ownerId, deviceId, records);
 }
 
@@ -74,5 +75,5 @@ export async function discardExitInventory(ownerId: string, deviceId: string, ex
         done();
       } catch (error) { fail(error instanceof CacheError ? error : new CacheError('STORAGE_UNAVAILABLE')); }
     };
-  });
+  }, undefined, 'existing');
 }

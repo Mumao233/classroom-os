@@ -7,7 +7,7 @@
 在一次性 Windows 11 VMware 作业中使用现有 r1 的 PostgreSQL、两个独立的对象服务、离线依赖和 Node 环境。每个浏览器独立运行，显式指定 pytest 目标 `tests/integration/tbd03_stable_browser.py`。常规回归仍使用随包 Chromium 的 15 项场景。
 
 1. 依据官方稳定渠道发布记录核实 x64 版本。验证安装包发布者签名、可执行文件版本与 SHA-256，保存版本清单。将核实过的浏览器文件放在作业的 `work/pr11b-backend/stable` 内。禁止使用个人配置目录。源包根的 `SOURCE.json` 须包含本次完整提交和空变更列表。
-2. 设置 `INT7_STABLE_ROOT` 为上述绝对目录，`INT7_STABLE_CHANNEL` 为 `chrome` 或 `edge`，`INT7_STABLE_VERSION` 为核实过的完整产品版本。将 `INT7_STABLE_EXE` 指向其中的 `chrome/chrome.exe` 或 `edge/<版本>/msedge.exe`。将 `INT7_PROFILE_ROOT` 指向同级空目录 `stable-profiles`，`INT7_COMMIT` 取源包完整提交。
+2. 设置 `INT7_STABLE_ROOT` 为上述绝对目录，`INT7_STABLE_CHANNEL` 为 `chrome` 或 `edge`，`INT7_STABLE_VERSION` 为核实过的完整产品版本。将 `INT7_STABLE_EXE` 指向其中的 `chrome/chrome.exe` 或 `edge/<版本>/msedge.exe`。Edge 在 NTFS 下需要沙箱能读取和执行浏览器文件。解压并确认没有重解析点后，仅在临时 `stable/edge` 公共程序文件目录为 `S-1-15-2-1` 和 `S-1-15-2-2` 添加可继承的读取和执行权限。保持浏览器沙箱开启，禁止扩大到作业根目录、配置、下载或测试数据。将 `INT7_PROFILE_ROOT` 指向同级空目录 `stable-profiles`，`INT7_COMMIT` 取源包完整提交。
 3. 使用原有合成账号、HTTPS 回环服务、生产模式前端、合成音频和临时证书。关闭 ASR、付费服务和真实麦克风。每个场景使用独立的新学生和配置目录。重置凭据仅通过进程标准输入传递。
 4. 归档 `outputs/pr11b-backend/tbd03/<渠道>/result.json`、遮蔽输入的截图、版本与哈希、JUnit 和作业回执。排除浏览器配置、临时下载、原始驱动日志和测试密钥。清理前复核进程结束、任务归属、文件完整性和数据库停止。
 
@@ -36,3 +36,9 @@
 若启动时账本核验失败，先释放部分初始化的服务，后台只保留录音销钥。此状态不写就绪文件。单次检查会清理已到期的批次，然后仍报告启动失败。常驻进程继续检查新到期的录音，直到收到停止信号。账本修复后需重新启动并完成核验，才能恢复完整服务。其他配置错误照常中止启动。
 
 单独运行 `tests/unit/test_int7_runtime_features.py` 及 `tests/integration/test_int7b_recording.py`。覆盖两种恢复开关、准入从开启变为关闭、启动即关闭和停止信号。检查过期信封已清空、未到期信封未变、提醒没有新增、准入未重开。
+
+## 离线功能关闭与草稿提醒
+
+关闭离线功能后，七个退出入口仍检查以前保存的密文。确认没有缓存库才按空库处理。已存在的同版本库只读当前账号元数据，不创建或升级数据库。无法枚举、版本不符或读取失败时展示风险提示，注销前另行确认全部恢复密钥将被销毁。处理前重新检查清单，内容变化须再次核对。前端回归见 `tests/int7b-exit-review.test.ts`、`tests/int7b-exit-auth.test.ts` 和 `tests/int7b-exit-inventory.test.ts`。
+
+数据库从 `0027_int7b_recording` 前向升级到 `0028_draft_reminders`，HTTP 仍为 0.7.0。离线编辑可能发生在上报零条之后。未明确完成处理的可恢复草稿仍参与站内提醒和合成摘要，保留时间、录音空队列和学习副本规则不变。摘要角色仅增加读取密钥用途的权限。运行 `tests/integration/test_int7b_cache_migration.py`、`tests/integration/test_int7b_cache_reminders.py` 和 `tests/integration/test_int7b_recording.py`，检查升级保留原信封及期限、逐个提醒点去重、明确处理后免提醒及录音按期销钥。

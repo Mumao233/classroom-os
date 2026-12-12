@@ -55,6 +55,7 @@ const open = (path = '/') => {
 const nav = () => screen.findByRole('link', { name: '账号与安全' });
 
 beforeEach(() => {
+  vi.stubGlobal('indexedDB', { databases: async () => [] });
   vi.stubGlobal('crypto', webcrypto);
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }));
   vi.stubGlobal('BroadcastChannel', undefined);
