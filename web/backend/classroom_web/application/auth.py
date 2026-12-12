@@ -206,7 +206,7 @@ class AuthService:
         self._need(self._call('revoke_session',dict(token_hash=digest('session',ctx.session),audit_id=str(uuid4()))))
         return AuthReply({})
 
-    def reauthenticate(self,ctx,body,*,admin_reauth=_CONFIGURED_ADMIN_REAUTH,trust_device=False,account_deletion=False):
+    def reauthenticate(self,ctx,body,*,admin_reauth=_CONFIGURED_ADMIN_REAUTH,trust_device=False,account_deletion=False,cache_recovery=False):
         s=self.require_csrf(ctx,'session');operation=body['operation'];purpose=operation['purpose']
         # Direct callers use the service default. Each HTTP app supplies its mounted consumer, including None.
         admin_handler = self.admin_reauth if admin_reauth is _CONFIGURED_ADMIN_REAUTH else admin_reauth
@@ -217,6 +217,8 @@ class AuthService:
                 raise AuthRejected('SERVICE_DISABLED', 503)
             admin_handler.validate_operation(s['owner_id'], operation)
         # Unsupported cross-package/control operations remain explicitly closed.
+        if purpose=='recoverCache' and not cache_recovery:
+            raise AuthRejected('SERVICE_DISABLED',503)
         if (purpose=='trustDevice' and not trust_device) or (purpose=='deleteAccount' and not account_deletion) or (purpose.startswith('student_recovery_') and self.control_deployment_id is None):raise AuthRejected('SERVICE_DISABLED',503)
         row=self._need(self._call('locate_auth',dict(lookup='session',token_hash=digest('session',ctx.session)),verifier=True))
         self.check_current_password(row,body['password'],ctx.source)

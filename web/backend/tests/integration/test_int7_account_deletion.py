@@ -2,6 +2,7 @@ from contextlib import ExitStack, contextmanager
 import hashlib
 import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -61,6 +62,39 @@ def test_preview_then_submit_invalidates_old_session(account):
     assert response.json()['scope_type'] == 'account' and response.json()['scope_id'] == str(account.a.uid)
     assert state(account) == ('erasing', 0, 0, 1)
     assert account.a.client.get(BASE + '/me/deletion-preview').status_code == 401
+
+
+def test_seal_destroys_live_and_historical_envelopes_and_cancels_reminders_with_recovery_off(account):
+    admin = account.a.pg.admin
+    ids = dict(owner=account.a.uid, current=account.session['device_id'], source=uuid4(),
+               live_key=uuid4(), old_key=uuid4(), envelope=b's' * 61)
+    with admin.begin() as c:
+        assert not c.scalar(sa.text('SELECT public.classroom_web_cache_history_enabled()'))
+        c.execute(sa.text("INSERT INTO devices(id,owner_id,device_name) VALUES(:source,:owner,'Prior synthetic device')"), ids)
+        c.execute(sa.text("""
+            INSERT INTO cache_keys(id,owner_id,device_id,purpose,key_version,kek_version,wrapped_dek,superseded_at,destroy_at)
+            VALUES (:live_key,:owner,:current,'draft',1,'fixture',:envelope,NULL,NULL),
+                   (:old_key,:owner,:source,'draft',1,'fixture',:envelope,now()-interval '720 hours',now()+interval '3600 hours')
+        """), ids)
+        c.exec_driver_sql("""UPDATE identity_control.cache_policy SET enabled=true,history_enabled=true,
+            policy_revision='synthetic-erasure',reauth_window_seconds=120""")
+        assert c.scalar(sa.text('SELECT public.classroom_web_sweep_cache_keys(10)')) == 1
+        # Seed the exact persisted state after a dispatcher claimed and encrypted
+        # the digest, before transport. No message leaves this fixture.
+        assert c.execute(sa.text("""UPDATE identity_control.cache_recovery_mail SET state='sending',attempts=1,
+            lease_id=gen_random_uuid(),lease_until=now()+interval '1 minute',encrypted_payload=:envelope
+            WHERE owner_id=:owner AND state='waiting'"""), ids).rowcount == 1
+        c.exec_driver_sql('UPDATE identity_control.cache_policy SET enabled=false,history_enabled=false')
+    response = submit(account)
+    assert response.status_code == 202, response.text
+    with admin.begin() as c:
+        assert not c.scalar(sa.text('SELECT public.classroom_web_cache_history_enabled()'))
+        assert c.execute(sa.text("""SELECT count(*),count(destroyed_at),count(wrapped_dek) FROM cache_keys
+            WHERE owner_id=:owner AND id IN (:live_key,:old_key)"""), ids).one() == (2,2,0)
+        assert c.execute(sa.text("""SELECT message_code,resolved_at IS NOT NULL FROM notifications
+            WHERE owner_id=:owner AND object_id=:old_key"""), ids).one() == ('CACHE_KEY_RECOVERY_DUE',True)
+        assert c.execute(sa.text("""SELECT state,lease_id,lease_until,encrypted_payload FROM identity_control.cache_recovery_mail
+            WHERE owner_id=:owner"""), ids).one() == ('discarded',None,None,None)
 
 
 @pytest.mark.parametrize('invalid', ['expired', 'consumed'])

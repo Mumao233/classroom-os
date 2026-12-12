@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from contextlib import contextmanager
 from tempfile import NamedTemporaryFile
 from uuid import UUID, uuid4
 
@@ -35,6 +36,17 @@ class SyntheticMailbox:
         unb64(token, 32)
         body = dict(email=email, purpose=purpose, token=token,
                     link=self.origin + self.paths[purpose] + '#token=' + token)
+        with self._stage(identifier, body) as publish:
+            publish()
+
+    def prepare_digest(self, email, count, earliest_deadline, identifier):
+        from .cache_recovery_mail import digest_body
+
+        value = digest_body(dict(email=email, count=count, earliest_deadline=earliest_deadline))
+        return self._stage(UUID(str(identifier)), dict(email=value.pop('email'), purpose='cache_recovery', body=value))
+
+    @contextmanager
+    def _stage(self, identifier, body):
         # The consumer only sees completed *.json. A retried auth-mail lease
         # replaces the same delivery, including after a lost finish acknowledgement.
         temporary = None
@@ -44,7 +56,7 @@ class SyntheticMailbox:
                 file.write(json.dumps(body, ensure_ascii=True).encode('ascii'))
                 file.flush()
                 os.fsync(file.fileno())
-            temporary.replace(self.directory / f'{identifier}.json')
+            yield lambda: temporary.replace(self.directory / f'{identifier}.json')
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)

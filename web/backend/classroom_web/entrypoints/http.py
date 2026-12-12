@@ -109,8 +109,11 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         raise ValueError('account deletion requires the shared authenticated deletion service')
     parsed=urlsplit(origin)
     if parsed.scheme!='https' or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:raise ValueError('one exact HTTPS origin is required')
-    if contract.get('info', {}).get('version') != '0.5.0':
-        raise ValueError('approved HTTP contract 0.5.0 required')
+    if contract.get('info', {}).get('version') != '0.6.0':
+        raise ValueError('approved HTTP contract 0.6.0 required')
+    recovery_paths = {'/me/cache-recover', '/me/cache-recovery', '/me/cache-recovery/{key_id}/resolve', '/me/cache-pending'}
+    if cache is not None and cache.allow_recovery and not trust_device:
+        raise ValueError('cache recovery requires trust_device')
     from .operations_http import OperationsRoutes, SearchQueryRedaction
     from .asgi_paths import route_path
     from .classroom_http import ClassroomRoutes, ROUTES as classroom_operations
@@ -304,8 +307,16 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         if path in qa_paths:
             service = review if review is not None else qa
             return service.dispatch(operation_id,ctx,body,key,params,billing_fallback=billing)
-        if cache is not None and path in ('/me/cache-unlock','/me/cache-recover'):
-            return cache.release(ctx,body,key,recovery=path=='/me/cache-recover')
+        if path == '/me/cache-unlock' and cache is not None:
+            return cache.release(ctx, body, key)
+        if path in recovery_paths:
+            if path == '/me/cache-recovery':
+                return cache.list_recoverable(ctx, **params)
+            if path == '/me/cache-pending':
+                return cache.report(ctx, body, key)
+            if path == '/me/cache-recovery/{key_id}/resolve':
+                return cache.resolve(ctx, params['key_id'], body, key)
+            return cache.release(ctx, body, key, recovery=True)
         if path=='/me/quota' and billing is not None:return billing.quota(ctx)
         if path=='/tasks/{task_id}/cancel' and billing is not None:return billing.cancel(ctx,params['task_id'],key)
         if billing_admin is not None:
@@ -327,8 +338,9 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                 return auth.reauthenticate(ctx,body,admin_reauth=billing_admin)
             if purpose in ('trustDevice','deleteAccount'):
                 return auth.reauthenticate(ctx,body,trust_device=trust_device,account_deletion=account_deletion)
-            if purpose in ('unlockCache','recoverCache') and (
-                    cache is None or not cache.enabled or (purpose=='recoverCache' and '/me/cache-recover' not in selected)):
+            if purpose == 'recoverCache':
+                return auth.reauthenticate(ctx, body, cache_recovery=cache is not None and cache.recovery_available())
+            if purpose=='unlockCache' and (cache is None or not cache.enabled):
                 auth.require_csrf(ctx,'session')
                 raise AuthRejected('SERVICE_DISABLED',503)
             return auth.reauthenticate(ctx,body)
@@ -389,8 +401,7 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
     selected.update(deletion_routes)
     if cache is not None:
         selected.add('/me/cache-unlock')
-        if cache.allow_recovery and contract.get('x-pr05a-candidate') is True:
-            selected.add('/me/cache-recover')
+    selected.update(recovery_paths)
     def endpoint(path,method,operation,service=None):
         success=next(k for k in operation['responses'] if k.startswith('2'))
         response_schema=operation['responses'][success]['content']['application/json']['schema']
@@ -407,15 +418,19 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
             entered=time.monotonic();deadline=entered+(120 if path == '/imports/preview' and portable_jobs is not None else 5);deadline_token=DEADLINE.set(deadline);dispatched=False
             try:
                 secure(request,write=method!='get');ctx=request_context(request);key=None;body={};params=dict(request.path_params)
+                if path in recovery_paths:
+                    # The SQL operation also locks and rechecks policy before returning any result.
+                    if cache is None or not cache.recovery_enabled or not await offload(cache.recovery_available, deadline):
+                        raise AuthRejected('SERVICE_DISABLED', 503)
                 parse=None;finished=lambda:None
                 classroom_route=classroom_routes is not None and operation['operationId'] in classroom_operations
-                if path in admin_paths or service is not None or classroom_route:
+                if path in admin_paths or service is not None or classroom_route or path in recovery_paths:
                     for item in operation.get('parameters', []):
                         if item.get('in') == 'path':
                             check(item['schema'], params[item['name']])
                 if path in operation_routes.paths or classroom_route:
                     params.update(operation_routes.query(request, operation, method, check))
-                if (service is not None or path in review_paths or path in sync_paths or path in asr_paths or path in filetrans_paths
+                if (service is not None or path in review_paths or path in sync_paths or path in asr_paths or path in filetrans_paths or path in recovery_paths
                         or operation['operationId'] in ('adminListUsers', 'adminListInvitations')) and method == 'get':
                     query_schemas = {item['name']: item['schema'] for item in operation.get('parameters', [])
                                      if item.get('in') == 'query'}

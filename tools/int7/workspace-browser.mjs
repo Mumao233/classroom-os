@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { offlineSave, lostAnswer } from './workspace-saves.mjs';
 import { draftExpiry, refusal } from './workspace-expiry-refusal.mjs';
+import { recoverySubmit, recoveryExport } from './workspace-recovery.mjs';
 
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
@@ -167,7 +168,8 @@ async function accountDeletion(run) {
   }
 }
 
-const cases = { offline_save: offlineSave, lost_response: lostAnswer, draft_expiry: draftExpiry, refusal, account_deletion: accountDeletion };
+const cases = { offline_save: offlineSave, lost_response: lostAnswer, draft_expiry: draftExpiry, refusal,
+  recovery_submit: recoverySubmit, recovery_export: recoveryExport, account_deletion: accountDeletion };
 const report = { passed: false, scenarios: {}, details: {} };
 const saveReport = () => writeFile(join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
 const browser = await chromium.launch({ args: ['--no-proxy-server', '--ignore-certificate-errors-spki-list=' + spki] });
@@ -185,9 +187,12 @@ try {
     const started = Date.now();
     try {
       await signIn(page);
-      const sessionResponse = await context.request.get(prefix + '/auth/session');
-      assert.equal(sessionResponse.status(), 200);
-      const session = await sessionResponse.json();
+      const readSession = async () => {
+        const response = await context.request.get(prefix + '/auth/session');
+        assert.equal(response.status(), 200);
+        return response.json();
+      };
+      let session = await readSession();
       if (name !== 'account_deletion') await trust(page, session);
       const api = async (path, body, status = 200) => {
         const response = body === undefined ? await context.request.get(prefix + path)
@@ -200,9 +205,29 @@ try {
       const panel = page.locator('section').filter({ has: page.getByRole('heading', { name: '离线使用', exact: true }) });
       const seedBody = 'INT-7a synthetic seed for ' + name;
       const doc = await seed(api, name, seedBody);
-      const run = { page, context, doc, seedBody, session, api, expect, panel, shot,
+      const run = { page, context, doc, seedBody, get session() { return session; }, password, api, expect, panel, shot,
         spa: path => spa(page, path), record: facts => Object.assign(details, facts),
         openCachedOffline: () => openCachedOffline(run),
+        // The same browser after its session ended: a complete new sign-in, which the server records as a new device.
+        async signInAgain() {
+          await signIn(page);
+          session = await readSession();
+        },
+        async revokeDevice() {
+          await spa(page, accountPath);
+          const listDevices = page.getByRole('button', { name: '查看设备' });
+          await listDevices.click();
+          const device = page.getByRole('listitem').filter({ hasText: '当前设备 · 已信任' });
+          await expect(device).toBeVisible();
+          await expect(listDevices).toBeEnabled();
+          await currentPassword(page).fill(password);
+          const [response] = await Promise.all([
+            page.waitForResponse(r => r.request().method() === 'POST' && /\/me\/devices\/[^/]+\/revoke$/.test(new URL(r.url()).pathname)),
+            device.getByRole('button', { name: /撤销/ }).click(),
+          ]);
+          assert.ok(response.ok(), 'Device revocation');
+          await expect(page.getByRole('heading', { name: '登录课间' })).toBeVisible();
+        },
         async setWindow(seconds) {
           const response = await context.request.post('/test/unlock-window/' + seconds);
           assert.equal(response.status(), 200);

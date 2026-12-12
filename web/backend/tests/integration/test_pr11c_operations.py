@@ -250,7 +250,7 @@ def test_feedback_body_limit_follows_the_route_under_a_mount_prefix(d, mount):
         assert result(post(member, '/feedback', body, member.csrf), 202)['accepted'] is True
 
 
-@pytest.mark.parametrize('version', ['0.2.0', '0.2.1', '0.3.0', '0.4.0', '0.5.0', '0.6.0'])
+@pytest.mark.parametrize('version', ['0.2.0', '0.2.1', '0.3.0', '0.4.0', '0.5.0', '0.6.0', '0.7.0'])
 def test_operations_use_the_application_contract_gate(version):
     auth = object()
     database = SimpleNamespace(cursor_secret=b'synthetic-cursor-secret')
@@ -263,7 +263,7 @@ def test_operations_use_the_application_contract_gate(version):
         return create_app(auth=auth, contract=candidate, origin='https://testserver',
                           operations=service, deletion=deletion)
 
-    if version != '0.5.0':
+    if version != '0.6.0':
         with pytest.raises(ValueError, match='approved HTTP contract'):
             build()
         return
@@ -277,7 +277,7 @@ def test_operations_use_the_application_contract_gate(version):
 
 def test_formal_contract_composes_learning_sync_billing_admin_and_operations(d, fee_control, monkeypatch):
     frozen = contract()
-    assert frozen['info']['version'] == '0.5.0'
+    assert frozen['info']['version'] == '0.6.0'
     auth, database = d.a.service, d.pg.db
     monkeypatch.setattr(database, 'cursor_secret', b'pr11c-test-only-stable-cursor-secret')
     qa = QaBrowser(auth=auth, database=database, config=CONFIG)

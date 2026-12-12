@@ -929,7 +929,7 @@
         {
           "name": "wrapped_dek",
           "type": "bytea",
-          "nullable": false
+          "nullable": true
         },
         {
           "name": "kek_version",
@@ -944,6 +944,46 @@
         {
           "name": "revoked_at",
           "type": "timestamptz",
+          "nullable": true
+        },
+        {
+          "name": "superseded_at",
+          "type": "timestamptz",
+          "nullable": true
+        },
+        {
+          "name": "destroy_at",
+          "type": "timestamptz",
+          "nullable": true
+        },
+        {
+          "name": "destroyed_at",
+          "type": "timestamptz",
+          "nullable": true
+        },
+        {
+          "name": "resolved_at",
+          "type": "timestamptz",
+          "nullable": true
+        },
+        {
+          "name": "resolution_outcome",
+          "type": "text",
+          "nullable": true
+        },
+        {
+          "name": "reported_pending",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "reported_at",
+          "type": "timestamptz",
+          "nullable": true
+        },
+        {
+          "name": "last_reminder_day",
+          "type": "integer",
           "nullable": true
         }
       ],
@@ -1005,16 +1045,199 @@
           "on_delete": "RESTRICT"
         }
       ],
-      "indexes": [],
+      "indexes": [
+        [
+          "owner_id",
+          "destroy_at",
+          "id"
+        ],
+        [
+          "kek_version",
+          "id"
+        ],
+        [
+          "owner_id",
+          "device_id",
+          "id"
+        ]
+      ],
       "checks": [
         "purpose IN ('learning','draft','recording')",
-        "(purpose = 'recording') = (class_session_id IS NOT NULL)"
+        "(purpose = 'recording') = (class_session_id IS NOT NULL)",
+        "(wrapped_dek IS NULL) = (destroyed_at IS NOT NULL); a live envelope has 61 bytes",
+        "(superseded_at IS NULL) = (destroy_at IS NULL); destroy_at <= superseded_at + 4320 hours",
+        "(resolved_at IS NULL) = (resolution_outcome IS NULL); resolution requires supersession",
+        "resolution_outcome IN ('synced','exported','abandoned')",
+        "(reported_at IS NULL) = (reported_pending IS NULL); reported_pending BETWEEN 0 AND 100000",
+        "last_reminder_day IN (0,30,60,90,120,150,173,179)"
       ],
       "transactional_invariants": [
         "partial UNIQUE(owner_id,device_id,purpose,key_version) WHERE class_session_id IS NULL",
-        "all key release requires authenticated same owner and purpose-specific consent; POC-gated"
+        "The last source session end fixes superseded_at. The 180-day deadline may only move earlier after resolution.",
+        "Erasure destroys all wrapped keys. Learning keys retire on supersession. A destroyed key retains its metadata permanently without an envelope.",
+        "Recovery consumes a fresh body-bound proof under lock and records the releasing session. Explicitly revoked envelopes cannot be released. KEK rewrap uses compare-and-swap.",
+        "Partial indexes cover historical deadlines, live KEK versions and undestroyed source devices."
       ],
       "row_security": "FORCE RLS: owner_id = nullif(current_setting('app.owner_id', true), '')::uuid; empty scope denies"
+    },
+    {
+      "name": "cache_recovery_releases",
+      "module": "cache",
+      "tenant_scope": "control_plane",
+      "columns": [
+        {
+          "name": "owner_id",
+          "type": "uuid",
+          "nullable": false
+        },
+        {
+          "name": "key_id",
+          "type": "uuid",
+          "nullable": false
+        },
+        {
+          "name": "session_id",
+          "type": "uuid",
+          "nullable": false
+        },
+        {
+          "name": "released_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "default": "clock_timestamp()"
+        }
+      ],
+      "primary_key": [
+        "owner_id",
+        "key_id",
+        "session_id"
+      ],
+      "unique_keys": [],
+      "foreign_keys": [
+        {
+          "columns": [
+            "owner_id",
+            "key_id"
+          ],
+          "references": {
+            "table": "cache_keys",
+            "columns": [
+              "owner_id",
+              "id"
+            ]
+          },
+          "on_delete": "NO ACTION"
+        },
+        {
+          "columns": [
+            "owner_id",
+            "session_id"
+          ],
+          "references": {
+            "table": "auth_sessions",
+            "columns": [
+              "owner_id",
+              "id"
+            ]
+          },
+          "on_delete": "NO ACTION"
+        }
+      ],
+      "indexes": [],
+      "checks": [],
+      "transactional_invariants": [
+        "identity_control: records successful historical releases in the same transaction as proof consumption; contains no envelope or key material"
+      ],
+      "row_security": "FORCE RLS: separate NOLOGIN recovery writer only, scoped to authenticated owner."
+    },
+    {
+      "name": "cache_recovery_mail",
+      "module": "cache",
+      "tenant_scope": "control_plane",
+      "columns": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "nullable": false,
+          "default": "gen_random_uuid()"
+        },
+        {
+          "name": "owner_id",
+          "type": "uuid",
+          "nullable": false
+        },
+        {
+          "name": "sweep_day",
+          "type": "date",
+          "nullable": false
+        },
+        {
+          "name": "state",
+          "type": "text",
+          "nullable": false,
+          "default": "'waiting'"
+        },
+        {
+          "name": "encrypted_payload",
+          "type": "bytea",
+          "nullable": true
+        },
+        {
+          "name": "attempts",
+          "type": "integer",
+          "nullable": false,
+          "default": "0"
+        },
+        {
+          "name": "lease_id",
+          "type": "uuid",
+          "nullable": true
+        },
+        {
+          "name": "lease_until",
+          "type": "timestamptz",
+          "nullable": true
+        }
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "unique_keys": [
+        [
+          "owner_id",
+          "sweep_day"
+        ]
+      ],
+      "foreign_keys": [
+        {
+          "columns": [
+            "owner_id"
+          ],
+          "references": {
+            "table": "users",
+            "columns": [
+              "id"
+            ]
+          },
+          "on_delete": "NO ACTION"
+        }
+      ],
+      "indexes": [
+        [
+          "sweep_day",
+          "id"
+        ]
+      ],
+      "checks": [
+        "state IN ('waiting','sending','sent','discarded')",
+        "attempts BETWEEN 0 AND 3; encrypted payload length between 28 and 2048 bytes",
+        "only a sending row holds a lease and can hold an encrypted payload"
+      ],
+      "transactional_invariants": [
+        "identity_control: one digest per owner and UTC sweep day; sealed accounts discard pending mail",
+        "Dispatch index covers waiting and sending rows."
+      ],
+      "row_security": "FORCE RLS: isolated worker function owners can enqueue or dispatch only."
     },
     {
       "name": "consent_records",

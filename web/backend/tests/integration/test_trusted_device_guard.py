@@ -15,7 +15,8 @@ from test_task_migrations import previous_schema, upgrade, version
 
 def test_trust_guard_is_validated_and_session_writer_cannot_insert_or_update_true(pg, owners):
     scripts = ScriptDirectory.from_config(pg.config)
-    assert scripts.get_heads() == ['0025_int7_offline']
+    assert scripts.get_heads() == ['0026_int7b_cache_recovery']
+    assert scripts.get_revision('0026_int7b_cache_recovery').down_revision == '0025_int7_offline'
     assert scripts.get_revision('0025_int7_offline').down_revision == '0024_deletion_followups'
     assert scripts.get_revision('0024_deletion_followups').down_revision == '0023_session_touch'
     assert scripts.get_revision('0023_session_touch').down_revision == '0022_deletion_admission'
