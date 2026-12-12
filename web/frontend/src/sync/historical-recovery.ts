@@ -32,6 +32,7 @@ function describe(operation: SyncOperation): { title: string; text: string } {
 
 /** Read only through the runtime's source-authorized draft and conflict paths, for a current or recovered key. */
 export async function exportDraftText(runtime: OfflineSyncRuntime): Promise<{ items: RecoveredText[]; withheld: number }> {
+  const window = runtime.authorizationWindow;
   const before = runtime.snapshot();
   if (!before.unlocked) throw new SyncError('LOCKED');
   const items: RecoveredText[] = [];
@@ -48,7 +49,7 @@ export async function exportDraftText(runtime: OfflineSyncRuntime): Promise<{ it
   }
   // While later entries were being checked, an earlier source may have been withdrawn.
   const after = runtime.snapshot();
-  if (!after.unlocked) throw new SyncError('LOCKED');
+  if (!after.unlocked || window !== runtime.authorizationWindow) throw new SyncError('LOCKED');
   if (JSON.stringify(before.revocations) !== JSON.stringify(after.revocations)) throw new SyncError('AUTHORITY_UNAVAILABLE');
   return { items, withheld };
 }
@@ -68,9 +69,6 @@ export class HistoricalRecovery extends OfflineSyncRuntime {
     super(new HistoricalCache(auth, source, { enabled: true, databaseName }), new AuthenticatedSyncClient(auth), { enabled: true, identity: () => identity });
     this.unsubscribe = auth.subscribeSession(session => { identity = session ? JSON.stringify([session.user.id, session.device_id, session.session_id]) : null; });
   }
-
-  /** Closes the window at once. The ciphertext stays. */
-  lockNow() { this.cache.lock(); }
 
   private get historical() { return this.cache as HistoricalCache; }
 

@@ -232,6 +232,17 @@ describe('INT-7b-2 shared-device exit review', () => {
     absent(clearFile);
   });
 
+  it('refuses a file spanning a lock and fresh unlock with the same document counts', async () => {
+    const { runtime } = review();
+    vi.mocked(exportDraftText).mockImplementationOnce(async () => {
+      Object.assign(runtime, { authorizationWindow: 2 });
+      return { items: [{ id: 'edit', title: '个人稿', text: 'synthetic' }], withheld: 0 };
+    });
+    await click(download);
+    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+    expect(screen.getByRole('status').textContent).toContain('无法完整导出');
+  });
+
   it('refuses to clear drafts omitted from a partial or stale export', async () => {
     vi.mocked(exportDraftText).mockResolvedValue({ items: [{ id: 'other', title: '修改', text: 'synthetic' }], withheld: 0 });
     const { sent } = review();

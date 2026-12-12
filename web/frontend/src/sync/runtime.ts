@@ -89,6 +89,8 @@ export class OfflineSyncRuntime extends EventTarget {
   private documentGenerations = new Map<string, number>();
   /** Advanced only when every purpose's authority goes (lock, or the last window closing): learning reads survive a draft expiry. */
   private lockEpoch = 0;
+  /** External revocation is distinct from an expected cache lock during an authority refresh. */
+  private accessVersion = 0;
   /** Advances only when the learning window closes (expiry, lock), unlike learningEpoch, which metadata changes advance too. */
   private learningWindow = 0;
   /**
@@ -178,6 +180,17 @@ export class OfflineSyncRuntime extends EventTarget {
    * every offline window closes, as on reconnecting, and queued drafts wait for drafts to be unlocked online.
    */
   reconnected() { if (this.scopes.size) this.cache.lock(); }
+
+  /** A workspace denial can concern a source behind any draft. Invalidate even an unfinished unlock. */
+  lockNow() {
+    const hadAccess = this.scopes.size > 0;
+    this.accessVersion++;
+    this.cache.lock();
+    this.dispatchEvent(new CustomEvent('authority-changed', { detail: { hadAccess } }));
+  }
+
+  /** A lock followed by a fresh unlock cannot authorize plaintext prepared in the earlier window. */
+  get authorizationWindow() { return this.lockEpoch; }
 
   constructor(
     protected readonly cache: SyncCache,
@@ -324,6 +337,7 @@ export class OfflineSyncRuntime extends EventTarget {
     this.enabled();
     if (this.refreshInProgress) throw new SyncError('SYNC_BUSY');
     this.refreshInProgress = true;
+    const access = this.accessVersion;
     // An open learning window of the same session survives a draft unlock; anything else starts from a clean lock.
     let keepLearning = this.scopes.has('learning') && !!this.cache.closeScope
       && (!this.options.identity || this.options.identity() === this.identity);
@@ -339,6 +353,7 @@ export class OfflineSyncRuntime extends EventTarget {
         this.cache.lock();
         await this.refreshAuthority(false);
       }
+      if (access !== this.accessVersion) throw new SyncError('LOCKED');
       const epoch = this.epoch;
       await this.cache.unlockScope('drafts', password, mfaCode);
       this.sameEpoch(epoch);
@@ -354,12 +369,14 @@ export class OfflineSyncRuntime extends EventTarget {
     this.enabled();
     if (this.refreshInProgress) throw new SyncError('SYNC_BUSY');
     this.refreshInProgress = true;
+    const access = this.accessVersion;
     if (!this.scopes.size) this.identity = this.options.identity?.();
     const keepDrafts = this.scopes.has('drafts') && !!this.cache.closeScope;
     try {
       if (this.flushing) await this.flushing;
       if (this.polling) await this.polling;
       await this.refreshAuthority(true);
+      if (access !== this.accessVersion) throw new SyncError('LOCKED');
       const epoch = this.epoch;
       await this.cache.unlockScope('learning', password, mfaCode);
       this.sameEpoch(epoch);

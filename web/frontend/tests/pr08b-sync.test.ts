@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { QueryClient } from '@tanstack/react-query';
+import { createRevocationLedger } from '../src/features/revocation';
+import { watchOfflineRevocations } from '../src/app/offline-revocation';
 import type { components } from '../src/generated/openapi';
 import type { CacheAncestry, CacheReference, CacheWrite, DeletionNotice } from '../src/cache/types';
 import { syncFingerprint } from '../src/sync/client';
@@ -659,6 +662,60 @@ describe('PR-08b encrypted operation queue', () => {
     await expect(f.runtime.inspectConflict(f.reference)).rejects.toMatchObject({ code: 'INVALID_RECEIPT' });
     expect(detailReads).toBe(1);
     expect(f.cache.records.get(key(f.reference))?.reference).toEqual(f.reference);
+  });
+
+  it('locks a conflicted draft and an in-flight export on a workspace cascade before the next offline poll', async () => {
+    const f = await editableConflict(personalOperation());
+    const ledger = createRevocationLedger({ client: new QueryClient(), accountKey: 'student:session' });
+    const stop = watchOfflineRevocations(ledger, f.runtime, id(980));
+    try {
+      f.transport.reviewRevision = f.transport.conflict = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+      expect((await exportDraftText(f.runtime)).items[0].text).toContain('SOURCE B PRIVATE DRAFT');
+      const started = exportDraftText(f.runtime);
+      ledger.applyScopeReceipt({ kind: 'course', id: id(990), mode: 'cascade' });
+      expect(f.runtime.snapshot()).toMatchObject({ unlocked: false, unlockedScopes: [], pending: [] });
+      await expect(started).rejects.toMatchObject({ code: 'LOCKED' });
+      await expect(exportDraftText(f.runtime)).rejects.toMatchObject({ code: 'LOCKED' });
+      await expect(f.runtime.readDraftPayload(f.reference)).rejects.toMatchObject({ code: 'LOCKED' });
+      expect(f.cache.records.size).toBe(1);
+      expect(f.received).toHaveLength(0);
+      f.setProjections([]);
+      await f.runtime.unlock('');
+      expect(f.runtime.snapshot().pending[0].state).toBe('restricted');
+      await expect(f.runtime.readDraftPayload(f.reference)).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
+      expect(f.cache.records.size).toBe(1);
+    } finally { stop(); f.runtime.close(); }
+  });
+
+  it('locks matching tabs without rebroadcast, affecting neither another account nor a detached runtime', async () => {
+    const ledger = createRevocationLedger({ client: new QueryClient(), accountKey: 'student:session' });
+    const peer = createRevocationLedger({ client: new QueryClient(), accountKey: 'student:session' });
+    const a = fixture(), b = fixture(), other = fixture(), closed = fixture();
+    const owner = crypto.randomUUID();
+    const stops = [watchOfflineRevocations(ledger, a.runtime, owner), watchOfflineRevocations(peer, b.runtime, owner),
+      watchOfflineRevocations(peer, other.runtime, crypto.randomUUID())];
+    watchOfflineRevocations(ledger, closed.runtime, owner)();
+    try {
+      for (const runtime of [a.runtime, b.runtime, other.runtime, closed.runtime]) await runtime.unlock('');
+      ledger.revokeClass(id(101));
+      expect(a.runtime.snapshot().unlocked).toBe(false);
+      await vi.waitFor(() => expect(b.runtime.snapshot().unlocked).toBe(false));
+      await a.runtime.unlock('');
+      expect(other.runtime.snapshot().unlocked).toBe(true);
+      expect(closed.runtime.snapshot().unlocked).toBe(true);
+      expect(a.runtime.snapshot().unlocked).toBe(true);
+    } finally {
+      for (const stop of stops) stop();
+      for (const runtime of [a.runtime, b.runtime, other.runtime, closed.runtime]) runtime.close();
+    }
+  });
+
+  it.each(['drafts', 'learning'] as const)('rejects a %s unlock racing an external denial during reconciliation', async scope => {
+    const f = fixture();
+    f.cache.reconcileLearning = async () => { f.runtime.lockNow(); };
+    await expect(scope === 'drafts' ? f.runtime.unlock('') : f.runtime.unlockLearning('')).rejects.toMatchObject({ code: 'LOCKED' });
+    expect(f.cache.events).not.toContain('unlock');
+    expect(f.runtime.snapshot().unlockedScopes).toEqual([]);
   });
 
   it('uses exact authority only for its current unlock epoch and permits previously authorized offline drafts', async () => {

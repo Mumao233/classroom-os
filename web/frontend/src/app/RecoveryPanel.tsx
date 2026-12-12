@@ -91,14 +91,25 @@ export function RecoveryPanel({ client, session, offline, online, recordingRevis
     return () => { active = false; };
   }, [load, online, recordingRevision]);
   // The key lives only as long as this view: leaving the page closes the window, also one that is still being unlocked.
-  const unlocking = useRef<HistoricalRecovery | null>(null);
-  useEffect(() => () => { unlocking.current?.close(); unlocking.current = null; }, []);
-  useEffect(() => () => { opened?.close(); }, [opened]);
+  // Keep the reference across the transition from unlocking to opened, including before React commits.
+  const activeRecovery = useRef<HistoricalRecovery | null>(null);
+  useEffect(() => {
+    const lock = () => activeRecovery.current?.lockNow();
+    offline.addEventListener('authority-changed', lock);
+    return () => {
+      offline.removeEventListener('authority-changed', lock);
+      activeRecovery.current?.close();
+      activeRecovery.current = null;
+    };
+  }, [offline]);
+  useEffect(() => () => {
+    if (opened && activeRecovery.current === opened) { activeRecovery.current = null; opened.close(); }
+  }, [opened]);
   // As for the ordinary offline windows (Workspace): the service coming back closes it, with or without a browser event.
   // An unlock that spans the outage is refused as well.
   const wasOnline = useRef(online);
   useEffect(() => {
-    if (online && !wasOnline.current) (opened ?? unlocking.current)?.lockNow();
+    if (online && !wasOnline.current) activeRecovery.current?.lockNow();
     wasOnline.current = online;
   }, [online, opened]);
   useEffect(() => {
@@ -128,12 +139,14 @@ export function RecoveryPanel({ client, session, offline, online, recordingRevis
     event.preventDefault();
     void run(async () => {
       const recovery = new HistoricalRecovery(client, entry.key);
-      unlocking.current = recovery;
+      activeRecovery.current = recovery;
       try { await recovery.unlock(...credentials()); }
-      catch (error) { recovery.close(); throw error; }
+      catch (error) {
+        if (activeRecovery.current === recovery) { activeRecovery.current = null; recovery.close(); }
+        throw error;
+      }
       // The page went away meanwhile and has closed it.
-      if (unlocking.current !== recovery) return '';
-      unlocking.current = null;
+      if (activeRecovery.current !== recovery) return '';
       setOpened(recovery);
       return '已打开，最多可查看 30 分钟。';
     });
@@ -211,7 +224,9 @@ function OpenRecovery({ recovery, offline, online, busy, run, done }: {
     return flushSummary(before, recovery.snapshot());
   });
   const exportAll = () => run(async () => {
+    const window = recovery.authorizationWindow;
     const { items, withheld } = await recovery.exportText();
+    if (!recovery.snapshot().unlocked || window !== recovery.authorizationWindow) return '恢复窗口已关闭，未导出文件。';
     setSaved(false);
     if (items.length) downloadDrafts(items);
     await measure();

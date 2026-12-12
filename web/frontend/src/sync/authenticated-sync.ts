@@ -28,8 +28,7 @@ export class AuthenticatedOfflineSync extends OfflineSyncRuntime {
   }
 
   /**
-   * INT-7b: tells the server how many unsynced items sit under the current draft key, so a later reminder is not sent
-   * about an empty device. Advisory and best effort: no error reaches the user, and nothing here depends on it.
+   * Advisory only. A zero count can predate offline edits and never resolves a draft key or cancels reminders.
    */
   private async reportPending(): Promise<void> {
     if (this.reportsRefused) return;
@@ -58,7 +57,7 @@ export class AuthenticatedOfflineSync extends OfflineSyncRuntime {
     const session = await this.auth.bootstrap();
     if (!session) throw new SyncError('LOCKED');
     await super.unlock(password, mfaCode);
-    // An empty queue restores without a change event, and that empty answer is what stops later reminders.
+    // An empty queue restores without a change event. Report that observation explicitly.
     void this.reportPending();
   }
 

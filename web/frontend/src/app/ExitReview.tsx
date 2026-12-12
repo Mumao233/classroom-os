@@ -154,13 +154,14 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
       return;
     }
     const revocations = JSON.stringify(runtime.snapshot().revocations);
+    const window = runtime.authorizationWindow;
     const { items, withheld } = await exportDraftText(runtime);
     const after = await read();
     if (!current()) return;
     if (!same(check, after)) { show(after, '导出期间内容已变化，请重新检查。'); return; }
     const state = runtime.snapshot();
     const ids = new Set(items.map(item => item.id));
-    if (!state.unlocked || JSON.stringify(state.revocations) !== revocations || withheld || !items.length
+    if (!state.unlocked || runtime.authorizationWindow !== window || JSON.stringify(state.revocations) !== revocations || withheld || !items.length
       || ids.size !== drafts.currentDraftIds.length || drafts.currentDraftIds.some(id => !ids.has(id))) {
       setMessage('部分草稿已锁定、来源不可访问或尚未载入，无法完整导出。请重新解锁并核对。'); return;
     }

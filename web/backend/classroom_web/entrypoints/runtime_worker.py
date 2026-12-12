@@ -151,7 +151,7 @@ def poll(jobs, stopping, *, startup=False):
 
 
 def _expiry_only(config, stopping, once, stop_file):
-    """Stay unready during a ledger outage. Never claim content, open admission or send reminders."""
+    """Stay unready during storage outages. Never claim content, open admission or send reminders."""
     logging.getLogger(__name__).error('Deletion admission closed at startup. Running recording expiry only.')
     queue = PgDeletionQueue(config.database['deletion'])
     jobs = [('recording-expiry', queue.expire_recordings)]
