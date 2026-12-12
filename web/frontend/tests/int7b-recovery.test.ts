@@ -124,11 +124,22 @@ describe('INT-7b recovery of earlier sign-ins',()=>{
     act(()=>opened().lockNow());
     await screen.findByRole('button',{name:'打开'});
     expect(screen.queryByRole('button',{name:'提交全部'})).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe('恢复窗口已关闭，内容仍加密保留在本浏览器。');
     cleanup();
     port.disabled=true;
     await panel();await screen.findByText('此部署未开启恢复，下面的内容暂时无法打开。');
     // The server was not asked about the key, so nothing suggests deleting the ciphertext.
     expect(screen.queryByRole('button',{name:'从本浏览器删除'})).toBeNull();
+  });
+
+  it('does not show a window as open when it closed before the page could listen',async()=>{
+    const source=key();port.keys=[source];port.local=[leftover(source)];
+    // Unlocked, then locked again (a reconnect) before React has run the panel's effects.
+    port.next={unlock:async()=>undefined};
+    await panel();await screen.findByText(/本浏览器 2 条/);identify();fireEvent.click(button('打开'));
+    await screen.findByText('恢复窗口已关闭，内容仍加密保留在本浏览器。');
+    await screen.findByRole('button',{name:'打开'});
+    expect(screen.queryByRole('button',{name:'提交全部'})).toBeNull();
   });
 
   it('deletes unlisted ciphertext only after a second confirmation, and shows nothing when nothing was left',async()=>{

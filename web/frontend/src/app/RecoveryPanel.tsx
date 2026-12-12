@@ -90,9 +90,11 @@ export function RecoveryPanel({ client, session, offline, online }: { client: Au
   useEffect(() => () => { opened?.close(); }, [opened]);
   useEffect(() => {
     if (!opened) return;
-    const closed = () => { setOpened(null); setMessage(current => current || '恢复窗口已关闭，内容仍加密保留在本浏览器。'); };
+    const closed = () => { setOpened(null); setMessage('恢复窗口已关闭，内容仍加密保留在本浏览器。'); };
     opened.addEventListener('locked', closed);
     opened.addEventListener('expired', closed);
+    // It may have closed between the unlock and this effect; that event is already gone.
+    if (!opened.snapshot().unlocked) closed();
     return () => { opened.removeEventListener('locked', closed); opened.removeEventListener('expired', closed); };
   }, [opened]);
 
