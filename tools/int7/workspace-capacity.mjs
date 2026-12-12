@@ -105,10 +105,16 @@ export async function draftQuota(run) {
     assert.ok(isDeepStrictEqual(await storedDrafts(page), original), 'Quota failure changed the draft queue');
     run.record({ stage: 'retained', editorRetained: true, retainedDrafts: original.length });
     await run.shot('draft-quota');
+    // Detaching the quota CDP session can also restore navigator.onLine.
+    // Exercise the offline editor while this session is still attached.
+    assert.equal(await page.evaluate(() => navigator.onLine), false);
+    await button(page, '收起（保留草稿）').click();
+    await page.getByTestId('edit-personal').click();
+    assert.ok(await editor.inputValue() === next, 'Unsaved edit lost when reopening the form');
+    await button(page, '收起（保留草稿）').click();
   });
 
   // Prove that the survivor is readable and the failed write was not silently submitted.
-  await button(page, '收起（保留草稿）').click();
   await run.context.setOffline(false);
   await expect(page.getByRole('alert').filter({ hasText: '已重新联网。离线保存的修改仍加密保留在本设备' })).toBeVisible();
   await run.spa('/account/security');
@@ -125,6 +131,9 @@ export async function draftQuota(run) {
   const versions = await run.api('/review-documents/' + run.doc.id + '/revisions');
   assert.ok(!versions.next_cursor && versions.items.filter(row => row.body_markdown === survivor).length === 1);
   assert.ok(!versions.items.some(row => row.body_markdown === next));
+  await run.spa('/review/items/' + run.doc.id);
+  await page.getByTestId('edit-personal').click();
+  assert.ok(await editor.inputValue() === next, 'Replaying the earlier draft cleared the unsaved edit');
   await run.shot('draft-quota-replayed');
   return { stage: 'complete', originalAppliedOnce: true, failedWriteSubmitted: false };
 }

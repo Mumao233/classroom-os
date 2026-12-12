@@ -25,6 +25,10 @@ from ..infrastructure.task_scheduler import PgTaskScheduler
 from .runtime_config import ConfigurationError, RuntimeConfig, checking
 
 
+class DeletionAdmissionError(ConfigurationError):
+    """The configured ledger could not establish safe admission."""
+
+
 @dataclass
 class SharedServices:
     database: Database
@@ -100,21 +104,24 @@ def build_shared(config: RuntimeConfig, stack: ExitStack, auth=None) -> SharedSe
         store = S3ObjectStore(**asdict(config.media), synthetic_loopback=True)
         stack.callback(store.client.close)
         media = MediaService(auth=auth, database=db, store=store, expire_import_packages=True)
-    with checking('ledger'):
-        try:
-            ledger = S3DeletionLedger(**asdict(config.ledger), synthetic_loopback=True)
-        except Exception:
-            # Another starter may have finished its verification during our bucket probe.
-            queue.close_admission()
-            raise
-    stack.callback(ledger.client.close)
-    stack.callback(ledger._bounded.close)
-    deletion = DeletionService(auth=auth, database=db, queue=queue, store=store, ledger=ledger,
-                               confirmation_secret=config.keys['confirmation'])
-    with checking('ledger / database.deletion'):
-        deletion.reconcile()
-        if not deletion.ready:
-            raise ConfigurationError('deletion admission is closed after ledger verification')
+    try:
+        with checking('ledger'):
+            try:
+                ledger = S3DeletionLedger(**asdict(config.ledger), synthetic_loopback=True)
+            except Exception:
+                # Another starter may have finished its verification during our bucket probe.
+                queue.close_admission()
+                raise
+        stack.callback(ledger.client.close)
+        stack.callback(ledger._bounded.close)
+        deletion = DeletionService(auth=auth, database=db, queue=queue, store=store, ledger=ledger,
+                                   confirmation_secret=config.keys['confirmation'])
+        with checking('ledger / database.deletion'):
+            deletion.reconcile()
+            if not deletion.ready:
+                raise ConfigurationError('deletion admission is closed after ledger verification')
+    except ConfigurationError as error:
+        raise DeletionAdmissionError(str(error)) from None
     flags = config.features
     capture = CaptureService(auth=auth, database=db, store=store, deletion=deletion, enabled=flags.capture,
                              persistent_recovery=flags.cache_recovery)
