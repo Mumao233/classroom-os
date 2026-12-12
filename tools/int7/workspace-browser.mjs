@@ -5,11 +5,11 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { offlineSave, lostAnswer } from './workspace-saves.mjs';
 import { draftExpiry, refusal } from './workspace-expiry-refusal.mjs';
-import { recoverySubmit, recoveryExport } from './workspace-recovery.mjs';
+import { recoverySubmit, recoveryExport, sharedExit } from './workspace-recovery.mjs';
 
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
-const { origin, spki, playwrightModule, email, password, output } = JSON.parse(input);
+const { origin, spki, playwrightModule, email, otherEmail, password, output } = JSON.parse(input);
 assert.match(origin, /^https:\/\/127\.0\.0\.1:\d+$/);
 const { chromium, request, expect: baseExpect } = await import(pathToFileURL(playwrightModule).href);
 const expect = baseExpect.configure({ timeout: 12_000 });
@@ -29,10 +29,10 @@ function responseFor(page, path, method) {
   return page.waitForResponse(r => r.url() === origin + prefix + path && r.request().method() === method);
 }
 
-async function signIn(page) {
+async function signIn(page, loginEmail = email) {
   await page.goto(origin + accountPath);
   await expect(page.getByRole('heading', { name: '登录课间' })).toBeVisible();
-  await page.getByLabel('邮箱', { exact: true }).fill(email);
+  await page.getByLabel('邮箱', { exact: true }).fill(loginEmail);
   await page.getByLabel('密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '继续', exact: true }).click();
   await expect(page.getByRole('button', { name: '查看设备' })).toBeVisible();
@@ -169,7 +169,7 @@ async function accountDeletion(run) {
 }
 
 const cases = { offline_save: offlineSave, lost_response: lostAnswer, draft_expiry: draftExpiry, refusal,
-  recovery_submit: recoverySubmit, recovery_export: recoveryExport, account_deletion: accountDeletion };
+  recovery_submit: recoverySubmit, recovery_export: recoveryExport, shared_exit: sharedExit, account_deletion: accountDeletion };
 const report = { passed: false, scenarios: {}, details: {} };
 const saveReport = () => writeFile(join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
 const browser = await chromium.launch({ args: ['--no-proxy-server', '--ignore-certificate-errors-spki-list=' + spki] });
@@ -213,7 +213,15 @@ try {
           await signIn(page);
           session = await readSession();
         },
-        async revokeDevice() {
+        async signInOther() {
+          const previous = session.user.id;
+          await signIn(page, otherEmail);
+          session = await readSession();
+          assert.notEqual(session.user.id, previous);
+          await trust(page, session);
+          run.doc = await seed(api, name + ' second account', seedBody);
+        },
+        async revokeDevice(confirmExit) {
           await spa(page, accountPath);
           const listDevices = page.getByRole('button', { name: '查看设备' });
           await listDevices.click();
@@ -223,7 +231,7 @@ try {
           await currentPassword(page).fill(password);
           const [response] = await Promise.all([
             page.waitForResponse(r => r.request().method() === 'POST' && /\/me\/devices\/[^/]+\/revoke$/.test(new URL(r.url()).pathname)),
-            device.getByRole('button', { name: /撤销/ }).click(),
+            device.getByRole('button', { name: /撤销/ }).click().then(confirmExit),
           ]);
           assert.ok(response.ok(), 'Device revocation');
           await expect(page.getByRole('heading', { name: '登录课间' })).toBeVisible();

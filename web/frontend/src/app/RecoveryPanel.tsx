@@ -9,6 +9,7 @@ import type { OfflineSyncRuntime } from '../sync/runtime';
 import type { CacheWrite } from '../cache/types';
 import { Button, Input, Panel, StatusBadge } from '../ui';
 import { flushSummary, rowState } from './OfflinePanel';
+import { downloadDrafts } from './draft-download';
 import styles from './AuthWorkbench.module.css';
 
 type Session = components['schemas']['SessionContext'];
@@ -28,14 +29,6 @@ const failure = (error: unknown) => {
   return '本次操作没有完成，内容仍加密保留。请联网后重试。';
 };
 
-function download(name: string, text: string) {
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = name;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
-}
 
 /** Shown on every page: an earlier sign-in left unsynced content here. Reads only this account's metadata on this browser. */
 export function LeftoverNotice({ session, accountPath, className }: { session: Session; accountPath: string; className?: string }) {
@@ -209,7 +202,7 @@ function OpenRecovery({ recovery, offline, online, busy, run, done }: {
   const exportAll = () => run(async () => {
     const { items, withheld } = await recovery.exportText();
     setSaved(false);
-    if (items.length) download(`未提交内容-${new Date().toISOString().slice(0, 10)}.md`, items.map(item => `# ${item.title}\n\n${item.text}\n`).join('\n---\n\n'));
+    if (items.length) downloadDrafts(items);
     await measure();
     return [items.length ? `已生成包含 ${items.length} 条内容的文件，请确认它已保存。` : '没有可以导出的内容。',
       withheld ? `${withheld} 条的来源已删除或无权查看，不能导出。` : ''].join('');

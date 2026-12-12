@@ -1,0 +1,209 @@
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { AuthError, type AuthClient } from '../api/auth-client';
+import { sha256 } from '../capture/ports';
+import { readExitInventory, type ExitInventory } from '../cache/exit-inventory';
+import type { components } from '../generated/openapi';
+import { exportDraftText } from '../sync/historical-recovery';
+import type { OfflineSyncRuntime } from '../sync/runtime';
+import { Button, Dialog, Input } from '../ui';
+import { readExitAudio, type ExitAudio } from './exit-audio';
+import { downloadDrafts } from './draft-download';
+import styles from './AuthWorkbench.module.css';
+
+type Session = components['schemas']['SessionContext'];
+const labels = {
+  logout: '退出当前会话', logoutAll: '退出全部会话', deleteAccount: '注销账户', changePassword: '更改密码',
+  disableMfa: '关闭双重验证', confirmMfa: '确认新验证器', revokeDevice: '撤销当前设备',
+};
+export type ExitAction = keyof typeof labels;
+export type ExitApproval = { recheck(): Promise<void>; discard?: ExitInventory };
+export const ExitWorkspace = createContext<{ runtime: OfflineSyncRuntime | null; online: boolean }>({ runtime: null, online: true });
+
+type Check = { drafts: ExitInventory | null; audio: ExitAudio | null; unsaved: boolean };
+const empty: ExitInventory = { current: 0, historical: 0, recordings: 0, currentDraftIds: [], fingerprint: '' };
+const same = (a: Check, b: Check) => a.drafts?.fingerprint === b.drafts?.fingerprint
+  && a.audio?.fingerprint === b.audio?.fingerprint && a.unsaved === b.unsaved;
+const clear = ({ drafts, audio, unsaved }: Check) => !!drafts && !drafts.current && !drafts.historical && !drafts.recordings
+  && !!audio && !audio.unsafe && !audio.elsewhere && !unsaved;
+
+async function inspect(session: Session, runtime: OfflineSyncRuntime | null, enabled: boolean): Promise<Check> {
+  let unsaved = false;
+  if (enabled && runtime) {
+    try { await runtime.awaitEditorDraftSaves(); } catch { unsaved = true; }
+  }
+  const drafts = enabled ? await readExitInventory(session.user.id, session.device_id).catch(() => null) : empty;
+  const audio = await readExitAudio(session.session_id).catch(() => null);
+  return { drafts, audio, unsaved };
+}
+
+type Props = {
+  session: Session; client: AuthClient; action: ExitAction; enabled: boolean;
+  cancel(): void; approve(approval: ExitApproval): Promise<void>; verify(): void;
+};
+
+/** Waiting for a decision must not block the auth host's cross-tab verification. */
+export function ExitReview({ session, client, action, enabled, cancel, approve, verify }: Props) {
+  const { runtime, online } = useContext(ExitWorkspace);
+  const [check, setCheck] = useState<Check | null>(null);
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState<'discard' | 'unknown' | null>(null);
+  const [exported, setExported] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [password, setPassword] = useState(''), [code, setCode] = useState('');
+  const alive = useRef(false);
+  const running = useRef(false);
+  useLayoutEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const current = () => {
+    if (!alive.current) return false;
+    if (client.holds(session)) return true;
+    cancel(); verify(); return false;
+  };
+  const read = () => inspect(session, runtime, enabled);
+  const show = (next: Check, text = '') => {
+    setCheck(next); setMessage(text); setConfirm(null); setExported(false); setSaved(false);
+  };
+  const run = async (work: () => Promise<void>, failure: string) => {
+    if (running.current || !current()) return;
+    running.current = true; setBusy(true); setMessage('');
+    try { await work(); }
+    catch { if (current()) setMessage(failure); }
+    finally { running.current = false; setBusy(false); }
+  };
+
+  // Never queue a second sign-out behind one from another tab: the cookie might by then have changed.
+  const proceed = async (expected: Check, discard = false) => {
+    const submit = async () => {
+      const latest = await read();
+      if (!current()) return;
+      if (!same(expected, latest)) { show(latest, '待处理内容已变化，请重新核对。'); return; }
+      const recheck = async () => {
+        const final = await read();
+        if (!current()) throw new AuthError('STALE_ACCOUNT');
+        if (!same(expected, final)) throw new AuthError('EXIT_CHANGED');
+      };
+      await approve({ recheck, discard: discard && expected.drafts && (expected.drafts.current || (action === 'deleteAccount' && expected.drafts.historical)) ? expected.drafts : undefined });
+    };
+    if (!navigator.locks) return submit();
+    const scope = await sha256(new TextEncoder().encode(session.session_id));
+    await navigator.locks.request('classroom-os:leave:' + scope, { ifAvailable: true }, async lock => {
+      if (!lock) { show(expected, '另一个标签页正在结束会话，请等待并重新检查。'); return; }
+      await submit();
+    });
+  };
+  // Start once per mounted intent, including under Strict Mode. Renders during an attempt never resubmit it.
+  const inspectOnce = useRef(() => void run(async () => {
+    const initial = await read();
+    if (!current()) return;
+    if (clear(initial)) {
+      try { await proceed(initial); }
+      catch { if (current()) show(initial, '暂时无法核对会话，请稍后重试。'); }
+    } else show(initial);
+  }, '暂时无法核对会话，请稍后重试。'));
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => { if (active) inspectOnce.current(); });
+    return () => { active = false; };
+  }, []);
+
+  if (!check) return <p role="status">{message || '正在检查本地内容…'}{message && <Button onClick={cancel}>取消操作</Button>}</p>;
+  const { drafts, audio, unsaved } = check;
+  const unknown = !drafts || !audio;
+  const deleting = action === 'deleteAccount';
+  const unlocked = runtime?.snapshot().unlocked;
+  const local = !!drafts?.current;
+  const blocked = !!audio?.active || !!audio?.elsewhere || unsaved;
+  const finish = (discard = false) => void run(() => proceed(check, discard), '暂时无法核对会话，尚未继续。');
+  const refresh = () => void run(async () => {
+    if (unsaved && runtime) await runtime.retryEditorDraftSaves();
+    const next = await read();
+    if (current()) show(next);
+  }, '暂时无法保存或检查，请稍后重试。');
+  const handle = (mode: 'sync' | 'export') => void run(async () => {
+    if (!runtime || !drafts) return;
+    setExported(false); setSaved(false); setConfirm(null);
+    if (!runtime.snapshot().unlocked) {
+      const secret = password, mfa = code;
+      setPassword(''); setCode('');
+      await runtime.unlock(secret, mfa || undefined);
+    }
+    const before = await read();
+    if (!current()) return;
+    if (!same(check, before)) { show(before, '内容已变化，请重新核对。'); return; }
+    if (mode === 'sync') {
+      await runtime.flush();
+      const after = await read();
+      if (!current()) return;
+      const state = runtime.snapshot();
+      const complete = state.unlocked && !state.pending.length && after.drafts?.current === 0 && !after.unsaved;
+      show(after, complete ? '本次登录的草稿队列已清空。' : '仍有未确认的草稿或冲突。请在“离线使用”中核对，或导出后处理。');
+      return;
+    }
+    const revocations = JSON.stringify(runtime.snapshot().revocations);
+    const { items, withheld } = await exportDraftText(runtime);
+    const after = await read();
+    if (!current()) return;
+    if (!same(check, after)) { show(after, '导出期间内容已变化，请重新检查。'); return; }
+    const state = runtime.snapshot();
+    const ids = new Set(items.map(item => item.id));
+    if (!state.unlocked || JSON.stringify(state.revocations) !== revocations || withheld || !items.length
+      || ids.size !== drafts.currentDraftIds.length || drafts.currentDraftIds.some(id => !ids.has(id))) {
+      setMessage('部分草稿已锁定、来源不可访问或尚未载入，无法完整导出。请重新解锁并核对。'); return;
+    }
+    downloadDrafts(items);
+    setExported(true);
+  }, mode === 'sync' ? '未能确认同步完成。请核对网络、解锁信息和队列状态。' : '导出未完成，原稿仍保留。请检查解锁信息和浏览器下载设置。');
+
+  return <Dialog open onOpenChange={open => { if (!open && !busy) cancel(); }} title="离开前检查"
+    description={`即将${labels[action]}。这里只检查本账号在这个浏览器中的内容，其他设备未检查。`}>
+    {deleting && <p role="alert">注销将立即销毁本账号所有恢复密钥。即使已同步，注销后也无法再访问。需要留存的内容请先导出。</p>}
+    {unknown && <p role="alert">无法确认{!drafts ? '本地草稿' : ''}{!drafts && !audio ? '和' : ''}{!audio ? '录音状态' : ''}。请关闭占用存储的旧标签页后重试。继续可能丢失未保存的内容。</p>}
+    {unsaved && <p role="alert">合并稿尚未写入本地，退出可能丢失。请重新检查以重试保存。</p>}
+    {drafts && local && <p>本次登录有 {drafts.current} 条未同步草稿。{unlocked ? '已解锁。' : '草稿已锁定。'}</p>}
+    {!!drafts?.historical && <p>上次登录还留下 {drafts.historical} 条草稿。要同步、导出或放弃这些内容，请取消操作，在“上次登录留下的内容”中单独验证。</p>}
+    {!!drafts?.recordings && <p>另有 {drafts.recordings} 条录音缓存记录。本次操作不会清除录音缓存，当前版本无法取回。</p>}
+    {audio?.elsewhere && <p role="alert">另一个标签页还有录音任务，请先回到该页结束采集并等待上传。</p>}
+    {audio?.unsafe && <p role="alert">{audio.active ? '采集尚未结束，请取消操作并先结束采集。' : '录音上传、停止确认或转写尚未完成。'}
+      本页有 {audio.pending} 个录音片段未确认上传。片段只在本页内存中，离开后无法恢复。请联网等待自动续传，再重新检查。</p>}
+    {clear(check) && <p>本次检查没有发现待处理内容。</p>}
+    {message && <p role="status">{message}</p>}
+    {!confirm && <>
+      {local && !runtime && <p>要解锁、同步或导出，请取消操作并前往工作区的“账号与安全”。</p>}
+      {local && runtime && <>
+        {!unlocked && <div className={styles.form}>
+          <Input label="解锁草稿用的当前密码" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} />
+          {session.user.mfa_enabled && <Input label="解锁草稿用的验证码" autoComplete="one-time-code" value={code} onChange={e => setCode(e.target.value)} />}
+        </div>}
+        {!online && <p>当前离线，无法同步或重新解锁。</p>}
+        <div className={styles.actions}>
+          <Button disabled={busy || !online || (!unlocked && !password)} onClick={() => handle('sync')}>同步本次草稿</Button>
+          <Button variant="secondary" disabled={busy || (!unlocked && (!password || !online))} onClick={() => handle('export')}>导出本次草稿</Button>
+        </div>
+        {exported && <>
+          <p>请打开下载的文件核对内容。导出不会提交到服务器，也不会自动删除原稿。</p>
+          {!drafts?.historical && !unknown && !audio?.unsafe && !blocked && <>
+            <label className={styles.check}><input type="checkbox" checked={saved} onChange={e => setSaved(e.target.checked)} />我已打开导出的文件，确认内容完整</label>
+            <Button variant="secondary" disabled={busy || !saved} onClick={() => finish(true)}>清除已导出的草稿并继续</Button>
+          </>}
+        </>}
+      </>}
+      {!blocked && !audio?.unsafe && !unknown && !deleting && !clear(check) && <p>保留后草稿在本浏览器中锁定。恢复功能开启时，可重新登录并验证身份取回。密钥从原设备最后一个会话结束起最多保留 180 天。</p>}
+      <div className={styles.actions}>
+        {clear(check) && <Button disabled={busy} onClick={() => finish()}>继续{labels[action]}</Button>}
+        {!blocked && !unknown && !clear(check) && <>
+          {!deleting && !audio?.unsafe && <Button variant="secondary" disabled={busy} onClick={() => finish()}>保留在锁定恢复区并继续</Button>}
+          {(local || deleting || audio?.unsafe) && <Button variant="danger" disabled={busy} onClick={() => setConfirm('discard')}>放弃本地内容</Button>}
+        </>}
+        {!blocked && unknown && <Button variant="danger" disabled={busy} onClick={() => setConfirm('unknown')}>仍要继续</Button>}
+        <Button variant="secondary" disabled={busy} onClick={refresh}>重新检查</Button>
+      </div>
+    </>}
+    {confirm && <>
+      <p role="alert">{confirm === 'unknown' ? '仍未查明是否有待处理内容。继续不会主动清除草稿。' :
+        (local || !!drafts?.historical) && (deleting ? '注销后会清除本账号在此浏览器中本次和过去登录的未同步草稿，无法找回。' :
+          '继续后会清除本次登录的未同步草稿，无法找回。上次登录留下的草稿仍保留。')}{audio?.unsafe && '未上传的录音将丢失。'}确定要{labels[action]}吗？</p>
+      <Button variant="danger" disabled={busy} onClick={() => finish(confirm === 'discard')}>{confirm === 'discard' ? '确认放弃并继续' : '确认风险并继续'}</Button>
+    </>}
+    <div className={styles.actions}><Button variant="ghost" disabled={busy} onClick={cancel}>取消操作</Button></div>
+  </Dialog>;
+}

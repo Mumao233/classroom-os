@@ -12,6 +12,8 @@ import { ShellSearchPalette } from '../pages/search/ShellSearchPalette';
 import { createConnectivity } from './connectivity';
 import { stopCapture, useClassroomShell } from '../features/classroom';
 import { CaptureBar } from './CaptureBar';
+import { registerExitAudio } from './exit-audio';
+import { ExitWorkspace } from './ExitReview';
 import { OFFLINE_ENABLED, OfflineNotice, OfflinePanel } from './OfflinePanel';
 import { LeftoverNotice, RecoveryPanel } from './RecoveryPanel';
 import type { OfflineSyncRuntime } from '../sync/runtime';
@@ -98,6 +100,7 @@ function Content(host: WorkspaceHost) {
   });
   const [classroom] = useState(() => captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client, api: () => apiRef.current, transport, openSource: captureInput.open, readClass, notice: captureInput.notice }) : createViewerClassroomShell(session.device_id));
   useEffect(() => () => classroom.close(), [classroom]);
+  useEffect(() => registerExitAudio(session.session_id, classroom), [session.session_id, classroom]);
   useSyncExternalStore(classroom.subscribe, classroom.version, classroom.version);
   const [revocation] = useState(() => createRevocationLedger({ client: queryClient, accountKey, api, hooks: {
     boundClassId: () => classroom.capture.bound()?.classId ?? null,
@@ -202,7 +205,7 @@ function Content(host: WorkspaceHost) {
     localRisk: null, dataSourceLabel: null, accountPath: ACCOUNT_PATH,
     classroom, revocation, adminReauth, offline,
   };
-  return <AppDataProvider value={appData}><Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>{security}{offline && <OfflinePanel runtime={offline} online={online}/>}{offline && <RecoveryPanel client={client} session={session} offline={offline} online={online}/>}</SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} /></AppDataProvider>;
+  return <AppDataProvider value={appData}><Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}><ExitWorkspace.Provider value={{ runtime: offline, online }}>{security}</ExitWorkspace.Provider>{offline && <OfflinePanel runtime={offline} online={online}/>}{offline && <RecoveryPanel client={client} session={session} offline={offline} online={online}/>}</SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} /></AppDataProvider>;
 }
 
 function Frame({ session, security, noticeToken, onVerify, offline }: { session: Session; security: ReactNode; noticeToken: number; onVerify: () => void; offline: OfflineSyncRuntime | null }) {

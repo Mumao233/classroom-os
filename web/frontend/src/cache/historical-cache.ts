@@ -1,6 +1,7 @@
 import type { AuthClient } from '../api/auth-client';
 import type { components } from '../generated/openapi';
 import { onLocalClock } from './auth-cache';
+import { accountMetadata } from './exit-inventory';
 import { DATABASE_NAME, cacheTransaction, deleteCacheRecord } from './indexed-db';
 import { TrustedCache } from './trusted-cache';
 import { CacheError, namespaceOf } from './types';
@@ -25,8 +26,7 @@ const leftoverDevice = (namespace: string, ownerId: string): string | null => {
  */
 export async function listLeftovers(ownerId: string, currentDeviceId: string, databaseName = DATABASE_NAME): Promise<Leftover[]> {
   const records = await cacheTransaction<CacheMetadata[]>(databaseName, 'readonly', (tx, done) => {
-    const prefix = JSON.stringify([ownerId]).slice(0, -1) + ',';
-    const request = tx.objectStore('metadata').index('namespace').getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+    const request = accountMetadata(tx, ownerId);
     request.onsuccess = () => done(request.result as CacheMetadata[]);
   });
   const found = new Map<string, Leftover>();

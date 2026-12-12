@@ -138,6 +138,10 @@ export class AuthClient {
   }
   /** False from the moment a session-ending request is sent until the server confirms the session again. */
   get signedIn() { return this.session !== null; }
+  holds(expected: S['SessionContext']) {
+    return this.session?.session_id === expected.session_id && this.session.user.id === expected.user.id
+      && this.session.device_id === expected.device_id;
+  }
   /**
    * The session the cookie belongs to now. `null` is the server's own answer, whatever happens afterwards.
    * A question that `wanted` no longer needs when it is answered changes nothing and gives `undefined`: the
@@ -237,16 +241,26 @@ export class AuthClient {
   }
   /** Admin callers retain the original target, body and write key until the outcome is known.
    * Each explicit call obtains a new proof with its own request key. */
-  async change(purpose: Exclude<Reauth['purpose'], `admin${string}`>, ...args: [...ChangeInput, mfa_code?: string, path?: string]): Promise<unknown>;
+  async change(purpose: Exclude<Reauth['purpose'], `admin${string}`>, ...args: [...ChangeInput, mfa_code?: string, path?: string, beforeEnd?: () => Promise<void>]): Promise<unknown>;
   async change(purpose: Reauth['purpose'], ...args: [...ChangeInput, mfa_code: string | undefined, path: string, writeKey: string]): Promise<unknown>;
-  async change(purpose: Reauth['purpose'], target: Reauth['target'], body: Record<string, unknown>, password: string, mfa_code?: string, path?: string, writeKey?: string) {
+  async change(purpose: Reauth['purpose'], target: Reauth['target'], body: Record<string, unknown>, password: string, mfa_code?: string, path?: string, final?: string | (() => Promise<void>)) {
+    const writeKey = typeof final === 'string' ? final : undefined;
+    const beforeEnd = typeof final === 'function' ? final : undefined;
+    const generation = this.generation;
     if (!path || (purpose.startsWith('admin') && !writeKey)) throw new AuthError('VALIDATION_FAILED');
-    if (['logoutAll', 'changePassword', 'confirmMfa', 'disableMfa', 'deleteAccount'].includes(purpose)
-      || (purpose === 'revokeDevice' && target.id === this.session?.device_id)) this.publishSession(null);
+    const ending = ['logoutAll', 'changePassword', 'confirmMfa', 'disableMfa', 'deleteAccount'].includes(purpose)
+      || (purpose === 'revokeDevice' && target.id === this.session?.device_id);
+    if (ending && !beforeEnd) this.publishSession(null);
     const key = writeKey ?? crypto.randomUUID();
     const writeBody = structuredClone(body);
     const operation={purpose,target,candidate_parameters:{idempotency_key:key,body:writeBody}};
     const proof=await this.request<S['ReauthResult']>('/auth/reauth',{password,...(mfa_code?{mfa_code}:{}),operation});
+    // Reauthentication can take long enough for another tab to add work. Inspect it before locking the queue.
+    if (ending && beforeEnd) {
+      await beforeEnd();
+      if (generation !== this.generation) throw new AuthError('STALE_ACCOUNT');
+      this.publishSession(null);
+    }
     // An explicit retry gets a fresh proof. The write endpoint decides how to replay its receipt.
     const method = purpose === 'adminUpdateUser' || purpose === 'adminUpdateSwitches' ? 'PATCH' : 'POST';
     return this.request<unknown>(path,writeBody,{key,reauth:proof.reauth_token,method});
