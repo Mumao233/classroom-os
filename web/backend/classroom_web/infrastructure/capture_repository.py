@@ -116,7 +116,8 @@ class PgCaptureRepository(PgMediaRepository):
             cursor = f'{payload}.{self._manifest_signature(classroom, payload)}'
         return [row['id'] for row in rows], cursor
 
-    def epoch(self, epoch_id, classroom):
+    def epoch_metadata(self, epoch_id, classroom):
+        """Locked identity and consent references. This grants no cloud media access."""
         row = self.execute("""SELECT e.*,s.hard_expire_at,s.retention_policy_version,s.manifest_sha256,
             s.microphone_consent_id,s.recovery_consent_id,s.asr_consent_id,
             s.last_local_seq,s.last_sample,s.last_monotonic_ms
@@ -125,6 +126,10 @@ class PgCaptureRepository(PgMediaRepository):
             FOR UPDATE OF e,s""", id=epoch_id, classroom=classroom).mappings().one_or_none()
         if row is None:
             raise AuthRejected('NOT_FOUND', 404)
+        return row
+
+    def epoch(self, epoch_id, classroom):
+        row = self.epoch_metadata(epoch_id, classroom)
         if row['hard_expire_at'] <= self.now():
             raise AuthRejected('GONE', 410)
         return row

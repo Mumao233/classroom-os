@@ -23,6 +23,8 @@ export interface RecordingReader extends Pick<RecordingCachePort, 'readRecording
 
 /** The encrypted path commits a chunk and its exact retry keys/range together. */
 export interface RecordingLease extends RecordingReader {
+  /** One cache instance per opt-in epoch. Revocation also ends any pending receipt window. */
+  close?(): void;
   putRecordingWithState(descriptor: Descriptor, bytes: Uint8Array, ancestry: Ancestry, fenceToken: number,
     state: Uint8Array, generation: number): Promise<void>;
   renewRecordingLease(lease: Lease): void;

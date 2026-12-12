@@ -1135,6 +1135,11 @@
           "type": "timestamptz",
           "nullable": false,
           "default": "clock_timestamp()"
+        },
+        {
+          "name": "expires_at",
+          "type": "timestamptz",
+          "nullable": true
         }
       ],
       "primary_key": [

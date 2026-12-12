@@ -150,7 +150,7 @@ export class CaptureRuntime {
   }
 
   /** At most `limit` chunks per call. One upload runs at a time, and recording goes on while the network is slow. */
-  uploadPending(limit = Infinity): Promise<void> {
+  uploadPending(limit = Infinity, beforeSend?: () => void): Promise<void> {
     const result = this.uploads.then(async () => {
       const batch = await this.serial(async () => {
         await this.cleanup();
@@ -175,7 +175,10 @@ export class CaptureRuntime {
           return { bytes, lease: state.lease, token: this.recoveryToken };
         });
         let receipt: Receipt;
-        try { receipt = await this.transport.upload(chunk, bytes, lease, token); }
+        try {
+          beforeSend?.(); // A read window or upload grant can end during IndexedDB or Web Crypto work.
+          receipt = await this.transport.upload(chunk, bytes, lease, token);
+        }
         finally { if ('reader' in this.cache) bytes.fill(0); }
         if (!matchesReceipt(chunk.descriptor, receipt)) throw new CaptureError('INVALID_DURABLE_ACK');
         await this.serial(async () => {
@@ -296,7 +299,8 @@ export class CaptureRuntime {
     });
   }
 
-  authorizeRecovery(): Promise<void> {
+  /** Each authorization for the same frozen range may issue a fresh short-lived token. */
+  authorizeRecovery(key: string = crypto.randomUUID()): Promise<string> {
     return this.serial(async () => {
       const state = this.current();
       if (!['recovery', 'stopped'].includes(state.phase) || state.nextSample === 0) throw new CaptureError('RECOVERY_NOT_REQUIRED');
@@ -312,12 +316,13 @@ export class CaptureRuntime {
       }
       const grant = await this.transport.recover(state.lease.class_session_id, { capture_epoch_id: state.lease.capture_epoch_id,
         known_last_seq: state.nextSeq - 1, known_last_sample: state.nextSample,
-        manifest_sha256: await this.manifestHash(), confirm_retired_epoch: true }, crypto.randomUUID());
+        manifest_sha256: await this.manifestHash(), confirm_retired_epoch: true }, key);
       if (grant.asr_authorized !== false || grant.manifest?.capture_epoch_id !== state.lease.capture_epoch_id
         || !grant.recovery_upload_token || ('reader' in this.cache && (!grant.manifest.sealed
         || grant.manifest.class_session_id !== state.lease.class_session_id || grant.manifest.expected_last_seq !== state.nextSeq - 1)))
         throw new CaptureError('INVALID_RECOVERY_GRANT');
       this.recoveryToken = grant.recovery_upload_token;
+      return grant.expires_at;
     });
   }
 }

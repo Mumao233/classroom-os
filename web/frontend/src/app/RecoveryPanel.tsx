@@ -7,6 +7,7 @@ import { HistoricalRecovery, listLeftovers, listRecoverableKeys, removeLeftover 
 import type { Leftover, RecoverableKey, RecoveryOutcome } from '../sync/historical-recovery';
 import type { OfflineSyncRuntime } from '../sync/runtime';
 import type { CacheWrite } from '../cache/types';
+import { listRecordings } from '../cache/recording-pool';
 import { Button, Input, Panel, StatusBadge } from '../ui';
 import { flushSummary, rowState } from './OfflinePanel';
 import { downloadDrafts } from './draft-download';
@@ -33,20 +34,26 @@ const failure = (error: unknown) => {
 /** Shown on every page: an earlier sign-in left unsynced content here. Reads only this account's metadata on this browser. */
 export function LeftoverNotice({ session, accountPath, className }: { session: Session; accountPath: string; className?: string }) {
   const [items, setItems] = useState(0);
+  const [audio, setAudio] = useState(false);
   const owner = session.user.id, device = session.device_id;
   // Counted again on every page change, so it goes once the content was handled. The account page shows the list itself.
   const { pathname } = useLocation();
   useEffect(() => {
     let active = true;
     setItems(0);
+    setAudio(false);
     if (pathname === accountPath) return;
-    void listLeftovers(owner, device).then(found => { if (active) setItems(found.reduce((sum, value) => sum + value.items, 0)); }, () => undefined);
+    void listLeftovers(owner, device).then(found => {
+      if (active) setItems(found.filter(row => row.scope !== 'recording_recovery').reduce((sum, value) => sum + value.items, 0));
+    }, () => undefined);
+    void listRecordings(owner).then(found => { if (active) setAudio(found.length > 0); }, () => undefined);
     return () => { active = false; };
   }, [owner, device, pathname, accountPath]);
-  if (!items) return null;
+  if (!items && !audio) return null;
   return <div className={className} role="status">
-    <p>上次登录在这个浏览器里留下 {items} 条未提交的内容，已加密保留。<Link to={accountPath}>前往处理</Link></p>
-    <Button variant="ghost" onClick={() => setItems(0)}>知道了</Button>
+    <p>{items > 0 && <>上次登录在这个浏览器里留下 {items} 条未提交的内容，已加密保留。</>}
+      {audio && '本浏览器有未确认上传的录音。请在停录或租约失效后 7 天内补传或导出。'}<Link to={accountPath}>前往处理</Link></p>
+    <Button variant="ghost" onClick={() => { setItems(0); setAudio(false); }}>知道了</Button>
   </div>;
 }
 
@@ -71,7 +78,7 @@ export function RecoveryPanel({ client, session, offline, online }: { client: Au
       disabled = true;
     }
     return { disabled, entries: keys.map(key => ({ key, local: local.find(value => value.keyId === key.key_id && value.deviceId === key.source_device_id) ?? null })),
-      orphans: local.filter(value => !keys.some(key => key.key_id === value.keyId)) };
+      orphans: local.filter(value => value.scope === 'drafts' && !keys.some(key => key.key_id === value.keyId)) };
   }, [client, owner, device]);
   useEffect(() => {
     if (!online) return;
@@ -156,7 +163,7 @@ export function RecoveryPanel({ client, session, offline, online }: { client: Au
             <p>登录于 {date(key.superseded_at)} 结束。{date(key.destroy_at)} 之后无法再恢复。</p>
             {key.requires_new_login && <p>需要先退出并重新登录一次，才能取回。</p>}
             {!local && <p>内容不在这个浏览器里。请在当时使用的浏览器登录后处理；如果不再需要，可以在这里放弃。</p>}
-            {local && key.scope !== 'drafts' && <p>录音恢复尚未开放，内容仍加密保留。</p>}
+            {local && key.scope === 'recording_recovery' && <p>请在“待上传录音”中单独验证，补传或导出片段。</p>}
           </div>
           {!opened && !key.requires_new_login && local && key.scope === 'drafts' && <Button disabled={!ready} onClick={open({ key, local })}>打开</Button>}
           {!opened && !key.requires_new_login && !local && (giveUp === key.key_id

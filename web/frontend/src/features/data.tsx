@@ -33,6 +33,8 @@ export type AppData = {
   revocation?: RevocationLedger;
   /** INT-7: this session's offline runtime (learning cache and draft queue); absent where offline use is off. */
   offline?: OfflineSyncRuntime | null;
+  /** Session-bound check before acquiring an optional persistent capture. */
+  checkRecordingSpace?: () => Promise<void>;
   /** PR-11b: purpose-bound reauthentication for admin writes; absent means admin writes are unavailable. */
   adminReauth?: AdminReauthPort;
   /**

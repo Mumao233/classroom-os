@@ -1,9 +1,12 @@
 """INT-7b-3: opt-in, real PostgreSQL policy, synthetic PCM and private object store."""
+from base64 import b64decode
 from datetime import timedelta
 import json
 from secrets import compare_digest, token_bytes
+import time
 from uuid import uuid4
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi.testclient import TestClient
 import pytest
 import sqlalchemy as sa
@@ -17,7 +20,7 @@ from classroom_web.infrastructure.cache_key_repository import PgCacheKeyReposito
 from deletion_support import auth, d, deploy, pg, services, one
 from test_authentication import BASE, post
 from test_cache_keys import ROOT, reauthorized, request_body, unlock
-from test_capture_recovery import acquire, acquire_body, capture, command, headers, prepare, put
+from test_capture_recovery import CONTENT, acquire, acquire_body, capture, command, headers, prepare, put
 from test_deletion_lifecycle import delete
 from test_int7b_cache_migration import seed_key
 from test_int7b_cache_recovery import (
@@ -225,6 +228,39 @@ def test_expired_lease_bounds_unlock_grants_and_notices_even_without_logout(reco
     assert one(m, """SELECT count(*) AS n FROM notifications WHERE message_code='CACHE_KEY_RECOVERY_DUE'
               AND object_id=:id""", id=key['key_id'])['n'] == 1
     assert history(m)['items'] == []
+
+
+def test_cloud_cutoff_preserves_local_export_but_never_upload_or_deleted_audio(recording):
+    m = recording
+    with m.pg.admin.begin() as c:
+        c.execute(sa.text("""INSERT INTO retention_policies(version,media_kind,max_lifetime,approval_reference,synthetic)
+            VALUES('synthetic-local-only','audio_chunk',interval '5 seconds','VMware expiry fixture',true)"""))
+        c.execute(sa.text("UPDATE capture_policy SET retention_policy_version='synthetic-local-only'"))
+    source = m.session['device_id']
+    lease = acquire(m, persistent_recovery=True)
+    key = issue(m, lease)
+    aad, nonce = lease['capture_epoch_id'].encode(), token_bytes(12)
+    encrypted = AESGCM(b64decode(key['key_material_b64'])).encrypt(nonce, CONTENT, aad)
+    deadline = stop(m, lease) + timedelta(hours=168)
+    # Wait on the real database deadline without mutating immutable capture state.
+    remaining = one(m, """SELECT extract(epoch FROM hard_expire_at-clock_timestamp()) AS seconds
+        FROM capture_epoch_state WHERE epoch_id=:id""", id=lease['capture_epoch_id'])['seconds']
+    time.sleep(max(0, float(remaining)) + 0.05)
+    assert_error(upload_grant(m, lease), 410, 'GONE')
+    local = issue(m, lease)
+    assert instant(local['recording_destroy_at']) == deadline
+    assert AESGCM(b64decode(local['key_material_b64'])).decrypt(nonce, encrypted, aad) == CONTENT
+    logout(m)
+    fresh_login(m)
+    m.ctx = BrowserContext(session=m.client.cookies.get('__Host-classroom_session'), csrf=m.session['csrf_token'])
+    body = dict(recovery_body(m, source, key['key_id']), scope='recording_recovery',
+                class_session_id=str(m.classroom.id), capture_epoch_id=lease['capture_epoch_id'])
+    result = recover(m, body)
+    assert result.status_code == 200
+    assert AESGCM(b64decode(result.json()['key_material_b64'])).decrypt(nonce, encrypted, aad) == CONTENT
+    assert_error(upload_grant(m, lease), 410, 'GONE')
+    delete(m, 'audio', m.classroom.id)
+    assert_error(recover(m, body), 410, 'GONE')
 
 
 @pytest.mark.parametrize('closed', [False, True])

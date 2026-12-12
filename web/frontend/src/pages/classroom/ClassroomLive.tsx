@@ -116,6 +116,13 @@ export function ClassroomLive() {
 
   const run = async (action: () => Promise<void>) => { setBusy(true); setNotice(null); try { await action(); } catch (error) { setNotice({ tone: 'danger', text: describeError(error) }); } finally { setBusy(false); } };
   const start = (consent: CaptureConsent, takeover: string | null) => run(async () => {
+    if (consent.localRecording && !unconfirmed) {
+      try { await app.checkRecordingSpace!(); }
+      catch {
+        setNotice({ tone: 'danger', text: '无法确认至少有 300 MB 可用录音空间。请检查浏览器存储权限和剩余空间，或取消勾选加密保留。' });
+        return;
+      }
+    }
     try { await startCapture(app.api, shell, classId, consent, () => crypto.randomUUID(), takeover); setOccupied(null); setReopened(false); }
     catch (error) { setOccupied(error instanceof ApiClientError && error.code === 'LEASE_CONFLICT' ? error.conflictId : null); throw error; }
     finally { void invalidate(); }
@@ -163,6 +170,10 @@ export function ClassroomLive() {
       <FlowStrip flows={flows} />
     </header>
     <DataSourceNote />
+    {bound?.classId === classId && !revoked && bound.localRecording === 'encrypted' && <p className={styles.small} role="status">待上传录音已启用本机加密。停止后可在“账号与安全”补传或导出。</p>}
+    {bound?.classId === classId && !revoked && bound.localRecording === 'memory' && bound.active && <p className={styles.small}>待上传录音只保存在本页内存，关闭页面后无法取回。</p>}
+    {bound?.classId === classId && !revoked && (bound.localRecording === 'failed' || bound.localRecording === 'quota') &&
+      <p className={styles.bannerDanger} role="alert">{bound.localRecording === 'quota' ? '录音空间不足，已停止采集。' : '录音授权或写入未完成，采集已中断。'}已加密的片段仍保留。请结束本次采集后，前往“账号与安全”检查。</p>}
     {session.isError && !revoked && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div><strong>课堂状态刷新失败</strong>：{describeError(session.error)} 以下为上次读取的内容。</div></div>}
     {!app.online && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div><strong>当前离线</strong>：已加载的字幕可以继续阅读；开始采集、AI 请求和上传图片已停用。</div></div>}
     {otherActive && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="other-capture"><div>另一节课堂正在采集。同一时间只能采集一节课堂。<Link to={`/classrooms/${otherActive.classId}/live`}>返回正在采集的课堂</Link></div></div>}
@@ -211,7 +222,7 @@ export function ClassroomLive() {
 }
 
 function Preparation({ session, courseName, blocked, busy, unconfirmed, occupied, onStart }: { session: S['ClassSession']; courseName: string | null; blocked: boolean; busy: boolean; unconfirmed: boolean; occupied: string | null; onStart: (consent: CaptureConsent, takeover: string | null) => void }) {
-  const { online, dataSourceLabel } = useAppData();
+  const { online, dataSourceLabel, checkRecordingSpace } = useAppData();
   const { captureUnavailable, captureNotice } = useClassroomShell();
   const preview = dataSourceLabel !== null;
   const quota = useQuota();
@@ -221,6 +232,10 @@ function Preparation({ session, courseName, blocked, busy, unconfirmed, occupied
   // The agreement belongs to exactly these versions: when the server publishes others, they are read again first.
   const [agreed, setAgreed] = useState<string | null>(null);
   const consent = offered !== null && agreed === JSON.stringify(offered);
+  const available = !!checkRecordingSpace && meta.data?.features.persistent_recovery === true;
+  const [selection, setSelection] = useState<string | null>(null);
+  const perClass = JSON.stringify([session.id, offered]);
+  const localRecording = available && selection === perClass;
   const [testing, setTesting] = useState(false);
   const [level, setLevel] = useState(0);
   // Sound check is local and independent: it never creates a recording, uploads or charges.
@@ -267,13 +282,18 @@ function Preparation({ session, courseName, blocked, busy, unconfirmed, occupied
       {texts ? <dl className={styles.dl} data-testid="capture-consents"><dt>麦克风</dt><dd>{texts.microphone.text}</dd><dt>录音保存与恢复</dt><dd>{texts.recovery.text}</dd><dt>语音识别</dt><dd>{texts.asr.text}</dd></dl>
         : <p className={styles.toneWarning} role="status">{meta.isPending ? '正在读取采集授权说明…' : meta.isError ? describeError(meta.error) : '采集授权说明尚未发布，暂时不能开始采集。'}</p>}
       <label className={styles.checkbox}><input type="checkbox" checked={consent} disabled={offered === null} onChange={event => setAgreed(event.target.checked ? JSON.stringify(offered) : null)} /><span>我已了解以上用途和原音 7 天保存期限，同意开始采集</span></label>
+      {available && <>
+        <label className={styles.checkbox}><input type="checkbox" checked={localRecording} disabled={!offered || busy || unconfirmed}
+          onChange={event => setSelection(event.target.checked ? perClass : null)}/><span>加密保留本次待传录音</span></label>
+        <p className={styles.small}>可选，无需信任设备。仅保存在此浏览器，每次开始或继续都需要验证。解密限 30 分钟，录音期间可继续加密写入。停止或租约失效后最多保留 7 天。未勾选时，关闭页面会丢失未传片段。</p>
+      </>}
     </div>
     {unconfirmed && <p className={styles.toneWarning} role="status" data-testid="start-unconfirmed">上一次开始没有收到服务端的答复，可能已经生效。再次确认会取回同一次采集，不会另外开始。</p>}
-    {occupied !== null && !unconfirmed && <label className={styles.checkbox} data-testid="takeover"><input type="checkbox" checked={confirmed} onChange={event => setTakeover(event.target.checked ? occupied : null)} /><span>账号中另一次采集还没有结束，可能在其他设备上，或页面被意外关闭。结束那次采集，改在本页采集。那次还没有上传的录音只能在原页面补传。</span></label>}
+    {occupied !== null && !unconfirmed && <label className={styles.checkbox} data-testid="takeover"><input type="checkbox" checked={confirmed} onChange={event => setTakeover(event.target.checked ? occupied : null)} /><span>账号中另一次采集还没有结束，可能在其他设备上，或页面被意外关闭。结束那次采集，改在本页采集。已加密的片段可在原浏览器的“账号与安全”中处理，仅保存在内存的片段需在原页面处理。</span></label>}
     {blocked && <p className={styles.toneWarning}>另一节课堂正在采集，请先结束那节课堂。</p>}
     {captureNotice && <p className={styles.small} role="note">{captureNotice}</p>}
     {captureUnavailable && <p className={styles.toneWarning} role="status">{captureUnavailable}</p>}
-    <div className={styles.row}><button type="button" className={styles.button} disabled={!canStart || offered === null} onClick={() => { if (offered) onStart(offered, occupied); }}><IconPlayerPlay size={17} aria-hidden="true" /> {busy ? '正在开始…' : unconfirmed ? '再次确认开始' : '开始采集'}</button>
+    <div className={styles.row}><button type="button" className={styles.button} disabled={!canStart || offered === null} onClick={() => { if (offered) onStart(localRecording ? { ...offered, localRecording } : offered, occupied); }}><IconPlayerPlay size={17} aria-hidden="true" /> {busy ? '正在开始…' : unconfirmed ? '再次确认开始' : '开始采集'}</button>
       <Link className={styles.buttonGhost} to="/classrooms">返回课堂入口</Link></div>
   </section>;
 }

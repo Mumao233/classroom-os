@@ -16,6 +16,9 @@ import { registerExitPage } from './exit-page';
 import { ExitWorkspace } from './ExitReview';
 import { OFFLINE_ENABLED, OfflineNotice, OfflinePanel } from './OfflinePanel';
 import { LeftoverNotice, RecoveryPanel } from './RecoveryPanel';
+import { useRecordingAuthorization } from './RecordingAuthorization';
+import { RecordingPanel } from './RecordingPanel';
+import { checkRecordingSpace } from '../cache/recording-pool';
 import type { OfflineSyncRuntime } from '../sync/runtime';
 import { captureInput } from './capture-source';
 import { createEventStream } from './event-stream';
@@ -98,7 +101,10 @@ function Content(host: WorkspaceHost) {
     await queryClient.cancelQueries({ queryKey, exact: true });
     return queryClient.fetchQuery({ queryKey, queryFn: ({ signal }) => apiRef.current.classSession(classId, signal), staleTime: 0 }).then(() => true, () => false);
   });
-  const [classroom] = useState(() => captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client, api: () => apiRef.current, transport, openSource: captureInput.open, readClass, notice: captureInput.notice }) : createViewerClassroomShell(session.device_id));
+  const recording = useRecordingAuthorization(client, session);
+  const [classroom] = useState(() => captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client,
+    api: () => apiRef.current, transport, openSource: captureInput.open, readClass, notice: captureInput.notice,
+    recording: OFFLINE_ENABLED ? recording.authorize : undefined }) : createViewerClassroomShell(session.device_id));
   useEffect(() => () => classroom.close(), [classroom]);
   useSyncExternalStore(classroom.subscribe, classroom.version, classroom.version);
   const [revocation] = useState(() => createRevocationLedger({ client: queryClient, accountKey, api, hooks: {
@@ -204,8 +210,17 @@ function Content(host: WorkspaceHost) {
     capture: { active: bound?.active === true, classSessionId: bound?.active ? bound.classId : null, title: null },
     localRisk: null, dataSourceLabel: null, accountPath: ACCOUNT_PATH,
     classroom, revocation, adminReauth, offline,
+    checkRecordingSpace: offline && captureInput ? () => checkRecordingSpace(session.user.id) : undefined,
   };
-  return <AppDataProvider value={appData}><Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}><ExitWorkspace.Provider value={{ runtime: offline, online }}>{security}</ExitWorkspace.Provider>{offline && <OfflinePanel runtime={offline} online={online}/>}{offline && <RecoveryPanel client={client} session={session} offline={offline} online={online}/>}</SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} /></AppDataProvider>;
+  return <AppDataProvider value={appData}>
+    {recording.dialog}
+    <Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>
+      <ExitWorkspace.Provider value={{ runtime: offline, online }}>{security}</ExitWorkspace.Provider>
+      {offline && <OfflinePanel runtime={offline} online={online}/>}
+      {offline && <RecordingPanel client={client} session={session} transport={transport}/>}
+      {offline && <RecoveryPanel client={client} session={session} offline={offline} online={online}/>}
+    </SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} />
+  </AppDataProvider>;
 }
 
 function Frame({ session, security, noticeToken, onVerify, offline }: { session: Session; security: ReactNode; noticeToken: number; onVerify: () => void; offline: OfflineSyncRuntime | null }) {

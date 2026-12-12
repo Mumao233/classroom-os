@@ -512,7 +512,9 @@ class CaptureRecordingAuthorizer:
         repo = PgCaptureRepository(tx, principal.user_id)
         policy = repo.scope(classroom)
         self.capture.require_persistent_recovery(repo)
-        epoch = repo.epoch(epoch_id, classroom)
+        # An existing envelope may still unlock local-only audio for export
+        # after cloud expiry. Uploads always use epoch() and its hard cutoff.
+        epoch = repo.epoch_metadata(epoch_id, classroom)
         if epoch['device_id'] != source_device:
             raise AuthRejected('NOT_FOUND', 404)
         if not epoch['persistent_recovery']:
@@ -520,8 +522,8 @@ class CaptureRecordingAuthorizer:
         repo.consents(epoch, policy)
         ended = repo.recording_end(epoch)
         if ended is None:
-            return None
+            return None, epoch['hard_expire_at'] > repo.now()
         deadline = ended + timedelta(hours=168)
         if deadline <= repo.now():
             raise AuthRejected('GONE', 410)
-        return deadline
+        return deadline, False

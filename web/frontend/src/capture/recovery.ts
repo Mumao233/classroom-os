@@ -1,14 +1,46 @@
 import { readCheckpoint, verifiedPcm } from './checkpoint';
-import { CaptureError, type CaptureTransport, type RecordingReader } from './ports';
+import { CaptureError, type CaptureTransport, type RecordingLease, type RecordingReader } from './ports';
 import { CaptureRuntime } from './runtime';
 
 /** An explicit recovery owns no input, live writer or transcription queue. The server must seal this exact range. */
-export async function uploadRecording(transport: CaptureTransport, cache: RecordingReader, classId: string, epochId: string): Promise<number> {
+export async function uploadRecording(transport: CaptureTransport, cache: RecordingReader & Pick<RecordingLease, 'recordingReadable'>,
+  classId: string, epochId: string, serverClockOffset?: () => number | null): Promise<number> {
   const runtime = new CaptureRuntime(transport, { reader: cache }, { classSessionId: classId, courseId: null, semesterId: null }, 1_000_000_000);
+  const key = crypto.randomUUID();
+  const assertReadable = () => {
+    if (!cache.recordingReadable(classId, epochId)) throw new CaptureError('RECORDING_LOCKED');
+  };
+  const serverTime = () => {
+    const offset = serverClockOffset?.();
+    // HTTP Date is truncated to a whole second. Use the conservative end of that second.
+    return Date.now() + (offset == null ? 0 : offset + 1000);
+  };
+  let expiresAt = 0, deadline = 0, renewWithin = 0;
+  const remaining = () => {
+    assertReadable();
+    const ms = Math.min(expiresAt - serverTime(), deadline - performance.now());
+    if (!Number.isFinite(ms)) throw new CaptureError('INVALID_RECOVERY_GRANT');
+    if (ms <= 0) throw new CaptureError('RECOVERY_AUTHORIZATION_EXPIRED');
+    return ms;
+  };
+  const authorize = async () => {
+    assertReadable();
+    const previous = expiresAt;
+    expiresAt = Date.parse(await runtime.authorizeRecovery(key));
+    deadline = performance.now() + expiresAt - serverTime();
+    const lifetime = remaining();
+    // Allow time for both HTTP requests. A grant capped by the same session/retention end cannot extend again.
+    renewWithin = expiresAt > previous ? Math.min(10_000, lifetime / 2) : 0;
+  };
+  assertReadable();
   await runtime.restore(classId, epochId);
   const count = runtime.pendingCount();
-  await runtime.authorizeRecovery();
-  await runtime.uploadPending();
+  await authorize();
+  while (runtime.pendingCount()) {
+    if (remaining() <= renewWithin) await authorize();
+    // Only a still-valid grant is renewed. Any refusal or expiry stops this action and preserves the pending bytes.
+    await runtime.uploadPending(1, remaining);
+  }
   return count;
 }
 

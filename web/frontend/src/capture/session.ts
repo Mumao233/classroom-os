@@ -77,6 +77,7 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     epoch.abandoned = true;
     epoch.authorization.abort();
     endWriting(epoch);
+    epoch.recording?.close?.();
     epoch.runtime?.clearLiveAudio();
   }
   function failedStorage(epoch: Epoch, error: unknown) {
@@ -114,7 +115,7 @@ export function createCaptureSession(options: CaptureSessionOptions) {
             options.recording(lease, signal),
             new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), { once: true })),
           ]);
-          if (signal.aborted || epoch.abandoned || epoch.phase !== 'recording') return;
+          if (signal.aborted || epoch.abandoned || epoch.phase !== 'recording') { recording?.close?.(); return; }
           epoch.recording = recording;
           if (recording && options.recordingAncestry) {
             ancestry = await options.recordingAncestry(classroom, signal);
@@ -140,6 +141,11 @@ export function createCaptureSession(options: CaptureSessionOptions) {
           catch (error) {
             epoch.broken = true;
             if (epoch.recording) failedStorage(epoch, error);
+            if (!epoch.abandoned && epoch === current() && epoch.phase === 'recording') {
+              inputFailed = true;
+              // Closing the worklet drains its outstanding append. Queue the close without awaiting it here.
+              pauseInput(epoch, 'paused');
+            }
           }
           changed();
         });
@@ -266,7 +272,12 @@ export function createCaptureSession(options: CaptureSessionOptions) {
       if (pending(epoch) >= left) break;
     }
     // A finished earlier epoch has nothing left to send.
-    epochs = epochs.filter(epoch => epoch === current() || epoch.transcription.blocked() !== null || (!epoch.abandoned && (epoch.settling > 0 || pending(epoch) > 0 || !epoch.transcription.done())));
+    epochs = epochs.filter(epoch => {
+      const keep = epoch === current() || epoch.transcription.blocked() !== null
+        || (!epoch.abandoned && (epoch.settling > 0 || pending(epoch) > 0 || !epoch.transcription.done()));
+      if (!keep) epoch.recording?.close?.();
+      return keep;
+    });
   }
   async function transcribe() {
     for (const epoch of epochs) {

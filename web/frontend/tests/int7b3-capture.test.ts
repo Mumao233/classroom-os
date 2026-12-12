@@ -74,12 +74,12 @@ async function recorder() {
 }
 function input(recording: AuthorizeRecording, stepMs = 60000) {
   const server = remote();
-  const audio = { append: (async () => undefined) as Parameters<CaptureSource>[0], opened: 0, closed: 0 };
+  const audio = { append: (async () => undefined) as Parameters<CaptureSource>[0], opened: 0, closed: 0, draining: Promise.resolve() };
   const session = createCaptureSession({ transport: server.transport, transcription: { create: vi.fn(), read: vi.fn() },
     openSource: async append => {
       audio.opened++; audio.append = append;
-      return { failed: () => false, stop: async () => { audio.closed++; } };
-    }, recording, stepMs });
+      return { failed: () => false, stop: async () => { audio.closed++; await audio.draining; } };
+    }, recording, stepMs, now: Date.now });
   cleanup.push(session.close);
   return { audio, session, ...server };
 }
@@ -146,11 +146,35 @@ describe('INT-7b-3 live recording', () => {
     const checkpoint = state.checkpoint;
     state.quota = true;
     await audio.append(pcm(2));
-    await vi.waitFor(() => expect(audio.closed).toBe(1));
+    await session.settled(0);
+    expect(audio.closed).toBe(1);
     expect(session.snapshot()).toMatchObject({ localRecording: 'quota', capture: 'failed', lastSample: 16000 });
     expect(state.writable).toBe(false);
     expect(state.checkpoint).toBe(checkpoint);
     expect([...chunks.keys()]).toEqual([0]);
+  });
+
+  it('closes on a failed append while renewal hangs, even when worklet close drains that very append', async () => {
+    vi.useFakeTimers();
+    const { cache, state } = store();
+    const { session, audio, transport } = input(async () => cache, 15_000);
+    const held = lease();
+    let release!: (lease: Lease) => void;
+    transport.command = vi.fn(() => new Promise<Lease>(resolve => { release = resolve; }));
+    session.start(room, held, 'asr', true);
+    await session.settled(0);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(transport.command).toHaveBeenCalledTimes(1);
+    state.quota = true;
+    audio.draining = audio.append(pcm());
+    await audio.draining;
+    await session.settled(0);
+    expect(audio.closed).toBe(1);
+    expect(state.writable).toBe(false);
+    release(held);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cache.renewRecordingLease).toHaveBeenCalledTimes(1);
+    expect(session.snapshot()).toMatchObject({ localRecording: 'quota', capture: 'failed', lastSample: 0 });
   });
 
   it('uploads live audio after the read deadline without re-reading a locked backlog', async () => {
@@ -174,6 +198,61 @@ describe('INT-7b-3 live recording', () => {
 });
 
 describe('INT-7b-3 explicit recovery', () => {
+  it('renews before short grants expire despite device clock skew, preserving both the scope and all keys', async () => {
+    vi.useFakeTimers();
+    const r = await recorder();
+    for (let seq = 0; seq < 5; seq++) await r.runtime.append(pcm(seq));
+    const pending = r.runtime.snapshot()!.pending;
+    const offset = 3 * 60 * 60_000;
+    const issue = r.recover.getMockImplementation()!;
+    let grants = 0;
+    r.recover.mockImplementation(async (...args) => ({ ...await issue(...args),
+      recovery_upload_token: `short-${++grants}`, expires_at: new Date(Date.now() + offset + 30_000).toISOString() }));
+    r.upload.mockImplementation(async chunk => {
+      vi.advanceTimersByTime(11_000);
+      return durable(chunk);
+    });
+    await expect(uploadRecording(r.transport, r.cache, room, r.epoch, () => offset)).resolves.toBe(5);
+    expect(r.recover.mock.calls).toHaveLength(3);
+    for (const call of r.recover.mock.calls) expect(call).toEqual(r.recover.mock.calls[0]);
+    expect(r.upload.mock.calls.map(call => call[0])).toEqual(pending);
+    expect(r.upload.mock.calls.map(call => call[3])).toEqual(['short-1', 'short-1', 'short-2', 'short-2', 'short-3']);
+    expect(r.state.checkpoint).toBeNull();
+  });
+
+  it.each(['refused', 'expired', 'locked'] as const)('stops a %s recovery without replaying or removing unconfirmed chunks', async reason => {
+    vi.useFakeTimers();
+    const r = await recorder();
+    await r.runtime.append(pcm());
+    await r.runtime.append(pcm(2));
+    r.recover.mockImplementationOnce(r.recover.getMockImplementation()!).mockRejectedValueOnce(new CaptureError('FORBIDDEN'));
+    r.upload.mockImplementation(async chunk => {
+      vi.advanceTimersByTime(reason === 'expired' ? 60_000 : 52_000);
+      if (reason === 'locked') r.state.readable = false;
+      return durable(chunk);
+    });
+    const expected = { refused: 'FORBIDDEN', expired: 'RECOVERY_AUTHORIZATION_EXPIRED', locked: 'RECORDING_LOCKED' };
+    await expect(uploadRecording(r.transport, r.cache, room, r.epoch)).rejects.toThrow(expected[reason]);
+    expect(r.recover).toHaveBeenCalledTimes(reason === 'refused' ? 2 : 1);
+    expect(r.upload).toHaveBeenCalledTimes(1);
+    expect([...r.chunks.keys()]).toEqual([1]);
+    expect(r.state.checkpoint).not.toBeNull();
+  });
+
+  it('checks the deadline again after a slow local read before sending plaintext', async () => {
+    vi.useFakeTimers();
+    const r = await recorder();
+    await r.runtime.append(pcm());
+    vi.mocked(r.cache.readRecording).mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(60_000);
+      return pcm();
+    });
+    await expect(uploadRecording(r.transport, r.cache, room, r.epoch)).rejects.toThrow('RECOVERY_AUTHORIZATION_EXPIRED');
+    expect(r.recover).toHaveBeenCalledTimes(1);
+    expect(r.upload).not.toHaveBeenCalled();
+    expect([...r.chunks.keys()]).toEqual([0]);
+  });
+
   it('requires a retired epoch, preserves retry keys and ignores an incorrect ACK after reload', async () => {
     const r = await recorder();
     await r.runtime.append(pcm());

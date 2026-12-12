@@ -119,12 +119,13 @@ class CacheKeyService:
                              reauth_hash=proof["reauth_hash"], commitment=proof["commitment"])
         with self.repository.transaction(principal) as tx:
             deadline = None
+            allow_create = True
             if recording:
                 tx.catalog.readable_class_session(classroom, share=False)
                 if not self.recovery_enabled or self.recording_authorizer is None:
                     raise AuthRejected("SERVICE_DISABLED", 503)
                 source = canonical_uuid(body["source_device_id"]) if recovery else principal.device_id
-                deadline = self.recording_authorizer.authorize(tx, principal, classroom, epoch, source)
+                deadline, allow_create = self.recording_authorizer.authorize(tx, principal, classroom, epoch, source)
             grant = self.repository.call(tx.connection, "recover" if recovery else "unlock", principal, authorization)
             expires = datetime.fromisoformat(grant["expires_at"].replace("Z", "+00:00"))
             if recovery:
@@ -134,7 +135,7 @@ class CacheKeyService:
                 metadata = dict(id=uuid4(), owner_id=principal.user_id, device_id=principal.device_id,
                                 purpose=SCOPES[body["scope"]], class_session_id=classroom,
                                 capture_epoch_id=epoch, key_version=body["key_epoch"])
-                row = self.repository.get_or_create(tx.connection, metadata, self.crypto, allow_create=deadline is None)
+                row = self.repository.get_or_create(tx.connection, metadata, self.crypto, allow_create=allow_create)
                 if recording and row["destroyed_at"] is not None:
                     raise AuthRejected("GONE", 410)
                 if row["revoked_at"] is not None or row["superseded_at"] is not None or row["wrapped_dek"] is None:
