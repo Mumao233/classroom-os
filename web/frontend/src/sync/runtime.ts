@@ -40,6 +40,8 @@ export interface SyncCache extends EventTarget {
   unlockedScopes?(): Array<{ scope: string; classSessionId: string | null; expiresAt: number }>;
   /** Closes one purpose's window and leaves the others open (TrustedCache provides it). */
   closeScope?(scope: 'drafts' | 'learning'): void;
+  /** Metadata of the retained learning records, no plaintext (TrustedCache provides it). */
+  learningHeaders?(): Promise<CacheWrite[]>;
 }
 
 export class SyncError extends Error {
@@ -52,6 +54,8 @@ const object = (value: unknown): value is Record<string, unknown> => typeof valu
 const uuid = (value: unknown): value is string => typeof value === 'string' && /^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(value);
 /** A positive safe integer from the whole content revision id (a polynomial hash below 2^48), so time-ordered ids that share a prefix still differ. */
 const canonical = (id: string) => id.toLowerCase();
+/** Retained review copies whose grants an online learning unlock checks again (most recently shown first). */
+const RESTORE_LIMIT = 50;
 const contentGeneration = (id: string) => [...id.toLowerCase()].reduce((hash, char) => (hash * 31 + char.charCodeAt(0)) % 281_474_976_710_597, 7) + 1;
 const positive = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0;
 const errorCode = (error: unknown) => object(error) && typeof error.code === 'string' ? error.code : 'SYNC_FAILED';
@@ -83,6 +87,15 @@ export class OfflineSyncRuntime extends EventTarget {
   private learningEpoch = 0;
   /** Per document: advanced by a refusal, so a read that was in flight when the refusal arrived cannot grant again. */
   private documentGenerations = new Map<string, number>();
+  /** Advanced only when every purpose's authority goes (lock, or the last window closing): learning reads survive a draft expiry. */
+  private lockEpoch = 0;
+  /** Advances only when the learning window closes (expiry, lock), unlike learningEpoch, which metadata changes advance too. */
+  private learningWindow = 0;
+  /**
+   * Per document: the revisions the server's latest complete list named, and the document version it was read at.
+   * Within that version a revision outside the list is never granted again; a newer version makes the list stale.
+   */
+  private listed = new Map<string, { version: number | undefined; ids: Set<string> }>();
   /** Counts draft windows that closed on their own, so work they interrupted is not mistaken for lost authority. */
   private draftExpiries = 0;
   private defaultRevisions = new Map<string, { revision: number; contentRevisionId: string }>();
@@ -108,6 +121,8 @@ export class OfflineSyncRuntime extends EventTarget {
   private editorGenerations = new Map<string, number>();
   private readonly onLocked = () => {
     this.epoch++;
+    this.lockEpoch++;
+    this.learningWindow++;
     this.unlocked = false;
     this.scopes.clear();
     this.learningEpoch++;
@@ -125,6 +140,7 @@ export class OfflineSyncRuntime extends EventTarget {
     const detail = (event as CustomEvent<{ scope: string; classSessionId: string | null; expiresAt: number }>).detail;
     if (detail?.scope === 'learning' && this.scopes.has('learning')) {
       this.scopes.delete('learning');
+      this.learningWindow++;
       this.learningEpoch++;
     } else if (detail?.scope === 'drafts' && this.scopes.has('drafts')) {
       // Draft work in flight stops here. Server authority (verified revisions, protected documents) still
@@ -137,6 +153,15 @@ export class OfflineSyncRuntime extends EventTarget {
       this.bindings.clear();
       this.resolutionOutcomes.clear();
     } else return;
+    if (!this.scopes.size) {
+      // No purpose holds a live window: the server authority they shared goes too, as on a lock, so the next unlock
+      // checks every exact revision and protected document again.
+      this.epoch++;
+      this.lockEpoch++;
+      this.defaultRevisions.clear();
+      this.exactAuthority.clear();
+      this.protectedDocuments.clear();
+    }
     this.dispatchEvent(new CustomEvent('expired', { detail }));
     this.changed();
   };
@@ -145,6 +170,11 @@ export class OfflineSyncRuntime extends EventTarget {
     if (detail?.scope === 'learning' || detail?.scope === 'drafts') this.dispatchEvent(new CustomEvent('expiring', { detail }));
   };
   private readonly onOnline = () => { this.cache.lock(); };
+  /**
+   * The service became reachable again (also without a browser 'online' event, e.g. after the API itself was down):
+   * every offline window closes, as on reconnecting, and queued drafts wait for drafts to be unlocked online.
+   */
+  reconnected() { if (this.scopes.size) this.cache.lock(); }
 
   constructor(
     private readonly cache: SyncCache,
@@ -198,6 +228,47 @@ export class OfflineSyncRuntime extends EventTarget {
     this.defaultRevisions.delete(documentId);
     this.learningEpoch++;
     this.changed();
+  }
+
+  /**
+   * The server's complete revision list for a document it answered for: a revision it no longer lists (e.g. after one
+   * of its sources was revoked) loses its grant and its place as the default, and reads in flight for it grant nothing.
+   */
+  listedRevisions(documentId: string, revisionIds: readonly string[]) {
+    documentId = canonical(documentId);
+    const listed = new Set(revisionIds.map(canonical));
+    // Kept even when nothing was granted yet: a read already in flight for an omitted revision is refused on arrival.
+    this.listed.set(documentId, { version: this.projections.get(documentId)?.revision, ids: listed });
+    let dropped = false;
+    for (const key of [...this.exactAuthority]) {
+      const [kind, document, revision] = JSON.parse(key) as unknown[];
+      if (kind === 'revision' && document === documentId && typeof revision === 'string' && !listed.has(canonical(revision))) { this.exactAuthority.delete(key); dropped = true; }
+    }
+    const remembered = this.defaultRevisions.get(documentId);
+    if (remembered && !listed.has(canonical(remembered.contentRevisionId))) { this.defaultRevisions.delete(documentId); dropped = true; }
+    if (!dropped) return;
+    this.documentGenerations.set(documentId, this.documentGeneration(documentId) + 1);
+    this.learningEpoch++;
+    this.changed();
+  }
+
+  /** The server refused this revision: its grant and default place go, and reads of the document in flight grant nothing. */
+  private revokeRevision(documentId: string, revisionId: string) {
+    this.exactAuthority.delete(JSON.stringify(['revision', documentId, revisionId]));
+    if (this.defaultRevisions.get(documentId)?.contentRevisionId === revisionId) this.defaultRevisions.delete(documentId);
+    this.documentGenerations.set(documentId, this.documentGeneration(documentId) + 1);
+    this.changed();
+  }
+
+  /** The server's latest complete list for this document does not name this revision. */
+  private unlisted(documentId: string, revisionId: string) {
+    documentId = canonical(documentId);
+    const listed = this.listed.get(documentId);
+    if (!listed) return false;
+    // A list read at another document version (e.g. before another tab added a revision) no longer decides: the
+    // normal exact server read does.
+    if (listed.version === undefined || listed.version !== this.projections.get(documentId)?.revision) { this.listed.delete(documentId); return false; }
+    return !listed.ids.has(canonical(revisionId));
   }
 
   /** While online, grants the base an offline edit of this document will start from, so a later offline save needs no server read. */
@@ -293,6 +364,61 @@ export class OfflineSyncRuntime extends EventTarget {
       this.changed();
     } catch (error) { if (keepDrafts && errorCode(error) !== 'CURSOR_EXPIRED') this.cache.closeScope!('learning'); else this.cache.lock(); throw error; }
     finally { this.refreshInProgress = false; }
+    // Online now: the retained review copies are authorized again by fresh server reads, so they stay readable after a
+    // reload. This runs after the refresh guard is released, so polls and sends are not held up by a slow read.
+    // Fenced by the window's lifetime only: an unrelated course change seen by a poll meanwhile does not abort it.
+    const lock = this.lockEpoch, windowId = this.learningWindow;
+    await this.restoreLearningGrants(lock, windowId);
+    // Success is reported only if the window this unlock opened is still open.
+    this.learningOpen(lock, windowId);
+  }
+
+  /**
+   * The learning window open at `lock`/`windowId` is still the open one; with `learningEpoch`, learning metadata has
+   * not changed since either (as a read of cached plaintext requires).
+   */
+  private learningOpen(lock: number, windowId: number, learningEpoch?: number) {
+    if (lock !== this.lockEpoch || windowId !== this.learningWindow || (learningEpoch !== undefined && learningEpoch !== this.learningEpoch)
+      || !this.scopes.has('learning') || this.closing
+      || (this.options.identity && this.options.identity() !== this.identity)) throw new SyncError('LOCKED');
+  }
+
+  /**
+   * Re-reads from the server the exact revision of each retained review copy (most recently verified first, at most
+   * RESTORE_LIMIT): a fresh read even where a grant is still held, so a revision the server now refuses loses its grant.
+   * A copy that cannot be checked now is skipped; losing the learning window stops the restore. For a document without
+   * an adopted revision, the default is chosen as the reader chooses it: the newest personal revision, else the newest
+   * candidate, among the copies the server confirmed.
+   */
+  private async restoreLearningGrants(lock: number, windowId: number) {
+    if (!this.cache.learningHeaders) return;
+    const headers = (await this.cache.learningHeaders()).filter(header => header.objectType === 'review_document' && uuid(header.contentRevisionId)
+      && this.projections.get(header.objectId)?.object_type === 'review_document' && this.projections.get(header.objectId)?.revision === header.revision)
+      .sort((a, b) => (b.verifiedAt ?? 0) - (a.verifiedAt ?? 0)).slice(0, RESTORE_LIMIT);
+    const confirmed = new Map<string, Array<{ header: CacheWrite; revision: S['ReviewRevision'] }>>();
+    for (const header of headers) {
+      this.learningOpen(lock, windowId);
+      const documentId = canonical(header.objectId);
+      // Checked again per copy: a change seen meanwhile may have moved this document past the cached version.
+      if (this.projections.get(documentId)?.revision !== header.revision) continue;
+      const key = JSON.stringify(['revision', documentId, header.contentRevisionId]);
+      // Withdrawn first, so a refusal ends the grant rather than locking every window.
+      this.exactAuthority.delete(key);
+      let revision: S['ReviewRevision'];
+      // A definitive refusal withdraws the revision and fences reads of this document already in flight.
+      try { revision = await this.exactRevision(documentId, header.contentRevisionId!, () => this.learningOpen(lock, windowId), true); }
+      catch (error) { if (errorCode(error) === 'LOCKED') throw error; continue; }
+      confirmed.set(documentId, [...(confirmed.get(documentId) ?? []), { header, revision }]);
+    }
+    for (const [documentId, copies] of confirmed) {
+      const projection = this.projections.get(documentId);
+      if (!projection || projection.adopted_revision_id || this.defaultRevisions.has(documentId)
+        || copies.some(copy => copy.header.revision !== projection.revision)) continue;
+      const newest = (kind: string) => copies.filter(copy => copy.revision.kind === kind).sort((a, b) => Date.parse(b.revision.created_at) - Date.parse(a.revision.created_at))[0];
+      const pick = newest('personal') ?? newest('ai_candidate');
+      if (pick) this.defaultRevisions.set(documentId, { revision: pick.header.revision, contentRevisionId: pick.header.contentRevisionId! });
+    }
+    this.changed();
   }
 
   private async refreshAuthority(preserveKeys = false): Promise<void> {
@@ -544,19 +670,34 @@ export class OfflineSyncRuntime extends EventTarget {
 
   /** Online exact hydration also primes a bounded, memory-only authority grant for offline edits. */
   async readReviewRevision(documentId: string, revisionId: string): Promise<S['ReviewRevision']> {
-    this.enabled();
-    documentId = canonical(documentId);
     const epoch = this.epoch;
+    return this.exactRevision(canonical(documentId), revisionId, () => this.scoped(epoch));
+  }
+
+  /**
+   * One exact revision read from the server, granting it on success. `check` is the caller's own fence: draft work
+   * uses the draft epoch, learning work its learning window, so a draft window closing does not stop a learning read.
+   */
+  private async exactRevision(documentId: string, revisionId: string, check: () => void, withdrawOnRefusal = false): Promise<S['ReviewRevision']> {
+    this.enabled();
     const generation = this.documentGeneration(documentId);
-    this.scoped(epoch);
-    if (!uuid(revisionId) || this.projections.get(documentId)?.object_type !== 'review_document') throw new SyncError('AUTHORITY_UNAVAILABLE');
+    check();
+    if (!uuid(revisionId) || this.projections.get(documentId)?.object_type !== 'review_document' || this.unlisted(documentId, revisionId)) throw new SyncError('AUTHORITY_UNAVAILABLE');
     const key = JSON.stringify(['revision', documentId, revisionId]);
     this.protectedDocuments.add(documentId);
     let revision: S['ReviewRevision'];
     try { revision = await this.transport.reviewRevision(revisionId); }
-    catch (error) { this.scoped(epoch); this.authorizationFailure(error, key); }
-    this.scoped(epoch);
+    catch (error) {
+      check();
+      // A restore's refusal withdraws this revision only (fencing reads of it in flight), even if one of them granted
+      // it meanwhile; elsewhere a refusal of a held grant locks every window.
+      if (withdrawOnRefusal && ['NOT_FOUND', 'FORBIDDEN', 'GONE'].includes(errorCode(error))) { this.revokeRevision(documentId, revisionId); throw new SyncError('AUTHORITY_UNAVAILABLE'); }
+      this.authorizationFailure(error, key);
+    }
+    check();
     this.sameDocument(documentId, generation);
+    // A complete list that arrived meanwhile and omits this revision withdraws it.
+    if (this.unlisted(documentId, revisionId)) throw new SyncError('AUTHORITY_UNAVAILABLE');
     if (revision.id !== revisionId || canonical(revision.document_id) !== documentId || !positive(revision.revision)) throw new SyncError('INCOMPATIBLE_CLIENT');
     this.exactAuthority.add(key);
     return structuredClone(revision);
@@ -566,6 +707,15 @@ export class OfflineSyncRuntime extends EventTarget {
     this.scoped(epoch);
     if (!this.exactAuthority.has(JSON.stringify(['revision', documentId, revisionId]))) await this.readReviewRevision(documentId, revisionId);
     this.scoped(epoch);
+  }
+
+  /** Exact authority for a learning read or write, fenced by the learning window only. */
+  private async authorizeLearningRevision(documentId: string, revisionId: string, lock: number, windowId: number, learningEpoch: number) {
+    const check = () => this.learningOpen(lock, windowId, learningEpoch);
+    check();
+    if (this.unlisted(documentId, revisionId)) throw new SyncError('AUTHORITY_UNAVAILABLE');
+    if (!this.exactAuthority.has(JSON.stringify(['revision', documentId, revisionId]))) await this.exactRevision(canonical(documentId), revisionId, check);
+    check();
   }
 
   private async authorizeOperation(operation: SyncOperation, epoch: number) {
@@ -808,45 +958,54 @@ export class OfflineSyncRuntime extends EventTarget {
     } finally { bytes?.fill(0); }
   }
 
-  private learningAllowed(reference: LearningReference, epoch: number, learningEpoch: number) {
-    this.sameEpoch(epoch);
+  private learningAllowed(reference: LearningReference, lock: number, learningEpoch: number) {
+    if (lock !== this.lockEpoch || this.closing || (this.options.identity && this.options.identity() !== this.identity)) throw new SyncError('LOCKED');
     const projection = this.projections.get(reference.objectId);
     if (!this.scopes.has('learning')) throw new SyncError('LOCKED');
     if (learningEpoch !== this.learningEpoch || reference.scope !== 'learning' || !positive(reference.generation)
       || !projection || projection.object_type !== reference.objectType || projection.revision !== reference.revision
-      || (reference.objectType === 'review_document' && !uuid(reference.contentRevisionId))
+      || (reference.objectType === 'review_document' && (!uuid(reference.contentRevisionId) || this.unlisted(reference.objectId, reference.contentRevisionId!)))
       || !this.permitted(reference)) throw new SyncError('AUTHORITY_UNAVAILABLE');
   }
 
   async readLearning(reference: LearningReference): Promise<Uint8Array | null> {
     const frozen = structuredClone(reference);
-    const epoch = this.epoch;
+    // A draft window closing meanwhile does not discard this read: only a lock or learning's own change does.
+    const lock = this.lockEpoch, windowId = this.learningWindow;
     const learningEpoch = this.learningEpoch;
-    this.learningAllowed(frozen, epoch, learningEpoch);
-    if (frozen.objectType === 'review_document') await this.authorizeRevision(frozen.objectId, frozen.contentRevisionId!, epoch);
-    this.learningAllowed(frozen, epoch, learningEpoch);
+    // A refusal or withdrawal of this document's revision meanwhile (e.g. by a restore) advances its generation:
+    // the plaintext read under the old grant is then discarded, not returned.
+    const review = frozen.objectType === 'review_document', documentId = canonical(frozen.objectId);
+    const generation = review ? this.documentGeneration(documentId) : 0;
+    const current = () => {
+      this.learningAllowed(frozen, lock, learningEpoch);
+      if (review && this.documentGeneration(documentId) !== generation) throw new SyncError('AUTHORITY_UNAVAILABLE');
+    };
+    current();
+    if (review) await this.authorizeLearningRevision(frozen.objectId, frozen.contentRevisionId!, lock, windowId, learningEpoch);
+    current();
     const bytes = await this.cache.read(frozen);
-    try { this.learningAllowed(frozen, epoch, learningEpoch); return bytes; }
+    try { current(); return bytes; }
     catch (error) { bytes?.fill(0); throw error; }
   }
 
   /** The hydration port performs the existing authorized HTTP read for this exact cloud revision. */
   async cacheLearning(reference: LearningReference, hydrate: () => Promise<{ objectId: string; revision: number; contentRevisionId?: string; bytes: Uint8Array }>): Promise<void> {
     const frozen = structuredClone(reference);
-    const epoch = this.epoch;
+    const lock = this.lockEpoch, windowId = this.learningWindow;
     const learningEpoch = this.learningEpoch;
-    this.learningAllowed(frozen, epoch, learningEpoch);
-    if (frozen.objectType === 'review_document') await this.authorizeRevision(frozen.objectId, frozen.contentRevisionId!, epoch);
-    this.learningAllowed(frozen, epoch, learningEpoch);
+    this.learningAllowed(frozen, lock, learningEpoch);
+    if (frozen.objectType === 'review_document') await this.authorizeLearningRevision(frozen.objectId, frozen.contentRevisionId!, lock, windowId, learningEpoch);
+    this.learningAllowed(frozen, lock, learningEpoch);
     const hydrated = await hydrate();
-    this.learningAllowed(frozen, epoch, learningEpoch);
+    this.learningAllowed(frozen, lock, learningEpoch);
     if (hydrated.objectId !== frozen.objectId || hydrated.revision !== frozen.revision || !(hydrated.bytes instanceof Uint8Array)
       || (frozen.objectType === 'review_document' && hydrated.contentRevisionId !== frozen.contentRevisionId)) throw new SyncError('INVALID_HYDRATION');
     const bytes = new Uint8Array(hydrated.bytes);
     try {
       await this.cache.put({ scope: 'learning', objectId: frozen.objectId, revision: frozen.revision, generation: frozen.generation,
         objectType: frozen.objectType, contentRevisionId: frozen.contentRevisionId, ancestry: frozen.ancestry, verifiedAt: Date.now() }, bytes);
-      this.learningAllowed(frozen, epoch, learningEpoch);
+      this.learningAllowed(frozen, lock, learningEpoch);
     } finally { bytes.fill(0); }
   }
 

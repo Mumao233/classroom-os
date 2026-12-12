@@ -161,10 +161,22 @@ export async function refusal(run) {
     await expect(page.getByText(seedBody, { exact: true })).toHaveCount(0);
     await shot('refusal-denied');
     assert.equal(await appear.evaluate(watcher => watcher.stop()), false, 'offline copy reappeared after refusal');
+    // The forwarded answer showed the service reachable again. As on reconnecting, that closed every window.
+    await spa(account);
+    await expect(learning).toContainText('未解锁');
+    // Stable reachability: online throughout and learning unlocked, so the refusal alone must keep the copy away.
+    await context.setOffline(false);
+    await unlock('learning');
+    await spa(`/review/items/${doc.id}`);
+    await expect(page.getByRole('main').getByRole('alert')).toContainText(denial);
+    await expect(page.getByTestId('offline-copy')).toHaveCount(0);
+    await expect(page.getByText(seedBody, { exact: true })).toHaveCount(0);
+    await shot('refusal-online-denied');
     await spa(account);
     await expect(learning).toContainText('已解锁');
     return { cachedBeforeDeletion: true, classSessionId: deletion.scope_id, deletionId: deletion.id,
-      responseStatus: response.status(), errorCode: code, offlineCopyAfterRefusal: false, learningStillUnlocked: true };
+      responseStatus: response.status(), errorCode: code, offlineCopyAfterRefusal: false,
+      learningLockedByReconnect: true, onlineRefusalHidCopy: true, learningStillUnlocked: true };
   } finally {
     // This scenario owns its page and all its routes. Drain in-flight handlers
     // before releasing their DOM handle or handing off to the next scenario.

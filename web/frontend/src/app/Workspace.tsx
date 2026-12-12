@@ -186,6 +186,13 @@ function Content(host: WorkspaceHost) {
     setOffline(runtime);
     return () => { setOffline(current => current === runtime ? null : current); runtime.close(); };
   }, [client]);
+  // INT-7: the service coming back (seen by this workspace's own requests, with or without a browser 'online' event)
+  // closes every offline window, as reconnecting does. A repeated notice is harmless.
+  const wasReachable = useRef(online);
+  useEffect(() => {
+    if (online && !wasReachable.current) offline?.reconnected();
+    wasReachable.current = online;
+  }, [online, offline]);
   const adminReauth = useMemo(() => createHttpAdminReauth(api, () => session.user.role === 'admin' ? session.user.id : null), [api, session.user.role, session.user.id]);
 
   const appData: AppData = {

@@ -141,7 +141,7 @@ async function accountDeletion(run) {
     assert.equal(preview.scope_id, session.user.id);
     assert.equal(preview.class_session_count, classes.items.length);
     assert.equal(preview.media_bytes, 0);
-    await expect(page.getByText(`将删除 ${classes.items.length} 节课堂和 0 KB 媒体文件`, { exact: false })).toBeVisible();
+    await expect(page.getByText(`将停用 ${classes.items.length} 节课堂，删除 0 KB 媒体文件`, { exact: false })).toBeVisible();
     const submit = page.getByRole('button', { name: '注销账户', exact: true });
     await expect(submit).toBeDisabled();
     await page.getByLabel('我了解注销后无法恢复').check();

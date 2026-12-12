@@ -11,6 +11,18 @@ import type {
 
 const encoder = new TextEncoder();
 const scopes: CacheScope[] = ['learning', 'drafts', 'recording_recovery'];
+/** Longest offline window per purpose (TBD-03 signoff 2026-12-09: 30 minutes for drafts and learning). */
+const WINDOW_CAP_MS: Partial<Record<CacheScope, number>> = { drafts: 30 * 60_000, learning: 30 * 60_000 };
+/**
+ * When an unlocked window closes, on the monotonic clock and on this browser's wall clock. `serverExpiresAt` is the
+ * server's deadline already read on this browser's clock (AuthenticatedCache converts it with the answer's Date header),
+ * carried over as a duration from the request start; drafts and learning are also capped at 30 minutes from that start.
+ */
+export function windowDeadlines(scope: CacheScope, started: number, startedWall: number, serverExpiresAt: number) {
+  const cap = WINDOW_CAP_MS[scope] ?? Infinity;
+  const span = Math.min(serverExpiresAt - startedWall, cap);
+  return { deadline: started + span, wallDeadline: Math.min(serverExpiresAt, startedWall + cap) };
+}
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
 const equalBytes = (left: Uint8Array, right: Uint8Array) => left.length === right.length && left.every((value, index) => value === right[index]);
 const aad = (header: CacheHeader) => encoder.encode(canonicalize(header) ?? '');
@@ -246,8 +258,7 @@ export class TrustedCache extends EventTarget {
         || !grant.key_id || !grant.cache_policy_revision || !Number.isFinite(Date.parse(grant.expires_at))) throw new CacheError('INVALID_GRANT');
       key = await crypto.subtle.importKey('raw', material, 'AES-GCM', false, ['encrypt', 'decrypt']);
     } finally { material.fill(0); }
-    const wallDeadline = Date.parse(grant.expires_at);
-    const deadline = started + (wallDeadline - startedWall);
+    const { deadline, wallDeadline } = windowDeadlines(scope, started, startedWall, Date.parse(grant.expires_at));
     if (generation !== this.localGeneration || JSON.stringify(this.identity) !== JSON.stringify(identity)) throw new CacheError('STALE_OPERATION');
     if (performance.now() >= deadline || Date.now() >= wallDeadline) throw new CacheError('LOCKED');
     const latestState = await this.namespaceState(namespace);
@@ -852,6 +863,18 @@ export class TrustedCache extends EventTarget {
   }
 
   /** Routing metadata only. Revoked unique drafts remain encrypted and can be reported as restricted. */
+  /** Metadata of the learning records this identity holds (no plaintext), so their grants can be checked again online. */
+  async learningHeaders(): Promise<CacheWrite[]> {
+    const auth = this.authorized('learning', null);
+    const headers = await cacheTransaction<CacheWrite[]>(this.databaseName, 'readonly', (tx, done, fail) =>
+      this.guardNamespace(tx, auth, () => {
+        const request = tx.objectStore('metadata').index('pool').getAll([auth.namespace, 'learning']);
+        request.onsuccess = () => done((request.result as CacheMetadata[]).map(value => structuredClone(value.header)));
+      }, fail), this.trackFor(auth));
+    this.check(auth);
+    return headers;
+  }
+
   async pendingDraftReferences(): Promise<CacheWrite[]> {
     const auth = this.authorized('drafts', null);
     const references = await cacheTransaction<CacheWrite[]>(this.databaseName, 'readonly', (tx, done, fail) =>

@@ -77,7 +77,7 @@ describe('INT-7 account page',()=>{
     const AuthWorkbench=await workbench({VITE_ACCOUNT_DELETION:'enabled'});
     render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
     fireEvent.click(screen.getByRole('button',{name:'查看注销影响'}));
-    await screen.findByText(/将删除 3 节课堂和 2.5 MB 媒体文件/);
+    await screen.findByText(/将停用 3 节课堂，删除 2.5 MB 媒体文件/);
     enter('当前密码','synthetic-password');
     const erase=screen.getByRole('button',{name:'注销账户'}) as HTMLButtonElement;
     expect(erase.disabled).toBe(true);
@@ -112,7 +112,7 @@ describe('INT-7 lost erasure answer',()=>{
     }));
     const AuthWorkbench=await workbench({VITE_ACCOUNT_DELETION:'enabled'});
     render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
-    fireEvent.click(screen.getByRole('button',{name:'查看注销影响'}));await screen.findByText(/将删除 0 节课堂/);
+    fireEvent.click(screen.getByRole('button',{name:'查看注销影响'}));await screen.findByText(/将停用 0 节课堂/);
     enter('当前密码','synthetic-password');fireEvent.click(screen.getByLabelText('我了解注销后无法恢复'));
     fireEvent.click(screen.getByRole('button',{name:'注销账户'}));
     await screen.findByRole('heading',{name:'登录课间'});
@@ -194,7 +194,7 @@ describe('INT-7 review reader port',()=>{
     const {useOfflineReview}=await import('../src/features/offline-review');
     const runtime=new FakeRuntime();
     function Probe(props:{reachable:boolean;loaded:boolean}){
-      const copy=useOfflineReview(runtime as never,{documentId,document:props.loaded?doc as never:undefined,shown:props.loaded?revision as never:null,reachable:props.reachable,linkedRevision:null});
+      const copy=useOfflineReview(runtime as never,{documentId,document:props.loaded?doc as never:undefined,shown:props.loaded?revision as never:null,reachable:props.reachable,linkedRevision:null,missing:!props.loaded,listed:null} as never);
       return createElement('p',null,copy?`copy:${copy.revision.body_markdown}`:'no copy');
     }
     const {rerender}=render(createElement(Probe,{reachable:true,loaded:true}));
@@ -211,11 +211,14 @@ describe('INT-7 review reader port',()=>{
 describe('INT-7 flush summary',()=>{
   it('counts only acknowledged rows as submitted',async()=>{
     const {flushSummary}=await import('../src/app/OfflinePanel');
-    const row=(objectId:string,state='local_only')=>({reference:{objectId,operationId:objectId},state});
+    const row=(objectId:string,state='local_only',error:string|null=null)=>({reference:{objectId,operationId:objectId},state,error});
     const before={unlocked:true,pending:[row('a'),row('b'),row('c'),row('d')]};
     // 'a' was acknowledged and left the queue; the others report their own state.
-    expect(flushSummary(before,{unlocked:true,pending:[row('b','conflict'),row('c','failed'),row('d')]})).toBe('离线保存的修改：1 条已提交；1 条有冲突，请在下方处理；1 条未被接受，内容仍加密保留；1 条尚未确认，内容仍加密保留，稍后会再试。');
-    expect(flushSummary({unlocked:true,pending:[row('c')]},{unlocked:true,pending:[row('c','failed')]})).not.toMatch(/已提交/);
+    expect(flushSummary(before,{unlocked:true,pending:[row('b','conflict'),row('c','failed','VALIDATION_FAILED'),row('d')]})).toBe('离线保存的修改：1 条已提交；1 条有冲突，请在下方处理；1 条未被接受，内容仍加密保留；1 条尚未确认，内容仍加密保留，稍后会再试。');
+    expect(flushSummary({unlocked:true,pending:[row('c')]},{unlocked:true,pending:[row('c','failed','VALIDATION_FAILED')]})).not.toMatch(/已提交/);
+    // A lost answer or an unavailable receipt lookup says nothing about the server: the write awaits confirmation.
+    for (const error of [null,'RESULT_UNKNOWN','STORAGE_UNAVAILABLE','PENDING'])
+      expect(flushSummary({unlocked:true,pending:[row('e')]},{unlocked:true,pending:[row('e','failed',error)]})).toBe('离线保存的修改：1 条尚未确认，内容仍加密保留，稍后会再试。');
     // Rows cleared because drafts locked are not submissions.
     expect(flushSummary(before,{unlocked:false,pending:[]})).toMatch(/提交结果尚未确认/);
   });
@@ -232,7 +235,7 @@ describe('INT-7 reader refusal',()=>{
       revokeDocument:(id:string)=>{revoked.push(id);},
       rememberDefaultRevision:()=>undefined,cacheLearning:async()=>undefined,
     });
-    function Probe(){const copy=useOfflineReview(runtime as never,{documentId:'d',document:undefined,shown:null,reachable:false,denied:true,linkedRevision:null,openingRevisionId:null});return createElement('p',null,copy?'copy':'no copy');}
+    function Probe(){const copy=useOfflineReview(runtime as never,{documentId:'d',document:undefined,shown:null,reachable:false,denied:true,linkedRevision:null,openingRevisionId:null,missing:true,listed:null});return createElement('p',null,copy?'copy':'no copy');}
     render(createElement(Probe));
     await vi.waitFor(()=>expect(revoked).toEqual(['d']));
     expect(screen.getByText('no copy')).toBeDefined();
@@ -272,7 +275,7 @@ describe('INT-7 reader decisions',()=>{
       revokeDocument:(id:string)=>{revoked.push(id);},
       rememberDefaultRevision:()=>undefined,cacheLearning:async()=>undefined,
     });
-    function Probe(props:{denied:boolean}){const copy=useOfflineReview(runtime as never,{documentId:lower.toUpperCase(),document:undefined,shown:null,reachable:false,denied:props.denied,linkedRevision:null,openingRevisionId:null});return createElement('p',null,copy?'copy':'no copy');}
+    function Probe(props:{denied:boolean}){const copy=useOfflineReview(runtime as never,{documentId:lower.toUpperCase(),document:undefined,shown:null,reachable:false,denied:props.denied,linkedRevision:null,openingRevisionId:null,missing:true,listed:null});return createElement('p',null,copy?'copy':'no copy');}
     const {rerender}=render(createElement(Probe,{denied:false}));
     await screen.findByText('copy');
     rerender(createElement(Probe,{denied:true}));

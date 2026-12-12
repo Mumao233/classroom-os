@@ -339,9 +339,9 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
         </div>
         {TRUST_ENABLED&&<div className={styles.section}><h2>信任本设备</h2><p>信任后，草稿和学习缓存可以加密保存在本设备上。每种内容联网验证一次后，断网时最多还能继续使用 30 分钟；到期后内容仍保留在本设备上，但要联网重新验证才能打开。只在你自己的设备上信任。信任设备和同意录音是两件事。</p><p>在上方“查看设备”里找到当前设备，填写当前密码后选择“信任本设备”。</p></div>}
         {ACCOUNT_DELETION_ENABLED&&<div className={styles.section}><h2>注销账户</h2>
-          {!erasure?<><p>注销会删除这个账户的全部课程、课堂、录音和笔记，无法撤销。先查看会删除哪些内容。</p>
+          {!erasure?<><p>注销会立即撤销这个账户的全部登录和设备，此后任何人都无法再访问其中的课程、课堂、录音和笔记，无法撤销。录音等媒体文件和账户身份信息随后删除；课程和笔记的记录保持停用、无法访问，目前不会被物理删除。先查看影响范围。</p>
             <Button disabled={busy} variant="secondary" onClick={()=>void run(async()=>{setErasureAck(false);setErasure(await client().request<S['DeletionPreview']>('/me/deletion-preview'));})}>查看注销影响</Button></>
-          :<><p>将删除 {erasure.class_session_count} 节课堂和 {bytes(erasure.media_bytes)} 媒体文件。此确认在 {new Date(erasure.expires_at).toLocaleTimeString()} 前有效，过期后请重新查看。</p>
+          :<><p>将停用 {erasure.class_session_count} 节课堂，删除 {bytes(erasure.media_bytes)} 媒体文件。此确认在 {new Date(erasure.expires_at).toLocaleTimeString()} 前有效，过期后请重新查看。</p>
             <label className={styles.check}><input type="checkbox" checked={erasureAck} onChange={e=>setErasureAck(e.target.checked)}/>我了解注销后无法恢复</label>
             <div className={styles.actions}><Button disabled={busy||!password||!erasureAck} variant="danger" onClick={()=>void run(async()=>{await sensitive('deleteAccount',{confirmation_token:erasure.confirmation_token,base_revision:erasure.revision},'/me/delete');setErasure(null);if(await loggedOut()!=='other')setMessage('注销已受理，账户访问已关闭。');})}>注销账户</Button>
               <Button disabled={busy} variant="ghost" onClick={()=>{setErasure(null);setErasureAck(false);}}>取消</Button></div></>}

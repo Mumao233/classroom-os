@@ -78,8 +78,10 @@ export function ReviewReader() {
   // INT-7: keep what is shown in the encrypted learning cache; read it back when the server is away.
   // A refusal of either read counts: the server checks the revisions' source access apart from the document's.
   const denied = readerDenied([document, revisions], isTransportFailure);
+  const missing = !doc || (!shown && revisions.isError && isTransportFailure(revisions.error));
+  const listed = revisions.status === 'success' ? revisions.data.items : null;
   const offlineCopy = useOfflineReview(app.offline, { documentId, document: doc ?? undefined, shown, reachable: app.online && !document.isError,
-    denied, linkedRevision, openingRevisionId: opening?.revision.id ?? null });
+    denied, linkedRevision, openingRevisionId: opening?.revision.id ?? null, missing, listed });
 
   const understoodKey = useRef<{ fingerprint: string; key: string } | null>(null);
   const understood = useMutation({
@@ -108,7 +110,7 @@ export function ReviewReader() {
   });
 
   if (document.isPending) return <main id="main-content" className={styles.page}><p role="status" className={pages.muted}>正在读取复习资料…</p></main>;
-  if (!doc && offlineCopy) return <OfflineCopy copy={offlineCopy} />;
+  if (offlineCopy && missing) return <OfflineCopy copy={offlineCopy} />;
   if (!doc) return <main id="main-content" className={styles.page}><div className={`${pages.banner} ${pages.bannerDanger}`} role="alert"><div>{describeError(document.error)} <Link to="/review">返回复习</Link></div></div></main>;
 
   const role = shown ? revisionRole(doc, shown) : null;
@@ -375,7 +377,9 @@ function PersonalEditor({ doc, basis, fromCopy = false, onSaved, onConflict, onQ
   const app = useAppData();
   // INT-7: offline with the draft window open, a save goes to the encrypted queue and is sent after reconnecting.
   const offlineState = useOfflineState(app.offline);
-  const canQueue = !app.online && !!app.offline && offlineState?.unlocked === true;
+  // Opened on the encrypted copy, the editor only ever queues: its base was not read from the server on this page.
+  const canQueue = (fromCopy || !app.online) && !!app.offline && offlineState?.unlocked === true;
+  const queueOnly = fromCopy || !app.online;
   const invalidate = useInvalidateAccount();
   const [open, setOpen] = useState(false);
   const [body, setBody] = useDraft(doc.class_session_id, `review:${doc.id}:body`);
@@ -443,7 +447,7 @@ function PersonalEditor({ doc, basis, fromCopy = false, onSaved, onConflict, onQ
   // editor is suspended (its text stays in this page session, out of sight) until drafts are unlocked again.
   const [offlineEditing, setOfflineEditing] = useState(false);
   if (canQueue && open && !offlineEditing) setOfflineEditing(true);
-  if (app.online && offlineEditing) setOfflineEditing(false);
+  if (app.online && !fromCopy && offlineEditing) setOfflineEditing(false);
   // Also after an automatic queue closed the form: the window that allowed offline editing has ended.
   const suspended = offlineEditing && !canQueue;
   // Only a draft the user changed is saved on their behalf: text copied from the version and left as it was is no edit.
@@ -472,9 +476,9 @@ function PersonalEditor({ doc, basis, fromCopy = false, onSaved, onConflict, onQ
   const rebase = () => { setMetaRaw(JSON.stringify({ content: basis?.id ?? null, revision: doc.revision, draft: crypto.randomUUID() })); setConflicted(false); keyRef.current = null; };
   return <section className={pages.panel} aria-labelledby="personal-heading">
     <div className={pages.sectionHead}><h2 id="personal-heading">个人稿</h2>
-      {!open && <button type="button" className={pages.buttonSecondary} onClick={start} disabled={!app.online && !canQueue} data-testid="edit-personal">{body ? '继续编辑草稿' : '基于当前版本写个人稿'}</button>}</div>
+      {!open && <button type="button" className={pages.buttonSecondary} onClick={start} disabled={queueOnly && !canQueue} data-testid="edit-personal">{body ? '继续编辑草稿' : '基于当前版本写个人稿'}</button>}</div>
     {suspended && <div className={`${pages.banner} ${pages.bannerWarning}`} role="alert" data-testid="editor-suspended">离线草稿的使用时间已到，编辑已暂停。尚未存入本设备的内容仍保留在本页面会话中，联网并在账号与安全页解锁草稿后可继续编辑。</div>}
-    {open && !suspended && <form className={pages.form} style={{ maxWidth: 'none' }} onSubmit={event => { event.preventDefault(); if (canQueue) queue.mutate(); else save.mutate(); }}>
+    {open && !suspended && <form className={pages.form} style={{ maxWidth: 'none' }} onSubmit={event => { event.preventDefault(); if (canQueue) queue.mutate(); else if (!queueOnly) save.mutate(); }}>
       {/* Locked while saving, so nothing typed after submitting can be lost when the draft is cleared. */}
       <fieldset disabled={save.isPending || queue.isPending} className={pages.stack} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
       <div className={pages.field}><label htmlFor="personal-body">正文</label><textarea id="personal-body" value={body} maxLength={120000} onChange={event => setBody(event.target.value)} /></div>
@@ -485,7 +489,7 @@ function PersonalEditor({ doc, basis, fromCopy = false, onSaved, onConflict, onQ
         <div><button type="button" className={pages.buttonSecondary} onClick={rebase}>基于最新版本继续编辑</button></div></div></div>}
       {save.isError && !isConflict(save.error) && <p role="alert" className={pages.error}>{save.error instanceof ApiClientError && save.error.kind === 'network' ? '无法连接服务，草稿仍保留，联网后再保存。' : describeError(save.error)}</p>}
       {queue.isError && <p role="alert" className={pages.error}>没有存入本设备：{(queue.error as { code?: string }).code === 'LOCKED' ? '离线草稿已到期或未解锁，请联网后在账号与安全页解锁草稿。' : '请检查内容后重试，草稿仍保留在页面上。'}</p>}
-      <div className={pages.row}><button type="submit" className={pages.button} disabled={(!app.online && !canQueue) || save.isPending || queue.isPending || !body.trim()}>{save.isPending || queue.isPending ? '正在保存…' : canQueue ? '加密保存在本设备' : '保存为个人稿'}</button>
+      <div className={pages.row}><button type="submit" className={pages.button} disabled={(queueOnly && !canQueue) || save.isPending || queue.isPending || !body.trim()}>{save.isPending || queue.isPending ? '正在保存…' : canQueue ? '加密保存在本设备' : '保存为个人稿'}</button>
         <button type="button" className={pages.buttonGhost} onClick={() => setOpen(false)}>收起（保留草稿）</button></div>
     </form>}
   </section>;

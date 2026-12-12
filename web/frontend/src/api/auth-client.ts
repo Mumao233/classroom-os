@@ -56,6 +56,8 @@ export class AuthClient {
    * memory-only receiver key (for example after a reload), so the flow cannot continue here. */
   orphanedRecovery = false;
   private generation = 0;
+  /** Server clock minus this browser's clock as of the latest request's sending, from its answer's Date header (null without one). */
+  private clockOffset: number | null = null;
   private receiver?: CryptoKeyPair;
   private recovery?: Recovery;
   private session: S['SessionContext'] | null = null;
@@ -94,10 +96,16 @@ export class AuthClient {
       this.clear(); throw new AuthError('AUTH_CONTEXT_EXPIRED',401);
     }
   }
+  /** Server time minus local time as of the latest answer, so a server deadline can be read on this browser's clock. */
+  serverClockOffset(): number | null { return this.clockOffset; }
+
   async request<T>(path: string, body?: unknown, options: { key?: string; reauth?: string; method?: 'POST' | 'PATCH' } = {}): Promise<T> {
     const generation = this.generation;
     const sentCsrf = this.csrf;
     let response: Response;
+    // Taken before sending: the server stamped its Date after this, so date - sent never understates the offset, and a
+    // deadline converted with it cannot be pushed later by the time the answer spent on its way back.
+    const sent = Date.now();
     try {
       response = await this.transport.call(globalThis, '/api/web/v1' + path, { method: body === undefined ? 'GET' : options.method ?? 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         headers: body === undefined ? {} : { 'Content-Type': 'application/json', 'X-CSRF-Token': sentCsrf, 'Idempotency-Key': options.key ?? crypto.randomUUID(), ...(options.reauth ? {'X-Reauth-Token': options.reauth} : {}) },
@@ -108,6 +116,8 @@ export class AuthClient {
       throw new AuthError(body === undefined ? 'STORAGE_UNAVAILABLE' : 'RESULT_UNKNOWN');
     }
     if (generation !== this.generation) throw new AuthError('STALE_ACCOUNT');
+    const date = Date.parse(response.headers?.get?.('Date') ?? '');
+    if (Number.isFinite(date)) this.clockOffset = date - sent;
     let value: unknown;
     try { value = await response.json(); } catch {
       // Same for an unreadable body, unless the status is a definitive client rejection.
