@@ -468,7 +468,7 @@ function PersonalEditor({ doc, basis, fromCopy = false, onSaved, onConflict, onQ
     return () => { runtime.removeEventListener('expiring', save); runtime.removeEventListener('expired', save); };
   }, [app.offline, fromCopy]);
   const start = () => {
-    if (!body && basis) { setBody(basis.body_markdown); if (!note) setNote(basis.personal_note); }
+    if (!meta && !body && basis) { setBody(basis.body_markdown); if (!note) setNote(basis.personal_note); }
     if (!meta) setMetaRaw(JSON.stringify({ content: basis?.id ?? null, revision: doc.revision, draft: crypto.randomUUID() }));
     setOpen(true);
   };
@@ -481,8 +481,8 @@ function PersonalEditor({ doc, basis, fromCopy = false, onSaved, onConflict, onQ
     {open && !suspended && <form className={pages.form} style={{ maxWidth: 'none' }} onSubmit={event => { event.preventDefault(); if (canQueue) queue.mutate(); else if (!queueOnly) save.mutate(); }}>
       {/* Locked while saving, so nothing typed after submitting can be lost when the draft is cleared. */}
       <fieldset disabled={save.isPending || queue.isPending} className={pages.stack} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-      <div className={pages.field}><label htmlFor="personal-body">正文</label><textarea id="personal-body" value={body} maxLength={120000} onChange={event => setBody(event.target.value)} /></div>
-      <div className={pages.field}><label htmlFor="personal-note">备注（可选）</label><textarea id="personal-note" value={note} maxLength={12000} style={{ minHeight: 60 }} onChange={event => setNote(event.target.value)} /></div>
+      <div className={pages.field}><label htmlFor="personal-body">正文</label><textarea id="personal-body" value={body} maxLength={120000} onChange={event => setBody(event.target.value, doc.id)} /></div>
+      <div className={pages.field}><label htmlFor="personal-note">备注（可选）</label><textarea id="personal-note" value={note} maxLength={12000} style={{ minHeight: 60 }} onChange={event => setNote(event.target.value, doc.id)} /></div>
       </fieldset>
       <p className={`${pages.small} ${pages.muted}`} data-testid="draft-base">草稿基于：{meta?.content ? '开始编辑时查看的版本' : '空白'}（资料版本 {meta?.revision ?? doc.revision}）。草稿只保存在本页面会话中，离开页面再回来仍在；保存后成为新的个人版本，不覆盖采用版本和 AI 候选。</p>
       {conflicted && <div className={`${pages.banner} ${pages.bannerWarning}`} role="alert" data-testid="draft-conflict"><div className={pages.stack}><span>保存时资料已在其他地方更新，这次没有生效；提交的内容已另存在版本列表中。</span>

@@ -1,4 +1,4 @@
-"""INT-7a production workspace over loopback HTTPS in the synthetic VMware guest."""
+"""INT-7 production workspace over loopback HTTPS in the synthetic VMware guest."""
 import json
 import os
 from pathlib import Path
@@ -32,7 +32,7 @@ from classroom_web.entrypoints.runtime_static import FrontendFiles, SameOriginHe
 from classroom_web.infrastructure.billing_schema import candidate_ddl, integration_ddl
 from classroom_web.infrastructure.cache_key_crypto import CacheKeyCrypto
 from classroom_web.infrastructure.cache_key_repository import PgCacheKeyRepository
-from deletion_support import POLICY, SECRET_KEY, auth, contract, deploy, pg, services
+from deletion_support import POLICY, SECRET_KEY, auth, contract, deploy, new_user, pg, services
 from test_auth_browser import _certificate
 from test_authentication import PASSWORD
 
@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parents[4]
 FRONT = ROOT / 'web/frontend'
 BUILD = 'web-alpha-0.1.0-pr09a'
 SCENARIOS = ('offline_save', 'lost_response', 'draft_expiry', 'refusal', 'recovery_submit', 'recovery_export',
-             'account_deletion')
+             'shared_exit', 'account_deletion')
 
 
 def _workspace_app(account, deployment, origin, dist, spool):
@@ -128,6 +128,7 @@ def test_production_workspace_offline_and_account_deletion(auth, deploy, tmp_pat
     )
 
     run_id = uuid4().hex[:12]
+    other = new_user(SimpleNamespace(pg=auth.pg, a=auth))
     # guest.in.ps1 archives outputs/pr11b-backend even when the runner fails.
     output = ROOT / 'outputs/pr11b-backend/int7-workspace' / run_id
     output.mkdir(parents=True)
@@ -159,7 +160,7 @@ def test_production_workspace_offline_and_account_deletion(auth, deploy, tmp_pat
             assert meta.json()['features']['cache_recovery'] is True
             exit_code = _run_driver(
                 node, dict(origin=origin, spki=spki, playwrightModule=str(playwright), email=auth.email,
-                           password=PASSWORD, output=str(output)),
+                           otherEmail=other.email, password=PASSWORD, output=str(output)),
                 {**os.environ, 'NODE_EXTRA_CA_CERTS': str(cert)}, tmp_path / 'driver.log',
             )
         finally:

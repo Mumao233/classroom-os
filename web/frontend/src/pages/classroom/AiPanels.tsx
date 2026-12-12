@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import type { components } from '../../generated/openapi';
 import { ApiClientError, type ApiClient } from '../../api/client';
 import { describeError, useAppData, useInvalidateAccount } from '../../features/data';
-import { isDefinitiveRejection, textDigest, useClassQuestions, useDraft, useQuestion, useTasks } from '../../features/classroom';
+import { isDefinitiveRejection, textDigest, useClassQuestions, useClassroomShell, useDraft, useQuestion, useTasks } from '../../features/classroom';
 import { TASK_LABEL, TASK_STATE_LABEL, batchMembers, formatYuan, type TimedFinal } from '../../domain/classroom';
 import { Citations } from '../Citations';
 import { PlanDialog } from './PlanDialog';
@@ -19,11 +19,11 @@ type Scope = S['GenerationPlanRequest']['scope'];
 function usePlanFlow(classId: string) {
   const { api } = useAppData();
   const invalidate = useInvalidateAccount();
-  const [plan, setPlan] = useState<{ value: S['GenerationPlan']; scope: Scope } | null>(null);
+  const [plan, setPlan] = useState<{ value: S['GenerationPlan']; scope: Scope; submitted?: () => void } | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [submitted, setSubmitted] = useState<S['Task'] | null>(null);
-  const prepare = async (build: () => S['GenerationPlanRequest'] | Promise<S['GenerationPlanRequest']>) => {
+  const prepare = async (build: () => S['GenerationPlanRequest'] | Promise<S['GenerationPlanRequest']>, submitted?: () => void) => {
     setBusy(true); setError(null); setSubmitted(null);
     try {
       const request = await build();
@@ -33,11 +33,11 @@ function usePlanFlow(classId: string) {
         if (!(caught instanceof ApiClientError) || caught.status !== 409 || caught.code !== 'CONTEXT_INSUFFICIENT' || request.accept_partial_scope) throw caught;
         value = await api.createPlan(classId, { ...request, accept_partial_scope: true }, crypto.randomUUID());
       }
-      setPlan({ value, scope: request.scope });
+      setPlan({ value, scope: request.scope, submitted });
     } catch (caught) { setError(caught); } finally { setBusy(false); }
   };
   const dialog = <PlanDialog key={plan?.value.id ?? 'none'} plan={plan?.value ?? null} scope={plan?.scope ?? 'all'} onClose={() => setPlan(null)}
-    onExecuted={task => { setPlan(null); setSubmitted(task); void invalidate(); }} />;
+    onExecuted={task => { plan?.submitted?.(); setPlan(null); setSubmitted(task); void invalidate(); }} />;
   return { prepare, dialog, error, busy, submitted };
 }
 
@@ -154,17 +154,19 @@ export function ExplanationPanel({ classId, blockedReason, transcriptReason, sli
 /** Questions keep their draft across layout, focus mode and navigation; drafts are per classroom. */
 export function QaPanel({ classId, disabled, disabledReason }: { classId: string; disabled: boolean; disabledReason: string | null }) {
   const [draft, setDraft] = useDraft(classId, 'question');
+  const { drafts } = useClassroomShell();
   const flow = usePlanFlow(classId);
   const questions = useClassQuestions(classId);
   // Explanations are stored like questions; they have their own panel.
   const tasks = useTasks(classId);
   const explanations = new Set((tasks.data?.items ?? []).filter(task => task.kind === 'ai_explanation').map(task => task.id));
   const items = (questions.data?.items ?? []).filter(item => !explanations.has(item.task_id)).sort((a, b) => b.created_at.localeCompare(a.created_at));
-  const submit = () => void flow.prepare(() => ({ kind: 'ai_question', scope: 'recent120', question: draft.trim(), seen_sources: [], include_images: false, accept_partial_scope: false }));
+  const submit = () => void flow.prepare(() => ({ kind: 'ai_question', scope: 'recent120', question: draft.trim(), seen_sources: [], include_images: false, accept_partial_scope: false }),
+    () => drafts.submitted(classId, 'question', draft));
   return <div className={styles.stack}>
     <div className={styles.field}>
       <label htmlFor={`question-${classId}`}>向 AI 提问（基于最近 2 分钟的正式字幕）</label>
-      <textarea id={`question-${classId}`} value={draft} maxLength={2000} onChange={event => setDraft(event.target.value)} disabled={disabled} />
+      <textarea id={`question-${classId}`} value={draft} maxLength={2000} onChange={event => setDraft(event.target.value, event.target.value ? 'question' : undefined)} disabled={disabled} />
       <span className={styles.hint}>草稿只保存在当前页面会话中，切换布局或页面不会丢失。</span>
     </div>
     <div className={styles.row}><button type="button" className={styles.button} disabled={disabled || flow.busy || !draft.trim()} onClick={submit}>准备发送</button></div>

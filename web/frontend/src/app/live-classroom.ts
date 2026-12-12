@@ -11,6 +11,8 @@ const LAYOUT_KEY = 'classroom-layout-v1';
 const REQUEST_TIMEOUT_MS = 15_000;
 
 export type LiveClassroom = ClassroomShell & {
+  /** Metadata only, including earlier classrooms with unconfirmed audio in this page. */
+  exitAudio(): { active: boolean; pending: number; unsafe: boolean; fingerprint: string };
   /** A subtitle the server sent on this account's event stream. */
   applyTranscript(event: TranscriptPartial | TranscriptFinal): void;
   /** The class was deleted or access to it ended: stop, send nothing more and forget what was shown. */
@@ -67,6 +69,13 @@ export function createLiveClassroom(options: {
     commands.values.delete(classId);
     transcript.forget(classId);
   };
+  const exitAudio = () => {
+    const active = session.active();
+    const pending = session.pendingChunks();
+    const unsafe = active || pending > 0 || session.flushing() || session.transcriptionWaiting() || stops.values.size > 0 || commands.values.size > 0;
+    // A new chunk can replace a confirmed one without changing the total. Recheck the capture revision too.
+    return { active, pending, unsafe, fingerprint: unsafe ? [session.version(), pending, stops.values.size, commands.values.size].join(':') : '' };
+  };
   return {
     deviceId: options.deviceId,
     captureNotice: options.notice,
@@ -93,7 +102,8 @@ export function createLiveClassroom(options: {
     },
     pendingStops: stops,
     pendingCommands: commands,
-    unsafeToLeave: () => session.snapshot()?.active === true || session.pendingChunks() > 0 || session.transcriptionWaiting() || stops.values.size > 0,
+    exitAudio,
+    unsafeToLeave: () => session.active() || exitAudio().unsafe,
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     version: () => changes,
     layoutStorage: {

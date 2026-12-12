@@ -1,8 +1,8 @@
 import type { AuthClient } from '../api/auth-client';
 import type { components } from '../generated/openapi';
+import { draftExportId } from '../cache/exit-inventory';
 import { HistoricalCache, listLeftovers, removeLeftover } from '../cache/historical-cache';
 import type { RecoverableKey } from '../cache/historical-cache';
-import type { CacheWrite } from '../cache/types';
 import { AuthenticatedSyncClient } from './client';
 import type { SyncOperation } from './client';
 import { OfflineSyncRuntime, SyncError } from './runtime';
@@ -24,12 +24,33 @@ export async function listRecoverableKeys(auth: Pick<AuthClient, 'request'>): Pr
   return [...keys.values()];
 }
 
-const referenceId = (reference: CacheWrite) => JSON.stringify([reference.objectId, reference.operationId ?? null]);
-
 function describe(operation: SyncOperation): { title: string; text: string } {
   if (operation.object_type !== 'personal_revision') return { title: '修改', text: JSON.stringify(operation.payload, null, 2) };
   const { body_markdown: body, personal_note: note } = operation.payload;
   return { title: '个人稿', text: note ? `${body}\n\n## 个人补充\n\n${note}` : body };
+}
+
+/** Read only through the runtime's source-authorized draft and conflict paths, for a current or recovered key. */
+export async function exportDraftText(runtime: OfflineSyncRuntime): Promise<{ items: RecoveredText[]; withheld: number }> {
+  const before = runtime.snapshot();
+  if (!before.unlocked) throw new SyncError('LOCKED');
+  const items: RecoveredText[] = [];
+  let withheld = 0;
+  for (const reference of await runtime.draftReferencesForExport()) {
+    try { items.push({ id: draftExportId(reference), ...describe(await runtime.readDraftPayload(reference)) }); }
+    catch (error) { if (!runtime.snapshot().unlocked) throw error; withheld++; }
+  }
+  for (const entry of await runtime.listConflictDraftSources()) {
+    if (!entry.source) { withheld++; continue; }
+    for (const draft of await runtime.readConflictDrafts(entry.source)) {
+      items.push({ id: draftExportId(draft.reference), title: '未提交的合并稿', text: draft.note ? `${draft.body}\n\n## 个人补充\n\n${draft.note}` : draft.body });
+    }
+  }
+  // While later entries were being checked, an earlier source may have been withdrawn.
+  const after = runtime.snapshot();
+  if (!after.unlocked) throw new SyncError('LOCKED');
+  if (JSON.stringify(before.revocations) !== JSON.stringify(after.revocations)) throw new SyncError('AUTHORITY_UNAVAILABLE');
+  return { items, withheld };
 }
 
 /**
@@ -58,30 +79,15 @@ export class HistoricalRecovery extends OfflineSyncRuntime {
 
   /** Everything still stored and readable, as text for a file. Content the account may no longer read is only counted. */
   async exportText(): Promise<{ items: RecoveredText[]; withheld: number }> {
-    const items: RecoveredText[] = [];
-    let withheld = 0;
-    const kept: string[] = [];
-    for (const row of this.snapshot().pending) {
-      try {
-        items.push({ id: referenceId(row.reference), ...describe(await this.readDraftPayload(row.reference)) });
-        kept.push(referenceId(row.reference));
-      } catch (error) { if (!this.snapshot().unlocked) throw error; withheld++; }
-    }
-    for (const entry of await this.listConflictDraftSources()) {
-      if (!entry.source) { withheld++; continue; }
-      for (const draft of await this.readConflictDrafts(entry.source)) {
-        items.push({ id: referenceId(draft.reference), title: '未提交的合并稿', text: draft.note ? `${draft.body}\n\n## 个人补充\n\n${draft.note}` : draft.body });
-        kept.push(referenceId(draft.reference));
-      }
-    }
-    for (const id of kept) this.exported.add(id);
-    return { items, withheld };
+    const result = await exportDraftText(this);
+    for (const item of result.items) this.exported.add(item.id);
+    return result;
   }
 
   /** What is still stored under this key, and how much of it was not written to an exported file. */
   async remaining(): Promise<{ items: number; unexported: number }> {
     const references = await this.cache.pendingDraftReferences();
-    return { items: references.length, unexported: references.filter(reference => !this.exported.has(referenceId(reference))).length };
+    return { items: references.length, unexported: references.filter(reference => !this.exported.has(draftExportId(reference))).length };
   }
 
   /**

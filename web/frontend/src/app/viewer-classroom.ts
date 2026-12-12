@@ -25,6 +25,7 @@ export function createViewerClassroomShell(deviceId: string): LiveClassroom {
     },
     pendingStops: empty,
     pendingCommands: empty,
+    exitAudio: () => ({ active: false, pending: 0, unsafe: false, fingerprint: '' }),
     unsafeToLeave: () => false,
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     version: () => changes,

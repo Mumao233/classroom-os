@@ -35,7 +35,7 @@ export type CaptureSessionOptions = {
 /** One recorded epoch: its audio still being confirmed and transcribed. A resumed class has several. */
 type Epoch = {
   classId: string; consent: string; binding: Binding; runtime: CaptureRuntime; transcription: Transcription; source: Awaited<ReturnType<CaptureSource>> | null;
-  lease: Lease; grantedAt: number; broken: boolean; retryAt: number; failures: number; phase: 'recording' | 'paused' | 'closed'; durable: number[]; abandoned: boolean; settled: Promise<void>;
+  lease: Lease; grantedAt: number; broken: boolean; retryAt: number; failures: number; phase: 'recording' | 'paused' | 'closed'; durable: number[]; abandoned: boolean; settling: number; settled: Promise<void>;
 };
 /** Close to the wall clock, but never set back while the page is open. */
 export const captureClock = () => performance.timeOrigin + performance.now();
@@ -63,6 +63,7 @@ export function createCaptureSession(options: CaptureSessionOptions) {
   const timers: ReturnType<typeof setTimeout>[] = [];
   const changed = () => { version++; listeners.forEach(listener => listener()); };
   const current = () => epochs[epochs.length - 1] ?? null;
+  const active = () => { const epoch = current(); return !!epoch && epoch.phase !== 'closed' && !leaseLost; };
   const pending = (epoch: Epoch) => epoch.abandoned ? 0 : epoch.runtime.snapshot()?.pending.length ?? 0;
 
   function open(classroom: string, lease: Lease, consent: string): Epoch {
@@ -81,7 +82,7 @@ export function createCaptureSession(options: CaptureSessionOptions) {
       } };
     const runtime = new CaptureRuntime(transport, createMemoryRecordings(), { semesterId: null, courseId: null, classSessionId: classroom }, options.maxPendingBytes ?? 64_000_000);
     const epoch: Epoch = { classId: classroom, consent, grantedAt: now(), broken: false, retryAt: 0, failures: 0, binding: { captureEpochId: lease.capture_epoch_id, fenceToken: lease.fence_token, timelineOffsetMs: lease.timeline_offset_ms }, runtime, lease, source: null,
-      phase: 'recording', durable, abandoned: false, settled: Promise.resolve(), transcription };
+      phase: 'recording', durable, abandoned: false, settling: 0, settled: Promise.resolve(), transcription };
     epoch.settled = (async () => {
       try {
         // The runtime checks the lease end against this device's clock, which may be wrong: count from now instead.
@@ -107,8 +108,9 @@ export function createCaptureSession(options: CaptureSessionOptions) {
   function pauseInput(epoch: Epoch, phase: 'paused' | 'closed') {
     if (epoch.phase === 'closed') return;
     epoch.phase = phase;
-    const before = epoch.settled;
-    epoch.settled = before.then(() => halt(epoch)).then(changed);
+    // Even after the phase becomes closed, stop can still deliver the final partial second.
+    epoch.settling++;
+    epoch.settled = epoch.settled.then(() => halt(epoch)).finally(() => { epoch.settling--; changed(); });
   }
 
   async function renew(epoch: Epoch) {
@@ -179,7 +181,7 @@ export function createCaptureSession(options: CaptureSessionOptions) {
       if (pending(epoch) >= left) break;
     }
     // A finished earlier epoch has nothing left to send.
-    epochs = epochs.filter(epoch => epoch === current() || epoch.transcription.blocked() !== null || (!epoch.abandoned && (pending(epoch) > 0 || !epoch.transcription.done())));
+    epochs = epochs.filter(epoch => epoch === current() || epoch.transcription.blocked() !== null || (!epoch.abandoned && (epoch.settling > 0 || pending(epoch) > 0 || !epoch.transcription.done())));
   }
   async function transcribe() {
     for (const epoch of epochs) {
@@ -257,13 +259,15 @@ export function createCaptureSession(options: CaptureSessionOptions) {
       const own = epochs.filter(item => item.classId === classId);
       const left = own.reduce((sum, item) => sum + pending(item), 0);
       const asr = epoch.transcription.state();
-      return { classId, captureEpochId: epoch.binding.captureEpochId, fenceToken: epoch.binding.fenceToken, active: epoch.phase !== 'closed' && !leaseLost,
+      return { classId, captureEpochId: epoch.binding.captureEpochId, fenceToken: epoch.binding.fenceToken, active: active(),
         capture: inputFailed ? 'failed' : leaseLost ? 'failed' : epoch.phase === 'recording' ? 'recording' : epoch.phase === 'paused' ? 'paused' : 'ended',
         upload: left > 0 ? 'uploading' : own.some(item => item.durable.length) ? 'durable' : 'pending',
         asr: asr.asr, transcriptionStopped: asr.stopped, leaseLost, classroomRevoked: revoked, consentWithdrawn: withdrawn === classId,
         lastSeq: Math.max(0, (state?.nextSeq ?? 0) - 1), lastSample: state?.nextSample ?? 0 };
     },
     timelineOffsetMs: () => current()?.binding.timelineOffsetMs ?? 0,
+    active,
+    flushing: () => epochs.some(item => !item.abandoned && item.settling > 0),
     /** Audio of one class, or of all, that only this page holds. */
     pendingChunks: (classroom?: string) => epochs.reduce((sum, item) => sum + (classroom === undefined || item.classId === classroom ? pending(item) : 0), 0),
     /** Confirmed audio of one class, or of all, whose transcription this page still has to ask for. */

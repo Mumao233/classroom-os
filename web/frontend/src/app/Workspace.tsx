@@ -12,6 +12,8 @@ import { ShellSearchPalette } from '../pages/search/ShellSearchPalette';
 import { createConnectivity } from './connectivity';
 import { stopCapture, useClassroomShell } from '../features/classroom';
 import { CaptureBar } from './CaptureBar';
+import { registerExitPage } from './exit-page';
+import { ExitWorkspace } from './ExitReview';
 import { OFFLINE_ENABLED, OfflineNotice, OfflinePanel } from './OfflinePanel';
 import { LeftoverNotice, RecoveryPanel } from './RecoveryPanel';
 import type { OfflineSyncRuntime } from '../sync/runtime';
@@ -180,6 +182,7 @@ function Content(host: WorkspaceHost) {
   }, [online]);
   // INT-7: one offline runtime per session, kept while the user moves between pages.
   const [offline, setOffline] = useState<OfflineSyncRuntime | null>(null);
+  useEffect(() => registerExitPage(session.session_id, classroom, OFFLINE_ENABLED, offline), [session.session_id, classroom, offline]);
   useEffect(() => {
     if (!OFFLINE_ENABLED) return;
     // Signed draft outbox budget (05-SECURITY-OFFLINE, TBD-03/06): 20,000,000 bytes and 2,000 operations. Recording stays off here.
@@ -202,7 +205,7 @@ function Content(host: WorkspaceHost) {
     localRisk: null, dataSourceLabel: null, accountPath: ACCOUNT_PATH,
     classroom, revocation, adminReauth, offline,
   };
-  return <AppDataProvider value={appData}><Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>{security}{offline && <OfflinePanel runtime={offline} online={online}/>}{offline && <RecoveryPanel client={client} session={session} offline={offline} online={online}/>}</SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} /></AppDataProvider>;
+  return <AppDataProvider value={appData}><Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}><ExitWorkspace.Provider value={{ runtime: offline, online }}>{security}</ExitWorkspace.Provider>{offline && <OfflinePanel runtime={offline} online={online}/>}{offline && <RecoveryPanel client={client} session={session} offline={offline} online={online}/>}</SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} /></AppDataProvider>;
 }
 
 function Frame({ session, security, noticeToken, onVerify, offline }: { session: Session; security: ReactNode; noticeToken: number; onVerify: () => void; offline: OfflineSyncRuntime | null }) {
