@@ -1018,18 +1018,16 @@ describe('INT-7 per-purpose expiry', () => {
     await f.runtime.primeEditorBase(id(100), id(801));
     f.runtime.rememberDefaultRevision(id(100), 1, id(800));
     // A source of 800 was revoked: the fresh list still has 801 only.
-    f.runtime.listedRevisions(id(100), [id(801)]);
+    f.runtime.listedRevisions(id(100), [id(801)], Date.now());
     expect(f.runtime.reviewReference(id(100))).toBeNull();
     let reads = 0;
     const original = f.transport.reviewRevision;
     f.transport.reviewRevision = async revisionId => { reads++; return original(revisionId); };
     await f.runtime.primeEditorBase(id(100), id(801));
     expect(reads).toBe(0);
-    // Until a later list names it again, the withdrawn revision is not granted, even by a fresh read.
+    // The withdrawn revision has no grant left: only the server can grant it again, and here it refuses.
+    f.transport.reviewRevision = async () => { reads++; throw new SyncError('FORBIDDEN'); };
     await expect(f.runtime.primeEditorBase(id(100), id(800))).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
-    expect(reads).toBe(0);
-    f.runtime.listedRevisions(id(100), [id(800), id(801)]);
-    await f.runtime.primeEditorBase(id(100), id(800));
     expect(reads).toBe(1);
   });
 
@@ -1041,7 +1039,7 @@ describe('INT-7 per-purpose expiry', () => {
     const gate = new Promise<void>(resolve => { open = resolve; });
     f.transport.reviewRevision = async revisionId => { await gate; return original(revisionId); };
     const priming = f.runtime.primeEditorBase(id(100), id(800));
-    f.runtime.listedRevisions(id(100), [id(801)]);
+    f.runtime.listedRevisions(id(100), [id(801)], Date.now());
     open();
     await expect(priming).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
   });
@@ -1167,15 +1165,25 @@ describe('INT-7 per-purpose expiry', () => {
     await expect(overlapping).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
   });
 
-  it('INT-hardening r2: a revision list read at an older document version does not reject a newer revision', async () => {
+  it('INT-7b: a list still cached from before a revision was added does not withdraw it, whatever the document version', async () => {
     const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
     await f.runtime.unlock('');
-    f.runtime.listedRevisions(id(100), [id(800)]);
-    await expect(f.runtime.primeEditorBase(id(100), id(801))).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
+    const listedAt = Date.now() - 1000;
+    f.runtime.listedRevisions(id(100), [id(800)], listedAt);
     // Another tab added revision 801, so the document moved to version 2; this tab unlocks against the new snapshot.
     f.setProjections([{ ...projection(id(100), 'review_document'), revision: 2 }]);
     f.cache.lock(); await f.runtime.unlock('');
     await f.runtime.primeEditorBase(id(100), id(801));
+    // The reader reopens and hands over the same old list: the grant read after it stands, without a new read.
+    const revocations = f.runtime.snapshot().revocations;
+    f.runtime.listedRevisions(id(100), [id(800)], listedAt);
+    expect(f.runtime.snapshot().revocations).toEqual(revocations);
+    f.transport.reviewRevision = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+    await f.runtime.primeEditorBase(id(100), id(801));
+    // A list that arrives later and omits it does withdraw it.
+    f.runtime.listedRevisions(id(100), [id(800)], Date.now() + 1);
+    await expect(f.runtime.primeEditorBase(id(100), id(801))).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' });
+    expect(f.runtime.snapshot().revocations[id(100)]).toBeGreaterThan(revocations[id(100)] ?? 0);
   });
 
   it('INT-hardening: a restored default follows the reader rule (newest personal revision, else newest candidate)', async () => {
@@ -1335,5 +1343,41 @@ describe('INT-hardening server deadline on the local clock', () => {
       const lease = new Date(Date.parse('2026-12-11T12:00:02Z')).toISOString();
       expect(Date.parse(onLocalClock(lease, offset))).toBeLessThanOrEqual(Date.parse('2026-12-11T12:00:02Z'));
     } finally { clock.mockRestore(); }
+  });
+});
+
+describe('INT-7b moving a recovered draft into this device\'s queue', () => {
+  it('keeps the original operation ID and removes the old copy only after the new one is stored', async () => {
+    const f = await editableConflict();
+    const target = fixture(); await target.runtime.unlock('');
+    target.cache.denied = true;
+    await expect(f.runtime.moveDraft(f.reference, target.runtime)).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' });
+    expect(f.cache.records.size).toBe(1);
+    expect(f.runtime.snapshot().pending).toHaveLength(1);
+    target.cache.denied = false;
+    await f.runtime.moveDraft(f.reference, target.runtime);
+    expect(f.cache.records.size).toBe(0);
+    expect(f.runtime.snapshot().pending).toEqual([]);
+    expect(target.runtime.snapshot().pending.map(row => row.reference.operationId)).toEqual([id(1)]);
+    // The server already answered this operation: the new queue finds its receipt and sends nothing again.
+    target.receipts.set(id(1), await receipt(operation(), 'conflict'));
+    await target.runtime.flush();
+    expect(target.received).toEqual([]);
+    expect(target.runtime.snapshot().pending[0].state).toBe('conflict');
+  });
+
+  it('refuses to split a saved resolution from the edit it resolves, and exports the merged text', async () => {
+    const f = await editableConflict();
+    f.transport.resolve = async () => { throw new SyncError('RESULT_UNKNOWN'); };
+    const merged: SyncOperation = { op_id: id(7), object_type: 'course', object_id: id(100), draft_id: id(200), base_revision: 2, payload: { base_revision: 2, name: '合并后的名称' } };
+    await f.runtime.resolve(f.reference, { base_revision: 2, resolution: 'edited_merge', merged_operation: merged }, 2).catch(() => undefined);
+    const rows = f.runtime.snapshot().pending;
+    const resolution = rows.find(row => row.reference.resolutionOf)!.reference;
+    const target = fixture(); await target.runtime.unlock('');
+    await expect(f.runtime.moveDraft(f.reference, target.runtime)).rejects.toMatchObject({ code: 'INVALID_RESOLUTION' });
+    await expect(f.runtime.moveDraft(resolution, target.runtime)).rejects.toMatchObject({ code: 'INVALID_RESOLUTION' });
+    expect(target.cache.records.size).toBe(0);
+    expect((await f.runtime.readDraftPayload(resolution)).payload).toMatchObject({ name: '合并后的名称' });
+    expect((await f.runtime.readDraftPayload(f.reference)).payload).toMatchObject({ name: '课程 1' });
   });
 });

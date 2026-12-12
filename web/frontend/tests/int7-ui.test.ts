@@ -2,7 +2,7 @@
 import {createElement} from 'react';
 import {webcrypto} from 'node:crypto';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
-import {render,screen,fireEvent,cleanup} from '@testing-library/react';
+import {act,render,screen,fireEvent,cleanup} from '@testing-library/react';
 
 const csrf='c'.repeat(43);
 const user={id:crypto.randomUUID(),revision:1,created_at:'2026-12-10T00:00:00Z',updated_at:'2026-12-10T00:00:00Z',email:'synthetic@example.test',nickname:'',school:'',major:'',role:'student',status:'active',mfa_enabled:false};
@@ -239,6 +239,33 @@ describe('INT-7 reader refusal',()=>{
     render(createElement(Probe));
     await vi.waitFor(()=>expect(revoked).toEqual(['d']));
     expect(screen.getByText('no copy')).toBeDefined();
+  });
+});
+
+describe('INT-7b displayed copy after a restore refusal',()=>{
+  it('leaves the screen in the same render as the refusal, and comes back only if it can be read again',async()=>{
+    const {useOfflineReview}=await import('../src/features/offline-review');
+    let revocations:Record<string,number>={},readable=true;
+    const runtime=Object.assign(new EventTarget(),{
+      snapshot:()=>({unlocked:false,unlockedScopes:['learning'],cursor:null,pending:[],revocations}),
+      reviewReference:()=>({scope:'learning',objectType:'review_document',objectId:'d',revision:1,generation:2,contentRevisionId:'r',ancestry:{semesterId:null,courseId:null,classSessionId:null}}),
+      readLearning:async()=>{if(!readable)throw new Error('AUTHORITY_UNAVAILABLE');return new TextEncoder().encode(JSON.stringify({document:{id:'d'},revision:{id:'r',body_markdown:'SECRET'}}));},
+      revokeDocument:()=>undefined,rememberDefaultRevision:()=>undefined,cacheLearning:async()=>undefined,listedRevisions:()=>undefined,
+    });
+    const shown:string[]=[];
+    function Probe(){const copy=useOfflineReview(runtime as never,{documentId:'d',document:undefined,shown:null,reachable:false,denied:false,linkedRevision:null,openingRevisionId:null,missing:true,listed:null});
+      const text=copy?`copy@${revocations.d??0}`:'no copy';shown.push(text);return createElement('p',null,text);}
+    render(createElement(Probe));
+    await screen.findByText('copy@0');
+    // A refusal of another document changes nothing here.
+    revocations={other:1};act(()=>{runtime.dispatchEvent(new Event('change'));});
+    expect(screen.getByText('copy@0')).toBeDefined();
+    readable=false;revocations={other:1,d:1};act(()=>{runtime.dispatchEvent(new Event('change'));});
+    expect(screen.getByText('no copy')).toBeDefined();
+    await new Promise(resolve=>setTimeout(resolve,0));
+    expect(screen.getByText('no copy')).toBeDefined();
+    // No render ever paired the old copy with the new count.
+    expect(shown).not.toContain('copy@1');
   });
 });
 

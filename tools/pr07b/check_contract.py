@@ -49,6 +49,26 @@ def check_references(document):
     return references
 
 
+def check_cache_proofs(contract):
+    schemas = contract['components']['schemas']
+    proofs = schemas['ReauthOperation']['oneOf']
+    for path in ('/me/cache-unlock', '/me/cache-recover'):
+        write = contract['paths'][path]['post']
+        purpose = write['operationId']
+        branches = [proof['properties'] for proof in proofs if proof['properties']['purpose'] == {'const': purpose}]
+        if len(branches) != 1:
+            raise ValueError(f'{purpose} requires one proof branch')
+        target = branches[0]['target']['properties']
+        candidate = branches[0]['candidate_parameters']['properties']
+        body = write['requestBody']['content']['application/json']['schema']
+        key = {'$ref': '#/components/schemas/CanonicalUuidV4'}
+        if (target != {'kind': {'const': 'device'}, 'id': {'$ref': '#/components/schemas/CacheDeviceId'}}
+                or candidate != {'idempotency_key': key, 'body': body}
+                or {'$ref': '#/components/parameters/CacheIdempotencyKey'} not in write['parameters']
+                or contract['components']['parameters']['CacheIdempotencyKey']['schema'] != key):
+            raise ValueError(f'{purpose} proof must bind the device, write body and canonical write key')
+
+
 def fixture_result(contract, case):
     from jsonschema import Draft202012Validator, FormatChecker
 
@@ -82,9 +102,9 @@ def validate_contract(root):
         raise ValueError('Every fixture declares a boolean expectation')
     if {case['expected_valid'] for case in cases} != {True, False}:
         raise ValueError('Both positive and negative contract fixtures are required')
-    if (fixtures['contract_version'] != '0.5.0' or base['info']['version'] != '0.5.0'
-            or base['components']['schemas']['Meta']['properties']['contract_version']['const'] != '0.5.0'):
-        raise ValueError('Expected formal HTTP 0.5.0 and its matching example set')
+    if (fixtures['contract_version'] != '0.6.0' or base['info']['version'] != '0.6.0'
+            or base['components']['schemas']['Meta']['properties']['contract_version']['const'] != '0.6.0'):
+        raise ValueError('Expected formal HTTP 0.6.0 and its matching example set')
     recorded = read_json(root / 'docs/web-alpha/pr11a/CONTRACT-CANDIDATE.json')['base_sha256']
     if recorded != hashlib.sha256(base_path.read_bytes()).hexdigest():
         raise ValueError('The billing candidate record names another contract; run tools/pr11a/contract_candidate.py')
@@ -97,6 +117,7 @@ def validate_contract(root):
         if base != original:
             raise ValueError('Billing composition mutated the formal contract')
         references = check_references(contract)
+        check_cache_proofs(contract)
         validate(contract)
         for schema in contract['components']['schemas'].values():
             Draft202012Validator.check_schema(schema)

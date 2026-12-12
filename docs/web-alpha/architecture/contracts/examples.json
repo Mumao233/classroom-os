@@ -1,5 +1,5 @@
 {
-  "contract_version": "0.5.0",
+  "contract_version": "0.6.0",
   "description": "Synthetic structural validation cases; stateful transactions require future PG/HTTP/browser tests.",
   "cases": [
     {
@@ -6395,14 +6395,15 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.5.0",
+        "contract_version": "0.6.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
           "asr": false,
           "ai": false,
           "persistent_recovery": false,
-          "trusted_cache": false
+          "trusted_cache": false,
+          "cache_recovery": false
         },
         "limits": {
           "max_upload_bytes": 1000,
@@ -6438,14 +6439,15 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.5.0",
+        "contract_version": "0.6.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
           "asr": false,
           "ai": false,
           "persistent_recovery": false,
-          "trusted_cache": false
+          "trusted_cache": false,
+          "cache_recovery": false
         },
         "limits": {
           "max_upload_bytes": 1000,
@@ -6468,14 +6470,15 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.5.0",
+        "contract_version": "0.6.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
           "asr": false,
           "ai": false,
           "persistent_recovery": false,
-          "trusted_cache": false
+          "trusted_cache": false,
+          "cache_recovery": false
         },
         "limits": {
           "max_upload_bytes": 1000,
@@ -6497,14 +6500,15 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.5.0",
+        "contract_version": "0.6.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
           "asr": false,
           "ai": false,
           "persistent_recovery": false,
-          "trusted_cache": false
+          "trusted_cache": false,
+          "cache_recovery": false
         },
         "limits": {
           "max_upload_bytes": 1000,
@@ -6536,14 +6540,15 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.5.0",
+        "contract_version": "0.6.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
           "asr": false,
           "ai": false,
           "persistent_recovery": false,
-          "trusted_cache": false
+          "trusted_cache": false,
+          "cache_recovery": false
         },
         "limits": {
           "max_upload_bytes": 1000,
@@ -6578,14 +6583,15 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.5.0",
+        "contract_version": "0.6.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
           "asr": false,
           "ai": false,
           "persistent_recovery": false,
-          "trusted_cache": false
+          "trusted_cache": false,
+          "cache_recovery": false
         },
         "limits": {
           "max_upload_bytes": 1000,
@@ -6621,14 +6627,15 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.5.0",
+        "contract_version": "0.6.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
           "asr": false,
           "ai": false,
           "persistent_recovery": false,
-          "trusted_cache": false
+          "trusted_cache": false,
+          "cache_recovery": false
         },
         "limits": {
           "max_upload_bytes": 1000,
@@ -6664,14 +6671,15 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.5.0",
+        "contract_version": "0.6.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
           "asr": false,
           "ai": false,
           "persistent_recovery": false,
-          "trusted_cache": false
+          "trusted_cache": false,
+          "cache_recovery": false
         },
         "limits": {
           "max_upload_bytes": 1000,
@@ -6974,14 +6982,15 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.5.0",
+        "contract_version": "0.6.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
           "asr": false,
           "ai": false,
           "persistent_recovery": false,
-          "trusted_cache": false
+          "trusted_cache": false,
+          "cache_recovery": false
         },
         "limits": {
           "max_upload_bytes": 1000,
@@ -7004,14 +7013,15 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.5.0",
+        "contract_version": "0.6.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
           "asr": false,
           "ai": false,
           "persistent_recovery": false,
-          "trusted_cache": false
+          "trusted_cache": false,
+          "cache_recovery": false
         },
         "limits": {
           "max_upload_bytes": 1000,
@@ -7042,6 +7052,229 @@
         }
       },
       "reason": "可引用来源超过 512 项。"
+    },
+    {
+      "name": "int7b_recover_request_ok",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheRecoverRequest",
+      "expected_valid": true,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_epoch": 1,
+        "source_device_id": "22222222-2222-4222-8222-222222222222",
+        "key_id": "33333333-3333-4333-8333-333333333333",
+        "scope": "drafts",
+        "class_session_id": null,
+        "recovery_confirmed": true
+      },
+      "reason": ""
+    },
+    {
+      "name": "int7b_recover_request_unconfirmed",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheRecoverRequest",
+      "expected_valid": false,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_epoch": 1,
+        "source_device_id": "22222222-2222-4222-8222-222222222222",
+        "key_id": "33333333-3333-4333-8333-333333333333",
+        "scope": "drafts",
+        "class_session_id": null,
+        "recovery_confirmed": false
+      },
+      "reason": "explicit confirmation is required"
+    },
+    {
+      "name": "int7b_recover_request_learning",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheRecoverRequest",
+      "expected_valid": false,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_epoch": 1,
+        "source_device_id": "22222222-2222-4222-8222-222222222222",
+        "key_id": "33333333-3333-4333-8333-333333333333",
+        "scope": "learning",
+        "class_session_id": null,
+        "recovery_confirmed": true
+      },
+      "reason": "learning copies are not recoverable"
+    },
+    {
+      "name": "int7b_recover_request_no_source",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheRecoverRequest",
+      "expected_valid": false,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_epoch": 1,
+        "key_id": "33333333-3333-4333-8333-333333333333",
+        "scope": "drafts",
+        "class_session_id": null,
+        "recovery_confirmed": true
+      },
+      "reason": "source device is bound"
+    },
+    {
+      "name": "int7b_recoverable_page_ok",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/RecoverableCacheKeyPage",
+      "expected_valid": true,
+      "value": {
+        "items": [
+          {
+            "key_id": "33333333-3333-4333-8333-333333333333",
+            "source_device_id": "22222222-2222-4222-8222-222222222222",
+            "source_device_name": "图书馆电脑",
+            "scope": "drafts",
+            "class_session_id": null,
+            "key_version": 1,
+            "created_at": "2026-12-01T08:00:00Z",
+            "reason": "session_ended",
+            "superseded_at": "2026-12-02T08:00:00Z",
+            "destroy_at": "2027-05-31T08:00:00Z",
+            "reported_pending": 3,
+            "requires_new_login": false
+          },
+          {
+            "key_id": "44444444-4444-4444-8444-444444444444",
+            "source_device_id": "22222222-2222-4222-8222-222222222222",
+            "source_device_name": "图书馆电脑",
+            "scope": "recording_recovery",
+            "class_session_id": "55555555-5555-4555-8555-555555555555",
+            "key_version": 1,
+            "created_at": "2026-12-01T08:00:00Z",
+            "reason": "device_revoked",
+            "superseded_at": "2026-12-02T08:00:00Z",
+            "destroy_at": "2027-05-31T08:00:00Z",
+            "reported_pending": null,
+            "requires_new_login": false
+          }
+        ],
+        "next_cursor": null
+      },
+      "reason": ""
+    },
+    {
+      "name": "int7b_recoverable_never_exposes_key",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/RecoverableCacheKey",
+      "expected_valid": false,
+      "value": {
+        "key_id": "33333333-3333-4333-8333-333333333333",
+        "source_device_id": "22222222-2222-4222-8222-222222222222",
+        "source_device_name": "图书馆电脑",
+        "scope": "drafts",
+        "class_session_id": null,
+        "key_version": 1,
+        "created_at": "2026-12-01T08:00:00Z",
+        "reason": "session_ended",
+        "superseded_at": "2026-12-02T08:00:00Z",
+        "destroy_at": "2027-05-31T08:00:00Z",
+        "reported_pending": 3,
+        "requires_new_login": false,
+        "key_material_b64": "c3ludGhldGlj"
+      },
+      "reason": "the list carries no key material"
+    },
+    {
+      "name": "int7b_resolution_ok",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheKeyResolution",
+      "expected_valid": true,
+      "value": {
+        "outcome": "abandoned",
+        "resolution_confirmed": true
+      },
+      "reason": ""
+    },
+    {
+      "name": "int7b_resolution_unknown",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheKeyResolution",
+      "expected_valid": false,
+      "value": {
+        "outcome": "empty",
+        "resolution_confirmed": true
+      },
+      "reason": "closed outcome"
+    },
+    {
+      "name": "int7b_pending_ok",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CachePendingReport",
+      "expected_valid": true,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_id": "33333333-3333-4333-8333-333333333333",
+        "pending_items": 0
+      },
+      "reason": ""
+    },
+    {
+      "name": "int7b_pending_no_titles",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CachePendingReport",
+      "expected_valid": false,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_id": "33333333-3333-4333-8333-333333333333",
+        "pending_items": 1,
+        "titles": [
+          "x"
+        ]
+      },
+      "reason": "counts only"
+    },
+    {
+      "name": "int7b_reauth_recover_ok",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/ReauthOperation",
+      "expected_valid": true,
+      "value": {
+        "purpose": "recoverCache",
+        "target": {
+          "kind": "device",
+          "id": "11111111-1111-4111-8111-111111111111"
+        },
+        "candidate_parameters": {
+          "idempotency_key": "55555555-5555-4555-8555-555555555555",
+          "body": {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "key_epoch": 1,
+            "source_device_id": "22222222-2222-4222-8222-222222222222",
+            "key_id": "33333333-3333-4333-8333-333333333333",
+            "scope": "drafts",
+            "class_session_id": null,
+            "recovery_confirmed": true
+          }
+        }
+      },
+      "reason": ""
+    },
+    {
+      "name": "int7b_reauth_recover_unlock_body",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/ReauthOperation",
+      "expected_valid": false,
+      "value": {
+        "purpose": "recoverCache",
+        "target": {
+          "kind": "device",
+          "id": "11111111-1111-4111-8111-111111111111"
+        },
+        "candidate_parameters": {
+          "idempotency_key": "55555555-5555-4555-8555-555555555555",
+          "body": {
+            "device_id": "11111111-1111-4111-8111-111111111111",
+            "key_epoch": 1,
+            "scope": "drafts",
+            "class_session_id": null
+          }
+        }
+      },
+      "reason": "purpose and body must match"
     }
   ],
   "audio_manifest_request_cases": [

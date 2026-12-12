@@ -58,7 +58,7 @@ def smoke(state, origin, restart, report):
         require(get(BASE+'/courses/'+course).json()['id']==course, 'owner-scoped course')
         report('login-session-course')
         meta = get(BASE+'/meta').json()
-        require(meta['contract_version']=='0.5.0' and meta['features']['asr'] and meta['features']['ai'], 'deployment metadata')
+        require(meta['contract_version']=='0.6.0' and meta['features']['asr'] and meta['features']['ai'], 'deployment metadata')
         require(set(meta['capture_consents'] or ())=={'microphone','recovery','asr'}, 'synthetic consent texts')
 
         watermark = get(BASE+'/sync/bootstrap').json()['watermark']

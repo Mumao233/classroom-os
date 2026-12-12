@@ -92,10 +92,13 @@ export class OfflineSyncRuntime extends EventTarget {
   /** Advances only when the learning window closes (expiry, lock), unlike learningEpoch, which metadata changes advance too. */
   private learningWindow = 0;
   /**
-   * Per document: the revisions the server's latest complete list named, and the document version it was read at.
-   * Within that version a revision outside the list is never granted again; a newer version makes the list stale.
+   * Per document: the revisions the server's latest complete list named, and when that list arrived. It decides only
+   * about exact reads that started no later than that: the server checks a later exact read itself, so a list still
+   * cached from before another tab added a revision cannot withdraw that revision.
    */
-  private listed = new Map<string, { version: number | undefined; ids: Set<string> }>();
+  private listed = new Map<string, { at: number; ids: Set<string> }>();
+  /** When the server read behind each held revision grant started. */
+  private revisionReadAt = new Map<string, number>();
   /** Counts draft windows that closed on their own, so work they interrupted is not mistaken for lost authority. */
   private draftExpiries = 0;
   private defaultRevisions = new Map<string, { revision: number; contentRevisionId: string }>();
@@ -177,7 +180,7 @@ export class OfflineSyncRuntime extends EventTarget {
   reconnected() { if (this.scopes.size) this.cache.lock(); }
 
   constructor(
-    private readonly cache: SyncCache,
+    protected readonly cache: SyncCache,
     private readonly transport: SyncTransport,
     private readonly options: { enabled?: boolean; newId?: () => string; pollIntervalMs?: number; identity?: () => string | null } = {},
   ) {
@@ -191,8 +194,10 @@ export class OfflineSyncRuntime extends EventTarget {
     }
   }
 
-  snapshot(): { unlocked: boolean; unlockedScopes: Array<'drafts' | 'learning'>; cursor: string | null; pending: PendingDraft[] } {
-    return { unlocked: this.unlocked, unlockedScopes: [...this.scopes], cursor: this.cursor, pending: structuredClone([...this.rows.values()]) };
+  /** `revocations` counts, per document, the refusals and withdrawals seen: a copy shown under an older count must go. */
+  snapshot(): { unlocked: boolean; unlockedScopes: Array<'drafts' | 'learning'>; cursor: string | null; pending: PendingDraft[]; revocations: Record<string, number> } {
+    return { unlocked: this.unlocked, unlockedScopes: [...this.scopes], cursor: this.cursor, pending: structuredClone([...this.rows.values()]),
+      revocations: Object.fromEntries(this.documentGenerations) };
   }
 
   /**
@@ -233,19 +238,22 @@ export class OfflineSyncRuntime extends EventTarget {
   /**
    * The server's complete revision list for a document it answered for: a revision it no longer lists (e.g. after one
    * of its sources was revoked) loses its grant and its place as the default, and reads in flight for it grant nothing.
+   * `listedAt` is when the list arrived (Date.now()); an exact read started after it is newer evidence and stands.
    */
-  listedRevisions(documentId: string, revisionIds: readonly string[]) {
+  listedRevisions(documentId: string, revisionIds: readonly string[], listedAt: number) {
     documentId = canonical(documentId);
-    const listed = new Set(revisionIds.map(canonical));
+    if (listedAt < (this.listed.get(documentId)?.at ?? -Infinity)) return;
     // Kept even when nothing was granted yet: a read already in flight for an omitted revision is refused on arrival.
-    this.listed.set(documentId, { version: this.projections.get(documentId)?.revision, ids: listed });
+    this.listed.set(documentId, { at: listedAt, ids: new Set(revisionIds.map(canonical)) });
+    const withdrawn = (revisionId: string) =>
+      this.omitted(documentId, revisionId, this.revisionReadAt.get(JSON.stringify(['revision', documentId, revisionId])) ?? -Infinity);
     let dropped = false;
     for (const key of [...this.exactAuthority]) {
       const [kind, document, revision] = JSON.parse(key) as unknown[];
-      if (kind === 'revision' && document === documentId && typeof revision === 'string' && !listed.has(canonical(revision))) { this.exactAuthority.delete(key); dropped = true; }
+      if (kind === 'revision' && document === documentId && typeof revision === 'string' && withdrawn(revision)) { this.exactAuthority.delete(key); dropped = true; }
     }
     const remembered = this.defaultRevisions.get(documentId);
-    if (remembered && !listed.has(canonical(remembered.contentRevisionId))) { this.defaultRevisions.delete(documentId); dropped = true; }
+    if (remembered && withdrawn(remembered.contentRevisionId)) { this.defaultRevisions.delete(documentId); dropped = true; }
     if (!dropped) return;
     this.documentGenerations.set(documentId, this.documentGeneration(documentId) + 1);
     this.learningEpoch++;
@@ -260,15 +268,10 @@ export class OfflineSyncRuntime extends EventTarget {
     this.changed();
   }
 
-  /** The server's latest complete list for this document does not name this revision. */
-  private unlisted(documentId: string, revisionId: string) {
-    documentId = canonical(documentId);
+  /** The latest complete list omits this revision, and the exact read that started at `readAt` is not newer than it. */
+  private omitted(documentId: string, revisionId: string, readAt: number) {
     const listed = this.listed.get(documentId);
-    if (!listed) return false;
-    // A list read at another document version (e.g. before another tab added a revision) no longer decides: the
-    // normal exact server read does.
-    if (listed.version === undefined || listed.version !== this.projections.get(documentId)?.revision) { this.listed.delete(documentId); return false; }
-    return !listed.ids.has(canonical(revisionId));
+    return !!listed && readAt <= listed.at && !listed.ids.has(canonical(revisionId));
   }
 
   /** While online, grants the base an offline edit of this document will start from, so a later offline save needs no server read. */
@@ -682,9 +685,10 @@ export class OfflineSyncRuntime extends EventTarget {
     this.enabled();
     const generation = this.documentGeneration(documentId);
     check();
-    if (!uuid(revisionId) || this.projections.get(documentId)?.object_type !== 'review_document' || this.unlisted(documentId, revisionId)) throw new SyncError('AUTHORITY_UNAVAILABLE');
+    if (!uuid(revisionId) || this.projections.get(documentId)?.object_type !== 'review_document') throw new SyncError('AUTHORITY_UNAVAILABLE');
     const key = JSON.stringify(['revision', documentId, revisionId]);
     this.protectedDocuments.add(documentId);
+    const readAt = Date.now();
     let revision: S['ReviewRevision'];
     try { revision = await this.transport.reviewRevision(revisionId); }
     catch (error) {
@@ -697,9 +701,10 @@ export class OfflineSyncRuntime extends EventTarget {
     check();
     this.sameDocument(documentId, generation);
     // A complete list that arrived meanwhile and omits this revision withdraws it.
-    if (this.unlisted(documentId, revisionId)) throw new SyncError('AUTHORITY_UNAVAILABLE');
+    if (this.omitted(documentId, revisionId, readAt)) throw new SyncError('AUTHORITY_UNAVAILABLE');
     if (revision.id !== revisionId || canonical(revision.document_id) !== documentId || !positive(revision.revision)) throw new SyncError('INCOMPATIBLE_CLIENT');
     this.exactAuthority.add(key);
+    this.revisionReadAt.set(key, readAt);
     return structuredClone(revision);
   }
 
@@ -713,7 +718,6 @@ export class OfflineSyncRuntime extends EventTarget {
   private async authorizeLearningRevision(documentId: string, revisionId: string, lock: number, windowId: number, learningEpoch: number) {
     const check = () => this.learningOpen(lock, windowId, learningEpoch);
     check();
-    if (this.unlisted(documentId, revisionId)) throw new SyncError('AUTHORITY_UNAVAILABLE');
     if (!this.exactAuthority.has(JSON.stringify(['revision', documentId, revisionId]))) await this.exactRevision(canonical(documentId), revisionId, check);
     check();
   }
@@ -811,6 +815,35 @@ export class OfflineSyncRuntime extends EventTarget {
     const envelope = await this.load(structuredClone(reference));
     this.current(epoch);
     return structuredClone(envelope.operation);
+  }
+
+  /** What the user wrote in one stored draft: a resolution gives its merged text, anything else its own payload. */
+  async readDraftPayload(reference: CacheWrite): Promise<SyncOperation> {
+    const epoch = this.epoch;
+    this.current(epoch);
+    const envelope = await this.load(structuredClone(reference));
+    this.current(epoch);
+    return structuredClone((envelope.kind === 'resolve' ? envelope.resolution.merged_operation : undefined) ?? envelope.operation);
+  }
+
+  /**
+   * Moves a stored write, unchanged and with its original operation ID, into another runtime's queue. The copy here goes
+   * only after the other one is stored. Both look up the receipt of that ID before sending, so it is applied at most once.
+   */
+  async moveDraft(reference: CacheWrite, target: OfflineSyncRuntime): Promise<void> {
+    const epoch = this.epoch;
+    this.current(epoch);
+    const frozen = structuredClone(reference);
+    if (frozen.resolutionOf || [...this.rows.values()].some(row => resolvesDraft(row.reference, frozen))) throw new SyncError('INVALID_RESOLUTION');
+    const envelope = await this.load(frozen);
+    this.current(epoch);
+    if (envelope.kind !== 'write') throw new SyncError('INVALID_RESOLUTION');
+    await target.enqueue(envelope.operation, frozen.ancestry, frozen.generation);
+    this.current(epoch);
+    await this.cache.acknowledgeDraft(frozen, envelope.operation.op_id);
+    this.current(epoch);
+    this.removeRow(frozen);
+    this.changed();
   }
 
   /** Accept input only while authorized; the cache immediately starts write-only encryption. */
@@ -964,7 +997,7 @@ export class OfflineSyncRuntime extends EventTarget {
     if (!this.scopes.has('learning')) throw new SyncError('LOCKED');
     if (learningEpoch !== this.learningEpoch || reference.scope !== 'learning' || !positive(reference.generation)
       || !projection || projection.object_type !== reference.objectType || projection.revision !== reference.revision
-      || (reference.objectType === 'review_document' && (!uuid(reference.contentRevisionId) || this.unlisted(reference.objectId, reference.contentRevisionId!)))
+      || (reference.objectType === 'review_document' && !uuid(reference.contentRevisionId))
       || !this.permitted(reference)) throw new SyncError('AUTHORITY_UNAVAILABLE');
   }
 

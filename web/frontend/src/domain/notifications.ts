@@ -37,6 +37,8 @@ export const notificationMessages: Record<string, string> = {
   CAPTURE_LEASE_LOST: '采集已中断',
   SAVE_FAILED: '保存失败',
   PERMISSION_REVOKED: '访问权限已失效',
+  CACHE_KEY_RECOVERY_DUE: '上次登录的设备可能留有未提交的内容，请在账号与安全页处理',
+  CACHE_KEY_DESTROYED: '一台旧设备上的未提交内容已过恢复期限，无法再恢复',
   // Codes the development workbench's dashboard fixtures use (an upcoming expiry is not an expired one).
   'review_summary.completed': '复习总结已生成',
   'audio.expiring': '课堂原音即将到期',
@@ -46,6 +48,7 @@ export const notificationMessages: Record<string, string> = {
 const resolvedMessages: Record<string, string> = {
   SYNC_CONFLICT: '同步冲突已解决',
   'sync.conflict': '同步冲突已解决',
+  CACHE_KEY_RECOVERY_DUE: '旧设备上的未提交内容已处理',
 };
 
 /** Heading for a notification; a resolved item never reads as still pending. */

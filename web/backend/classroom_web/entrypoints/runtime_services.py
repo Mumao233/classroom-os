@@ -48,6 +48,9 @@ def owned(stack, resource):
 
 def check_database_settings(config, database):
     with database._runtime_connection() as connection:
+        if not connection.scalar(sa.text('SELECT public.classroom_web_cache_keks_available(CAST(:versions AS text[]))'),
+                                 {'versions': list(config.cache_keks)}):
+            raise ConfigurationError('keys.cache lacks a KEK still used by a live cache key')
         policy = connection.execute(sa.text("""
             SELECT p.*, r.synthetic FROM capture_policy p LEFT JOIN retention_policies r
               ON r.version = p.retention_policy_version WHERE p.id

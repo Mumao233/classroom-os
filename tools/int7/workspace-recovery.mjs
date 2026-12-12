@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+
+const prefix = '/api/web/v1';
+const accountPath = '/account/security';
+
+/** Record headers only (no key, no plaintext): what is stored here, and under which device. */
+function storedDrafts(page) {
+  return page.evaluate(() => new Promise((resolve, reject) => {
+    const open = indexedDB.open('classroom-os-trusted-cache');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const rows = db.transaction('metadata', 'readonly').objectStore('metadata').getAll();
+      rows.onsuccess = () => resolve(rows.result.filter(row => row.header.scope === 'drafts')
+        .map(({ header }) => ({ deviceId: header.deviceId, keyId: header.keyId, operationId: header.operationId })));
+      rows.onerror = () => reject(rows.error);
+      db.close();
+    };
+  }));
+}
+
+const answer = (page, path, method = 'POST') => page.waitForResponse(r => new URL(r.url()).pathname === prefix + path && r.request().method() === method);
+
+/** One offline edit stays queued under the first sign-in's key, locked again by reconnecting. */
+async function leaveDraft(run, body) {
+  const { page, expect } = run;
+  await run.unlock('learning');
+  const [reported] = await Promise.all([answer(page, '/me/cache-pending'), run.unlock('drafts')]);
+  assert.equal(reported.status(), 200);
+  assert.equal((await reported.json()).pending_items, 0);
+  await run.openCachedOffline();
+  await page.getByTestId('edit-personal').click();
+  await page.locator('#personal-body').fill(body);
+  await page.getByRole('button', { name: '加密保存在本设备', exact: true }).click();
+  await expect(page.getByTestId('review-notice')).toContainText('个人稿已加密保存在本设备');
+  await run.context.setOffline(false);
+  await expect(page.getByRole('alert').filter({ hasText: '已重新联网。离线保存的修改仍加密保留在本设备' })).toBeVisible();
+  const [draft, ...others] = await storedDrafts(page);
+  assert.ok(draft && !others.length);
+  assert.equal(draft.deviceId, run.session.device_id);
+  return draft;
+}
+
+/** Signs in again as a new device and opens the earlier one's key from the account page. */
+async function openEarlier(run, draft) {
+  const { page, expect } = run;
+  const before = run.session;
+  await run.signInAgain();
+  assert.notEqual(run.session.device_id, before.device_id);
+  await run.spa('/');
+  await expect(page.getByText('上次登录在这个浏览器里留下 1 条未提交的内容')).toBeVisible();
+  await run.shot('notice');
+  await run.spa(accountPath);
+  const panel = page.locator('section').filter({ has: page.getByRole('heading', { name: '上次登录留下的内容', exact: true }) });
+  await expect(panel.getByText('本浏览器 1 条')).toBeVisible();
+  const open = panel.getByRole('button', { name: '打开', exact: true });
+  await panel.getByLabel('取回内容用的当前密码', { exact: true }).fill(run.password);
+  await expect(open).toBeDisabled();
+  await panel.getByLabel('我确认处理自己之前登录留下的内容').check();
+  const [proof, released] = await Promise.all([answer(page, '/auth/reauth'), answer(page, '/me/cache-recover'), open.click()]);
+  assert.equal(proof.status(), 200);
+  assert.equal(proof.request().postDataJSON().operation.purpose, 'recoverCache');
+  assert.equal(released.status(), 200);
+  const request = released.request().postDataJSON();
+  assert.deepEqual([request.device_id, request.source_device_id, request.key_id, request.recovery_confirmed],
+    [run.session.device_id, before.device_id, draft.keyId, true]);
+  await expect(panel.getByRole('button', { name: '提交全部', exact: true })).toBeEnabled();
+  await run.shot('opened');
+  return panel;
+}
+
+async function finish(run, button, draft, outcome) {
+  const [resolved] = await Promise.all([answer(run.page, `/me/cache-recovery/${draft.keyId}/resolve`), button.click()]);
+  assert.equal(resolved.status(), 200);
+  assert.equal((await resolved.json()).outcome, outcome);
+  await run.expect.poll(() => storedDrafts(run.page)).toEqual([]);
+  assert.ok(!(await run.api('/me/cache-recovery')).items.some(key => key.key_id === draft.keyId));
+}
+
+/** An ordinary sign-out: the next, untrusted sign-in submits the draft under its original operation ID. */
+export async function recoverySubmit(run) {
+  const body = 'INT-7b synthetic draft left behind by a sign-out.';
+  const draft = await leaveDraft(run, body);
+  const before = await run.api(`/review-documents/${run.doc.id}/revisions`);
+  await run.spa(accountPath);
+  await run.page.getByRole('button', { name: '退出当前会话', exact: true }).click();
+  const panel = await openEarlier(run, draft);
+  const [pushed] = await Promise.all([answer(run.page, '/sync/operations'), panel.getByRole('button', { name: '提交全部', exact: true }).click()]);
+  assert.equal(pushed.status(), 200);
+  const [operation] = pushed.request().postDataJSON().operations;
+  assert.equal(operation.op_id, draft.operationId);
+  await run.expect(panel.getByRole('status')).toContainText('1 条已提交');
+  const after = await run.api(`/review-documents/${run.doc.id}/revisions`);
+  assert.equal(after.items.length, before.items.length + 1);
+  assert.equal(after.items.filter(revision => revision.body_markdown === body).length, 1);
+  await finish(run, panel.getByRole('button', { name: '完成', exact: true }), draft, 'synced');
+  return { operationId: operation.op_id, versionsBefore: before.items.length, versionsAfter: after.items.length };
+}
+
+/** A revoked device: the next sign-in takes the draft out as a file, then clears it here. */
+export async function recoveryExport(run) {
+  const body = 'INT-7b synthetic draft left behind on a revoked device.';
+  const draft = await leaveDraft(run, body);
+  await run.revokeDevice();
+  const panel = await openEarlier(run, draft);
+  const [download] = await Promise.all([run.page.waitForEvent('download'), panel.getByRole('button', { name: '导出为文件', exact: true }).click()]);
+  assert.ok((await readFile(await download.path(), 'utf8')).includes(body));
+  const clear = panel.getByRole('button', { name: '清除本浏览器里的旧内容', exact: true });
+  await run.expect(clear).toBeDisabled();
+  await panel.getByLabel('我已打开导出的文件，确认内容完整').check();
+  await finish(run, clear, draft, 'exported');
+  const versions = await run.api(`/review-documents/${run.doc.id}/revisions`);
+  assert.ok(!versions.items.some(revision => revision.body_markdown === body), 'An export must not submit anything');
+  return { exportedBytes: Buffer.byteLength(body) };
+}

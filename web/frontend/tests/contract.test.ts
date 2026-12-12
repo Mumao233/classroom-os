@@ -47,7 +47,7 @@ describe('UUIDv4 write keys', () => {
       'createExport', 'previewImport', 'commitImport', 'createAsrStream', 'finishAsrStream', 'prepareGeneration',
       'executeGeneration', 'retryTask', 'cancelTask', 'adoptTranscriptVersion', 'createPersonalNote',
       'updateReviewDocument', 'writePersonalRevision', 'adoptReviewRevision', 'createMark', 'updateMark',
-      'updatePreferences', 'syncOperations', 'resolveConflict',
+      'updatePreferences', 'syncOperations', 'resolveConflict', 'recoverCache', 'resolveRecoverableCacheKey', 'reportCachePending',
     ].sort());
     const backend = createMockBackend();
     const v4 = 'abcdabcd-abcd-4def-8abc-abcdefabcdef';

@@ -97,8 +97,11 @@ def test_only_required_tables_and_contract_columns_exist(pg):
         assert all(row.relrowsecurity and row.relforcerowsecurity for row in owner_tables)
     cache_columns = {column['name']: column['nullable'] for column in inspector.get_columns('cache_keys')}
     assert cache_columns == {'id': False, 'created_at': False, 'owner_id': False, 'device_id': False,
-                             'purpose': False, 'class_session_id': True, 'wrapped_dek': False,
-                             'kek_version': False, 'key_version': False, 'revoked_at': True}
+                             'purpose': False, 'class_session_id': True, 'wrapped_dek': True,
+                             'kek_version': False, 'key_version': False, 'revoked_at': True,
+                             **dict.fromkeys(('superseded_at', 'destroy_at', 'destroyed_at', 'resolved_at',
+                                              'resolution_outcome', 'reported_pending', 'reported_at',
+                                              'last_reminder_day'), True)}
     assert inspector.get_pk_constraint('cache_keys')['constrained_columns'] == ['id']
     assert {(tuple(foreign['constrained_columns']), foreign['referred_table'], tuple(foreign['referred_columns']))
             for foreign in inspector.get_foreign_keys('cache_keys')} == {

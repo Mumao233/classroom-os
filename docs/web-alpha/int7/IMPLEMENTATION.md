@@ -100,7 +100,7 @@ Windows 宿主沿用上轮 Python 3.12.14，4 个改动的 Python 文件通过 `
 
 This package closes what PR #55 listed as known open after Astra rounds 3 and 4.
 
-**Revisions withdrawn from a successful list.** The reader passes each complete revision list to `listedRevisions()`, before it caches the revision on screen. The runtime keeps the latest list per document, together with the document version it was read at. Within that version, a revision the list omits loses its exact grant and its default place, and is not granted again, not even by a fresh read or one already in flight, until a later list names it. Once the document moves to a newer version (for example, another tab added a revision), the old list no longer decides and the normal exact server read does.
+**Revisions withdrawn from a successful list.** The reader passes each complete revision list to `listedRevisions()`, before it caches the revision on screen. The runtime keeps the latest list per document, together with the time it arrived. A revision the list omits loses its exact grant and its default place, and an exact read already in flight for it grants nothing. An exact read that starts after the list arrived is newer evidence and stands: the server applies the same source check to it as to the list. A list still cached from before another tab added a revision therefore cannot withdraw that revision.
 
 **Last window closing.** When no purpose holds a live window any more, `exactAuthority`, `protectedDocuments` and the remembered defaults are dropped, as on a lock. The next unlock therefore checks every exact revision again.
 
@@ -114,6 +114,8 @@ The restore runs after the refresh guard is released, so polls and sends continu
 
 **Revision-only outage.** When the document read succeeds but the revisions read fails in transport, the reader falls back to the encrypted copy. It does so only for a copy of the document version the server just returned, and of the revision that version opens (the link, else the adopted one).
 
+**Copy on screen after a refusal.** `snapshot().revocations` counts the refusals and withdrawals seen per document. The reader shows a cached copy only under the count it was read at, so a refused restore takes the text off the screen in the same render. It returns only if it can be read again. An unsaved edit started on that copy leaves with it, as it already did when the server refused the document.
+
 **API-only reconnect.** The workspace's own offline→online transition calls `reconnected()`, which closes every window as the browser `online` event does. The Chromium refusal scenario now checks this lock. It also checks a refusal with stable reachability: online with learning unlocked, the refusal alone hides the copy.
 
 **Learning reads during draft expiry.** Learning reads are fenced by a lock epoch that draft expiry does not advance, so an in-flight read survives a draft window closing.
@@ -124,3 +126,37 @@ The restore runs after the refresh guard is released, so polls and sends continu
 - access, sessions and devices are revoked at once;
 - media and identity are erased afterwards;
 - course and note records stay disabled and inaccessible, and are **not** physically deleted, because no worker erases relational content yet.
+
+## INT-7b-1 前端：取回上次登录留下的草稿
+
+**分区。** 每次完整登录都是新设备，旧设备的密文留在原来的 `[owner_id, device_id]` 分区。`listLeftovers()` 只读元数据，只看本账号，不统计也不提示其他账号。工作区里有一条提示，账号页列出服务端的历史 key 和本浏览器的数量。
+
+**只读 key。** `HistoricalCache` 用旧设备的分区和 `recoverCache` 的答复，导入的 key 没有加密用途，`put` 和 `saveRecoveryDraft` 一律拒绝。窗口沿用 `windowDeadlines()`，最多 30 分钟；退出、换号、重新联网或关闭页面都会立即锁定。
+
+**提交沿用原队列。** `HistoricalRecovery` 就是建在这个分区上的 `OfflineSyncRuntime`，所以先按原 `op_id` 查回执、冲突和来源授权检查都与平时相同。打开时不会自动提交。来源已删除或无权查看的草稿只计数，不显示也不导出。
+
+**冲突。** 旧 key 不能保存新的处理结果。已信任且已解锁草稿的设备可以用 `moveDraft()` 把原修改移到当前队列（原 `op_id` 不变，新副本保存成功后才删旧副本），再用原有的冲突面板处理。未信任设备只能导出。没有提交过的合并稿也只能导出。
+
+**结束处理。** 先由服务端登记结果，再删除本浏览器里这把 key 的密文。没有得到答复时什么都不删，重试使用同一个幂等键。`synced` 要求分区里已经没有内容，`exported` 要求剩余内容全部写进了导出文件并由用户确认，其余都是 `abandoned`，需要二次确认。
+
+**服务端没有列出的密文。** 可能是那次登录仍然有效，也可能已过恢复期限。页面说明两种可能，只在用户二次确认后删除。
+
+**待处理数量。** 解锁草稿后，`AuthenticatedOfflineSync` 把当前草稿 key 下的数量报给服务端，数量变化时再报。失败不影响任何操作。离线写入后直接关闭浏览器时，服务端的数量可能偏小，因此它只用于提醒，不影响保留期；本浏览器的提示直接读本地元数据。
+
+## INT-7b-1 后端：历史 key 的保留、恢复与销毁（迁移 `0026_int7b_cache_recovery`）
+
+**开关。** 恢复默认关闭，需要三处同时打开：部署配置 `features.trust_device` 和 `features.cache_recovery`，以及数据库 `identity_control.cache_policy.history_enabled`。任何一处关闭，四个接口和 `recoverCache` 证明都返回 `503 SERVICE_DISABLED`。`/meta` 的 `cache_recovery` 每次读取当前状态。
+
+**保留期的起点。** 一台设备的最后一个会话真正结束时（退出、撤销、空闲或绝对到期中最早的一个），它的 key 记下 `superseded_at`，`destroy_at` 为其后 180 × 24 小时。之后的撤销不会改写更早的结束时间。学习缓存的 key 在此时立即销毁，不可恢复。没有任何会话记录的旧 key 无法证明结束时间，原样保留、不可恢复，也不进入清理候选。0025 时期如果后来的撤销已经覆盖了退出时间，迁移采用审计记录能证明的最早时间。
+
+**恢复条件。** 调用者的完整登录必须晚于 `superseded_at`。更换 Cookie 不算新登录，因为 `established_at` 沿用最初那次登录的时间。此外还要有绑定本次请求的一次性近期证明、`recovery_confirmed` 和匹配的课堂。已撤销、已登记结果、已销毁或到期的 key 不放行。窗口取 30 分钟、会话截止和 `destroy_at` 中最早的一个；放行途中越过第 180 天时整个事务回滚。
+
+**登记结果。** 只有取得过这把 key 的会话可以登记。登记后最多再保留 24 小时，且不晚于原来的 `destroy_at`。同一幂等键重放原答复。
+
+**清理与提醒。** `classroom_web_sweep_cache_keys` 每次处理一个账号，多个 worker 用 `SKIP LOCKED` 分开。提醒点是第 0、30、60、90、120、150、173、179 天，停机后只补最近的一个。已报告 0 条待处理的 key 不提醒。第 30 天起，每个账号每天最多一封加密暂存的摘要邮件，只含数量和最早期限，目前只投递到合成邮箱。清理有自己的线程，邮件故障不影响按期销毁。
+
+**账户注销。** 账户进入 `erasing` 时，触发器立即清空该账户所有未销毁的密钥信封。
+
+**KEK 轮换。** `keys.cache` 可以写成带版本的集合；原来的单文件写法等同 `int3-v1`。先向所有进程分发新旧 KEK 并切换写入版本，再运行 `python -m classroom_web.entrypoints.cache_kek --config <文件> rewrap`，最后用 `check <旧版本>` 确认剩余为 0 才能停用旧 KEK。每个信封替换前都会解开核对，替换用比较并交换，中断后可重跑。配置缺少仍在使用的 KEK 时，进程拒绝启动。
+
+**运维须知。** `history_enabled` 关闭期间不清理也不提醒。重新打开后，已经超过 180 天的 key 会在下一轮清理中直接销毁，不再先提醒。打开前应先查明有多少 key 已到期。

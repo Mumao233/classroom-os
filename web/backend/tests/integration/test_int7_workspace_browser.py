@@ -40,7 +40,8 @@ from test_authentication import PASSWORD
 ROOT = Path(__file__).resolve().parents[4]
 FRONT = ROOT / 'web/frontend'
 BUILD = 'web-alpha-0.1.0-pr09a'
-SCENARIOS = ('offline_save', 'lost_response', 'draft_expiry', 'refusal', 'account_deletion')
+SCENARIOS = ('offline_save', 'lost_response', 'draft_expiry', 'refusal', 'recovery_submit', 'recovery_export',
+             'account_deletion')
 
 
 def _workspace_app(account, deployment, origin, dist, spool):
@@ -52,14 +53,14 @@ def _workspace_app(account, deployment, origin, dist, spool):
         connection.exec_driver_sql(candidate_ddl() + integration_ddl(), execution_options={'no_parameters': True})
         connection.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION identity_api.trust_current_device(jsonb) TO "{session_login}"')
         connection.execute(sa.text("""UPDATE identity_control.cache_policy SET enabled=true,
-            history_enabled=false, policy_revision='tbd03-20261209',
+            history_enabled=true, policy_revision='tbd03-20261209',
             reauth_window_seconds=120, unlock_window_seconds=1800 WHERE singleton"""))
     identity = account.service
     features = Features(qa=False, review=True, sync=True, capture=False, asr=False, filetrans=False,
-                        trust_device=True, account_deletion=True)
+                        trust_device=True, account_deletion=True, cache_recovery=True)
     cache = CacheKeyService(auth=identity, repository=PgCacheKeyRepository(database),
                             crypto=CacheKeyCrypto({'synthetic': secrets.token_bytes(32)}, active_version='synthetic'),
-                            enabled=features.trust_device)
+                            enabled=features.trust_device, allow_recovery=features.cache_recovery)
     media = MediaService(auth=identity, database=database, store=deployment.store)
     deletion = DeletionService(auth=identity, database=database, queue=deployment.queue, store=deployment.store,
                                ledger=deployment.ledger, confirmation_secret=SECRET_KEY, policy=POLICY)
@@ -101,7 +102,7 @@ def _run_driver(node, config, environment, diagnostics):
             start_new_session=os.name != 'nt',
         )
         try:
-            process.communicate(json.dumps(config), timeout=360)
+            process.communicate(json.dumps(config), timeout=480)
         finally:
             if process.poll() is None:
                 if os.name == 'nt':
@@ -155,6 +156,7 @@ def test_production_workspace_offline_and_account_deletion(auth, deploy, tmp_pat
             meta = httpx.get(f'{origin}/api/web/v1/meta', verify=tls, trust_env=False, timeout=10)
             assert meta.status_code == 200, meta.status_code
             assert meta.json()['features']['trusted_cache'] is True
+            assert meta.json()['features']['cache_recovery'] is True
             exit_code = _run_driver(
                 node, dict(origin=origin, spki=spki, playwrightModule=str(playwright), email=auth.email,
                            password=PASSWORD, output=str(output)),

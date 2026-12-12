@@ -607,6 +607,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/me/cache-pending": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * reportCachePending
+         * @description The current trusted device reports how many unsynced items it holds under its own current drafts or recording key. Advisory: used only to avoid reminders about empty keys. It never shortens or extends retention.
+         */
+        post: operations["reportCachePending"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/me/cache-recovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * listRecoverableCacheKeys
+         * @description Historical draft and recording keys of this account whose source device has no valid session left, oldest deadline first. Excludes destroyed and resolved keys and every learning key. Returns 503 SERVICE_DISABLED while cache recovery is off.
+         */
+        get: operations["listRecoverableCacheKeys"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/me/cache-recover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * recoverCache
+         * @description Releases one historical key to the current device for reading. Requires a session established by a complete login after superseded_at, a recent recoverCache proof and the explicit confirmation, all bound to the owner, session, source device, current device, key_id and Idempotency-Key. The current device need not be trusted. Another owner, or a device, scope or classroom that does not match the key, is NOT_FOUND. A destroyed or resolved key is GONE. Secret-bearing response is never stored in operation_receipts.
+         */
+        post: operations["recoverCache"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/me/cache-recovery/{key_id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * resolveRecoverableCacheKey
+         * @description Records that everything left under a historical key was synced, exported or abandoned. Accepted only from the session that recovered this key, so the recoverCache proof already covers it; otherwise REAUTH_REQUIRED. The wrapped key is destroyed 24 hours later. The same Idempotency-Key and body return the original result; a different outcome after resolution is IDEMPOTENCY_MISMATCH for the same key and GONE for a new one.
+         */
+        post: operations["resolveRecoverableCacheKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/me/deletion-preview": {
         parameters: {
             query?: never;
@@ -2521,7 +2601,7 @@ export interface components {
             schema_revision: string;
             minimum_client_build: string;
             /** @constant */
-            contract_version: "0.5.0";
+            contract_version: "0.6.0";
             /** Format: date-time */
             server_time: string;
             features: {
@@ -2530,6 +2610,8 @@ export interface components {
                 ai: boolean;
                 persistent_recovery: boolean;
                 trusted_cache: boolean;
+                /** @description Recovery of encrypted drafts written under an earlier device record of this account. Default false. */
+                cache_recovery: boolean;
             };
             limits: {
                 max_upload_bytes: number;
@@ -4353,6 +4435,20 @@ export interface components {
             };
         } | {
             /** @constant */
+            purpose: "recoverCache";
+            /** @description Locator only; server verifies current ownership and required role. An account target must equal the authenticated user. */
+            target: {
+                /** @constant */
+                kind: "device";
+                id: components["schemas"]["CacheDeviceId"];
+            };
+            /** @description Future write Idempotency-Key and exact strict body, not the reauth request key. Server computes and stores a purpose-separated keyed commitment; no raw secret/ordinary SHA is persisted or returned. */
+            candidate_parameters: {
+                idempotency_key: components["schemas"]["CanonicalUuidV4"];
+                body: components["schemas"]["CacheRecoverRequest"];
+            };
+        } | {
+            /** @constant */
             purpose: "adminUpdateUser";
             /** @description The user_id path parameter of the future write. */
             target: {
@@ -4545,6 +4641,99 @@ export interface components {
             asset_id: string;
             /** @enum {string} */
             rotation: "0" | "90" | "180" | "270";
+        };
+        /**
+         * @description Only purposes that can hold content the server never received. Learning copies can be downloaded again and are never recoverable.
+         * @enum {string}
+         */
+        RecoverableCacheScope: "drafts" | "recording_recovery";
+        /** @description Metadata of a historical wrapped key. Never key material, draft titles or content. reported_pending is the last advisory count sent by the source device (null: never reported); it only affects reminders, never destruction. */
+        RecoverableCacheKey: {
+            key_id: components["schemas"]["CanonicalUuidV4"];
+            source_device_id: components["schemas"]["CanonicalUuidV4"];
+            source_device_name: string;
+            scope: components["schemas"]["RecoverableCacheScope"];
+            class_session_id: string | null;
+            key_version: number;
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * @description Why the source device can no longer unlock this key itself. A password reset ends its sessions.
+             * @enum {string}
+             */
+            reason: "session_ended" | "device_revoked";
+            /**
+             * Format: date-time
+             * @description When the last session of the source device ended. Never moves later.
+             */
+            superseded_at: string;
+            /**
+             * Format: date-time
+             * @description The server destroys the wrapped key no later than this (180 days after superseded_at). Ciphertext left on the device can then never be read.
+             */
+            destroy_at: string;
+            reported_pending: number | null;
+            /** @description This session was established before superseded_at. Recovery needs a complete new login first. */
+            requires_new_login: boolean;
+        };
+        RecoverableCacheKeyPage: {
+            items: components["schemas"]["RecoverableCacheKey"][];
+            next_cursor: string | null;
+        };
+        /** @description device_id and key_epoch are the current device; source_device_id, key_id, scope and class_session_id name the historical key exactly as listed. recovery_confirmed records the explicit confirmation and is part of the bound body. */
+        CacheRecoverRequest: {
+            device_id: components["schemas"]["CacheDeviceId"];
+            key_epoch: number;
+            source_device_id: components["schemas"]["CanonicalUuidV4"];
+            key_id: components["schemas"]["CanonicalUuidV4"];
+            scope: components["schemas"]["RecoverableCacheScope"];
+            class_session_id: string | null;
+            /** @constant */
+            recovery_confirmed: true;
+        };
+        /** @description Historical key for reading only: at most 30 minutes, bounded by the session. Clients import it without the encrypt usage and never store it. */
+        CacheRecoverResult: {
+            /** Format: uuid */
+            key_id: string;
+            key_epoch: number;
+            key_material_b64: string;
+            /** Format: date-time */
+            expires_at: string;
+            scope: components["schemas"]["RecoverableCacheScope"];
+            cache_policy_revision: string;
+            source_device_id: components["schemas"]["CanonicalUuidV4"];
+            key_version: number;
+        };
+        /** @description What the user did with everything left under this key. Sent only after the local ciphertext of this key was handled. */
+        CacheKeyResolution: {
+            /** @enum {string} */
+            outcome: "synced" | "exported" | "abandoned";
+            /** @constant */
+            resolution_confirmed: true;
+        };
+        CacheKeyResolutionResult: {
+            key_id: components["schemas"]["CanonicalUuidV4"];
+            /** @enum {string} */
+            outcome: "synced" | "exported" | "abandoned";
+            /** Format: date-time */
+            resolved_at: string;
+            /**
+             * Format: date-time
+             * @description 24 hours after resolved_at, or the 180-day deadline if earlier.
+             */
+            destroy_at: string;
+        };
+        /** @description Advisory count of unsynced items the current device holds under its own current key. Content, titles and object IDs are never sent. */
+        CachePendingReport: {
+            device_id: components["schemas"]["CacheDeviceId"];
+            key_id: components["schemas"]["CanonicalUuidV4"];
+            pending_items: number;
+        };
+        CachePendingResult: {
+            key_id: components["schemas"]["CanonicalUuidV4"];
+            pending_items: number;
+            /** Format: date-time */
+            reported_at: string;
         };
     };
     responses: never;
@@ -5762,6 +5951,161 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CacheUnlockResult"];
+                };
+            };
+            /** @description Typed failure; no private content in error messages. */
+            default: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    reportCachePending: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": components["parameters"]["CacheIdempotencyKey"];
+                /** @description Bound to the specific full session, public preauth or restricted recovery context selected by the route; these contexts cannot substitute for one another. Browser writes also require exact configured Origin/Fetch Metadata. */
+                "X-CSRF-Token": components["parameters"]["CsrfToken"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CachePendingReport"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CachePendingResult"];
+                };
+            };
+            /** @description Typed failure; no private content in error messages. */
+            default: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    listRecoverableCacheKeys: {
+        parameters: {
+            query?: {
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecoverableCacheKeyPage"];
+                };
+            };
+            /** @description Typed failure; no private content in error messages. */
+            default: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    recoverCache: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": components["parameters"]["CacheIdempotencyKey"];
+                /** @description Bound to the specific full session, public preauth or restricted recovery context selected by the route; these contexts cannot substitute for one another. Browser writes also require exact configured Origin/Fetch Metadata. */
+                "X-CSRF-Token": components["parameters"]["CsrfToken"];
+                /** @description Existing X-Reauth-Token header, carrying an opaque server-issued proof for the exact purpose, target, candidate parameters and future Idempotency-Key. R3 at most 120 seconds from real verified_at and single-use; R1/R2 use the documented role window. Recheck current session/device/epoch and deadline after all locks. This header cannot grant ordinary admin permissions or authorize an unreviewed operation. Producer generates at least 32 random bytes, canonical unpadded base64url, 43..256 characters; parser decodes/re-encodes and rejects noncanonical or insufficient-byte values. Same token is accepted by control StudentExecutorEvidence via its Secret envelope; shape alone does not prove entropy or authorization. */
+                "X-Reauth-Token": components["parameters"]["ReauthToken"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CacheRecoverRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CacheRecoverResult"];
+                };
+            };
+            /** @description Typed failure; no private content in error messages. */
+            default: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    resolveRecoverableCacheKey: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": components["parameters"]["CacheIdempotencyKey"];
+                /** @description Bound to the specific full session, public preauth or restricted recovery context selected by the route; these contexts cannot substitute for one another. Browser writes also require exact configured Origin/Fetch Metadata. */
+                "X-CSRF-Token": components["parameters"]["CsrfToken"];
+            };
+            path: {
+                key_id: components["schemas"]["CanonicalUuidV4"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CacheKeyResolution"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CacheKeyResolutionResult"];
                 };
             };
             /** @description Typed failure; no private content in error messages. */
