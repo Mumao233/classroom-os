@@ -59,14 +59,19 @@ def deployment_meta(config, shared):
             if time.monotonic() >= cached['until']:
                 with shared.database._runtime_connection() as connection:
                     flags = connection.scalar(text('SELECT billing_api.lock_switches()'))['flags']
-                    flags['trusted_cache'] = config.features.trust_device and connection.scalar(
-                        text('SELECT public.classroom_web_trusted_cache_enabled()'))
                     cached['flags'] = flags
                 cached['until'] = time.monotonic() + 5
             return cached['flags']
 
     def current():
         switches, enabled = flags(), config.features
+        trusted_cache = cache_recovery = False
+        if enabled.trust_device:
+            with shared.database._runtime_connection() as connection:
+                trusted_cache, history = connection.execute(text(
+                    'SELECT public.classroom_web_trusted_cache_enabled(), public.classroom_web_cache_history_enabled()'
+                )).one()
+                cache_recovery = enabled.cache_recovery and history
         return dict(
             product_version=PRODUCT_VERSION, schema_revision=schema,
             minimum_client_build=config.minimum_client_build,
@@ -77,7 +82,8 @@ def deployment_meta(config, shared):
                                              or (enabled.filetrans and switches['asr_filetrans'])),
                 ai=switches['billing'] and ((enabled.qa and switches['ai_interaction'])
                                             or (enabled.review and switches['ai_summary'])),
-                persistent_recovery=False, trusted_cache=switches['trusted_cache']),
+                persistent_recovery=False, trusted_cache=trusted_cache,
+                cache_recovery=cache_recovery),
             limits=dict(max_upload_bytes=shared.media.policy.max_bytes, max_archive_entries=PackageLimits().files,
                         max_audio_chunk_bytes=MAX_CHUNK_BYTES))
     return current
@@ -106,10 +112,10 @@ def build_app(config: RuntimeConfig, stack: ExitStack):
     """The caller owns the stack until all ASGI lifespan tasks have stopped."""
     try:
         contract = json.loads(config.contract.read_text(encoding='utf-8'))
-        if contract['info']['version'] != '0.5.0':
+        if contract['info']['version'] != '0.6.0':
             raise ValueError
     except (OSError, KeyError, TypeError, ValueError):
-        raise ConfigurationError('paths.contract requires HTTP contract 0.5.0') from None
+        raise ConfigurationError('paths.contract requires HTTP contract 0.6.0') from None
     frontend = FrontendFiles(config.frontend, config.minimum_client_build)
     credentials = Credentials(encryption_key=config.keys['encryption'], commitment_key=config.keys['commitment'])
     approval = ListApproval(config.password_digest, config.password_expiry)
@@ -144,8 +150,8 @@ def build_app(config: RuntimeConfig, stack: ExitStack):
     review = ReviewBrowser(auth=auth, database=db, config=generation('review', FakeReviewProvider, config.features.review),
                            qa=qa, billing=shared.lifecycle)
     cache = CacheKeyService(auth=auth, repository=PgCacheKeyRepository(db),
-                            crypto=CacheKeyCrypto({'int3-v1': config.keys['cache']}, active_version='int3-v1'),
-                            enabled=config.features.trust_device, allow_recovery=False)
+                            crypto=CacheKeyCrypto(config.cache_keks, active_version=config.cache_active_kek),
+                            enabled=config.features.trust_device, allow_recovery=config.features.cache_recovery)
     with checking('database.runtime / deployment metadata'):
         catalog = CatalogService(auth=auth, database=db, deployment_meta=deployment_meta(config, shared))
     with checking('HTTP assembly / database.billing_gateway / paths.contract'):

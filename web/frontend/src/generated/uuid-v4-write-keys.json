@@ -3,6 +3,9 @@
   "routes": [
     "PATCH /me/preferences",
     "POST /me/cache-unlock",
+    "POST /me/cache-pending",
+    "POST /me/cache-recover",
+    "POST /me/cache-recovery/:id/resolve",
     "POST /semesters/:id/delete",
     "POST /courses/:id/delete",
     "POST /class-sessions/:id/delete",

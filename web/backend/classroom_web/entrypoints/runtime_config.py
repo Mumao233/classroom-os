@@ -68,15 +68,18 @@ class Features:
     filetrans: bool
     trust_device: bool = False
     account_deletion: bool = False
+    cache_recovery: bool = False
 
     @classmethod
     def from_settings(cls, settings):
         flags = section(settings, 'features', cls.__dataclass_fields__,
-                        optional=('trust_device', 'account_deletion'))
+                        optional=('trust_device', 'account_deletion', 'cache_recovery'))
         for key, value in flags.items():
             if type(value) is not bool:
                 raise ConfigurationError(f'features.{key} must be a boolean')
         features = cls(**flags)
+        if features.cache_recovery and not features.trust_device:
+            raise ConfigurationError('features.cache_recovery requires features.trust_device')
         if features.sync and not features.review:
             raise ConfigurationError('features.sync requires features.review')
         if (features.filetrans or features.asr) and not features.capture:
@@ -111,6 +114,8 @@ class RuntimeConfig:
     billing_actor: UUID
     capture_consents: dict[str, dict[str, str]]
     minimum_client_build: str
+    cache_keks: dict[str, bytes] = field(repr=False)
+    cache_active_kek: str
     environment: str = 'synthetic'
 
     @classmethod
@@ -189,12 +194,7 @@ class RuntimeConfig:
             logins.add(url.username)
             database[role] = url.render_as_string(hide_password=False)
 
-        keys = {}
-        for key, ref in section(raw['keys'], 'keys', KEY_NAMES).items():
-            value = secret(ref, 'keys.' + key)
-            if not re.fullmatch('[0-9a-fA-F]{64}', value) or bytes.fromhex(value) in keys.values():
-                raise ConfigurationError(f'keys.{key} requires an independent 32-byte hex key')
-            keys[key] = bytes.fromhex(value)
+        keys, cache_keks, cache_active_kek = load_keys(raw['keys'], secret)
 
         def store(name):
             item = section(raw[name], name, ('endpoint', 'bucket', 'region', 'access_key', 'secret_key'))
@@ -245,4 +245,33 @@ class RuntimeConfig:
         if not isinstance(build, str) or not re.fullmatch('[a-zA-Z0-9._-]{1,64}', build):
             raise ConfigurationError('minimum_client_build is invalid')
         return cls(origin, database, keys, media, ledger, private, frontend, contract, passwords,
-                   policy['sha256'], expiry, features, prices, identifier(raw['billing_actor'], 'billing_actor'), consents, build)
+                   policy['sha256'], expiry, features, prices, identifier(raw['billing_actor'], 'billing_actor'),
+                   consents, build, cache_keks, cache_active_kek)
+
+
+def load_keys(settings, secret):
+    refs = dict(section(settings, 'keys', KEY_NAMES))
+    cache = refs.pop('cache')
+    seen = set()
+
+    def independent(ref, name):
+        value = secret(ref, name)
+        if not re.fullmatch('[0-9a-fA-F]{64}', value) or bytes.fromhex(value) in seen:
+            raise ConfigurationError(f'{name} requires an independent 32-byte hex key')
+        material = bytes.fromhex(value)
+        seen.add(material)
+        return material
+
+    keys = {name: independent(ref, 'keys.' + name) for name, ref in refs.items()}
+    if isinstance(cache, dict) and ('versions' in cache or 'active_version' in cache):
+        section(cache, 'keys.cache', ('active_version', 'versions'))
+        active, versions = cache['active_version'], cache['versions']
+        if (not isinstance(versions, dict) or not isinstance(active, str) or active not in versions
+                or any(not re.fullmatch(r'[a-zA-Z0-9._-]{1,64}', version) for version in versions)):
+            raise ConfigurationError('keys.cache requires named versions including the active_version')
+    else:
+        # A pre-0026 deployment created every envelope under this version.
+        active, versions = 'int3-v1', {'int3-v1': cache}
+    keks = {name: independent(ref, 'keys.cache.' + name) for name, ref in versions.items()}
+    keys['cache'] = keks[active]
+    return keys, keks, active

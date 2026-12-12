@@ -410,6 +410,10 @@ class PgDeletionQueue(_SystemIdentity):
     def portable_maintenance(self):
         return dict(self._call('SELECT * FROM classroom_web_portable_gate()')[0])
 
+    def sweep_cache_keys(self, batch=100):
+        return self._call('SELECT public.classroom_web_sweep_cache_keys(:batch) AS processed',
+                          batch=batch)[0]['processed']
+
     def portable_import_cleanup(self, settle_seconds):
         return self._call('SELECT * FROM classroom_web_portable_import_cleanup(100,:settle)',
                           settle=settle_seconds)

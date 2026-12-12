@@ -3,7 +3,7 @@
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "info": {
     "title": "Classroom OS Web Alpha API",
-    "version": "0.5.0",
+    "version": "0.6.0",
     "description": "Classroom OS Web Alpha HTTP 正式契约。服务按实际装配、当前用户授权和费用策略开放。私有响应使用 no-store。"
   },
   "servers": [
@@ -2366,6 +2366,294 @@
           "purpose": "unlockCache",
           "binding": "Current session and device, key epoch, exact request body and future Idempotency-Key. Single-use server-keyed commitment.",
           "windows": "Explicit approved cache policy bounded by the current reauthentication and session deadlines. Default disabled."
+        }
+      }
+    },
+    "/me/cache-pending": {
+      "post": {
+        "operationId": "reportCachePending",
+        "summary": "reportCachePending",
+        "tags": [
+          "me"
+        ],
+        "description": "The current trusted device reports how many unsynced items it holds under its own current drafts or recording key. Advisory: used only to avoid reminders about empty keys. It never shortens or extends retention.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CachePendingResult"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Typed failure; no private content in error messages.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          }
+        },
+        "x-idempotency-scope": "authenticated owner + operationId + Idempotency-Key; auth public routes use preauth-session + operationId + key",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CacheIdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CachePendingReport"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/me/cache-recovery": {
+      "get": {
+        "operationId": "listRecoverableCacheKeys",
+        "summary": "listRecoverableCacheKeys",
+        "tags": [
+          "me"
+        ],
+        "description": "Historical draft and recording keys of this account whose source device has no valid session left, oldest deadline first. Excludes destroyed and resolved keys and every learning key. Returns 503 SERVICE_DISABLED while cache recovery is off.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoverableCacheKeyPage"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Typed failure; no private content in error messages.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        ]
+      }
+    },
+    "/me/cache-recover": {
+      "post": {
+        "operationId": "recoverCache",
+        "summary": "recoverCache",
+        "tags": [
+          "me"
+        ],
+        "description": "Releases one historical key to the current device for reading. Requires a session established by a complete login after superseded_at, a recent recoverCache proof and the explicit confirmation, all bound to the owner, session, source device, current device, key_id and Idempotency-Key. The current device need not be trusted. Another owner, or a device, scope or classroom that does not match the key, is NOT_FOUND. A destroyed or resolved key is GONE. Secret-bearing response is never stored in operation_receipts.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CacheRecoverResult"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Typed failure; no private content in error messages.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          }
+        },
+        "x-idempotency-scope": "authenticated owner + operationId + Idempotency-Key; auth public routes use preauth-session + operationId + key",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CacheIdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          },
+          {
+            "$ref": "#/components/parameters/ReauthToken"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CacheRecoverRequest"
+              }
+            }
+          }
+        },
+        "x-replay-policy": "reauthorize-and-reissue",
+        "x-requires-reauth": true,
+        "x-reauth-policy": {
+          "purpose": "recoverCache",
+          "binding": "Current session and device, source device, key_id, exact request body and future Idempotency-Key. Single-use server-keyed commitment.",
+          "windows": "Explicit approved cache policy bounded by the current reauthentication and session deadlines. Default disabled."
+        }
+      }
+    },
+    "/me/cache-recovery/{key_id}/resolve": {
+      "post": {
+        "operationId": "resolveRecoverableCacheKey",
+        "summary": "resolveRecoverableCacheKey",
+        "tags": [
+          "me"
+        ],
+        "description": "Records that everything left under a historical key was synced, exported or abandoned. Accepted only from the session that recovered this key, so the recoverCache proof already covers it; otherwise REAUTH_REQUIRED. The wrapped key is destroyed 24 hours later. The same Idempotency-Key and body return the original result; a different outcome after resolution is IDEMPOTENCY_MISMATCH for the same key and GONE for a new one.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CacheKeyResolutionResult"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Typed failure; no private content in error messages.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          }
+        },
+        "x-idempotency-scope": "authenticated owner + operationId + Idempotency-Key; auth public routes use preauth-session + operationId + key",
+        "parameters": [
+          {
+            "name": "key_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/CanonicalUuidV4"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CacheIdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CacheKeyResolution"
+              }
+            }
+          }
         }
       }
     },
@@ -10447,7 +10735,7 @@
             "maxLength": 64
           },
           "contract_version": {
-            "const": "0.5.0"
+            "const": "0.6.0"
           },
           "server_time": {
             "type": "string",
@@ -10470,6 +10758,10 @@
               },
               "trusted_cache": {
                 "type": "boolean"
+              },
+              "cache_recovery": {
+                "type": "boolean",
+                "description": "Recovery of encrypted drafts written under an earlier device record of this account. Default false."
               }
             },
             "required": [
@@ -10477,7 +10769,8 @@
               "asr",
               "ai",
               "persistent_recovery",
-              "trusted_cache"
+              "trusted_cache",
+              "cache_recovery"
             ],
             "additionalProperties": false
           },
@@ -18627,6 +18920,54 @@
             "type": "object",
             "properties": {
               "purpose": {
+                "const": "recoverCache"
+              },
+              "target": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "device"
+                  },
+                  "id": {
+                    "$ref": "#/components/schemas/CacheDeviceId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false,
+                "description": "Locator only; server verifies current ownership and required role. An account target must equal the authenticated user."
+              },
+              "candidate_parameters": {
+                "type": "object",
+                "properties": {
+                  "idempotency_key": {
+                    "$ref": "#/components/schemas/CanonicalUuidV4"
+                  },
+                  "body": {
+                    "$ref": "#/components/schemas/CacheRecoverRequest"
+                  }
+                },
+                "required": [
+                  "idempotency_key",
+                  "body"
+                ],
+                "additionalProperties": false,
+                "description": "Future write Idempotency-Key and exact strict body, not the reauth request key. Server computes and stores a purpose-separated keyed commitment; no raw secret/ordinary SHA is persisted or returned."
+              }
+            },
+            "required": [
+              "purpose",
+              "target",
+              "candidate_parameters"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "purpose": {
                 "const": "adminUpdateUser"
               },
               "target": {
@@ -19337,6 +19678,322 @@
           "asset_id",
           "rotation"
         ]
+      },
+      "RecoverableCacheScope": {
+        "type": "string",
+        "enum": [
+          "drafts",
+          "recording_recovery"
+        ],
+        "description": "Only purposes that can hold content the server never received. Learning copies can be downloaded again and are never recoverable."
+      },
+      "RecoverableCacheKey": {
+        "type": "object",
+        "properties": {
+          "key_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
+          },
+          "source_device_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
+          },
+          "source_device_name": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "scope": {
+            "$ref": "#/components/schemas/RecoverableCacheScope"
+          },
+          "class_session_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "key_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "session_ended",
+              "device_revoked"
+            ],
+            "description": "Why the source device can no longer unlock this key itself. A password reset ends its sessions."
+          },
+          "superseded_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the last session of the source device ended. Never moves later."
+          },
+          "destroy_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The server destroys the wrapped key no later than this (180 days after superseded_at). Ciphertext left on the device can then never be read."
+          },
+          "reported_pending": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requires_new_login": {
+            "type": "boolean",
+            "description": "This session was established before superseded_at. Recovery needs a complete new login first."
+          }
+        },
+        "required": [
+          "key_id",
+          "source_device_id",
+          "source_device_name",
+          "scope",
+          "class_session_id",
+          "key_version",
+          "created_at",
+          "reason",
+          "superseded_at",
+          "destroy_at",
+          "reported_pending",
+          "requires_new_login"
+        ],
+        "additionalProperties": false,
+        "description": "Metadata of a historical wrapped key. Never key material, draft titles or content. reported_pending is the last advisory count sent by the source device (null: never reported); it only affects reminders, never destruction."
+      },
+      "RecoverableCacheKeyPage": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecoverableCacheKey"
+            },
+            "maxItems": 100
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "additionalProperties": false
+      },
+      "CacheRecoverRequest": {
+        "type": "object",
+        "properties": {
+          "device_id": {
+            "$ref": "#/components/schemas/CacheDeviceId"
+          },
+          "key_epoch": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "source_device_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
+          },
+          "key_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/RecoverableCacheScope"
+          },
+          "class_session_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recovery_confirmed": {
+            "const": true
+          }
+        },
+        "required": [
+          "device_id",
+          "key_epoch",
+          "source_device_id",
+          "key_id",
+          "scope",
+          "class_session_id",
+          "recovery_confirmed"
+        ],
+        "additionalProperties": false,
+        "description": "device_id and key_epoch are the current device; source_device_id, key_id, scope and class_session_id name the historical key exactly as listed. recovery_confirmed records the explicit confirmation and is part of the bound body."
+      },
+      "CacheRecoverResult": {
+        "type": "object",
+        "properties": {
+          "key_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "key_epoch": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "key_material_b64": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/RecoverableCacheScope"
+          },
+          "cache_policy_revision": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "source_device_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
+          },
+          "key_version": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "key_id",
+          "key_epoch",
+          "key_material_b64",
+          "expires_at",
+          "scope",
+          "cache_policy_revision",
+          "source_device_id",
+          "key_version"
+        ],
+        "additionalProperties": false,
+        "description": "Historical key for reading only: at most 30 minutes, bounded by the session. Clients import it without the encrypt usage and never store it."
+      },
+      "CacheKeyResolution": {
+        "type": "object",
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "synced",
+              "exported",
+              "abandoned"
+            ]
+          },
+          "resolution_confirmed": {
+            "const": true
+          }
+        },
+        "required": [
+          "outcome",
+          "resolution_confirmed"
+        ],
+        "additionalProperties": false,
+        "description": "What the user did with everything left under this key. Sent only after the local ciphertext of this key was handled."
+      },
+      "CacheKeyResolutionResult": {
+        "type": "object",
+        "properties": {
+          "key_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "synced",
+              "exported",
+              "abandoned"
+            ]
+          },
+          "resolved_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "destroy_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "24 hours after resolved_at, or the 180-day deadline if earlier."
+          }
+        },
+        "required": [
+          "key_id",
+          "outcome",
+          "resolved_at",
+          "destroy_at"
+        ],
+        "additionalProperties": false
+      },
+      "CachePendingReport": {
+        "type": "object",
+        "properties": {
+          "device_id": {
+            "$ref": "#/components/schemas/CacheDeviceId"
+          },
+          "key_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
+          },
+          "pending_items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          }
+        },
+        "required": [
+          "device_id",
+          "key_id",
+          "pending_items"
+        ],
+        "additionalProperties": false,
+        "description": "Advisory count of unsynced items the current device holds under its own current key. Content, titles and object IDs are never sent."
+      },
+      "CachePendingResult": {
+        "type": "object",
+        "properties": {
+          "key_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
+          },
+          "pending_items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "reported_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "key_id",
+          "pending_items",
+          "reported_at"
+        ],
+        "additionalProperties": false
       }
     }
   },

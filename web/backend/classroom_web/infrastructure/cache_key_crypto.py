@@ -36,6 +36,13 @@ class CacheKeyCrypto:
         # Fixed-size binary envelope: format byte, 96-bit nonce, 32-byte key + tag.
         return dict(wrapped_dek=b"\x01" + nonce + ciphertext, kek_version=self.active_version)
 
+    def verified_rewrap(self, row):
+        original = self.unwrap(row)
+        replacement = self.wrap(row, base64.b64decode(original, validate=True))
+        if not secrets.compare_digest(original, self.unwrap({**row, **replacement})):
+            raise ValueError("cache envelope verification failed")
+        return replacement
+
     def unwrap(self, row):
         try:
             envelope = bytes(row["wrapped_dek"])

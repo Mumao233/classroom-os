@@ -13,6 +13,7 @@ import { createConnectivity } from './connectivity';
 import { stopCapture, useClassroomShell } from '../features/classroom';
 import { CaptureBar } from './CaptureBar';
 import { OFFLINE_ENABLED, OfflineNotice, OfflinePanel } from './OfflinePanel';
+import { LeftoverNotice, RecoveryPanel } from './RecoveryPanel';
 import type { OfflineSyncRuntime } from '../sync/runtime';
 import { captureInput } from './capture-source';
 import { createEventStream } from './event-stream';
@@ -201,7 +202,7 @@ function Content(host: WorkspaceHost) {
     localRisk: null, dataSourceLabel: null, accountPath: ACCOUNT_PATH,
     classroom, revocation, adminReauth, offline,
   };
-  return <AppDataProvider value={appData}><Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>{security}{offline && <OfflinePanel runtime={offline} online={online}/>}</SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} /></AppDataProvider>;
+  return <AppDataProvider value={appData}><Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>{security}{offline && <OfflinePanel runtime={offline} online={online}/>}{offline && <RecoveryPanel client={client} session={session} offline={offline} online={online}/>}</SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} /></AppDataProvider>;
 }
 
 function Frame({ session, security, noticeToken, onVerify, offline }: { session: Session; security: ReactNode; noticeToken: number; onVerify: () => void; offline: OfflineSyncRuntime | null }) {
@@ -232,6 +233,7 @@ function Frame({ session, security, noticeToken, onVerify, offline }: { session:
     {foreign ? <main id="main-content" className={styles.page}><p role="status">正在核对当前账号…</p></main>
       : <PageBoundary path={pathname}><ShellRoutes appearance={appearance} noticeToken={noticeToken} extra={<Route path={ACCOUNT_PATH} element={security}/>}/></PageBoundary>}
     {offline && !foreign && <OfflineNotice runtime={offline} accountPath={ACCOUNT_PATH} className={styles.panel}/>}
+    {offline && !foreign && <LeftoverNotice session={session} accountPath={ACCOUNT_PATH} className={styles.panel}/>}
     {bound?.active && !foreign && <CaptureBar bound={bound}/>}
     {!foreign && <ShellSearchPalette open={palette.open} onClose={palette.close}/>}
     <ShellMobileNav nav={nav} liveTarget={liveTarget}/>

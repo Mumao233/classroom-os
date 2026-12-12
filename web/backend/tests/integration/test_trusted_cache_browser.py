@@ -19,7 +19,8 @@ from fastapi.responses import HTMLResponse, Response
 from classroom_web.entrypoints.http import create_app
 from test_auth_browser import _certificate
 from test_authentication import auth, PASSWORD, post
-from test_cache_keys import cache, candidate_contract, pg, request_body
+from test_cache_keys import cache, pg, request_body
+from importlib.util import spec_from_file_location, module_from_spec
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -30,15 +31,27 @@ def cache_contract_base():
     return json.loads((ROOT / 'docs/web-alpha/architecture/contracts/openapi.json').read_text(encoding='utf-8'))
 
 
+@pytest.fixture
+def check_cache_proofs():
+    spec = spec_from_file_location('contract_checks', ROOT / 'tools/pr07b/check_contract.py')
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.check_cache_proofs
+
+
 @pytest.mark.parametrize('already_has_unlock', [True, False])
-def test_cache_proofs_follow_device_contract_after_reordering(cache_contract_base, already_has_unlock):
+def test_cache_proofs_follow_device_contract_after_reordering(cache_contract_base, already_has_unlock, check_cache_proofs):
     branches = cache_contract_base['components']['schemas']['ReauthOperation']['oneOf']
     branches.sort(key=lambda branch: branch['properties']['purpose']['const'] != 'student_recovery_status')
     if not already_has_unlock:
         branches[:] = [branch for branch in branches if branch['properties']['purpose']['const'] != 'unlockCache']
+        with pytest.raises(ValueError, match="unlockCache"):
+            check_cache_proofs(cache_contract_base)
+        return
     original = deepcopy(branches)
     device = next(branch for branch in original if branch['properties']['purpose']['const'] == 'revokeDevice')
-    contract = candidate_contract(cache_contract_base)
+    contract = cache_contract_base
+    check_cache_proofs(contract)
     schemas = contract['components']['schemas']
     composed = schemas['ReauthOperation']['oneOf']
     assert branches == original
@@ -58,7 +71,7 @@ def test_cache_proofs_follow_device_contract_after_reordering(cache_contract_bas
 
 
 @pytest.mark.parametrize('defect', ['duplicate', 'wrong_target', 'wrong_key', 'wrong_header', 'wrong_body'])
-def test_cache_overlay_rejects_conflicting_public_unlock(cache_contract_base, defect):
+def test_contract_check_rejects_conflicting_public_unlock(cache_contract_base, defect, check_cache_proofs):
     branches = cache_contract_base['components']['schemas']['ReauthOperation']['oneOf']
     unlock = next(branch for branch in branches if branch['properties']['purpose']['const'] == 'unlockCache')
     # The existing unlock is deliberately first, so a self-comparison could hide corrupt public inputs.
@@ -78,14 +91,14 @@ def test_cache_overlay_rejects_conflicting_public_unlock(cache_contract_base, de
     else:
         unlock['properties']['candidate_parameters']['properties']['body'] = {'$ref': '#/components/schemas/Empty'}
     with pytest.raises(ValueError, match='unlockCache'):
-        candidate_contract(cache_contract_base)
+        check_cache_proofs(cache_contract_base)
 
 
 @pytest.mark.parametrize('recovery', [False, True], ids=['unlock', 'recover'])
 def test_cache_v7_write_key_is_rejected_before_reauth_or_release(cache, recovery):
     body = request_body(cache)
     if recovery:
-        body['key_id'] = str(uuid4())
+        body.update(key_id=str(uuid4()), source_device_id=str(uuid4()), recovery_confirmed=True)
     purpose = 'recoverCache' if recovery else 'unlockCache'
     path = '/me/cache-recover' if recovery else '/me/cache-unlock'
     key = 'abcdabcd-abcd-7def-8abc-abcdefabcdef'
@@ -111,7 +124,7 @@ def test_formal_authclient_encrypted_cache_and_revocation(cache, tmp_path):
         bundle_env = {**os.environ, 'PR08A_OUTPUT': str(output), 'PR08A_FRONTEND_MODULES': str(dependency / 'web/frontend/node_modules')}
         subprocess.run([node, str(ROOT / 'tools/pr08a/build.mjs')], env=bundle_env, check=True, timeout=30, capture_output=True)
     contract = json.loads((ROOT / 'docs/web-alpha/architecture/contracts/openapi.json').read_text(encoding='utf-8'))
-    assert contract['info']['version'] == '0.5.0'
+    assert contract['info']['version'] == '0.6.0'
     cert, key, pin = _certificate(tmp_path, 'pr08a-formal', uuid4().hex[:12])
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))

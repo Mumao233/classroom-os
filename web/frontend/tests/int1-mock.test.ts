@@ -9,7 +9,7 @@ import { meta } from '../src/mock/fixtures';
 type S = components['schemas'];
 const ENDED = 'c0000000-0000-4000-8000-000000000001';
 
-describe('INT-1 mock follows contract 0.5.0', () => {
+describe('INT-1 mock follows contract 0.6.0', () => {
   function rig() {
     const backend = createMockBackend({ now: () => '2026-10-28T08:00:00Z' });
     let n = 0;

@@ -67,14 +67,16 @@ def admin(runtime):
 def test_meta_offers_only_what_the_operator_allows_now(runtime, off, asr, ai, trust, cache_policy):
     flags = {name: name not in off for name in
              ('registration', 'billing', 'asr_streaming', 'asr_filetrans', 'ai_interaction', 'ai_summary')}
-    replies = iter(['synthetic', {'flags': flags}, cache_policy])
-    connection = SimpleNamespace(scalar=lambda statement: next(replies))
+    replies = iter(['synthetic', {'flags': flags}])
+    connection = SimpleNamespace(scalar=lambda statement: next(replies),
+        execute=lambda statement: SimpleNamespace(one=lambda: (cache_policy, cache_policy)))
     shared = SimpleNamespace(database=SimpleNamespace(_runtime_connection=lambda: nullcontext(connection)),
                              media=SimpleNamespace(policy=SimpleNamespace(max_bytes=1)))
-    config = replace(runtime, features=replace(runtime.features, trust_device=trust))
+    config = replace(runtime, features=replace(runtime.features, trust_device=trust, cache_recovery=trust))
     features = deployment_meta(config, shared)()['features']
     assert (features['asr'], features['ai']) == (asr, ai)
     assert features['trusted_cache'] is (trust and cache_policy)
+    assert features['cache_recovery'] is (trust and cache_policy)
 
 
 def test_a_configured_consent_text_must_be_the_one_the_database_shows(runtime):
@@ -248,15 +250,23 @@ def generate(client, origin, csrf, classroom, **request):
 
 
 def test_catalog_and_classroom_routes_serve_the_deployed_configuration(runtime, admin, trusted_cache_enabled):
+    history = False
+    if runtime.features.cache_recovery:
+        db = Database(runtime.database['runtime'])
+        try:
+            with db._runtime_connection() as connection:
+                history = connection.scalar(text('SELECT public.classroom_web_cache_history_enabled()'))
+        finally:
+            db.dispose()
     accounts = json.loads(Path(os.environ['INT3_ACCOUNTS_FILE']).read_text(encoding='utf8'))
     tls = ssl.create_default_context(cafile=os.environ['INT3_TEST_CA'])
     marker = 'INT3 ' + uuid4().hex
     with httpx.Client(base_url=runtime.origin, verify=tls, trust_env=False, timeout=15) as student:
         meta = student.get(PREFIX + '/meta').json()
-        assert meta['schema_revision'] == '0025_int7_offline'
+        assert meta['schema_revision'] == '0026_int7b_cache_recovery'
         assert meta['minimum_client_build'] == runtime.minimum_client_build
         assert meta['features'] == dict(registration=True, asr=True, ai=True, persistent_recovery=False,
-                                        trusted_cache=trusted_cache_enabled)
+                                        trusted_cache=trusted_cache_enabled, cache_recovery=history)
         assert meta['limits'] == dict(max_upload_bytes=16_000_000, max_archive_entries=PackageLimits().files, max_audio_chunk_bytes=32_000,
                                       capture_lease_seconds=30, heartbeat_seconds=None)
         assert meta['capture_consents'] == {kind: dict(version=value['version'], text=value['text'])

@@ -49,7 +49,7 @@ class CatalogService:
         if type(heartbeat) is not int or heartbeat <= 0:
             limits['heartbeat_seconds'] = None
         return AuthReply(dict(product_version=settings['product_version'], api_version='web/v1',
-                              schema_revision=settings['schema_revision'], contract_version='0.5.0',
+                              schema_revision=settings['schema_revision'], contract_version='0.6.0',
                               minimum_client_build=settings['minimum_client_build'], features=settings['features'],
                               server_time=policy['now'].isoformat(), limits=limits, capture_consents=notices))
 

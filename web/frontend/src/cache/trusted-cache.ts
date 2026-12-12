@@ -67,6 +67,8 @@ export class TrustedCache extends EventTarget {
 
   /** Only the private Sync adapter performs the additional exact-source checks. */
   protected get allowsSyncRecords(): boolean { return false; }
+  /** A historical key is imported for reading only, so nothing new can ever be written under it. */
+  protected get keyUsages(): KeyUsage[] { return ['encrypt', 'decrypt']; }
 
   constructor(private readonly options: CacheOptions = {}) {
     super();
@@ -256,7 +258,7 @@ export class TrustedCache extends EventTarget {
     try {
       if (material.length !== 32 || grant.scope !== scope || !positive(grant.key_epoch)
         || !grant.key_id || !grant.cache_policy_revision || !Number.isFinite(Date.parse(grant.expires_at))) throw new CacheError('INVALID_GRANT');
-      key = await crypto.subtle.importKey('raw', material, 'AES-GCM', false, ['encrypt', 'decrypt']);
+      key = await crypto.subtle.importKey('raw', material, 'AES-GCM', false, this.keyUsages);
     } finally { material.fill(0); }
     const { deadline, wallDeadline } = windowDeadlines(scope, started, startedWall, Date.parse(grant.expires_at));
     if (generation !== this.localGeneration || JSON.stringify(this.identity) !== JSON.stringify(identity)) throw new CacheError('STALE_OPERATION');
@@ -284,6 +286,9 @@ export class TrustedCache extends EventTarget {
       setTimeout(() => this.expire(keySlot, key), delay(remaining)),
     ]);
   }
+
+  /** The key behind an open window, for reports about it. Never key material. */
+  openKeyId(scope: CacheScope): string | null { return this.keys.get(slot(scope, null))?.id ?? null; }
 
   private expiryDetail(keySlot: string, key: MemoryKey): CacheExpiryDetail {
     const [scope, classSessionId] = JSON.parse(keySlot) as [CacheScope, string | null];

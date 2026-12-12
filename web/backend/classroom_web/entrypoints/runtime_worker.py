@@ -19,6 +19,7 @@ from ..application.review_worker import ReviewWorker
 from ..application.task_worker import MockProvider, TaskWorker
 from ..infrastructure.auth_mail import AuthMailCipher, AuthMailDispatcher, PgAuthMailRepository
 from ..infrastructure.billing_control import BillingMaintenance
+from ..infrastructure.cache_recovery_mail import CacheDigestCipher, CacheDigestDispatcher
 from ..infrastructure.identity_repository import PgIdentityRepository
 from ..infrastructure.local_reconciler import PgLocalResultReconciler
 from ..infrastructure.qa_provider import FakeProvider
@@ -61,24 +62,52 @@ def build_groups(config, shared, stack):
     content_jobs = [(name, partial(admitted, job)) for name, job in content_jobs]
     transfer_jobs = [('portable/deletion', partial(admitted, portable.run_once))]
 
-    try:
-        mailbox = SyntheticMailbox(config.private_dir / 'mailbox', config.origin)
-    except (OSError, ValueError):
-        raise WorkerStartupError('paths.private_dir/mailbox must be an existing private directory') from None
+    def private_mailbox():
+        try:
+            return SyntheticMailbox(config.private_dir / 'mailbox', config.origin)
+        except (OSError, ValueError):
+            raise WorkerStartupError('paths.private_dir/mailbox must be an existing private directory') from None
+
+    if not config.features.cache_recovery:
+        private_mailbox()
     identity = PgIdentityRepository(config.database['identity'])
     stack.callback(identity.dispose)
     mail_repo = PgAuthMailRepository(config.database['auth_mail'])
     stack.callback(mail_repo.dispose)
-    mail = AuthMailDispatcher(mail_repo, AuthMailCipher(config.keys['mail']), mailbox)
+    action_cipher = AuthMailCipher(config.keys['mail'])
 
     def deliver_actions():
-        result = mail.dispatch_once()
+        result = AuthMailDispatcher(mail_repo, action_cipher, private_mailbox()).dispatch_once()
         if result['failed']:
             raise RuntimeError('synthetic mail delivery failed')
         return result['claimed'] > 0
 
-    mail_jobs = [('verification-mail', partial(dispatch_verification, identity, mailbox)),
+    mail_jobs = [('verification-mail', lambda: dispatch_verification(identity, private_mailbox())),
                  ('action-mail', deliver_actions)]
+    groups = [(content_jobs, 0.5), (transfer_jobs, 0.5)]
+    if config.features.cache_recovery:
+        # A broken mailbox, mail cipher or expired delivery lease must not
+        # keep an unrelated due key alive. The sweeper has its own thread and
+        # transaction; no delivery or encryption occurs under its key locks.
+        groups.append(([('cache-retention', partial(admitted, shared.queue.sweep_cache_keys))], 30))
+        digest_cipher = CacheDigestCipher(config.keys['mail'])
+
+        def deliver_digests():
+            result = CacheDigestDispatcher(mail_repo, digest_cipher, private_mailbox()).dispatch_once()
+            if result['failed']:
+                raise RuntimeError('synthetic digest delivery failed')
+            return result['claimed'] > 0
+
+        mail_jobs.append(('cache-digest', partial(admitted, deliver_digests)))
+
+        def try_mail(name, job):
+            try:
+                return job()
+            except Exception as error:
+                logging.getLogger(__name__).error('Worker %s failed (%s)', name, type(error).__name__)
+                return False
+
+        mail_jobs = [(name, partial(try_mail, name, job)) for name, job in mail_jobs]
     operator = create_engine(config.database['billing_operator'], hide_parameters=True,
                              pool_size=1, max_overflow=0, pool_pre_ping=True)
     stack.callback(operator.dispose)
@@ -90,8 +119,7 @@ def build_groups(config, shared, stack):
         maintenance.run_once()
         return False
 
-    return [(content_jobs, 0.5), (transfer_jobs, 0.5), (mail_jobs, 0.5),
-            ([('billing', billing_cycle)], 30)]
+    return [*groups, (mail_jobs, 0.5), ([('billing', billing_cycle)], 30)]
 
 
 def poll(jobs, stopping, *, startup=False):

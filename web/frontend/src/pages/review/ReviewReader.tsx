@@ -79,7 +79,7 @@ export function ReviewReader() {
   // A refusal of either read counts: the server checks the revisions' source access apart from the document's.
   const denied = readerDenied([document, revisions], isTransportFailure);
   const missing = !doc || (!shown && revisions.isError && isTransportFailure(revisions.error));
-  const listed = revisions.status === 'success' ? revisions.data.items : null;
+  const listed = revisions.status === 'success' ? { items: revisions.data.items, at: revisions.dataUpdatedAt } : null;
   const offlineCopy = useOfflineReview(app.offline, { documentId, document: doc ?? undefined, shown, reachable: app.online && !document.isError,
     denied, linkedRevision, openingRevisionId: opening?.revision.id ?? null, missing, listed });
 

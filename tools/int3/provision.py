@@ -24,6 +24,7 @@ from classroom_web.domain.filetrans import DESTINATION
 from classroom_web.infrastructure.auth_crypto import Credentials
 from classroom_web.infrastructure.auth_repository import SESSION, TRUST_SESSION, VERIFIER
 from classroom_web.infrastructure.billing_schema import candidate_ddl, integration_ddl
+from classroom_web.infrastructure.cache_recovery_mail import CACHE_DIGEST_CALLS
 from classroom_web.infrastructure.database import Database
 from classroom_web.test_support import synthetic_connect_args, validate_test_database_target
 
@@ -113,7 +114,7 @@ def generated(state):
                              frontend=str(ROOT/'web/frontend/dist'), private_dir=str(state/'runtime'),
                              password_list=str(state/'password-list.txt')),
                   features={**dict.fromkeys(('qa','review','sync','capture','asr','filetrans'), True),
-                            'trust_device': False, 'account_deletion': False},
+                            'trust_device': False, 'account_deletion': False, 'cache_recovery': False},
                   billing_actor=str(uuid4()), prices={k: str(uuid4()) for k in ('qa','review','asr','filetrans')},
                   capture_consents={k: {'version': hashlib.sha256(text.encode('utf8')).hexdigest(), 'text':text}
                                     for k,text in consent_text.items()})
@@ -203,6 +204,15 @@ def migration(state, info, established):
                     c.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION identity_api.{name}(jsonb) TO pr02a_int3_session')
                 c.execute(sa.text("""UPDATE identity_control.cache_policy SET enabled=true,
                     policy_revision='tbd03-20261209',reauth_window_seconds=120 WHERE singleton"""))
+                if config['features'].get('cache_recovery') is True:
+                    c.execute(sa.text('UPDATE identity_control.cache_policy SET history_enabled=true WHERE singleton'))
+            if config['features'].get('cache_recovery') is True:
+                mail_dsn = validate_test_database_target(
+                    (state/config['database']['auth_mail']['file']).read_text(encoding='ascii'))
+                if mail_dsn.username != 'pr02a_int3_auth_mail':
+                    raise RuntimeError('unexpected synthetic mail login')
+                for name in CACHE_DIGEST_CALLS:
+                    c.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION identity_api.{name}(jsonb) TO pr02a_int3_auth_mail')
     finally:
         engine.dispose()
     if 'course_id' in accounts:

@@ -4,9 +4,11 @@ from email.message import EmailMessage
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import sqlalchemy as sa
 from collections import deque
+from contextlib import contextmanager
 from sqlalchemy.engine import make_url
 from ..domain.auth import AuthRejected
 from .auth_crypto import digest,random_token,unb64
+from .cache_recovery_mail import CACHE_DIGEST_CALLS
 
 
 class AuthMailCipher:
@@ -36,16 +38,24 @@ class PgAuthMailRepository:
         self.engine=sa.create_engine(u,pool_size=1,max_overflow=0,pool_timeout=1,hide_parameters=True,connect_args={'connect_timeout':1,'options':'-c statement_timeout=2000 -c lock_timeout=1000'})
         self.faults=deque(maxlen=16)
 
-    def call(self,name,p):
-        if name not in ('claim_auth_mail','read_auth_mail_delivery','finish_auth_mail'):raise ValueError('fixed mail functions only')
+    @contextmanager
+    def transaction(self):
         try:
             with self.engine.begin() as connection:
                 if connection.scalar(sa.text("SELECT NOT(rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication OR rolinherit) AND NOT EXISTS(SELECT FROM pg_auth_members WHERE member=r.oid) FROM pg_roles r WHERE rolname=current_user")) is not True:raise AuthRejected('SERVICE_DISABLED',503)
-                value=connection.scalar(sa.text(f'SELECT identity_api.{name}(CAST(:p AS jsonb))'),dict(p=json.dumps(p,separators=(',',':'))))
-            return value
+                def call(name, p):
+                    if name not in ('claim_auth_mail','read_auth_mail_delivery','finish_auth_mail',*CACHE_DIGEST_CALLS):
+                        raise ValueError('fixed mail functions only')
+                    return connection.scalar(sa.text(f'SELECT identity_api.{name}(CAST(:p AS jsonb))'),
+                                             dict(p=json.dumps(p,separators=(',',':'))))
+                yield call
         except (sa.exc.DBAPIError,sa.exc.TimeoutError) as error:
             self.faults.append(dict(kind=type(error).__name__,sqlstate=getattr(getattr(error,'orig',None),'sqlstate',None)))
             raise AuthRejected('STORAGE_UNAVAILABLE',503) from None
+
+    def call(self,name,p):
+        with self.transaction() as call:
+            return call(name,p)
 
     def dispose(self):self.engine.dispose()
 

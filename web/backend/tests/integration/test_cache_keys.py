@@ -3,10 +3,9 @@
 import base64
 import json
 import secrets
-import sys
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -21,8 +20,6 @@ from classroom_web.infrastructure.cache_key_repository import PgCacheKeyReposito
 from test_authentication import auth, login, post, PASSWORD, BASE, install_factor
 
 ROOT = Path(__file__).resolve().parents[4]
-sys.path.insert(0, str(ROOT / "tools/pr05a/formal"))
-from candidate import candidate_contract
 
 
 @pytest.fixture(scope="module")
@@ -64,12 +61,13 @@ def cache(auth):
             UPDATE identity_control.cache_policy SET enabled=true,history_enabled=true,
               policy_revision='synthetic-candidate-only',reauth_window_seconds=120
         """))
+    a.pg.db.cursor_secret = secrets.token_bytes(32)
     repository = PgCacheKeyRepository(a.pg.db)
     crypto = CacheKeyCrypto({"fixture-v1": secrets.token_bytes(32)}, active_version="fixture-v1")
     service = CacheKeyService(auth=a.service, repository=repository, crypto=crypto,
                               enabled=True, allow_recovery=True)
-    contract = candidate_contract(json.loads(
-        (ROOT / "docs/web-alpha/architecture/contracts/openapi.json").read_text(encoding="utf-8")))
+    contract = json.loads(
+        (ROOT / "docs/web-alpha/architecture/contracts/openapi.json").read_text(encoding="utf-8"))
     app = create_app(auth=a.service, contract=contract, origin="https://testserver", trust_device=True, cache=service,
                      websocket_admission=a.ws_admission)
     with TestClient(app, base_url="https://testserver") as client:
@@ -316,26 +314,32 @@ def test_historical_key_requires_separate_proof_and_current_active_device(cache)
     body = {**request_body(cache), "key_epoch": 2}
     current = unlock(cache, body).json()
     assert current["key_id"] != first["key_id"]
-    recovery = {**body, "key_id": first["key_id"]}
-    wrong_purpose = reauthorized(cache, body)
+    # An epoch change alone does not end the source login under 0.6.0.
+    source = cache.session['device_id']
+    assert post(cache.a, '/auth/logout', {}, cache.session['csrf_token']).status_code == 200
+    cache.session = login(cache.a)
+    recovery = {**request_body(cache), "source_device_id": source, "key_id": first["key_id"], "recovery_confirmed": True}
+    wrong_purpose = reauthorized(cache, request_body(cache))
     assert unlock(cache, recovery, wrong_purpose, recovery=True).status_code == 403
     result = unlock(cache, recovery, recovery=True)
-    assert result.status_code == 200 and result.json()["key_version"] == 1 and result.json()["key_epoch"] == 2
+    assert result.status_code == 200 and result.json()["key_version"] == 1 and result.json()["key_epoch"] == recovery["key_epoch"]
     same = secrets.compare_digest(result.json()["key_material_b64"], first["key_material_b64"])
     assert same
 
 
 def test_other_current_device_cannot_recover_old_device_key(cache):
     first = unlock(cache).json()
+    source = cache.session["device_id"]
     cache.a.client.cookies.clear()
-    cache.session = login(cache.a)  # PR-03b registers a new device, even in the same browser.
+    cache.session = login(cache.a)  # A second login leaves the source session alive.
     trust_current(cache.a, cache.session)
-    body = {**request_body(cache), "key_id": first["key_id"]}
+    body = {**request_body(cache), "key_id": first["key_id"], "source_device_id": source, "recovery_confirmed": True}
     assert unlock(cache, body, recovery=True).status_code == 404
 
 
 def test_other_authenticated_owner_cannot_recover_or_address_foreign_key(cache):
     first = unlock(cache).json()
+    source = cache.session["device_id"]
     owner = uuid4()
     email = uuid4().hex + '@example.test'
     with cache.a.pg.admin.begin() as connection:
@@ -346,7 +350,7 @@ def test_other_authenticated_owner_cannot_recover_or_address_foreign_key(cache):
     cache.a.email = email
     cache.session = login(cache.a)
     trust_current(cache.a, cache.session)
-    body = {**request_body(cache), 'key_id': first['key_id']}
+    body = {**request_body(cache), 'key_id': first['key_id'], 'source_device_id': source, 'recovery_confirmed': True}
     assert unlock(cache, body, recovery=True).status_code == 404
 
 

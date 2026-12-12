@@ -68,12 +68,12 @@ def test_only_published_questions_carry_answer_or_citations(api, state):
     assert not check.is_valid({**question, 'cited_source_ids': ['S1']})
 
 
-@pytest.mark.parametrize('old_version', ['0.2.0', '0.2.1', '0.3.0', '0.3.1', '0.4.0'])
+@pytest.mark.parametrize('old_version', ['0.2.0', '0.2.1', '0.3.0', '0.3.1', '0.4.0', '0.5.0'])
 def test_non_current_versions_are_rejected_by_http(old_version):
     from classroom_web.entrypoints.http import create_app
 
     old = {**BASE, 'info': {**BASE['info'], 'version': old_version}}
-    with pytest.raises(ValueError, match=r'approved HTTP contract 0\.5\.0 required'):
+    with pytest.raises(ValueError, match=r'approved HTTP contract 0\.6\.0 required'):
         create_app(auth=None, contract=old, origin='https://testserver')
 
 

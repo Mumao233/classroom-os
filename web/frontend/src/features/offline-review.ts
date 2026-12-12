@@ -37,7 +37,7 @@ export function useOfflineState(runtime: OfflineSyncRuntime | null | undefined) 
     },
     () => runtime ? JSON.stringify(runtime.snapshot()) : 'null',
   );
-  return JSON.parse(json) as { unlocked: boolean; unlockedScopes: string[]; pending: PendingDraft[] } | null;
+  return JSON.parse(json) as { unlocked: boolean; unlockedScopes: string[]; pending: PendingDraft[]; revocations?: Record<string, number> } | null;
 }
 
 /**
@@ -51,19 +51,24 @@ export function useOfflineReview(runtime: OfflineSyncRuntime | null | undefined,
   linkedRevision: string | null; openingRevisionId: string | null;
   /** Nothing from the server can be shown: no document, or no revision after the revisions read failed in transport. */
   missing: boolean;
-  /** The server's complete, current revision list for this document, when its last read succeeded. */
-  listed: ReadonlyArray<{ id: string }> | null;
+  /** The server's complete revision list for this document and when it arrived, when its last read succeeded. */
+  listed: { items: ReadonlyArray<{ id: string }>; at: number } | null;
 }): OfflineReviewCopy | null {
   const state = useOfflineState(runtime);
   const learning = state?.unlockedScopes.includes('learning') ?? false;
   const { document, shown, reachable, denied, linkedRevision, openingRevisionId, missing, listed } = input;
   // The route may spell the UUID in any case; the cache and its grants use the server's canonical form.
   const documentId = input.documentId.toLowerCase();
-  const [copy, setCopy] = useState<OfflineReviewCopy | null>(null);
+  // Advances whenever the runtime learns that the server refused or withdrew something of this document.
+  const revocation = state?.revocations?.[documentId] ?? 0;
+  const [copy, setCopy] = useState<{ value: OfflineReviewCopy; revocation: number } | null>(null);
+  const listedItems = listed?.items, listedAt = listed?.at;
 
   // A revision the server no longer lists is withdrawn too, even though the document itself stays readable. Applied
   // first (effects run in order), so withdrawing one revision does not cancel the caching of the one shown next.
-  useEffect(() => { if (runtime && listed) runtime.listedRevisions(documentId, listed.map(item => item.id)); }, [runtime, listed, documentId]);
+  useEffect(() => {
+    if (runtime && listedItems && listedAt !== undefined) runtime.listedRevisions(documentId, listedItems.map(item => item.id), listedAt);
+  }, [runtime, listedItems, listedAt, documentId]);
 
   // Keep what the server just showed. A write that is already cached, or a failure, changes nothing on screen.
   useEffect(() => {
@@ -94,12 +99,13 @@ export function useOfflineReview(runtime: OfflineSyncRuntime | null | undefined,
       try {
         const value = JSON.parse(decoder.decode(bytes)) as OfflineReviewCopy;
         if (current && value.document?.id === documentId && value.revision?.id === reference.contentRevisionId
-          && (!document || value.document.revision === document.revision)) setCopy(value);
+          && (!document || value.document.revision === document.revision)) setCopy({ value, revocation });
       } finally { bytes.fill(0); }
     }).catch(() => undefined);
     return () => { current = false; };
-  }, [runtime, learning, denied, missing, document, documentId, linkedRevision]);
+  }, [runtime, learning, denied, missing, document, documentId, linkedRevision, revocation]);
 
-  // A closed learning window or a refusal takes the plaintext off the screen.
-  return learning && !denied ? copy : null;
+  // A closed learning window or a refusal takes the plaintext off the screen, in the same render: a copy read before
+  // the latest refusal of this document is not shown while the effect above asks for it again.
+  return learning && !denied && copy?.revocation === revocation ? copy.value : null;
 }
