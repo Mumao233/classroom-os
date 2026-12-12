@@ -44,7 +44,7 @@ async function signOutKeepingDraft(run) {
 }
 
 /** One offline edit stays queued under the first sign-in's key, locked again by reconnecting. */
-async function leaveDraft(run, body, retained = []) {
+async function leaveDraft(run, body, retained = [], beforeQueue) {
   const { page, expect } = run;
   await run.unlock('learning');
   const [reported] = await Promise.all([answer(page, '/me/cache-pending'), run.unlock('drafts')]);
@@ -53,6 +53,7 @@ async function leaveDraft(run, body, retained = []) {
   await run.openCachedOffline();
   await page.getByTestId('edit-personal').click();
   await page.locator('#personal-body').fill(body);
+  if (beforeQueue) await beforeQueue();
   await page.getByRole('button', { name: '加密保存在本设备', exact: true }).click();
   await expect(page.getByTestId('review-notice')).toContainText('个人稿已加密保存在本设备');
   await run.context.setOffline(false);
@@ -144,7 +145,25 @@ export async function sharedExit(run) {
   const { page, context, expect } = run;
   const firstUser = run.session.user;
   const firstBody = 'INT-7b first account: retained on a shared browser.';
-  const first = await leaveDraft(run, firstBody);
+  const first = await leaveDraft(run, firstBody, [], async () => {
+    // Collapsing the offline editor keeps this edit only in the page, outside the encrypted queue.
+    await button(page, '收起（保留草稿）').click();
+    await expect(page.locator('#personal-body')).toHaveCount(0);
+    await run.spa(accountPath);
+    await button(page, '退出当前会话').click();
+    const dialog = page.getByRole('dialog', { name: '离开前检查' });
+    await expect(dialog).toContainText('本页有 1 份未保存的编辑');
+    await expect(button(dialog, '保留在锁定恢复区并继续')).toHaveCount(0);
+    assert.deepEqual(await storedDrafts(page), []);
+    await run.shot('unsaved-personal-edit');
+    await button(dialog, '取消操作').click();
+    await expect(dialog).toBeHidden();
+    await run.spa('/review/items/' + run.doc.id);
+    await expect(page.getByTestId('offline-copy')).toBeVisible();
+    await button(page, '继续编辑草稿').click();
+    await expect(page.locator('#personal-body')).toHaveValue(firstBody);
+    run.record({ unsavedEditRestoredAfterCancel: true });
+  });
   await signOutKeepingDraft(run);
 
   await run.signInOther();

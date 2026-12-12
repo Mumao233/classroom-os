@@ -102,10 +102,10 @@ export function useClassroomShell(): ClassroomShell {
   return shell;
 }
 
-export function useDraft(classId: string, field: string): [string, (value: string) => void] {
+export function useDraft(classId: string, field: string): [string, (value: string, editedGroup?: string) => void] {
   const { drafts } = useClassroomShell();
   useSyncExternalStore(drafts.subscribe, drafts.version, drafts.version);
-  return [drafts.get(classId, field), (value: string) => drafts.set(classId, field, value)];
+  return [drafts.get(classId, field), (value, editedGroup) => drafts.set(classId, field, value, editedGroup)];
 }
 
 /** The server's digest of a formal segment: its exact text. */

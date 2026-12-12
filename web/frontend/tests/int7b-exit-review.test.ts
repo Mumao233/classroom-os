@@ -3,13 +3,13 @@ import { createElement, type ComponentProps } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ExitReview, ExitWorkspace } from '../src/app/ExitReview';
-import { readExitAudio } from '../src/app/exit-audio';
+import { readExitPage } from '../src/app/exit-page';
 import { discardExitInventory, readExitInventory, type ExitInventory } from '../src/cache/exit-inventory';
 import { exportDraftText } from '../src/sync/historical-recovery';
 import type { OfflineSyncRuntime } from '../src/sync/runtime';
 
 vi.mock('../src/cache/exit-inventory', () => ({ readExitInventory: vi.fn(), discardExitInventory: vi.fn() }));
-vi.mock('../src/app/exit-audio', () => ({ readExitAudio: vi.fn() }));
+vi.mock('../src/app/exit-page', () => ({ readExitPage: vi.fn() }));
 vi.mock('../src/sync/historical-recovery', () => ({ exportDraftText: vi.fn() }));
 
 type Props = ComponentProps<typeof ExitReview>;
@@ -18,7 +18,7 @@ const session = {
 } as Props['session'];
 const empty: ExitInventory = { current: 0, historical: 0, recordings: 0, fingerprint: 'empty', currentDraftIds: [] };
 const draft: ExitInventory = { ...empty, current: 1, fingerprint: 'first', currentDraftIds: ['edit'] };
-const idle = { active: false, pending: 0, unsafe: false, elsewhere: false, fingerprint: '' };
+const idle = { audio: { active: false, pending: 0, unsafe: false, fingerprint: '' }, edits: 0, elsewhere: false, fingerprint: '' };
 const saveLabel = '我已打开导出的文件，确认内容完整';
 const clearFile = '清除已导出的草稿并继续';
 const keep = '保留在锁定恢复区并继续';
@@ -37,7 +37,7 @@ const click = async (name: string) => {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(readExitInventory).mockResolvedValue(draft);
-  vi.mocked(readExitAudio).mockResolvedValue(idle);
+  vi.mocked(readExitPage).mockResolvedValue(idle);
   vi.mocked(exportDraftText).mockResolvedValue({ items: [{ id: 'edit', title: '个人稿', text: '合成测试' }], withheld: 0 });
   vi.stubGlobal('URL', class extends URL {
     static createObjectURL() { return 'blob:synthetic'; }
@@ -230,8 +230,47 @@ describe('INT-7b-2 shared-device exit review', () => {
     expect(discardExitInventory).not.toHaveBeenCalled();
   });
 
+  it('requires a new decision for an edit replaced in memory during confirmation', async () => {
+    vi.mocked(readExitInventory).mockResolvedValue(empty);
+    vi.mocked(readExitPage).mockResolvedValue({ ...idle, edits: 1, fingerprint: '1' });
+    const { sent } = review();
+    await screen.findByText(/本页有 1 份未保存的编辑/);
+    absent(keep); absent(submit); absent(download);
+    await click(discard);
+    expect(sent).not.toHaveBeenCalled();
+    vi.mocked(readExitPage).mockResolvedValue({ ...idle, edits: 1, fingerprint: '2' });
+    await click(confirm);
+    expect(sent).not.toHaveBeenCalled();
+    await screen.findByText(/待处理内容已变化/);
+    await click(discard);
+    await click(confirm);
+    expect(sent).toHaveBeenCalledWith(undefined);
+  });
+
+  it('can abandon only the page edit while retaining ciphertext, even after a download', async () => {
+    vi.mocked(readExitPage).mockResolvedValue({ ...idle, edits: 1, fingerprint: 'unsaved' });
+    const { sent } = review();
+    await click(download);
+    absent(clearFile); absent(keep);
+    await click('只放弃本页内容，保留加密草稿');
+    expect(sent).not.toHaveBeenCalled();
+    await screen.findByText(/本页未保存的编辑将丢失/);
+    await click(confirm);
+    expect(sent).toHaveBeenCalledWith(undefined);
+  });
+
+  it('cannot retain either form of draft on account deletion', async () => {
+    vi.mocked(readExitPage).mockResolvedValue({ ...idle, edits: 1, fingerprint: 'unsaved' });
+    const { sent } = review({ action: 'deleteAccount' });
+    await screen.findByText(/本页有 1 份未保存的编辑/);
+    absent(keep); absent('只放弃本页内容，保留加密草稿');
+    await click(discard);
+    await click(confirm);
+    expect(sent).toHaveBeenCalledWith(draft);
+  });
+
   it('checks memory-only audio even while offline drafts are disabled', async () => {
-    vi.mocked(readExitAudio).mockResolvedValue({ ...idle, pending: 3, unsafe: true, fingerprint: 'tail' });
+    vi.mocked(readExitPage).mockResolvedValue({ ...idle, audio: { ...idle.audio, pending: 3, unsafe: true }, fingerprint: 'tail' });
     const { sent } = review({ enabled: false });
     await screen.findByText(/本页有 3 个录音片段未确认上传/);
     expect(readExitInventory).not.toHaveBeenCalled();
@@ -243,7 +282,8 @@ describe('INT-7b-2 shared-device exit review', () => {
   });
 
   it.each(['active', 'elsewhere'] as const)('blocks exit while recording is %s', async risk => {
-    vi.mocked(readExitAudio).mockResolvedValue({ ...idle, [risk]: true, unsafe: risk === 'active', fingerprint: risk });
+    vi.mocked(readExitPage).mockResolvedValue({ ...idle, elsewhere: risk === 'elsewhere',
+      audio: { ...idle.audio, active: risk === 'active', unsafe: risk === 'active' }, fingerprint: risk });
     const { approve } = review({ enabled: false });
     await screen.findByRole('alert');
     absent(discard);

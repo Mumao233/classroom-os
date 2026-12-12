@@ -12,7 +12,7 @@ import { ShellSearchPalette } from '../pages/search/ShellSearchPalette';
 import { createConnectivity } from './connectivity';
 import { stopCapture, useClassroomShell } from '../features/classroom';
 import { CaptureBar } from './CaptureBar';
-import { registerExitAudio } from './exit-audio';
+import { registerExitPage } from './exit-page';
 import { ExitWorkspace } from './ExitReview';
 import { OFFLINE_ENABLED, OfflineNotice, OfflinePanel } from './OfflinePanel';
 import { LeftoverNotice, RecoveryPanel } from './RecoveryPanel';
@@ -100,7 +100,7 @@ function Content(host: WorkspaceHost) {
   });
   const [classroom] = useState(() => captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client, api: () => apiRef.current, transport, openSource: captureInput.open, readClass, notice: captureInput.notice }) : createViewerClassroomShell(session.device_id));
   useEffect(() => () => classroom.close(), [classroom]);
-  useEffect(() => registerExitAudio(session.session_id, classroom), [session.session_id, classroom]);
+  useEffect(() => registerExitPage(session.session_id, classroom, OFFLINE_ENABLED), [session.session_id, classroom]);
   useSyncExternalStore(classroom.subscribe, classroom.version, classroom.version);
   const [revocation] = useState(() => createRevocationLedger({ client: queryClient, accountKey, api, hooks: {
     boundClassId: () => classroom.capture.bound()?.classId ?? null,

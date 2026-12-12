@@ -342,18 +342,27 @@ export function formatYuan(microyuan: string | null): string {
  */
 export function createDraftStore() {
   const values = new Map<string, string>();
+  // User edits only. Parts of a personal draft share a slot. A copied version, retry key or pending command is not an edit.
+  const edits = new Map<string, string>();
   const listeners = new Set<() => void>();
   let version = 0;
   const notify = () => { version++; listeners.forEach(listener => listener()); };
   return {
     get: (classroomId: string, field: string) => values.get(`${classroomId}\u0000${field}`) ?? '',
-    set: (classroomId: string, field: string, value: string) => {
+    set: (classroomId: string, field: string, value: string, editedGroup?: string) => {
       const key = `${classroomId}\u0000${field}`;
       if ((values.get(key) ?? '') === value) return;
       if (value) values.set(key, value); else values.delete(key);
+      if (value && editedGroup) edits.set(key, classroomId + '\u0000' + editedGroup);
+      else edits.delete(key);
       notify();
     },
-    clear: () => { values.clear(); notify(); },
+    submitted: (classroomId: string, field: string, sent: string) => {
+      const key = classroomId + '\u0000' + field;
+      if (values.get(key) === sent && edits.delete(key)) notify();
+    },
+    pendingEdits: () => new Set(edits.values()).size,
+    clear: () => { values.clear(); edits.clear(); notify(); },
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     version: () => version,
   };

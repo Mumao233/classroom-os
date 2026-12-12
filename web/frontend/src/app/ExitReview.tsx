@@ -6,7 +6,7 @@ import type { components } from '../generated/openapi';
 import { exportDraftText } from '../sync/historical-recovery';
 import type { OfflineSyncRuntime } from '../sync/runtime';
 import { Button, Dialog, Input } from '../ui';
-import { readExitAudio, type ExitAudio } from './exit-audio';
+import { readExitPage, type ExitPage } from './exit-page';
 import { downloadDrafts } from './draft-download';
 import styles from './AuthWorkbench.module.css';
 
@@ -19,12 +19,12 @@ export type ExitAction = keyof typeof labels;
 export type ExitApproval = { recheck(): Promise<void>; discard?: ExitInventory };
 export const ExitWorkspace = createContext<{ runtime: OfflineSyncRuntime | null; online: boolean }>({ runtime: null, online: true });
 
-type Check = { drafts: ExitInventory | null; audio: ExitAudio | null; unsaved: boolean };
+type Check = { drafts: ExitInventory | null; page: ExitPage | null; unsaved: boolean };
 const empty: ExitInventory = { current: 0, historical: 0, recordings: 0, currentDraftIds: [], fingerprint: '' };
 const same = (a: Check, b: Check) => a.drafts?.fingerprint === b.drafts?.fingerprint
-  && a.audio?.fingerprint === b.audio?.fingerprint && a.unsaved === b.unsaved;
-const clear = ({ drafts, audio, unsaved }: Check) => !!drafts && !drafts.current && !drafts.historical && !drafts.recordings
-  && !!audio && !audio.unsafe && !audio.elsewhere && !unsaved;
+  && a.page?.fingerprint === b.page?.fingerprint && a.unsaved === b.unsaved;
+const clear = ({ drafts, page, unsaved }: Check) => !!drafts && !drafts.current && !drafts.historical && !drafts.recordings
+  && !!page && !page.edits && !page.audio.unsafe && page.elsewhere === false && !unsaved;
 
 async function inspect(session: Session, runtime: OfflineSyncRuntime | null, enabled: boolean): Promise<Check> {
   let unsaved = false;
@@ -32,8 +32,8 @@ async function inspect(session: Session, runtime: OfflineSyncRuntime | null, ena
     try { await runtime.awaitEditorDraftSaves(); } catch { unsaved = true; }
   }
   const drafts = enabled ? await readExitInventory(session.user.id, session.device_id).catch(() => null) : empty;
-  const audio = await readExitAudio(session.session_id).catch(() => null);
-  return { drafts, audio, unsaved };
+  const page = await readExitPage(session.session_id).catch(() => null);
+  return { drafts, page, unsaved };
 }
 
 type Props = {
@@ -47,7 +47,7 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
   const [check, setCheck] = useState<Check | null>(null);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState<'discard' | 'unknown' | null>(null);
+  const [confirm, setConfirm] = useState<'discard' | 'page' | 'unknown' | null>(null);
   const [exported, setExported] = useState(false);
   const [saved, setSaved] = useState(false);
   const [password, setPassword] = useState(''), [code, setCode] = useState('');
@@ -107,12 +107,14 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
   }, []);
 
   if (!check) return <p role="status">{message || '正在检查本地内容…'}{message && <Button onClick={cancel}>取消操作</Button>}</p>;
-  const { drafts, audio, unsaved } = check;
-  const unknown = !drafts || !audio;
+  const { drafts, page, unsaved } = check;
+  const audio = page?.audio;
+  const unknown = !drafts || !page || page.elsewhere === null;
   const deleting = action === 'deleteAccount';
   const unlocked = runtime?.snapshot().unlocked;
   const local = !!drafts?.current;
-  const blocked = !!audio?.active || !!audio?.elsewhere || unsaved;
+  const blocked = !!audio?.active || !!page?.elsewhere || unsaved;
+  const memoryOnly = !!page?.edits || !!audio?.unsafe;
   const finish = (discard = false) => void run(() => proceed(check, discard), '暂时无法核对会话，尚未继续。');
   const refresh = () => void run(async () => {
     if (unsaved && runtime) await runtime.retryEditorDraftSaves();
@@ -157,12 +159,13 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
   return <Dialog open onOpenChange={open => { if (!open && !busy) cancel(); }} title="离开前检查"
     description={`即将${labels[action]}。这里只检查本账号在这个浏览器中的内容，其他设备未检查。`}>
     {deleting && <p role="alert">注销将立即销毁本账号所有恢复密钥。即使已同步，注销后也无法再访问。需要留存的内容请先导出。</p>}
-    {unknown && <p role="alert">无法确认{!drafts ? '本地草稿' : ''}{!drafts && !audio ? '和' : ''}{!audio ? '录音状态' : ''}。请关闭占用存储的旧标签页后重试。继续可能丢失未保存的内容。</p>}
+    {unknown && <p role="alert">无法确认{!drafts ? '本地草稿' : ''}{!drafts && (!page || page.elsewhere === null) ? '和' : ''}{!page ? '页面编辑与录音状态' : page.elsewhere === null ? '其他标签页的状态' : ''}。请关闭占用存储的旧标签页后重试。继续可能丢失未保存的内容。</p>}
     {unsaved && <p role="alert">合并稿尚未写入本地，退出可能丢失。请重新检查以重试保存。</p>}
     {drafts && local && <p>本次登录有 {drafts.current} 条未同步草稿。{unlocked ? '已解锁。' : '草稿已锁定。'}</p>}
     {!!drafts?.historical && <p>上次登录还留下 {drafts.historical} 条草稿。要同步、导出或放弃这些内容，请取消操作，在“上次登录留下的内容”中单独验证。</p>}
     {!!drafts?.recordings && <p>另有 {drafts.recordings} 条录音缓存记录。本次操作不会清除录音缓存，当前版本无法取回。</p>}
-    {audio?.elsewhere && <p role="alert">另一个标签页还有录音任务，请先回到该页结束采集并等待上传。</p>}
+    {page?.elsewhere && <p role="alert">另一个标签页还有未保存的编辑或录音任务，请先回到该页处理。</p>}
+    {!!page?.edits && <p role="alert">本页有 {page.edits} 份未保存的编辑。请取消操作，回到个人稿或提问框保存或复制内容。这些编辑只在本页内存中，不会随加密草稿同步、导出或恢复。</p>}
     {audio?.unsafe && <p role="alert">{audio.active ? '采集尚未结束，请取消操作并先结束采集。' : '录音上传、停止确认或转写尚未完成。'}
       本页有 {audio.pending} 个录音片段未确认上传。片段只在本页内存中，离开后无法恢复。请联网等待自动续传，再重新检查。</p>}
     {clear(check) && <p>本次检查没有发现待处理内容。</p>}
@@ -181,18 +184,19 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
         </div>
         {exported && <>
           <p>请打开下载的文件核对内容。导出不会提交到服务器，也不会自动删除原稿。</p>
-          {!drafts?.historical && !unknown && !audio?.unsafe && !blocked && <>
+          {!drafts?.historical && !unknown && !memoryOnly && !blocked && <>
             <label className={styles.check}><input type="checkbox" checked={saved} onChange={e => setSaved(e.target.checked)} />我已打开导出的文件，确认内容完整</label>
             <Button variant="secondary" disabled={busy || !saved} onClick={() => finish(true)}>清除已导出的草稿并继续</Button>
           </>}
         </>}
       </>}
-      {!blocked && !audio?.unsafe && !unknown && !deleting && !clear(check) && <p>保留后草稿在本浏览器中锁定。恢复功能开启时，可重新登录并验证身份取回。密钥从原设备最后一个会话结束起最多保留 180 天。</p>}
+      {!blocked && !unknown && !deleting && (local || !!drafts?.historical) && <p>保留后加密草稿在本浏览器中锁定。恢复功能开启时，可重新登录并验证身份取回。密钥从原设备最后一个会话结束起最多保留 180 天。</p>}
       <div className={styles.actions}>
         {clear(check) && <Button disabled={busy} onClick={() => finish()}>继续{labels[action]}</Button>}
         {!blocked && !unknown && !clear(check) && <>
-          {!deleting && !audio?.unsafe && <Button variant="secondary" disabled={busy} onClick={() => finish()}>保留在锁定恢复区并继续</Button>}
-          {(local || deleting || audio?.unsafe) && <Button variant="danger" disabled={busy} onClick={() => setConfirm('discard')}>放弃本地内容</Button>}
+          {!deleting && !memoryOnly && <Button variant="secondary" disabled={busy} onClick={() => finish()}>保留在锁定恢复区并继续</Button>}
+          {!deleting && memoryOnly && local && <Button variant="secondary" disabled={busy} onClick={() => setConfirm('page')}>只放弃本页内容，保留加密草稿</Button>}
+          {(local || deleting || memoryOnly) && <Button variant="danger" disabled={busy} onClick={() => setConfirm('discard')}>放弃本地内容</Button>}
         </>}
         {!blocked && unknown && <Button variant="danger" disabled={busy} onClick={() => setConfirm('unknown')}>仍要继续</Button>}
         <Button variant="secondary" disabled={busy} onClick={refresh}>重新检查</Button>
@@ -200,9 +204,11 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
     </>}
     {confirm && <>
       <p role="alert">{confirm === 'unknown' ? '仍未查明是否有待处理内容。继续不会主动清除草稿。' :
-        (local || !!drafts?.historical) && (deleting ? '注销后会清除本账号在此浏览器中本次和过去登录的未同步草稿，无法找回。' :
-          '继续后会清除本次登录的未同步草稿，无法找回。上次登录留下的草稿仍保留。')}{audio?.unsafe && '未上传的录音将丢失。'}确定要{labels[action]}吗？</p>
-      <Button variant="danger" disabled={busy} onClick={() => finish(confirm === 'discard')}>{confirm === 'discard' ? '确认放弃并继续' : '确认风险并继续'}</Button>
+        confirm === 'page' ? '加密草稿将保留在本浏览器中。' :
+        deleting && (local || !!drafts?.historical) ? '注销后会清除本账号在此浏览器中本次和过去登录的未同步草稿，无法找回。' :
+        local && '继续后会清除本次登录的未同步草稿，无法找回。上次登录留下的草稿仍保留。'}
+        {!!page?.edits && '本页未保存的编辑将丢失。'}{audio?.unsafe && '未上传的录音将丢失。'}确定要{labels[action]}吗？</p>
+      <Button variant="danger" disabled={busy} onClick={() => finish(confirm === 'discard')}>{confirm === 'unknown' ? '确认风险并继续' : '确认放弃并继续'}</Button>
     </>}
     <div className={styles.actions}><Button variant="ghost" disabled={busy} onClick={cancel}>取消操作</Button></div>
   </Dialog>;
