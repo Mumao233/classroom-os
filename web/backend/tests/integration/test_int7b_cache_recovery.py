@@ -1,5 +1,5 @@
 """Contract 0.6.0 over HTTPS and real role-separated PostgreSQL (synthetic guest only)."""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from secrets import compare_digest
 from types import SimpleNamespace
@@ -126,7 +126,8 @@ def test_historical_release_after_real_session_end(cache, event):
     assert item["key_id"] == key["key_id"] and item["source_device_id"] == source
     assert item["reason"] == ("device_revoked" if event == "device_revoked" else "session_ended")
     assert instant(item["superseded_at"]) == ended
-    assert instant(item["destroy_at"]) == ended + timedelta(days=180)
+    # Elapsed time: adding days in the server's local zone would shift by an hour across a DST change.
+    assert instant(item["destroy_at"]) == ended.astimezone(timezone.utc) + timedelta(days=180)
     assert item["reported_pending"] is None and not item["requires_new_login"]
     assert "wrapped_dek" not in item and "key_material_b64" not in item
 

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import secrets
+from datetime import datetime
 from uuid import uuid4
 
 from alembic import command
@@ -124,7 +125,8 @@ def test_0025_logout_then_device_revoke_preserves_middle_login_eligibility(previ
                         dict(p=json.dumps(dict(principal,limit=10),default=str)))
         item, = page['items']
         assert item['key_id'] == str(key) and item['requires_new_login'] is False
-        assert c.scalar(sa.text('SELECT superseded_at FROM cache_keys WHERE id=:key'),dict(key=key)) == recorded_end
+        # This synthetic owner has no password, so RLS hides the row itself from the runtime role.
+        assert datetime.fromisoformat(item['superseded_at']) == recorded_end
         release = sa.text('SELECT public.classroom_web_cache_history_recover(CAST(:p AS jsonb))')
         request = dict(principal, key_epoch=1, key_id=key, source_device_id=source, scope='drafts',
                        class_session_id=None, recovery_confirmed=True, purpose='recoverCache',

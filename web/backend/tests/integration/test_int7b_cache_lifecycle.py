@@ -1,7 +1,7 @@
 """Cache expiry and KEK rotation against independent real PostgreSQL transactions."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import timedelta, timezone
 from secrets import compare_digest, token_bytes
 from threading import Event
 from time import monotonic, sleep
@@ -170,7 +170,7 @@ def test_resolution_honors_both_deadlines(cache):
     resolved = post(cache.a, f"/me/cache-recovery/{key['key_id']}/resolve",
                     dict(outcome='exported', resolution_confirmed=True), cache.session['csrf_token'])
     assert resolved.status_code == 200
-    assert instant(resolved.json()['destroy_at']) == end + timedelta(days=180)
+    assert instant(resolved.json()['destroy_at']) == end.astimezone(timezone.utc) + timedelta(days=180)
     with cache.a.pg.admin.begin() as connection:
         assert sweep(connection) == 0
     with cache.a.pg.admin.connect() as connection:

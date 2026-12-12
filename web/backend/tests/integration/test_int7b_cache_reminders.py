@@ -73,7 +73,7 @@ def historical_key(workers, owner, elapsed, *, count=None, purpose='draft'):
     did, sid, kid = uuid4(), uuid4(), uuid4()
     with workers.pg.admin.begin() as db:
         ended = db.scalar(sa.text("SELECT clock_timestamp() - make_interval(secs=>:seconds)"),
-                          dict(seconds=elapsed.total_seconds()))
+                          dict(seconds=elapsed.total_seconds())).astimezone(timezone.utc)  # Elapsed time, not local days.
         started = ended - timedelta(hours=2)
         db.execute(sa.text("""INSERT INTO devices(id,owner_id,device_name,created_at)
             VALUES(:did,:uid,'synthetic private device label',:started)"""),
@@ -223,7 +223,7 @@ def test_encrypted_digest_is_once_per_day_and_mail_failure_does_not_hold_destruc
     message, = tmp_path.glob('*.json')
     assert json.loads(message.read_bytes()) == {
         'email': str(uid)+'@example.test', 'purpose': 'cache_recovery',
-        'body': {'count': 2, 'earliest_deadline': (oldest+timedelta(days=180)).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')}}
+        'body': {'count': 2, 'earliest_deadline': (oldest+timedelta(days=180)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')}}
     with workers.pg.admin.connect() as db:
         assert db.execute(sa.text("""SELECT state,encrypted_payload FROM identity_control.cache_recovery_mail
             WHERE owner_id=:uid"""), dict(uid=uid)).one() == ('sent', None)
