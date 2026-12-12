@@ -41,7 +41,12 @@ export class AuthenticatedCache extends TrustedCache {
     }
   }
 
-  async unlockScope(scope: CacheScope, password: string, mfaCode?: string, classSessionId: string | null = null): Promise<void> {
+  protected override localDeadline(expiresAt: string) {
+    return Date.parse(onLocalClock(expiresAt, this.auth.serverClockOffset?.() ?? null));
+  }
+
+  async unlockScope(scope: CacheScope, password: string, mfaCode?: string, classSessionId: string | null = null, epochId?: string): Promise<void> {
+    if (scope === 'recording_recovery' ? !epochId || !classSessionId : epochId !== undefined) throw new CacheError('INVALID_INPUT');
     const session = await this.auth.bootstrap();
     if (!session) throw new CacheError('LOCKED');
     const devices = await this.auth.request<S['TrustedDevicePage']>('/me/devices');
@@ -49,13 +54,14 @@ export class AuthenticatedCache extends TrustedCache {
     if (!device || device.revoked_at || (scope !== 'recording_recovery' && !device.trusted)) throw new CacheError('LOCKED');
     if (this.session?.session_id !== session.session_id) throw new CacheError('STALE_OPERATION');
     const generation = this.generation;
-    const body: S['CacheUnlockRequest'] = { device_id: session.device_id, key_epoch: device.key_epoch, scope, class_session_id: classSessionId };
+    const body: S['CacheUnlockRequest'] = { device_id: session.device_id, key_epoch: device.key_epoch, scope, class_session_id: classSessionId,
+      ...(epochId ? { capture_epoch_id: epochId } : {}) };
     await this.unlock(scope, classSessionId, async () => {
       const grant = await this.auth.change('unlockCache', { kind: 'device', id: session.device_id }, body, password, mfaCode, '/me/cache-unlock') as CacheGrant;
-      if (grant.key_epoch !== device.key_epoch) { grant.key_material_b64 = ''; throw new CacheError('INVALID_GRANT'); }
+      if (grant.key_epoch !== device.key_epoch || grant.capture_epoch_id !== epochId) { grant.key_material_b64 = ''; throw new CacheError('INVALID_GRANT'); }
       grant.expires_at = onLocalClock(grant.expires_at, this.auth.serverClockOffset?.() ?? null);
       return grant;
-    });
+    }, epochId);
     if (generation !== this.generation || this.session?.session_id !== session.session_id) throw new CacheError('STALE_OPERATION');
     this.epochs.set(scope, device.key_epoch);
   }

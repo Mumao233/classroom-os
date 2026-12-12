@@ -1,4 +1,4 @@
-import { CaptureError, sha256 } from './ports';
+import { CaptureError, matchesReceipt, sha256 } from './ports';
 import type { CaptureSchemas, CaptureTransport, Lease, PendingChunk, Receipt } from './ports';
 
 /** Cookie-only same-origin transport. Recovery capabilities remain in memory. */
@@ -16,6 +16,7 @@ export class CaptureClient implements CaptureTransport {
       headers['Content-Digest'] = `sha-256=:${btoa(String.fromCharCode(...digest))}:`;
     }
     let response: Response;
+    if (csrf !== this.identity.csrf) throw new CaptureError('STALE_ACCOUNT');
     try {
       response = await this.fetcher.call(globalThis, '/api/web/v1' + path, { method: options.bytes ? 'PUT' : 'POST',
         credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers,
@@ -24,6 +25,7 @@ export class CaptureClient implements CaptureTransport {
     if (csrf !== this.identity.csrf) throw new CaptureError('STALE_ACCOUNT');
     let value: unknown;
     try { value = await response.json(); } catch { throw new CaptureError(response.ok ? 'RESULT_UNKNOWN' : 'OUTPUT_INVALID'); }
+    if (csrf !== this.identity.csrf) throw new CaptureError('STALE_ACCOUNT');
     if (!response.ok) {
       const error = (value as { error?: { code?: string; conflict_id?: unknown } }).error;
       const conflict = error?.conflict_id;
@@ -55,8 +57,14 @@ export class CaptureClient implements CaptureTransport {
       { capture_epoch_id: descriptor.capture_epoch_id, fence_token: lease.fence_token, seq: descriptor.seq,
         start_sample: descriptor.start_sample, end_sample: descriptor.end_sample, byte_length: descriptor.byte_length,
         sha256: descriptor.sha256 }, chunk.prepareKey, { token: recoveryToken });
-    // HTTP allocates the stable server ID. Lost responses resolve by the same epoch/sequence/hash tuple.
-    return this.request(`/audio-chunks/${receipt.id}/content`, null, chunk.putKey, { bytes });
+    // HTTP allocates the stable server ID. A lost PUT can already have committed this exact tuple.
+    if (matchesReceipt(descriptor, receipt)) return receipt;
+    if (receipt.state !== 'pending' || !/^[0-9a-f-]{36}$/i.test(receipt.id) || !receipt.receipt_id
+      || !Object.keys(descriptor).every(key => descriptor[key as keyof typeof descriptor] === receipt.descriptor?.[key as keyof typeof descriptor]))
+      throw new CaptureError('INVALID_DURABLE_ACK');
+    const durable = await this.request<Receipt>(`/audio-chunks/${receipt.id}/content`, null, chunk.putKey, { bytes });
+    if (durable.id !== receipt.id || durable.receipt_id !== receipt.receipt_id) throw new CaptureError('INVALID_DURABLE_ACK');
+    return durable;
   }
 
   private async socketUpload(chunk: PendingChunk, bytes: Uint8Array<ArrayBuffer>, lease: Lease): Promise<Receipt> {

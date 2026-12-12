@@ -1,5 +1,5 @@
 import { cacheTransaction, DATABASE_NAME, deleteCacheRecord } from './indexed-db';
-import { CacheError, namespaceOf, recordId } from './types';
+import { CacheError, isCaptureState, namespaceOf, recordId } from './types';
 import type { CacheMetadata, CacheWrite } from './types';
 
 export type ExitInventory = {
@@ -30,7 +30,7 @@ function inventory(ownerId: string, deviceId: string, metadata: CacheMetadata[])
     if (header.ownerId !== ownerId || !header.deviceId || !header.keyId
       || namespace !== namespaceOf({ ownerId, deviceId: header.deviceId, sessionId: '' })
       || id !== recordId(namespace, header)) throw new CacheError('CORRUPT_RECORD');
-    if (header.scope === 'recording_recovery') { recordings++; continue; }
+    if (header.scope === 'recording_recovery') { if (!isCaptureState(header)) recordings++; continue; }
     if (header.scope !== 'drafts' || !header.operationId) throw new CacheError('CORRUPT_RECORD');
     // A resolution without its original (interrupted ACK) must still be counted.
     const original = header.resolutionOf ?? header;

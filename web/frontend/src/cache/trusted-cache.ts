@@ -1,6 +1,8 @@
 import canonicalize from 'canonicalize';
 import type { components } from '../generated/openapi';
 import { cacheTransaction, DATABASE_NAME, deleteCacheRecord, putCacheRecord } from './indexed-db';
+import { packRecording, unpackRecording } from './recording-codec';
+import { commitRecording, epochRows, recordingAddress, stateId } from './recording-pool';
 import { decodeSyncDraftEnvelope, syncDraftMatchesReference } from './sync-draft-envelope';
 import { CacheError, LEARNING_LIMITS, namespaceOf, recordId } from './types';
 import type {
@@ -11,15 +13,15 @@ import type {
 
 const encoder = new TextEncoder();
 const scopes: CacheScope[] = ['learning', 'drafts', 'recording_recovery'];
-/** Longest offline window per purpose (TBD-03 signoff 2026-12-09: 30 minutes for drafts and learning). */
-const WINDOW_CAP_MS: Partial<Record<CacheScope, number>> = { drafts: 30 * 60_000, learning: 30 * 60_000 };
+/** D2 applies the same cap to reading a recording, independently of the live encrypt-only lease. */
+const WINDOW_CAP_MS: Record<CacheScope, number> = { drafts: 30 * 60_000, learning: 30 * 60_000, recording_recovery: 30 * 60_000 };
 /**
  * When an unlocked window closes, on the monotonic clock and on this browser's wall clock. `serverExpiresAt` is the
  * server's deadline already read on this browser's clock (AuthenticatedCache converts it with the answer's Date header),
- * carried over as a duration from the request start; drafts and learning are also capped at 30 minutes from that start.
+ * carried over as a duration from the request start. A shorter server/session/key-destruction deadline wins.
  */
 export function windowDeadlines(scope: CacheScope, started: number, startedWall: number, serverExpiresAt: number) {
-  const cap = WINDOW_CAP_MS[scope] ?? Infinity;
+  const cap = WINDOW_CAP_MS[scope];
   const span = Math.min(serverExpiresAt - startedWall, cap);
   return { deadline: started + span, wallDeadline: Math.min(serverExpiresAt, startedWall + cap) };
 }
@@ -29,7 +31,16 @@ const aad = (header: CacheHeader) => encoder.encode(canonicalize(header) ?? '');
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const slot = (scope: CacheScope, classroom: string | null) => JSON.stringify([scope, scope === 'recording_recovery' ? classroom : null]);
 const recordingId = (descriptor: AudioDescriptor) => JSON.stringify([descriptor.class_session_id, descriptor.capture_epoch_id, descriptor.seq]);
-type MemoryKey = { key: CryptoKey; slot: string; id: string; version: number; deadline: number; wallDeadline: number; generation: number; recoveryGeneration: number };
+const writerSlot = (classroom: string | null) => JSON.stringify(['recording_recovery', classroom, 'encrypt']);
+type Writer = {
+  fence?: number;
+  /** While reading is locked an ACK can still name the exact immutable chunk this writer encrypted. */
+  chunks: Map<string, { descriptor: string; nonce: Uint8Array }>;
+};
+type MemoryKey = {
+  key: CryptoKey | null; slot: string; id: string; version: number; deadline: number; wallDeadline: number;
+  generation: number; recoveryGeneration: number; epochId?: string; destroyAt?: string | null; writer?: Writer;
+};
 /** Each purpose warns this long before its own window closes (half the window when shorter). */
 export const EXPIRY_WARNING_MS = 5 * 60 * 1000;
 export type CacheExpiryDetail = { scope: CacheScope; classSessionId: string | null; expiresAt: number };
@@ -231,7 +242,7 @@ export class TrustedCache extends EventTarget {
   }
 
   /** The issuer performs authenticated, purpose-bound online reauthorization. Its result is never persisted. */
-  async unlock(scope: CacheScope, classroom: string | null, issue: () => Promise<CacheGrant>) {
+  async unlock(scope: CacheScope, classroom: string | null, issue: () => Promise<CacheGrant>, epochId?: string) {
     this.enabled(scope);
     if (!this.identity || !scopes.includes(scope) || (scope === 'recording_recovery') !== (classroom !== null)) throw new CacheError('INVALID_INPUT');
     await this.awaitBarrier();
@@ -252,22 +263,42 @@ export class TrustedCache extends EventTarget {
     let material: Uint8Array<ArrayBuffer>;
     try { material = Uint8Array.from(atob(grant.key_material_b64), value => value.charCodeAt(0)); }
     catch { throw new CacheError('INVALID_GRANT'); }
-    // Do not retain the service's raw material alongside the imported nonextractable key.
-    grant.key_material_b64 = '';
+    finally { grant.key_material_b64 = ''; }
     let key: CryptoKey;
+    let encryptOnly: CryptoKey | undefined;
     try {
       if (material.length !== 32 || grant.scope !== scope || !positive(grant.key_epoch)
         || !grant.key_id || !grant.cache_policy_revision || !Number.isFinite(Date.parse(grant.expires_at))) throw new CacheError('INVALID_GRANT');
-      key = await crypto.subtle.importKey('raw', material, 'AES-GCM', false, this.keyUsages);
+      if (grant.capture_epoch_id !== epochId || (!epochId && grant.recording_destroy_at !== undefined)
+        || (epochId !== undefined && (scope !== 'recording_recovery' || !epochId
+        || (grant.recording_destroy_at !== null && !Number.isFinite(Date.parse(grant.recording_destroy_at ?? '')))))) throw new CacheError('INVALID_GRANT');
+      key = await crypto.subtle.importKey('raw', material, 'AES-GCM', false, epochId ? ['decrypt'] : this.keyUsages);
+      if (epochId && grant.recording_destroy_at === null && this.keyUsages.includes('encrypt')) {
+        encryptOnly = await crypto.subtle.importKey('raw', material, 'AES-GCM', false, ['encrypt']);
+      }
     } finally { material.fill(0); }
-    const { deadline, wallDeadline } = windowDeadlines(scope, started, startedWall, Date.parse(grant.expires_at));
+    const destroyAt = grant.recording_destroy_at ? this.localDeadline(grant.recording_destroy_at) : Infinity;
+    const { deadline, wallDeadline } = windowDeadlines(scope, started, startedWall, Math.min(Date.parse(grant.expires_at), destroyAt));
     if (generation !== this.localGeneration || JSON.stringify(this.identity) !== JSON.stringify(identity)) throw new CacheError('STALE_OPERATION');
     if (performance.now() >= deadline || Date.now() >= wallDeadline) throw new CacheError('LOCKED');
     const latestState = await this.namespaceState(namespace);
     if (latestState?.pendingDeletionIds?.length) throw new CacheError('LOCKED');
     if ((latestState?.generation ?? 0) !== persistedGeneration) throw new CacheError('STALE_OPERATION');
     if (generation !== this.localGeneration || this.unlockAttempts.get(keySlot) !== attempt) throw new CacheError('STALE_OPERATION');
-    this.keys.set(keySlot, { key, slot: keySlot, id: grant.key_id, version: grant.key_epoch, deadline, wallDeadline, generation: persistedGeneration, recoveryGeneration });
+    if (performance.now() >= deadline || Date.now() >= wallDeadline) throw new CacheError('LOCKED');
+    const reader: MemoryKey = { key, slot: keySlot, id: grant.key_id, version: grant.key_epoch, deadline, wallDeadline,
+      generation: persistedGeneration, recoveryGeneration, epochId, destroyAt: grant.recording_destroy_at };
+    this.keys.set(keySlot, reader);
+    if (scope === 'recording_recovery') {
+      const writeSlot = writerSlot(classroom);
+      this.expire(writeSlot);
+      if (encryptOnly) {
+        const pending = { ...reader, key: encryptOnly, slot: writeSlot, writer: { chunks: new Map() } };
+        this.keys.set(writeSlot, pending);
+        // A key waiting for its first lease cannot yet be used, and dies with the unlock window at the latest.
+        this.scheduleWriterExpiry(pending);
+      }
+    }
     this.activeServerDeletions.clear();
     this.scheduleExpiry(keySlot);
     this.dispatchEvent(new Event('unlocked'));
@@ -285,6 +316,72 @@ export class TrustedCache extends EventTarget {
       setTimeout(() => { if (this.keys.get(keySlot) === key) this.dispatchEvent(new CustomEvent<CacheExpiryDetail>('expiring', { detail: this.expiryDetail(keySlot, key) })); }, delay(warnAt)),
       setTimeout(() => this.expire(keySlot, key), delay(remaining)),
     ]);
+  }
+
+  private scheduleWriterExpiry(key: MemoryKey) {
+    this.timers.get(key.slot)?.forEach(clearTimeout);
+    const remaining = Math.min(key.deadline - performance.now(), key.wallDeadline - Date.now());
+    this.timers.set(key.slot, [setTimeout(() => this.expire(key.slot, key), Math.max(0, Math.ceil(remaining)))]);
+  }
+
+  protected localDeadline(expiresAt: string): number { return Date.parse(expiresAt); }
+
+  /** Only server leases for this active epoch and its original fence can extend the encrypt-only capability. */
+  renewRecordingLease(lease: components['schemas']['CaptureLease']) {
+    const key = this.authorized('recording_recovery', lease.class_session_id, true).key;
+    if (!key.key || !key.writer || lease.capture_epoch_id !== key.epochId || !positive(lease.fence_token)
+      || (key.writer.fence !== undefined && key.writer.fence !== lease.fence_token)
+      || !positive(lease.renew_after_seconds)) throw new CacheError('INVALID_GRANT');
+    const now = Date.now();
+    const wallDeadline = Math.min(this.localDeadline(lease.expires_at), now + lease.renew_after_seconds * 2000);
+    if (!Number.isFinite(wallDeadline) || wallDeadline <= now) {
+      this.expire(key.slot, key);
+      throw new CacheError('LOCKED');
+    }
+    key.writer.fence = lease.fence_token;
+    key.deadline = performance.now() + wallDeadline - now;
+    key.wallDeadline = wallDeadline;
+    this.scheduleWriterExpiry(key);
+  }
+
+  recordingWritable(classroom: string, epochId: string): boolean {
+    try {
+      const key = this.authorized('recording_recovery', classroom, true).key;
+      return key.epochId === epochId && !!key.writer?.fence;
+    } catch { return false; }
+  }
+
+  recordingReadable(classroom: string, epochId: string): boolean {
+    try { return this.authorized('recording_recovery', classroom).key.epochId === epochId; }
+    catch { return false; }
+  }
+
+  recordingUploadAllowed(descriptor: AudioDescriptor): boolean {
+    try {
+      const key = this.authorized('recording_recovery', descriptor.class_session_id, true).key;
+      const live = key.writer?.chunks.get(recordingId(descriptor));
+      return key.epochId === descriptor.capture_epoch_id && !!live && live.descriptor === canonicalize(descriptor);
+    } catch { return false; }
+  }
+
+  recordingDestroyAt(classroom: string, epochId: string): string | null {
+    const key = this.keys.get(slot('recording_recovery', classroom));
+    return key?.epochId === epochId ? key.destroyAt ?? null : null;
+  }
+
+  endRecordingLease(classroom: string, epochId: string) {
+    const key = this.keys.get(writerSlot(classroom));
+    if (!key || key.epochId !== epochId || !key.key) return;
+    if (!key.writer?.chunks.size || performance.now() >= key.deadline || Date.now() >= key.wallDeadline) {
+      this.expire(key.slot, key);
+      return;
+    }
+    // An in-flight upload of the tail can finish just after stop. Keep only the descriptor/nonce allowlist:
+    // no Web Crypto capability, no lease renewal, and no revival after a lock, deletion or account change.
+    const receipts = { ...key, key: null, writer: { chunks: key.writer.chunks },
+      deadline: performance.now() + 60_000, wallDeadline: Date.now() + 60_000 };
+    this.keys.set(key.slot, receipts);
+    this.scheduleWriterExpiry(receipts);
   }
 
   /** The key behind an open window, for reports about it. Never key material. */
@@ -306,20 +403,23 @@ export class TrustedCache extends EventTarget {
       if (owner !== keySlot) continue;
       try { tx.abort(); } catch { /* The transaction may already have completed. */ }
     }
-    this.dispatchEvent(new CustomEvent<CacheExpiryDetail>('expired', { detail: this.expiryDetail(keySlot, key) }));
+    this.dispatchEvent(new CustomEvent<CacheExpiryDetail>(key.writer ? 'recording-ended' : 'expired', { detail: this.expiryDetail(keySlot, key) }));
   }
 
   /** Closes one purpose's window now, as if it had expired; the other purposes stay open. */
-  closeScope(scope: CacheScope, classroom: string | null = null) { this.expire(slot(scope, classroom)); }
+  closeScope(scope: CacheScope, classroom: string | null = null) {
+    this.expire(slot(scope, classroom));
+    if (scope === 'recording_recovery') this.expire(writerSlot(classroom));
+  }
 
   /** Purposes that currently hold a key, with their wall-clock deadlines. */
   unlockedScopes(): CacheExpiryDetail[] {
-    return [...this.keys.entries()].map(([keySlot, key]) => this.expiryDetail(keySlot, key));
+    return [...this.keys.entries()].filter(([, key]) => !key.writer).map(([keySlot, key]) => this.expiryDetail(keySlot, key));
   }
 
-  private authorized(scope: CacheScope, classroom: string | null): Authorized {
+  private authorized(scope: CacheScope, classroom: string | null, writing = false): Authorized {
     this.enabled(scope);
-    const keySlot = slot(scope, classroom);
+    const keySlot = writing ? writerSlot(classroom) : slot(scope, classroom);
     const key = this.keys.get(keySlot);
     if (!this.identity || !key) throw new CacheError('LOCKED');
     if (performance.now() >= key.deadline || Date.now() >= key.wallDeadline) { this.expire(keySlot, key); throw new CacheError('LOCKED'); }
@@ -379,6 +479,7 @@ export class TrustedCache extends EventTarget {
   }
 
   private async encrypt(header: CacheHeader, plaintext: Uint8Array, auth: Authorized): Promise<CipherRecord> {
+    if (!auth.key.key?.usages.includes('encrypt')) throw new CacheError('LOCKED');
     const nonce = crypto.getRandomValues(new Uint8Array(12));
     const copy = new Uint8Array(plaintext);
     let ciphertext: ArrayBuffer;
@@ -391,6 +492,8 @@ export class TrustedCache extends EventTarget {
 
   private async decrypt(record: CipherRecord, auth: Authorized): Promise<Uint8Array<ArrayBuffer>> {
     this.check(auth);
+    if (!auth.key.key?.usages.includes('decrypt')) throw new CacheError('LOCKED');
+    if (auth.key.epochId && recordingAddress(record.header.objectId).epoch !== auth.key.epochId) throw new CacheError('KEY_REQUIRED');
     if (record.header.schema !== 1 && record.header.schema !== 2) throw new CacheError('UNSUPPORTED_SCHEMA');
     if (record.namespace !== auth.namespace || record.id !== recordId(auth.namespace, record.header)
       || record.header.ownerId !== auth.identity.ownerId || record.header.deviceId !== auth.identity.deviceId) throw new CacheError('CORRUPT_RECORD');
@@ -416,6 +519,7 @@ export class TrustedCache extends EventTarget {
     this.validate(snapshot);
     if (snapshot.scope !== 'drafts' || snapshot.objectType !== 'sync_editor_recovery' || !snapshot.recoveryFor || !snapshot.recoveryConflictId || !snapshot.recoverySourceObjectId) throw new CacheError('INVALID_INPUT');
     const auth = this.authorized('drafts', null);
+    if (!auth.key.key) throw new CacheError('LOCKED');
     const header: CacheHeader = { ...snapshot, ownerId: auth.identity.ownerId, deviceId: auth.identity.deviceId,
       keyId: auth.key.id, keyVersion: auth.key.version, schema: 2 };
     const nonce = crypto.getRandomValues(new Uint8Array(12));
@@ -691,7 +795,8 @@ export class TrustedCache extends EventTarget {
     const records = await cacheTransaction<CacheMetadata[]>(this.databaseName, 'readonly', (tx, done, fail) =>
       this.guardNamespace(tx, auth, () => {
         const request = tx.objectStore('metadata').index('pool').getAll([auth.namespace, scope]);
-        request.onsuccess = () => done((request.result as CacheMetadata[]).filter(value => scope !== 'recording_recovery' || value.header.ancestry.classSessionId === classroom));
+        request.onsuccess = () => done((request.result as CacheMetadata[]).filter(value => scope !== 'recording_recovery'
+          || (value.header.ancestry.classSessionId === classroom && (!auth.key.epochId || value.header.keyId === auth.key.id))));
       }, fail), this.trackFor(auth));
     const result: CacheWrite[] = [];
     for (const record of records) {
@@ -956,58 +1061,156 @@ export class TrustedCache extends EventTarget {
     this.check(auth);
   }
 
-  async putRecording(descriptor: AudioDescriptor, bytes: Uint8Array, ancestry: CacheAncestry, fenceToken: number): Promise<void> {
+  private writeAuthorization(classroom: string, epoch: string, fence: number) {
+    const auth = this.authorized('recording_recovery', classroom, this.keys.has(writerSlot(classroom)));
+    // Unbound, non-production adapters keep the pre-INT-7b API. An epoch grant can never fall back to that path.
+    if (auth.key.epochId && (auth.key.epochId !== epoch || !auth.key.writer?.fence || auth.key.writer.fence !== fence)) {
+      throw new CacheError('LOCKED');
+    }
+    return auth;
+  }
+
+  private sealRecording(auth: Authorized, ancestry: CacheAncestry, objectId: string, revision: number, generation: number, payload: Uint8Array) {
+    const header: CacheHeader = { scope: 'recording_recovery', objectId, revision, generation, ancestry,
+      ownerId: auth.identity.ownerId, deviceId: auth.identity.deviceId, keyId: auth.key.id, keyVersion: auth.key.version, schema: 2 };
+    this.validate(header);
+    return this.encrypt(header, payload, auth);
+  }
+
+  private async writeSealed(auth: Authorized, chunk: CipherRecord | undefined, state: CipherRecord | undefined) {
+    await cacheTransaction<void>(this.databaseName, 'readwrite', (tx, done, fail) => {
+      this.guard(tx, auth, (chunk ?? state!).header, () => {
+        commitRecording(tx, this.options.limits?.recordingBytes, chunk, state, done, fail);
+      }, fail);
+    }, this.trackFor(auth));
+    this.check(auth);
+  }
+
+  putRecording(descriptor: AudioDescriptor, bytes: Uint8Array, ancestry: CacheAncestry, fenceToken: number): Promise<void> {
+    return this.writeRecording(descriptor, bytes, ancestry, fenceToken);
+  }
+
+  putRecordingWithState(descriptor: AudioDescriptor, bytes: Uint8Array, ancestry: CacheAncestry, fenceToken: number,
+    state: Uint8Array, generation: number): Promise<void> {
+    return this.writeRecording(descriptor, bytes, ancestry, fenceToken, { state: new Uint8Array(state), generation });
+  }
+
+  private async writeRecording(descriptor: AudioDescriptor, bytes: Uint8Array, ancestry: CacheAncestry, fenceToken: number,
+    cursor?: { state: Uint8Array; generation: number }): Promise<void> {
     const snapshot = structuredClone(descriptor);
     const parents = structuredClone(ancestry);
     const pcm = new Uint8Array(bytes);
     let payload: Uint8Array<ArrayBuffer> | undefined;
     try {
-      const auth = this.authorized('recording_recovery', parents.classSessionId);
-      if (parents.classSessionId !== snapshot.class_session_id || !positive(fenceToken) || snapshot.byte_length !== pcm.byteLength
-        || snapshot.encoding !== 'pcm_s16le' || snapshot.sample_rate !== 16000 || snapshot.channels !== 1
-        || !Number.isSafeInteger(snapshot.seq) || snapshot.seq < 0 || snapshot.end_sample <= snapshot.start_sample
-        || (snapshot.end_sample - snapshot.start_sample) * 2 !== pcm.byteLength) throw new CacheError('INVALID_INPUT');
-      const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', pcm))].map(value => value.toString(16).padStart(2, '0')).join('');
+      const { class_session_id: classroom, capture_epoch_id: epoch } = snapshot;
+      if (parents.classSessionId !== classroom || (cursor && !cursor.state.length)) throw new CacheError('INVALID_INPUT');
+      const auth = this.writeAuthorization(classroom, epoch, fenceToken);
+      if (cursor && !auth.key.writer) throw new CacheError('LOCKED');
+      payload = await packRecording(snapshot, pcm, fenceToken);
       this.check(auth);
-      if (hash !== snapshot.sha256) throw new CacheError('INVALID_INPUT');
-      // The immutable envelope binds the complete descriptor. A fencing change does not rename old chunks.
-      payload = encoder.encode(JSON.stringify({ descriptor: snapshot, fenceToken, bytes: Array.from(pcm) }));
-      await this.put({ scope: 'recording_recovery', objectId: recordingId(snapshot), revision: 1, generation: 1, ancestry: parents }, payload);
-    } finally { pcm.fill(0); payload?.fill(0); }
+      const objectId = recordingId(snapshot);
+      if (!auth.key.writer) {
+        await this.put({ scope: 'recording_recovery', objectId, revision: 1, generation: 1, ancestry: parents }, payload);
+        return;
+      }
+      const chunk = await this.sealRecording(auth, parents, objectId, 1, 1, payload);
+      const state = cursor && await this.sealRecording(auth, parents, stateId(classroom, epoch), fenceToken, cursor.generation, cursor.state);
+      await this.writeSealed(auth, chunk, state);
+      auth.key.writer.chunks.set(objectId, { descriptor: canonicalize(snapshot)!, nonce: chunk.nonce });
+    } finally { pcm.fill(0); payload?.fill(0); cursor?.state.fill(0); }
   }
 
   async readRecording(descriptor: AudioDescriptor): Promise<Uint8Array<ArrayBuffer> | null> {
     const snapshot = structuredClone(descriptor);
     const bytes = await this.read({ scope: 'recording_recovery', objectId: recordingId(snapshot), revision: 1, generation: 1 }, snapshot.class_session_id);
     if (!bytes) return null;
-    try {
-      const record = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as { descriptor: AudioDescriptor; bytes: number[] };
-      if (canonicalize(record.descriptor) !== canonicalize(snapshot)) throw new CacheError('REVISION_CONFLICT');
-      return Uint8Array.from(record.bytes);
-    } finally { bytes.fill(0); }
+    try { return unpackRecording(snapshot, bytes); }
+    finally { bytes.fill(0); }
   }
 
   async acknowledgeRecording(receipt: AudioReceipt): Promise<void> {
     const snapshot = structuredClone(receipt);
-    if (snapshot.state !== 'durable' || !snapshot.durable_at || !Number.isFinite(Date.parse(snapshot.durable_at)) || !snapshot.id || !snapshot.receipt_id) throw new CacheError('INVALID_INPUT');
+    if (snapshot.state !== 'durable' || typeof snapshot.durable_at !== 'string' || !Number.isFinite(Date.parse(snapshot.durable_at))
+      || typeof snapshot.id !== 'string' || !snapshot.id || typeof snapshot.receipt_id !== 'string' || !snapshot.receipt_id
+      || !snapshot.descriptor) throw new CacheError('INVALID_INPUT');
     const descriptor = snapshot.descriptor;
     const objectId = recordingId(descriptor);
-    const bytes = await this.readRecording(descriptor);
-    if (!bytes) return;
-    bytes.fill(0);
-    await this.removeAcknowledged({ scope: 'recording_recovery', objectId, revision: 1, generation: 1 }, descriptor.class_session_id,
-      header => header.scope === 'recording_recovery' && header.objectId === objectId && header.ancestry.classSessionId === descriptor.class_session_id);
+    const { class_session_id: classroom, capture_epoch_id: epoch, seq } = descriptor;
+    const reference = { scope: 'recording_recovery' as const, objectId, revision: 1, generation: 1 };
+    const live = this.keys.get(writerSlot(classroom))?.writer?.chunks.get(objectId);
+    const auth = this.authorized('recording_recovery', classroom, !!live);
+    if (!auth.key.epochId) {
+      const bytes = await this.readRecording(descriptor);
+      if (!bytes) return;
+      bytes.fill(0);
+      return this.removeAcknowledged(reference, classroom, header => header.scope === 'recording_recovery'
+        && header.objectId === objectId && header.ancestry.classSessionId === classroom);
+    }
+    if (auth.key.epochId !== epoch) throw new CacheError('KEY_REQUIRED');
+    let expected: Uint8Array;
+    if (live) {
+      if (canonicalize(descriptor) !== live.descriptor) throw new CacheError('REVISION_CONFLICT');
+      expected = live.nonce;
+    } else {
+      // A refreshed page has no live writer. Authenticate the descriptor under the read grant before cleanup.
+      const loaded = await this.load(reference, classroom);
+      if (!loaded) return;
+      const bytes = await this.decrypt(loaded.record, auth);
+      try { unpackRecording(descriptor, bytes).fill(0); }
+      finally { bytes.fill(0); }
+      expected = loaded.record.nonce;
+    }
+    const id = recordId(auth.namespace, reference);
+    await cacheTransaction<void>(this.databaseName, 'readwrite', (tx, done, fail) => {
+      const get = tx.objectStore('records').get(id);
+      get.onsuccess = () => {
+        const row = get.result as CipherRecord | undefined;
+        if (!row) { done(); return; }
+        if (row.id !== id || row.header.keyId !== auth.key.id || row.header.objectId !== objectId || !equalBytes(row.nonce, expected)) {
+          fail(new CacheError('REVISION_CONFLICT')); return;
+        }
+        this.guard(tx, auth, row.header, () => {
+          epochRows(tx, auth.identity.ownerId, auth.namespace, auth.key.id, classroom, epoch, (chunks, states) => {
+            if (chunks.get(seq) !== id) { fail(new CacheError('CORRUPT_RECORD')); return; }
+            deleteCacheRecord(tx, id);
+            if (chunks.size === 1) for (const state of states) deleteCacheRecord(tx, state);
+            done();
+          }, fail);
+        }, fail);
+      };
+    }, this.trackFor(auth));
+    this.check(auth);
+    auth.key.writer?.chunks.delete(objectId);
   }
 
   async saveCaptureState(classSessionId: string, epochId: string, state: Uint8Array, ancestry: CacheAncestry, fenceToken: number, generation: number): Promise<void> {
     if (classSessionId !== ancestry.classSessionId || !epochId) throw new CacheError('INVALID_INPUT');
-    await this.store({ scope: 'recording_recovery', objectId: JSON.stringify(['capture-state', classSessionId, epochId]),
+    const auth = this.writeAuthorization(classSessionId, epochId, fenceToken);
+    if (auth.key.writer) {
+      const sealed = await this.sealRecording(auth, structuredClone(ancestry), stateId(classSessionId, epochId), fenceToken, generation, state);
+      return this.writeSealed(auth, undefined, sealed);
+    }
+    await this.store({ scope: 'recording_recovery', objectId: stateId(classSessionId, epochId),
       revision: fenceToken, generation, ancestry }, state, true);
   }
 
-  async readCaptureState(classSessionId: string, epochId: string): Promise<Uint8Array<ArrayBuffer> | null> {
-    const objectId = JSON.stringify(['capture-state', classSessionId, epochId]);
+  async listRecordingSeqs(classSessionId: string, epochId: string): Promise<number[]> {
     const auth = this.authorized('recording_recovery', classSessionId);
+    if (auth.key.epochId !== epochId) throw new CacheError('KEY_REQUIRED');
+    const result = await cacheTransaction<number[]>(this.databaseName, 'readonly', (tx, done, fail) => {
+      this.guardNamespace(tx, auth, () => {
+        epochRows(tx, auth.identity.ownerId, auth.namespace, auth.key.id, classSessionId, epochId,
+          chunks => done([...chunks.keys()].sort((a, b) => a - b)), fail);
+      }, fail);
+    }, this.trackFor(auth));
+    this.check(auth);
+    return result;
+  }
+
+  async readCaptureState(classSessionId: string, epochId: string): Promise<Uint8Array<ArrayBuffer> | null> {
+    const objectId = stateId(classSessionId, epochId);
+    const auth = this.authorized('recording_recovery', classSessionId);
+    if (auth.key.epochId && auth.key.epochId !== epochId) throw new CacheError('KEY_REQUIRED');
     const current = await cacheTransaction<CacheMetadata | null>(this.databaseName, 'readonly', (tx, done) => {
       const prefix = [auth.namespace, 'recording_recovery', objectId];
       const range = IDBKeyRange.bound([...prefix, 0, 0], [...prefix, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]);

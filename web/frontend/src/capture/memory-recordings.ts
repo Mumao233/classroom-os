@@ -2,7 +2,7 @@ import type { Descriptor, RecordingCachePort } from './ports';
 
 /**
  * Unconfirmed audio of this page only: it is gone when the page closes, so the shell warns before leaving.
- * Encrypted recovery across page loads needs the recording key (PR-05a/08a), which the Alpha does not unlock yet.
+ * This path is also used whenever this recording has no explicit local recovery authorization.
  */
 export function createMemoryRecordings(): RecordingCachePort {
   const chunks = new Map<string, Uint8Array<ArrayBuffer>>();

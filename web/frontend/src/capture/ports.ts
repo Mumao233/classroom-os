@@ -16,6 +16,26 @@ export interface RecordingCachePort {
   readCaptureState(classSessionId: string, epochId: string): Promise<Uint8Array<ArrayBuffer> | null>;
 }
 
+/** Recovery can read and acknowledge committed audio. It cannot start or write a recording. */
+export interface RecordingReader extends Pick<RecordingCachePort, 'readRecording' | 'readCaptureState' | 'acknowledgeRecording'> {
+  listRecordingSeqs(classSessionId: string, epochId: string): Promise<number[]>;
+}
+
+/** The encrypted path commits a chunk and its exact retry keys/range together. */
+export interface RecordingLease extends RecordingReader {
+  putRecordingWithState(descriptor: Descriptor, bytes: Uint8Array, ancestry: Ancestry, fenceToken: number,
+    state: Uint8Array, generation: number): Promise<void>;
+  renewRecordingLease(lease: Lease): void;
+  endRecordingLease(classSessionId: string, epochId: string): void;
+  recordingWritable(classSessionId: string, epochId: string): boolean;
+  recordingReadable(classSessionId: string, epochId: string): boolean;
+  recordingUploadAllowed(descriptor: Descriptor): boolean;
+}
+
+/** Returning null explicitly selects memory for this epoch. A failed unlock must never silently do that. */
+export type AuthorizeRecording = (lease: Lease, signal: AbortSignal) => Promise<RecordingLease | null>;
+export type LocalRecording = 'authorizing' | 'encrypted' | 'memory' | 'failed' | 'quota';
+
 export interface PendingChunk {
   descriptor: Descriptor;
   chunkId: string;

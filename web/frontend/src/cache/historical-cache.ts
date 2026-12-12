@@ -4,7 +4,7 @@ import { onLocalClock } from './auth-cache';
 import { accountMetadata } from './exit-inventory';
 import { DATABASE_NAME, cacheTransaction, deleteCacheRecord } from './indexed-db';
 import { TrustedCache } from './trusted-cache';
-import { CacheError, namespaceOf } from './types';
+import { CacheError, isCaptureState, namespaceOf } from './types';
 import type { CacheMetadata, CacheOptions, CacheScope, CacheWrite } from './types';
 
 type S = components['schemas'];
@@ -32,7 +32,7 @@ export async function listLeftovers(ownerId: string, currentDeviceId: string, da
   const found = new Map<string, Leftover>();
   for (const { namespace, header, accessedAt } of records) {
     const deviceId = leftoverDevice(namespace, ownerId);
-    if (!deviceId || deviceId === currentDeviceId || header.scope === 'learning') continue;
+    if (!deviceId || deviceId === currentDeviceId || header.scope === 'learning' || isCaptureState(header)) continue;
     const id = JSON.stringify([deviceId, header.keyId, header.scope]);
     const entry = found.get(id) ?? { deviceId, keyId: header.keyId, scope: header.scope, items: 0, lastUsedAt: 0 };
     // A saved resolution belongs to the edit it resolves: the two are one item.
@@ -66,7 +66,7 @@ export class HistoricalCache extends TrustedCache {
   private recovered = false;
 
   constructor(private readonly auth: AuthClient, private readonly source: RecoverableKey, options: CacheOptions = {}) {
-    super({ ...options, recordingEnabled: false });
+    super({ ...options, recordingEnabled: source.scope === 'recording_recovery' && options.recordingEnabled === true });
     this.unsubscribe = auth.subscribeSession(session => {
       const same = session && this.session && session.session_id === this.session.session_id
         && session.user.id === this.session.user.id && session.device_id === this.session.device_id;
@@ -81,13 +81,18 @@ export class HistoricalCache extends TrustedCache {
   /** This session holds (or held) the recovered key, which the server requires before it records a resolution. */
   get wasRecovered() { return this.recovered; }
 
-  async unlockScope(scope: 'drafts' | 'learning', password: string, mfaCode?: string): Promise<void> {
-    if (scope !== 'drafts' || this.source.scope !== 'drafts') throw new CacheError('INVALID_INPUT');
-    await this.unlock('drafts', null, async () => {
+  protected override localDeadline(expiresAt: string) {
+    return Date.parse(onLocalClock(expiresAt, this.auth.serverClockOffset?.() ?? null));
+  }
+
+  async unlockScope(scope: CacheScope, password: string, mfaCode?: string): Promise<void> {
+    if (scope !== this.source.scope || (scope === 'recording_recovery' && (!this.source.class_session_id || !this.source.capture_epoch_id))) throw new CacheError('INVALID_INPUT');
+    await this.unlock(scope, this.source.class_session_id, async () => {
       const grant = await this.release(password, mfaCode);
-      return { key_id: grant.key_id, key_epoch: grant.key_version, key_material_b64: grant.key_material_b64, scope: 'drafts',
-        expires_at: onLocalClock(grant.expires_at, this.auth.serverClockOffset?.() ?? null), cache_policy_revision: grant.cache_policy_revision };
-    });
+      grant.key_epoch = grant.key_version;
+      grant.expires_at = onLocalClock(grant.expires_at, this.auth.serverClockOffset?.() ?? null);
+      return grant;
+    }, this.source.capture_epoch_id);
   }
 
   /** Proves the recovery to the server without opening anything here, for a key whose content is not in this browser. */
@@ -103,11 +108,14 @@ export class HistoricalCache extends TrustedCache {
     if (!device || device.revoked_at) throw new CacheError('LOCKED');
     const { source } = this;
     const body: S['CacheRecoverRequest'] = { device_id: session.device_id, key_epoch: device.key_epoch, source_device_id: source.source_device_id,
-      key_id: source.key_id, scope: source.scope, class_session_id: source.class_session_id, recovery_confirmed: true };
+      key_id: source.key_id, scope: source.scope, class_session_id: source.class_session_id, recovery_confirmed: true,
+      ...(source.capture_epoch_id ? { capture_epoch_id: source.capture_epoch_id } : {}) };
     const grant = await this.auth.change('recoverCache', { kind: 'device', id: session.device_id }, body, password, mfaCode, '/me/cache-recover') as S['CacheRecoverResult'];
     if (this.session?.session_id !== session.session_id) { grant.key_material_b64 = ''; throw new CacheError('STALE_OPERATION'); }
     if (grant.key_id !== source.key_id || grant.source_device_id !== source.source_device_id || grant.key_version !== source.key_version
-      || grant.scope !== source.scope || grant.key_epoch !== device.key_epoch) { grant.key_material_b64 = ''; throw new CacheError('INVALID_GRANT'); }
+      || grant.scope !== source.scope || grant.key_epoch !== device.key_epoch || grant.capture_epoch_id !== source.capture_epoch_id
+      || (source.scope === 'recording_recovery' && (!source.capture_epoch_id || !grant.recording_destroy_at
+        || Date.parse(grant.recording_destroy_at) > Date.parse(source.destroy_at)))) { grant.key_material_b64 = ''; throw new CacheError('INVALID_GRANT'); }
     this.recovered = true;
     return grant;
   }

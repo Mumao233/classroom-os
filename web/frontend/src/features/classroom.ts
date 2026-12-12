@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react';
 import type { components } from '../generated/openapi';
 import { ApiClientError, type ApiClient } from '../api/client';
 import type { DraftStore, LiveSegmentInput } from '../domain/classroom';
-import { manifestSha256 } from '../capture/ports';
+import { manifestSha256, type LocalRecording } from '../capture/ports';
 import { useAccountQuery, useAppData } from './data';
 
 type S = components['schemas'];
@@ -18,6 +18,7 @@ export type BoundCapture = {
   classroomRevoked: boolean;
   /** The server no longer accepts audio under the consent this class was recorded with. */
   consentWithdrawn?: boolean;
+  localRecording?: LocalRecording;
   lastSeq: number;
   lastSample: number;
 };
@@ -68,7 +69,7 @@ export type PendingStop = { body: S['CaptureStop']; key: string; afterCommand?: 
 /** A pause or resume the server has not confirmed: replayed with the same body and key. */
 export type PendingCommand = { action: 'pause' | 'resume'; body: S['CaptureCommand']; key: string };
 /** The consent versions whose texts the user saw and accepted before starting. */
-export type CaptureConsent = { microphone: string; recovery: string; asr: string };
+export type CaptureConsent = { microphone: string; recovery: string; asr: string; localRecording?: boolean };
 
 export type ClassroomShell = {
   capture: ClassroomCapturePort;
@@ -168,8 +169,9 @@ export const startUnconfirmed = (shell: ClassroomShell, classId: string) => star
 export async function startCapture(api: ApiClient, shell: ClassroomShell, classId: string, consent: CaptureConsent, newKey: () => string, takeover: string | null = null): Promise<S['CaptureLease']> {
   const intents = startIntents.get(shell) ?? new Map<string, StartIntent>();
   startIntents.set(shell, intents);
-  const intent = intents.get(classId) ?? { key: newKey(), consent, body: {
+  const intent = intents.get(classId) ?? { key: newKey(), consent: { ...consent }, body: {
     device_id: shell.deviceId, microphone_consent_version: consent.microphone, recovery_consent_version: consent.recovery,
+    ...(consent.localRecording ? { persistent_recovery: true } : {}),
     asr_consent_version: consent.asr, confirm_takeover: takeover !== null, expected_lease_id: takeover,
   } };
   intents.set(classId, intent);
