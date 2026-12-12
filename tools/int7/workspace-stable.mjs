@@ -92,9 +92,11 @@ function stableClient({ chromium, expect, origin, spki, executablePath, channel,
     details.launches.push(launch);
     details.stage = 'launch';
     context = await chromium.launchPersistentContext(profile, {
-      executablePath, headless: true, baseURL: origin, locale: 'zh-CN', viewport: { width: 1440, height: 1000 },
+      executablePath, headless: true, chromiumSandbox: true, baseURL: origin, locale: 'zh-CN',
+      viewport: { width: 1440, height: 1000 },
       artifactsDir: join(root, 'artifacts'), downloadsPath: join(root, 'downloads'), timeout: 30_000,
-      args: ['--no-proxy-server', '--ignore-certificate-errors-spki-list=' + spki,
+      // Browser.getBrowserCommandLine requires this explicit opt-in on current Playwright.
+      args: ['--enable-automation', '--no-proxy-server', '--ignore-certificate-errors-spki-list=' + spki,
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
     });
     context.setDefaultTimeout(12_000);
