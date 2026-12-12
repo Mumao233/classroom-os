@@ -22,7 +22,7 @@ from classroom_web.application.identity import token_digest
 from classroom_web.domain.data import OwnerContext
 from classroom_web.domain.filetrans import DESTINATION
 from classroom_web.infrastructure.auth_crypto import Credentials
-from classroom_web.infrastructure.auth_repository import SESSION, VERIFIER
+from classroom_web.infrastructure.auth_repository import SESSION, TRUST_SESSION, VERIFIER
 from classroom_web.infrastructure.billing_schema import candidate_ddl, integration_ddl
 from classroom_web.infrastructure.database import Database
 from classroom_web.test_support import synthetic_connect_args, validate_test_database_target
@@ -112,7 +112,8 @@ def generated(state):
                   paths=dict(contract=str(ROOT/'docs/web-alpha/architecture/contracts/openapi.json'),
                              frontend=str(ROOT/'web/frontend/dist'), private_dir=str(state/'runtime'),
                              password_list=str(state/'password-list.txt')),
-                  features=dict.fromkeys(('qa','review','sync','capture','asr','filetrans'), True),
+                  features={**dict.fromkeys(('qa','review','sync','capture','asr','filetrans'), True),
+                            'trust_device': False, 'account_deletion': False},
                   billing_actor=str(uuid4()), prices={k: str(uuid4()) for k in ('qa','review','asr','filetrans')},
                   capture_consents={k: {'version': hashlib.sha256(text.encode('utf8')).hexdigest(), 'text':text}
                                     for k,text in consent_text.items()})
@@ -192,6 +193,16 @@ def migration(state, info, established):
                         for function in functions:
                             c.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION {schema}.{function} TO "{dsn.username}"')
                 seed(c, state, config, accounts)
+            # These inputs may be enabled after an existing synthetic instance was seeded.
+            if config['features'].get('trust_device') is True:
+                session_dsn = validate_test_database_target(
+                    (state/config['database']['session']['file']).read_text(encoding='ascii'))
+                if session_dsn.username != 'pr02a_int3_session':
+                    raise RuntimeError('unexpected synthetic session login')
+                for name in sorted(TRUST_SESSION):
+                    c.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION identity_api.{name}(jsonb) TO pr02a_int3_session')
+                c.execute(sa.text("""UPDATE identity_control.cache_policy SET enabled=true,
+                    policy_revision='tbd03-20261209',reauth_window_seconds=120 WHERE singleton"""))
     finally:
         engine.dispose()
     if 'course_id' in accounts:

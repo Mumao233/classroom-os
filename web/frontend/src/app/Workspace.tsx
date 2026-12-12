@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/reac
 import type { components } from '../generated/openapi';
 import type { AuthClient } from '../api/auth-client';
 import { createApiClient } from '../api/client';
-import { AppDataProvider, useMe, type AppData } from '../features/data';
+import { AppDataProvider, useAppData, useMe, type AppData } from '../features/data';
 import { createHttpAdminReauth } from '../features/admin';
 import { createRevocationLedger } from '../features/revocation';
 import { forgetFeedbackContexts } from '../features/feedback/context';
@@ -12,6 +12,8 @@ import { ShellSearchPalette } from '../pages/search/ShellSearchPalette';
 import { createConnectivity } from './connectivity';
 import { stopCapture, useClassroomShell } from '../features/classroom';
 import { CaptureBar } from './CaptureBar';
+import { OFFLINE_ENABLED, OfflineNotice, OfflinePanel } from './OfflinePanel';
+import type { OfflineSyncRuntime } from '../sync/runtime';
 import { captureInput } from './capture-source';
 import { createEventStream } from './event-stream';
 import { createLiveClassroom } from './live-classroom';
@@ -175,18 +177,27 @@ function Content(host: WorkspaceHost) {
     if (online && !wasOnline.current) hostRef.current.onVerify();
     wasOnline.current = online;
   }, [online]);
+  // INT-7: one offline runtime per session, kept while the user moves between pages.
+  const [offline, setOffline] = useState<OfflineSyncRuntime | null>(null);
+  useEffect(() => {
+    if (!OFFLINE_ENABLED) return;
+    // Signed draft outbox budget (05-SECURITY-OFFLINE, TBD-03/06): 20,000,000 bytes and 2,000 operations. Recording stays off here.
+    const runtime = client.createOfflineSync({ enabled: true, limits: { draftBytes: 20_000_000, draftOperations: 2_000, recordingBytes: 1_000_000_000 } });
+    setOffline(runtime);
+    return () => { setOffline(current => current === runtime ? null : current); runtime.close(); };
+  }, [client]);
   const adminReauth = useMemo(() => createHttpAdminReauth(api, () => session.user.role === 'admin' ? session.user.id : null), [api, session.user.role, session.user.id]);
 
   const appData: AppData = {
     api, accountKey, online, now: () => Date.now(),
     capture: { active: bound?.active === true, classSessionId: bound?.active ? bound.classId : null, title: null },
     localRisk: null, dataSourceLabel: null, accountPath: ACCOUNT_PATH,
-    classroom, revocation, adminReauth,
+    classroom, revocation, adminReauth, offline,
   };
-  return <AppDataProvider value={appData}><Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>{security}</SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} /></AppDataProvider>;
+  return <AppDataProvider value={appData}><Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>{security}{offline && <OfflinePanel runtime={offline} online={online}/>}</SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} /></AppDataProvider>;
 }
 
-function Frame({ session, security, noticeToken, onVerify }: { session: Session; security: ReactNode; noticeToken: number; onVerify: () => void }) {
+function Frame({ session, security, noticeToken, onVerify, offline }: { session: Session; security: ReactNode; noticeToken: number; onVerify: () => void; offline: OfflineSyncRuntime | null }) {
   const appearance = useAppearance();
   const me = useMe();
   // The server answers for whoever the cookie names: a different user means this tab shows the wrong account.
@@ -194,6 +205,15 @@ function Frame({ session, security, noticeToken, onVerify }: { session: Session;
   // Search results are private to one account: neither the palette nor its shortcut outlives a foreign answer.
   const palette = useSearchPalette(!foreign);
   useEffect(() => { if (foreign) onVerify(); }, [foreign, onVerify]);
+  // A queued offline write the server applied (sent from any page) makes the account's server data stale.
+  const client = useQueryClient();
+  const { accountKey } = useAppData();
+  useEffect(() => {
+    if (!offline) return;
+    const stale = () => { void client.invalidateQueries({ queryKey: ['account', accountKey] }); };
+    offline.addEventListener('applied', stale);
+    return () => offline.removeEventListener('applied', stale);
+  }, [offline, client, accountKey]);
   const { pathname } = useLocation();
   const nav = navigation(me.data ? me.data.role === 'admin' && !me.isError : session.user.role === 'admin');
   const bound = useClassroomShell().capture.bound();
@@ -204,6 +224,7 @@ function Frame({ session, security, noticeToken, onVerify }: { session: Session;
     <ShellHeader nav={nav} liveTarget={liveTarget} account={{ to: ACCOUNT_PATH, label: '账号与安全', initial: [...name][0]?.toUpperCase() ?? '·' }}/>
     {foreign ? <main id="main-content" className={styles.page}><p role="status">正在核对当前账号…</p></main>
       : <PageBoundary path={pathname}><ShellRoutes appearance={appearance} noticeToken={noticeToken} extra={<Route path={ACCOUNT_PATH} element={security}/>}/></PageBoundary>}
+    {offline && !foreign && <OfflineNotice runtime={offline} accountPath={ACCOUNT_PATH} className={styles.panel}/>}
     {bound?.active && !foreign && <CaptureBar bound={bound}/>}
     {!foreign && <ShellSearchPalette open={palette.open} onClose={palette.close}/>}
     <ShellMobileNav nav={nav} liveTarget={liveTarget}/>

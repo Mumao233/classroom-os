@@ -165,7 +165,7 @@ def deploy(pg, services):
                 c.exec_driver_sql(f'DROP ROLE "{name}"')
 
 
-def build(a, deploy, spool, *, database=None, queue=None, ledger=None, store=None, policy=POLICY, reconcile=True):
+def build(a, deploy, spool, *, database=None, queue=None, ledger=None, store=None, policy=POLICY, reconcile=True, account_deletion=False):
     """One application instance (media + deletion) over the given deployment parts."""
     database = database or a.pg.db
     store = store or deploy.store
@@ -175,7 +175,7 @@ def build(a, deploy, spool, *, database=None, queue=None, ledger=None, store=Non
     if reconcile:
         deletion.reconcile()
     app = create_app(auth=a.service, contract=contract(), origin='https://testserver', media=media,
-                     media_spool_directory=spool, deletion=deletion)
+                     media_spool_directory=spool, deletion=deletion, account_deletion=account_deletion)
     worker = DeletionWorker(queue=queue or deploy.queue, store=store, policy=policy, worker_id='pr04b-' + uuid4().hex[:12])
     return SimpleNamespace(app=app, service=media, deletion=deletion, worker=worker, store=store)
 

@@ -5,6 +5,13 @@ import { Button, Input, Panel } from '../ui';
 import type { WorkspaceHost } from './Workspace';
 import styles from './AuthWorkbench.module.css';
 
+/** INT-7: both stay off unless the build enables them for a deployment that mounts the matching routes. */
+const TRUST_ENABLED=import.meta.env.VITE_OFFLINE==='enabled';
+const ACCOUNT_DELETION_ENABLED=import.meta.env.VITE_ACCOUNT_DELETION==='enabled';
+/** Version of the trust notice shown below; the server records it with the device. */
+export const TRUST_CONSENT_VERSION='tbd03-20261209';
+const bytes=(n:number)=>n<1_000_000?`${Math.ceil(n/1000)} KB`:`${(n/1_000_000).toFixed(1)} MB`;
+
 type S = components['schemas'];
 type Challenge = Extract<S['LoginResult'], {state:'mfa_required'}>;
 type Screen = 'loading'|'unavailable'|'login'|'mfa'|'recovery'|'orphan'|'account';
@@ -40,6 +47,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   const [codes,setCodes]=useState<string[]>([]),[sessions,setSessions]=useState<S['DeviceSession'][]>([]);
   const [devices,setDevices]=useState<S['TrustedDevice'][]>([]),[newEmail,setNewEmail]=useState('');
   const [more,setMore]=useState<{sessions:string|null;devices:string|null}>({sessions:null,devices:null});
+  const [erasure,setErasure]=useState<S['DeletionPreview']|null>(null),[erasureAck,setErasureAck]=useState(false);
   const [mode,setMode]=useState<'login'|'register'|'forgot'|'reset'|'verify'|'confirm_email'>('login'),[linkToken,setLinkToken]=useState('');
   const [mailIntent,setMailIntent]=useState<{mode:'reset'|'verify'|'confirm_email';token:string}|null>(null);
   const last=useRef<{user:string;session:string}|null>(null);
@@ -50,7 +58,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     // This happens before its router mounts.
     if((before&&before.user!==value.user.id)||location.pathname in MAIL_PATHS)history.replaceState(null,'','/');
     if(before&&before.session!==value.session_id){
-      setSeed(null);setSessions([]);setDevices([]);setMore({sessions:null,devices:null});setNewEmail('');
+      setSeed(null);setSessions([]);setDevices([]);setErasure(null);setErasureAck(false);setMore({sessions:null,devices:null});setNewEmail('');
       setPassword('');setCode('');setNewPassword('');setNewCode('');setMessage('');
       // Codes shown only once stay in front of their own account, also after it signed in again elsewhere.
       if(before.user!==value.user.id)setCodes([]);
@@ -297,7 +305,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   }
   async function sensitive(purpose:Exclude<S['ReauthOperation']['purpose'], `admin${string}`>,body:Record<string,unknown>,path:string,targetId?:string) {
     if(!session)throw new AuthError('UNAUTHENTICATED');
-    const kind=purpose==='confirmMfa'?'mfa_enrollment':purpose==='revokeSession'?'session':purpose==='revokeDevice'?'device':'account';
+    const kind=purpose==='confirmMfa'?'mfa_enrollment':purpose==='revokeSession'?'session':purpose==='revokeDevice'||purpose==='trustDevice'?'device':'account';
     return client().change(purpose,{kind,id:targetId??session.user.id},body,password,code||undefined,path);
   }
   const controls=<><Input label="当前密码" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} maxLength={2048}/>
@@ -313,7 +321,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
           <Button disabled={busy} variant="ghost" onClick={()=>void run(async()=>{const page=await client().request<S['TrustedDevicePage']>('/me/devices');setDevices(page.items);setMore(m=>({...m,devices:page.next_cursor}));})}>查看设备</Button></div>
         {!!sessions.length&&<ul className={styles.list}>{sessions.map(s=><li key={s.id}><span>{s.device_name} · {s.is_current?'当前会话':s.revoked_at?'已撤销':'其他会话'}</span>{!s.is_current&&!s.revoked_at&&<Button disabled={busy} variant="ghost" onClick={()=>void run(async()=>{await sensitive('revokeSession',{},'/me/sessions/'+s.id+'/revoke',s.id);setSessions([]);setMessage('已撤销该会话。');})}>撤销</Button>}</li>)}</ul>}
         {!!sessions.length&&more.sessions&&<Button disabled={busy} variant="ghost" onClick={()=>void run(async()=>{const page=await client().request<S['DeviceSessionPage']>('/me/sessions?cursor='+encodeURIComponent(more.sessions??''));setSessions(v=>[...v,...page.items.filter(i=>!v.some(o=>o.id===i.id))]);setMore(m=>({...m,sessions:page.next_cursor}));})}>加载更多会话</Button>}
-        {!!devices.length&&<ul className={styles.list}>{devices.map(d=><li key={d.id}><span>{d.device_name} · {d.id===session.device_id?'当前设备':d.revoked_at?'已撤销':'其他设备'}</span>{!d.revoked_at&&<Button disabled={busy} variant="ghost" onClick={()=>void run(async()=>{await sensitive('revokeDevice',{},'/me/devices/'+d.id+'/revoke',d.id);setDevices([]);if(d.id===session.device_id)await loggedOut();else setMessage('已撤销该设备。');})}>撤销设备</Button>}</li>)}</ul>}
+        {!!devices.length&&<ul className={styles.list}>{devices.map(d=><li key={d.id}><span>{d.device_name} · {d.id===session.device_id?'当前设备':d.revoked_at?'已撤销':'其他设备'}{!d.revoked_at&&TRUST_ENABLED?(d.trusted?' · 已信任':' · 未信任'):''}</span>{TRUST_ENABLED&&d.id===session.device_id&&!d.trusted&&!d.revoked_at&&<Button disabled={busy||!password} variant="secondary" onClick={()=>void run(async()=>{await sensitive('trustDevice',{device_name:d.device_name||'本设备',consent_version:TRUST_CONSENT_VERSION,trust_confirmed:true},'/me/devices/trust',session.device_id);setDevices([]);setMessage('已信任本设备。');})}>信任本设备</Button>}{!d.revoked_at&&<Button disabled={busy} variant="ghost" onClick={()=>void run(async()=>{await sensitive('revokeDevice',{},'/me/devices/'+d.id+'/revoke',d.id);setDevices([]);if(d.id===session.device_id)await loggedOut();else setMessage('已撤销该设备。');})}>撤销设备</Button>}</li>)}</ul>}
         {!!devices.length&&more.devices&&<Button disabled={busy} variant="ghost" onClick={()=>void run(async()=>{const page=await client().request<S['TrustedDevicePage']>('/me/devices?cursor='+encodeURIComponent(more.devices??''));setDevices(v=>[...v,...page.items.filter(i=>!v.some(o=>o.id===i.id))]);setMore(m=>({...m,devices:page.next_cursor}));})}>加载更多设备</Button>}
         <div className={styles.section}><h2>验证敏感操作</h2><p>每次操作都绑定本次提交内容。已使用的验证码不能重复用于下一项操作。</p>{controls}
           <Input label="新密码" type="password" autoComplete="new-password" value={newPassword} onChange={e=>setNewPassword(e.target.value)} maxLength={2048}/>
@@ -329,6 +337,15 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
             {session.user.mfa_enabled&&<Button disabled={busy||!password} variant="secondary" onClick={()=>void run(async()=>{const value=await sensitive('rotateRecoveryCodes',{},'/auth/mfa/recovery-codes') as S['RecoveryCodes'];setCodes(value.codes);})}>生成或轮换恢复码</Button>}
             {session.user.mfa_enabled&&session.user.role==='student'&&<Button disabled={busy||!password} variant="danger" onClick={()=>void run(async()=>{await sensitive('disableMfa',{},'/auth/mfa/disable');await loggedOut();})}>关闭双重验证</Button>}</div>}
         </div>
+        {TRUST_ENABLED&&<div className={styles.section}><h2>信任本设备</h2><p>信任后，草稿和学习缓存可以加密保存在本设备上。每种内容联网验证一次后，断网时最多还能继续使用 30 分钟；到期后内容仍保留在本设备上，但要联网重新验证才能打开。只在你自己的设备上信任。信任设备和同意录音是两件事。</p><p>在上方“查看设备”里找到当前设备，填写当前密码后选择“信任本设备”。</p></div>}
+        {ACCOUNT_DELETION_ENABLED&&<div className={styles.section}><h2>注销账户</h2>
+          {!erasure?<><p>注销会删除这个账户的全部课程、课堂、录音和笔记，无法撤销。先查看会删除哪些内容。</p>
+            <Button disabled={busy} variant="secondary" onClick={()=>void run(async()=>{setErasureAck(false);setErasure(await client().request<S['DeletionPreview']>('/me/deletion-preview'));})}>查看注销影响</Button></>
+          :<><p>将删除 {erasure.class_session_count} 节课堂和 {bytes(erasure.media_bytes)} 媒体文件。此确认在 {new Date(erasure.expires_at).toLocaleTimeString()} 前有效，过期后请重新查看。</p>
+            <label className={styles.check}><input type="checkbox" checked={erasureAck} onChange={e=>setErasureAck(e.target.checked)}/>我了解注销后无法恢复</label>
+            <div className={styles.actions}><Button disabled={busy||!password||!erasureAck} variant="danger" onClick={()=>void run(async()=>{await sensitive('deleteAccount',{confirmation_token:erasure.confirmation_token,base_revision:erasure.revision},'/me/delete');setErasure(null);if(await loggedOut()!=='other')setMessage('注销已受理，账户访问已关闭。');})}>注销账户</Button>
+              <Button disabled={busy} variant="ghost" onClick={()=>{setErasure(null);setErasureAck(false);}}>取消</Button></div></>}
+        </div>}
       </>:<>
         <h1>{screen==='orphan'?'有未完成的验证器更换':screen==='mfa'?'验证登录':screen==='recovery'?'更换验证器':mode==='register'?'使用邀请注册':mode==='forgot'?'找回密码':mode==='reset'?'重置密码':mode==='verify'?'验证邮箱':mode==='confirm_email'?'确认新邮箱':'登录课间'}</h1>
         {screen==='orphan'&&<><p>此浏览器有一个未完成的验证器更换流程，但页面已重新加载，无法在这里继续。如果另一个标签页仍在进行，请回到那里完成。放弃后可以重新登录；已使用的恢复码不会恢复。</p>

@@ -28,7 +28,7 @@ from ..domain.portable import PackageLimits
 from ..infrastructure.auth_admission import HashAdmission
 from ..infrastructure.auth_crypto import Credentials, ListApproval, LocalPasswordPolicy
 from ..infrastructure.auth_mail import AuthMailCipher
-from ..infrastructure.auth_repository import PgAuthRepository, SESSION, VERIFIER
+from ..infrastructure.auth_repository import PgAuthRepository, SESSION, TRUST_SESSION, VERIFIER
 from ..infrastructure.billing_control import PgBillingAdminRepository
 from ..infrastructure.cache_key_crypto import CacheKeyCrypto
 from ..infrastructure.cache_key_repository import PgCacheKeyRepository
@@ -58,7 +58,10 @@ def deployment_meta(config, shared):
         with lock:
             if time.monotonic() >= cached['until']:
                 with shared.database._runtime_connection() as connection:
-                    cached['flags'] = connection.scalar(text('SELECT billing_api.lock_switches()'))['flags']
+                    flags = connection.scalar(text('SELECT billing_api.lock_switches()'))['flags']
+                    flags['trusted_cache'] = config.features.trust_device and connection.scalar(
+                        text('SELECT public.classroom_web_trusted_cache_enabled()'))
+                    cached['flags'] = flags
                 cached['until'] = time.monotonic() + 5
             return cached['flags']
 
@@ -74,10 +77,29 @@ def deployment_meta(config, shared):
                                              or (enabled.filetrans and switches['asr_filetrans'])),
                 ai=switches['billing'] and ((enabled.qa and switches['ai_interaction'])
                                             or (enabled.review and switches['ai_summary'])),
-                persistent_recovery=False, trusted_cache=False),
+                persistent_recovery=False, trusted_cache=switches['trusted_cache']),
             limits=dict(max_upload_bytes=shared.media.policy.max_bytes, max_archive_entries=PackageLimits().files,
                         max_audio_chunk_bytes=MAX_CHUNK_BYTES))
     return current
+
+
+def check_authentication_grants(repository, *, trust_device):
+    # Verifier and session are separate NOINHERIT logins. Existing session logins may
+    # have been provisioned before 0025, or may retain the grant during a rollback.
+    for name, required in [('verifier', VERIFIER), ('session', SESSION)]:
+        permitted = SESSION | TRUST_SESSION if name == 'session' else VERIFIER
+        if name == 'session' and trust_device:
+            required = permitted
+        with checking('database.' + name), repository.transaction(verifier=name == 'verifier') as connection:
+            allowed = set(connection.scalars(text("""
+                SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                 WHERE n.nspname='identity_api' AND p.proname = ANY(:names)
+                   AND p.pronargs=1 AND p.proargtypes[0]='jsonb'::regtype
+                   AND has_schema_privilege(current_user,n.oid,'USAGE')
+                   AND has_function_privilege(current_user,p.oid,'EXECUTE')
+            """), {'names': list(SESSION | TRUST_SESSION | VERIFIER)}))
+            if not required <= allowed <= permitted:
+                raise ConfigurationError(f'database.{name} has incorrect authentication function grants')
 
 
 def build_app(config: RuntimeConfig, stack: ExitStack):
@@ -98,17 +120,7 @@ def build_app(config: RuntimeConfig, stack: ExitStack):
         raise ConfigurationError('password_policy does not match paths.password_list') from None
     repository = owned(stack, PgAuthRepository(verifier_url=config.database['verifier'],
                                               session_url=config.database['session']))
-    # Both are NOINHERIT, fixed-function logins. Detect a swapped DSN at startup.
-    for name, functions in [('verifier', VERIFIER), ('session', SESSION)]:
-        with checking('database.' + name), repository.transaction(verifier=name == 'verifier') as connection:
-            allowed = set(connection.scalars(text("""
-                SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-                 WHERE n.nspname='identity_api' AND p.proname = ANY(:names)
-                   AND has_schema_privilege(current_user,n.oid,'USAGE')
-                   AND has_function_privilege(current_user,p.oid,'EXECUTE')
-            """), {'names': list(SESSION | VERIFIER)}))
-            if allowed != functions:
-                raise ConfigurationError(f'database.{name} has incorrect authentication function grants')
+    check_authentication_grants(repository, trust_device=config.features.trust_device)
     auth = AuthService(repository, credentials, policy, mail=AuthMailCipher(config.keys['mail']),
                        hash_gate=HashAdmission(config.private_dir / 'hash-slots'))
     identity_repo = owned(stack, PgIdentityRepository(config.database['identity']))
@@ -133,13 +145,14 @@ def build_app(config: RuntimeConfig, stack: ExitStack):
                            qa=qa, billing=shared.lifecycle)
     cache = CacheKeyService(auth=auth, repository=PgCacheKeyRepository(db),
                             crypto=CacheKeyCrypto({'int3-v1': config.keys['cache']}, active_version='int3-v1'),
-                            enabled=False, allow_recovery=False)
+                            enabled=config.features.trust_device, allow_recovery=False)
     with checking('database.runtime / deployment metadata'):
         catalog = CatalogService(auth=auth, database=db, deployment_meta=deployment_meta(config, shared))
     with checking('HTTP assembly / database.billing_gateway / paths.contract'):
         app = create_app(
             auth=auth, contract=contract, origin=config.origin, identity=identity,
             catalog=catalog, classroom=True, cache=cache,
+            trust_device=config.features.trust_device, account_deletion=config.features.account_deletion,
             websocket_admission=WebSocketAdmission(config.private_dir, credentials),
             media=shared.media, media_spool_directory=shared.spool,
             billing=BillingBrowser(auth, db, shared.lifecycle), billing_admin=admin,

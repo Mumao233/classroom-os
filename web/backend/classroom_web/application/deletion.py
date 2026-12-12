@@ -21,14 +21,15 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from ..domain.auth import AuthRejected, AuthReply
 from ..domain.data import Gone, InactiveOwner, NotFound, OwnerContext, RevisionConflict
-from ..domain.deletion import (CATALOG_SCOPES, Clock, DeletionIntent, DeletionPolicy, LedgerConflict, LedgerCorrupt,
+from ..domain.deletion import (CATALOG_SCOPES, Clock, DeletionIntent, DeletionPolicy, LedgerAppendUncertain, LedgerConflict, LedgerCorrupt,
                                LedgerUnavailable, MOVED_SCOPES, MovedListTooLong, MovedListUnknown, ScopeExpanded, SettleWindowOpen, StaleDeletionFence, SystemClock, canonical,
                                deletion_dto)
 from ..domain.identity import AuthorizationDenied
 from ..domain.media import ObjectUnavailable
 from ..domain.tasks import IdempotencyMismatch
+from ..infrastructure.auth_crypto import digest as token_digest
 from ..infrastructure.auth_deadlines import remaining
-from ..infrastructure.deletion_repository import PgDeletionRepository
+from ..infrastructure.deletion_repository import AccountGuardCommitUncertain, PgDeletionRepository
 
 # path -> (scope, {method: operationId}); account deletion is deliberately absent.
 ROUTES = {
@@ -103,12 +104,12 @@ class DeletionService:
 
     # -- request path ------------------------------------------------------------
     @contextmanager
-    def transaction(self, ctx, *, write=False):
+    def transaction(self, ctx, *, write=False, account_write=False):
         try:
             if write:
                 self.auth.require_csrf(ctx, 'session')
             principal = self.auth.principal(ctx)
-            with self.database.authorized_transaction(principal, activity=True) as tx:
+            with self.database.authorized_transaction(principal, activity=True, **({'profile_write': True} if account_write else {})) as tx:
                 yield PgDeletionRepository(tx, principal.user_id), principal
         except NotFound:
             raise AuthRejected('NOT_FOUND', 404) from None
@@ -130,6 +131,7 @@ class DeletionService:
         message = canonical(dict(owner=str(principal.user_id), session=str(principal.session_id), scope_type=scope_type,
                                  scope_id=str(scope_id), revision=impact['revision'], sessions=impact['class_session_count'],
                                  bytes=impact['media_bytes'], expires=expires,
+                                 **({'extent': impact['extent']} if scope_type == 'account' else {}),
                                  # Every record as shown: a rename or another move needs a fresh preview.
                                  moved=[[str(room['id']), room['title'], str(room['course_id'])]
                                         for room in impact['moved_class_sessions']]))
@@ -149,9 +151,10 @@ class DeletionService:
             raise AuthRejected('VALIDATION_FAILED', 422)
 
     def preview(self, ctx, scope_type, scope_id):
-        scope = identifier(scope_id)
         with self.transaction(ctx) as (repo, principal):
-            impact = repo.impact(scope_type, scope)
+            scope = principal.user_id if scope_type == 'account' else identifier(scope_id)
+            options = {'session_hash': token_digest('session', ctx.session)} if scope_type == 'account' else {}
+            impact = repo.impact(scope_type, scope, **options)
             expires_at = self.clock.now() + self.policy.confirmation_lifetime
             expires = int(expires_at.timestamp())
             value = dict(scope_type=scope_type, scope_id=str(scope), revision=impact['revision'],
@@ -164,6 +167,12 @@ class DeletionService:
                 value['moved_class_sessions'] = [dict(id=str(room['id']), title=room['title'],
                     course_id=str(room['course_id'])) for room in impact['moved_class_sessions']]
             return value
+
+    def _ledger_deadline(self):
+        left = remaining()
+        if left is None:
+            return None
+        return time.monotonic() + left - self.REVOCATION_RESERVE - getattr(self.ledger, 'call_seconds', 0)
 
     def submit(self, ctx, key, scope_type, scope_id, body):
         if not self.ready:
@@ -214,9 +223,7 @@ class DeletionService:
                                                   moved=moved if scope_type in MOVED_SCOPES else None)
             except ValueError:
                 raise AuthRejected('VALIDATION_FAILED', 422) from None
-            left = remaining()
-            deadline = None if left is None else (time.monotonic() + left - self.REVOCATION_RESERVE
-                                                  - getattr(self.ledger, 'call_seconds', 0))
+            deadline = self._ledger_deadline()
             try:
                 entry = self.ledger.append(intent, deadline=deadline)
             except LedgerUnavailable:
@@ -241,6 +248,61 @@ class DeletionService:
         except MovedListUnknown:
             # Committed: access stays revoked. Only the confirmed detail is refused.
             raise AuthRejected('STORAGE_UNAVAILABLE', 503) from None
+
+    def submit_account(self, ctx, key, body):
+        if not self.ready:
+            raise AuthRejected('SERVICE_DISABLED', 503)
+        key = identifier(key)
+        if key.version != 4:
+            raise AuthRejected('VALIDATION_FAILED', 422)
+        appending = False
+        try:
+            with (self.queue.account_append_guard() as mark,
+                  self.transaction(ctx, write=True, account_write=True) as (repo, principal)):
+                owner = principal.user_id
+                proof = self.auth.bound_proof(ctx, body, key, 'deleteAccount', 'account', owner)
+                repo.tx.receipts.lock_and_get('deleteAccount', key, proof['commitment'])
+                intent = DeletionIntent.for_scope(owner, 'account', owner)
+                repo.lock(intent)
+                impact = repo.impact('account', owner, session_hash=proof['token_hash'])
+                if impact['revision'] != body['base_revision']:
+                    raise AuthRejected('REVISION_CONFLICT', 409)
+                self._confirm(principal, 'account', owner, impact, body['confirmation_token'])
+                if not repo.confirm_account(proof):
+                    raise AuthRejected('REAUTH_REQUIRED', 403)
+                submitting_xid = repo.execute('SELECT pg_current_xact_id()::text').scalar_one()
+                deadline = self._ledger_deadline()
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise LedgerUnavailable('insufficient time to start a ledger append')
+                mark(intent, submitting_xid, armed=True)
+                appending = True
+                try:
+                    row = self.erase_account(OwnerContext(owner), repo=repo,
+                        receipt=(key, proof['commitment']), deadline=deadline)
+                except LedgerUnavailable:
+                    # The PUT was definitely rejected. Disarm while the owner's lock
+                    # is held, then unwind this transaction to restore its proof.
+                    mark(intent, submitting_xid, armed=False)
+                    raise
+        except LedgerUnavailable:
+            # erase_account converts a possibly committed append into a local fence.
+            # Only a definite non-append escapes here; the proof is rolled back.
+            raise AuthRejected('STORAGE_UNAVAILABLE', 503) from None
+        except Exception as error:
+            if not appending and not isinstance(error, AccountGuardCommitUncertain):
+                raise
+            # The ledger or its durable guard may have committed. Keep this process
+            # closed even if the extra shared closure fails; other processes check
+            # the durable guard. A failed closure cannot authorize a client retry.
+            try:
+                self._close()
+            except Exception:
+                pass
+            raise AuthRejected('RESULT_UNKNOWN', 503) from None
+        if row['ledger_generation'] is None:
+            # Report uncertainty only after the fence and receipt have committed.
+            raise AuthRejected('RESULT_UNKNOWN', 503)
+        return deletion_dto(row)
 
     def status(self, ctx, deletion_id):
         with self.transaction(ctx) as (repo, _):
@@ -275,28 +337,41 @@ class DeletionService:
         with self.database.transaction(OwnerContext(intent.owner_id)) as tx:
             PgDeletionRepository(tx, intent.owner_id).apply(intent, generation, self.settle_seconds)
 
-    def erase_account(self, owner: OwnerContext):
-        """Internal account erasure port. No HTTP route reaches it in this package:
-        deleteAccount re-authentication remains disabled until it is separately approved.
+    def erase_account(self, owner: OwnerContext, *, repo=None, receipt=None, deadline=None):
+        """Ledger-first account erasure; authenticated callers supply their locked transaction.
 
-        Unlike other scopes there is no local-only revocation: a sealed account could not
-        retry, so an unavailable ledger leaves the account untouched and raises.
+        A definite non-append allows retry. An uncertain append seals access locally
+        and leaves physical erasure fenced until reconciliation records a generation.
         """
         if not isinstance(owner, OwnerContext):
             raise TypeError('an authenticated OwnerContext is required')
         intent = DeletionIntent.for_scope(owner.owner_id, 'account', owner.owner_id)
         try:
-            generation = self.ledger.append(intent).generation
+            generation = self.ledger.append(intent, deadline=deadline).generation
+        except LedgerAppendUncertain:
+            generation = None
         except (LedgerCorrupt, LedgerConflict):
-            self._close()
+            # HTTP closes the shared gate after releasing the owner transaction.
+            if repo is None:
+                self._close()
             raise
+        if repo is not None:
+            repo.remember('deleteAccount', receipt[0], receipt[1], intent.request_id,
+                          status=503 if generation is None else 202)
+            return repo.apply(intent, generation, self.settle_seconds)
         try:
             self._apply(intent, generation)
         except InactiveOwner:
             # Already sealed by an earlier call; reconcile() verifies the recorded position.
-            if not any(row['intent_id'] == intent.intent_id and row['ledger_generation'] == generation
-                       for row in self.queue.ledger_state()):
+            previous = next((row for row in self.queue.ledger_state() if row['intent_id'] == intent.intent_id), None)
+            if previous is None:
                 raise
+            if generation is not None and previous['ledger_generation'] is None:
+                self.queue.accept_covered(intent, generation, self.settle_seconds)
+            elif generation is not None and previous['ledger_generation'] != generation:
+                raise
+        if generation is None:
+            raise LedgerAppendUncertain('account fenced pending ledger reconciliation')
         return intent.request_id
 
     def reconcile(self, *, witness=None, admit=True):
@@ -370,11 +445,22 @@ class DeletionService:
         # Read again: replay may have revoked classrooms that a cascade covered but this
         # copy held elsewhere; like requests the ledger never accepted, they need a position.
         for row in self.queue.ledger_state():
-            if row['ledger_generation'] is None and row['intent_id'] not in recorded:
+            if row['ledger_generation'] is None:
                 try:
-                    report['accepted'].append(self._accept(row))
+                    entry = recorded.get(row['intent_id'])
+                    if entry is None:
+                        report['accepted'].append(self._accept(row))
+                    elif self.queue.owner_state(row['owner_id']) in ('erasing', 'erased'):
+                        # The sealed owner's transaction cannot run _apply. Give its
+                        # local fence the verified ledger position before admitting work.
+                        self.queue.accept_covered(entry.intent, entry.generation, self.settle_seconds)
+                        report['accepted'].append(entry.generation)
                 except (InactiveOwner, DBAPIError, ScopeExpanded, ValueError) as error:
                     report['unresolved'].append(dict(generation=None, reason=type(error).__name__))
+        if self.queue.unsealed_account_append():
+            # A missing object cannot settle an earlier PUT that may still arrive.
+            # A marker alone does not authorize a worker to erase an active account.
+            report['unresolved'].append(dict(generation=None, reason='UnconfirmedAccountAppend'))
         return report
 
     def _accept(self, row):

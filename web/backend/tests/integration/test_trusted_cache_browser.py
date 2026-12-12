@@ -13,14 +13,13 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-import sqlalchemy as sa
 import uvicorn
 from fastapi.responses import HTMLResponse, Response
 
 from classroom_web.entrypoints.http import create_app
 from test_auth_browser import _certificate
 from test_authentication import auth, PASSWORD, post
-from test_cache_keys import cache, cache_schema, candidate_contract, pg, request_body
+from test_cache_keys import cache, candidate_contract, pg, request_body
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -118,7 +117,7 @@ def test_formal_authclient_encrypted_cache_and_revocation(cache, tmp_path):
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
     origin = f'https://127.0.0.1:{port}'
-    app = create_app(auth=cache.a.service, contract=contract, origin=origin, cache=cache.service)
+    app = create_app(auth=cache.a.service, contract=contract, origin=origin, trust_device=True, cache=cache.service)
     app.add_api_route('/', lambda: HTMLResponse('<!doctype html><title>PR08a actual AuthClient</title>'), methods=['GET'])
     app.add_api_route('/cache.js', lambda: Response((output / 'cache.js').read_bytes(), media_type='text/javascript'), methods=['GET'])
     server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port,
@@ -136,17 +135,12 @@ def test_formal_authclient_encrypted_cache_and_revocation(cache, tmp_path):
     try:
         with (output / 'formal-browser-stderr.log').open('w', encoding='utf-8') as stderr:
             process = subprocess.Popen([str(node), str(ROOT / 'tools/pr08a/formal-browser.mjs')],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env, text=True, encoding='utf-8', start_new_session=os.name != 'nt')
-            ready = process.stdout.readline()
-            assert ready, (output / 'formal-browser-stderr.log').read_text(encoding='utf-8')
-            device = json.loads(ready)['device_id']
-            with cache.a.pg.admin.begin() as connection:
-                connection.execute(sa.text('UPDATE devices SET trusted=true WHERE owner_id=:owner AND id=:device'),
-                                   {'owner': cache.a.uid, 'device': device})
-            stdout, _ = process.communicate('synthetic trusted device enabled\n', timeout=45)
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr, env=env, text=True, encoding='utf-8', start_new_session=os.name != 'nt')
+            stdout, _ = process.communicate(timeout=45)
         assert process.returncode == 0, (output / 'formal-browser-stderr.log').read_text(encoding='utf-8')
         result = json.loads(stdout.strip().splitlines()[-1])
         assert result['public_contract'] == contract['info']['version']
+        assert result['browser_trusted_current_device']
         assert result['actual_authclient_login_reauth_unlock'] and result['actual_device_revocation']
         (output / 'formal-browser.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     finally:

@@ -5,6 +5,7 @@ import type { CaptureView, LocalRisk } from '../domain/dashboard';
 import type { ClassroomShell } from './classroom';
 import type { RevocationLedger } from './revocation';
 import type { AdminReauthPort } from './admin';
+import type { OfflineSyncRuntime } from '../sync/runtime';
 
 /**
  * Everything a page needs from the authenticated account shell. Pages never import fetch,
@@ -30,6 +31,8 @@ export type AppData = {
   classroom?: ClassroomShell;
   /** Account-shell revocation ledger: deletion receipts revoke cached content at once (REVOCATION-DESIGN.md). */
   revocation?: RevocationLedger;
+  /** INT-7: this session's offline runtime (learning cache and draft queue); absent where offline use is off. */
+  offline?: OfflineSyncRuntime | null;
   /** PR-11b: purpose-bound reauthentication for admin writes; absent means admin writes are unavailable. */
   adminReauth?: AdminReauthPort;
   /**

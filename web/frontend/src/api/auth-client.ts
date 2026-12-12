@@ -231,7 +231,7 @@ export class AuthClient {
   async change(purpose: Reauth['purpose'], ...args: [...ChangeInput, mfa_code: string | undefined, path: string, writeKey: string]): Promise<unknown>;
   async change(purpose: Reauth['purpose'], target: Reauth['target'], body: Record<string, unknown>, password: string, mfa_code?: string, path?: string, writeKey?: string) {
     if (!path || (purpose.startsWith('admin') && !writeKey)) throw new AuthError('VALIDATION_FAILED');
-    if (['logoutAll', 'changePassword', 'confirmMfa', 'disableMfa'].includes(purpose)
+    if (['logoutAll', 'changePassword', 'confirmMfa', 'disableMfa', 'deleteAccount'].includes(purpose)
       || (purpose === 'revokeDevice' && target.id === this.session?.device_id)) this.publishSession(null);
     const key = writeKey ?? crypto.randomUUID();
     const writeBody = structuredClone(body);

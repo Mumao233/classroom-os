@@ -22,7 +22,7 @@ from test_authentication import auth, login, post, PASSWORD, BASE, install_facto
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "tools/pr05a/formal"))
-from candidate import candidate_contract, candidate_sql
+from candidate import candidate_contract
 
 
 @pytest.fixture(scope="module")
@@ -32,29 +32,37 @@ def pg():
         yield database
 
 
-@pytest.fixture(scope="module")
-def cache_schema(pg):
-    """Temporarily permit synthetic trusted devices only in this module's owned database."""
-    with pg.admin.begin() as connection:
-        if connection.scalar(sa.text("SELECT to_regclass('public.cache_keys')")) is None:
-            connection.exec_driver_sql(candidate_sql(ROOT), execution_options={"no_parameters": True})
-        assert connection.scalar(sa.text("SELECT convalidated FROM pg_constraint WHERE conrelid='public.devices'::regclass AND conname='devices_trusted_check'")) is True
-        connection.exec_driver_sql('ALTER TABLE public.devices DROP CONSTRAINT devices_trusted_check')
-    try:
-        yield
-    finally:
-        with pg.admin.begin() as connection:
-            connection.exec_driver_sql('UPDATE public.devices SET trusted=false WHERE trusted')
-            connection.exec_driver_sql('ALTER TABLE public.devices ADD CONSTRAINT devices_trusted_check CHECK (NOT trusted)')
+TRUST_BODY = dict(device_name='Synthetic device', consent_version='tbd03-20261209', trust_confirmed=True)
+
+
+def bound_headers(auth, session, purpose, kind, target, body, mfa_code=None, *, key=None):
+    key = key or str(uuid4())
+    operation = dict(purpose=purpose, target=dict(kind=kind, id=str(target)),
+                     candidate_parameters=dict(idempotency_key=key, body=body))
+    parameters = dict(password=PASSWORD, operation=operation)
+    if mfa_code is not None:
+        parameters['mfa_code'] = mfa_code
+    response = post(auth, '/auth/reauth', parameters, session['csrf_token'])
+    assert response.status_code == 200, response.text
+    return {'Idempotency-Key': key, 'X-Reauth-Token': response.json()['reauth_token']}
+
+
+def trust_current(auth, session, mfa_code=None):
+    headers = bound_headers(auth, session, 'trustDevice', 'device', session['device_id'], TRUST_BODY, mfa_code)
+    response = post(auth, '/me/devices/trust', TRUST_BODY, session['csrf_token'], **headers)
+    assert response.status_code == 201, response.text
+    assert response.json()['trusted'] and response.json()['id'] == session['device_id']
 
 
 @pytest.fixture
-def cache(auth, cache_schema):
+def cache(auth):
     a = auth
     with a.pg.admin.begin() as connection:
+        session_login = a.repository.engines['session'].url.username
+        connection.exec_driver_sql(f'GRANT EXECUTE ON FUNCTION identity_api.trust_current_device(jsonb) TO "{session_login}"')
         connection.execute(sa.text("""
             UPDATE identity_control.cache_policy SET enabled=true,history_enabled=true,
-              policy_revision='synthetic-candidate-only',unlock_window_seconds=30,reauth_window_seconds=120
+              policy_revision='synthetic-candidate-only',reauth_window_seconds=120
         """))
     repository = PgCacheKeyRepository(a.pg.db)
     crypto = CacheKeyCrypto({"fixture-v1": secrets.token_bytes(32)}, active_version="fixture-v1")
@@ -62,14 +70,12 @@ def cache(auth, cache_schema):
                               enabled=True, allow_recovery=True)
     contract = candidate_contract(json.loads(
         (ROOT / "docs/web-alpha/architecture/contracts/openapi.json").read_text(encoding="utf-8")))
-    app = create_app(auth=a.service, contract=contract, origin="https://testserver", cache=service,
+    app = create_app(auth=a.service, contract=contract, origin="https://testserver", trust_device=True, cache=service,
                      websocket_admission=a.ws_admission)
     with TestClient(app, base_url="https://testserver") as client:
         a.client = client
         session = login(a)
-        with a.pg.admin.begin() as connection:
-            connection.execute(sa.text("UPDATE devices SET trusted=true WHERE owner_id=:owner AND id=:device"),
-                               {"owner": a.uid, "device": session["device_id"]})
+        trust_current(a, session)
         yield SimpleNamespace(a=a, service=service, repository=repository, crypto=crypto,
                               contract=contract, session=session)
     with a.pg.admin.begin() as connection:
@@ -112,13 +118,22 @@ def unlock(cache, body=None, headers=None, *, recovery=False):
 
 def test_default_service_and_database_gates_are_closed(cache):
     body = request_body(cache)
+    headers = reauthorized(cache, body)
+    operation = dict(purpose='unlockCache', target=dict(kind='device', id=body['device_id']),
+                     candidate_parameters=dict(idempotency_key=str(uuid4()), body=body))
+
+    def assert_closed():
+        proof = post(cache.a, '/auth/reauth', dict(password=PASSWORD, operation=operation), cache.session['csrf_token'])
+        assert proof.status_code == 503 and proof.json()['error']['code'] == 'SERVICE_DISABLED'
+        release = unlock(cache, body, headers)
+        assert release.status_code == 503 and release.json()['error']['code'] == 'SERVICE_DISABLED'
+
     cache.service.enabled = False
-    response = unlock(cache, body)
-    assert response.status_code == 503 and response.json()["error"]["code"] == "SERVICE_DISABLED"
+    assert_closed()
     cache.service.enabled = True
     with cache.a.pg.admin.begin() as connection:
         connection.execute(sa.text("UPDATE identity_control.cache_policy SET enabled=false"))
-    assert unlock(cache, body, {"Idempotency-Key": str(uuid4()), "X-Reauth-Token": "A" * 43}).status_code == 503
+    assert_closed()
 
 
 def test_cache_reauth_rechecks_verified_expiry_after_policy_lock(cache):
@@ -166,7 +181,7 @@ def test_cache_reauth_rechecks_verified_expiry_after_policy_lock(cache):
         cache.a.repository.call = original
     assert observed and response.status_code == 401
     with cache.a.pg.admin.connect() as connection:
-        assert connection.scalar(sa.text("SELECT count(*) FROM reauth_proofs WHERE owner_id=:owner"),
+        assert connection.scalar(sa.text("SELECT count(*) FROM reauth_proofs WHERE owner_id=:owner AND purpose='unlockCache'"),
                                  {'owner': cache.a.uid}) == 0
 
 
@@ -215,31 +230,11 @@ def test_proof_is_bound_to_exact_body_device_and_single_use(cache):
 
 
 def test_untrusted_device_cannot_release_learning_or_drafts(cache):
+    cache.a.client.cookies.clear()
+    cache.session = login(cache.a)
     body = request_body(cache)
     headers = reauthorized(cache, body)
-    with cache.a.pg.admin.begin() as connection:
-        connection.execute(sa.text("UPDATE devices SET trusted=false WHERE id=:id"), {"id": body["device_id"]})
     assert unlock(cache, body, headers).status_code == 403
-
-
-def test_actual_device_revoke_rejects_preissued_proof_and_retains_key(cache):
-    first = unlock(cache)
-    old_cookie = cache.a.client.cookies.get('__Host-classroom_session')
-    body = request_body(cache)
-    old = reauthorized(cache, body)
-    target = dict(purpose="revokeDevice", target=dict(kind="device", id=body["device_id"]),
-                  candidate_parameters=dict(idempotency_key=str(uuid4()), body={}))
-    response = post(cache.a, "/auth/reauth", dict(password=PASSWORD, operation=target), cache.session["csrf_token"])
-    assert response.status_code == 200
-    revoke = post(cache.a, f"/me/devices/{body['device_id']}/revoke", {}, cache.session["csrf_token"], **{
-        "Idempotency-Key": target["candidate_parameters"]["idempotency_key"], "X-Reauth-Token": response.json()["reauth_token"]})
-    assert revoke.status_code == 200
-    # The answer leaves the cookie in the jar (auth answers never expire it); the server refuses it.
-    assert cache.a.client.cookies.get('__Host-classroom_session') == old_cookie
-    assert unlock(cache, body, old).status_code == 401
-    with cache.a.pg.admin.begin() as connection:
-        assert connection.scalar(sa.text("SELECT key_epoch FROM devices WHERE id=:id"), {"id": body["device_id"]}) == 2
-        assert connection.scalar(sa.text("SELECT count(*) FROM cache_keys WHERE id=:id"), {"id": first.json()["key_id"]}) == 1
 
 
 def test_real_password_change_invalidates_proof_and_does_not_resurrect_device(cache):
@@ -334,8 +329,7 @@ def test_other_current_device_cannot_recover_old_device_key(cache):
     first = unlock(cache).json()
     cache.a.client.cookies.clear()
     cache.session = login(cache.a)  # PR-03b registers a new device, even in the same browser.
-    with cache.a.pg.admin.begin() as connection:
-        connection.execute(sa.text("UPDATE devices SET trusted=true WHERE id=:id"), {"id": cache.session["device_id"]})
+    trust_current(cache.a, cache.session)
     body = {**request_body(cache), "key_id": first["key_id"]}
     assert unlock(cache, body, recovery=True).status_code == 404
 
@@ -351,9 +345,7 @@ def test_other_authenticated_owner_cannot_recover_or_address_foreign_key(cache):
     cache.a.client.cookies.clear()
     cache.a.email = email
     cache.session = login(cache.a)
-    with cache.a.pg.admin.begin() as connection:
-        connection.execute(sa.text('UPDATE devices SET trusted=true WHERE owner_id=:owner AND id=:device'),
-                           {'owner': owner, 'device': cache.session['device_id']})
+    trust_current(cache.a, cache.session)
     body = {**request_body(cache), 'key_id': first['key_id']}
     assert unlock(cache, body, recovery=True).status_code == 404
 
@@ -420,8 +412,9 @@ def test_enrolled_mfa_must_be_proved_again_for_cache_release(cache, role):
             challenge_id=challenge.json()['challenge_id'], code=pyotp.TOTP(seed).now()), csrf)
         assert completed.status_code == 200
         cache.session = completed.json()
-        with cache.a.pg.admin.begin() as connection:
-            connection.execute(sa.text('UPDATE devices SET trusted=true WHERE id=:id'), {'id': cache.session['device_id']})
+        import time
+        time.sleep(31 - time.time() % 30)
+        trust_current(cache.a, cache.session, pyotp.TOTP(seed).now())
     # Existing session precedes enrollment. Reauth must still observe the current factor.
     body = request_body(cache)
     operation = dict(purpose="unlockCache", target=dict(kind="device", id=body["device_id"]),
@@ -468,7 +461,7 @@ def test_real_tls_browser_cookie_cache_unlock_and_device_revocation(cache, tmp_p
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
     origin = f'https://127.0.0.1:{port}'
-    app = create_app(auth=cache.a.service, contract=cache.contract, origin=origin, cache=cache.service)
+    app = create_app(auth=cache.a.service, contract=cache.contract, origin=origin, trust_device=True, cache=cache.service)
     app.add_api_route('/', lambda: HTMLResponse('<!doctype html><title>PR05a formal synthetic test</title>'), methods=['GET'])
     server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port,
         ssl_certfile=str(cert), ssl_keyfile=str(key), access_log=False, log_level='warning', ws='none'))
@@ -485,18 +478,12 @@ def test_real_tls_browser_cookie_cache_unlock_and_device_revocation(cache, tmp_p
     try:
         with (tmp_path / 'browser-stderr.log').open('w', encoding='utf-8') as stderr:
             process = subprocess.Popen([node,
-                str(ROOT / 'tools/pr05a/formal/browser.mjs')], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                str(ROOT / 'tools/pr05a/formal/browser.mjs')], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=stderr, env=env, text=True, encoding='utf-8', start_new_session=os.name != 'nt')
-            ready = process.stdout.readline()
-            assert ready, (tmp_path / 'browser-stderr.log').read_text(encoding='utf-8')
-            device = json.loads(ready)['device_id']
-            with cache.a.pg.admin.begin() as connection:
-                connection.execute(sa.text('UPDATE devices SET trusted=true WHERE owner_id=:owner AND id=:device'),
-                                   {'owner': cache.a.uid, 'device': device})
-            stdout, _ = process.communicate('synthetic trusted device configured\n', timeout=25)
+            stdout, _ = process.communicate(timeout=25)
         assert process.returncode == 0, (tmp_path / 'browser-stderr.log').read_text(encoding='utf-8')
         result = json.loads(stdout.strip().splitlines()[-1])
-        assert result['real_device_revoke_blocks_old_unlock']
+        assert result['browser_trusted_current_device'] and result['real_device_revoke_blocks_old_unlock']
         (output / 'browser.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     finally:
         if process is not None and process.poll() is None:

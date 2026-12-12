@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { createInterface } from 'node:readline';
 
 const { chromium } = await import(pathToFileURL(process.env.PR05A_PLAYWRIGHT_MODULE).href);
 const context = await chromium.launchPersistentContext(process.env.PR05A_BROWSER_PROFILE, {
   headless: true, args: [`--ignore-certificate-errors-spki-list=${process.env.PR05A_PIN}`],
 });
-const input = createInterface({ input: process.stdin });
 try {
   const page = context.pages()[0];
   await page.goto(process.env.PR05A_ORIGIN);
@@ -28,8 +26,6 @@ try {
   }, csrf, { 'Idempotency-Key': randomUUID() });
   assert.equal(login.status, 200);
   assert.equal(login.body.state, 'authenticated');
-  console.log(JSON.stringify({ phase: 'device-ready', device_id: login.body.device_id }));
-  await input[Symbol.asyncIterator]().next();
   const body = { device_id: login.body.device_id, key_epoch: 1, scope: 'drafts', class_session_id: null };
   async function reauth(purpose, parameters) {
     const key = randomUUID();
@@ -40,6 +36,11 @@ try {
     assert.equal(result.status, 200);
     return { 'Idempotency-Key': key, 'X-Reauth-Token': result.body.reauth_token };
   }
+  const trust = { device_name: 'PR05a native browser candidate', consent_version: 'tbd03-20261209', trust_confirmed: true };
+  const trusted = await call('/me/devices/trust', trust, login.body.csrf_token, await reauth('trustDevice', trust));
+  assert.equal(trusted.status, 201);
+  assert.equal(trusted.body.id, login.body.device_id);
+  assert.equal(trusted.body.trusted, true);
   const proof = await reauth('unlockCache', body);
   const unlocked = await call('/me/cache-unlock', body, login.body.csrf_token, proof);
   assert.equal(unlocked.status, 200);
@@ -74,10 +75,8 @@ try {
   await context.addCookies([oldCookie]);
   assert.equal((await call('/me/cache-unlock', body, login.body.csrf_token, proof)).status, 401);
   console.log(JSON.stringify({ phase: 'complete', browser: context.browser()?.version(),
-    real_cookie_login: true, real_reauthentication: true, native_webcrypto_idb: storage,
+    real_cookie_login: true, real_reauthentication: true, browser_trusted_current_device: true, native_webcrypto_idb: storage,
     real_device_revoke_blocks_old_unlock: true, no_store: true }));
 } finally {
-  input.close();
-  process.stdin.pause();
   await context.close();
 }

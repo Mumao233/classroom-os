@@ -45,11 +45,12 @@ async function install(target = page) {
       catch (error) { if (error.code !== code) throw error; }
     };
     class NativeTrustedCache extends lib.TrustedCache {
+      unlockWindowMs = 120_000;
       unlockScope(scope) {
         // Public synthetic fixture. Each unlock receives independent key material.
         return this.unlock(scope, null, async () => ({ key_id: 'synthetic-' + scope, key_epoch: 1,
           key_material_b64: btoa(String.fromCharCode(...new Uint8Array(32).fill(17))), scope,
-          expires_at: new Date(Date.now() + 120000).toISOString(), cache_policy_revision: 'synthetic-only' }));
+          expires_at: new Date(Date.now() + this.unlockWindowMs).toISOString(), cache_policy_revision: 'synthetic-only' }));
       }
     }
     class NativeCache extends NativeTrustedCache {
@@ -892,6 +893,37 @@ try {
         text: new TextDecoder().decode(await runtime.readLearning(reference)), count: (await records('pr08b-learning-drafts')).length };
     });
     assert.deepEqual(result, { scopes: ['drafts', 'learning'], draft: 'DRAFT REMAINS READABLE', text: 'LEARNING BODY', count: 2 });
+  });
+  await test('staggered-draft-and-learning-expiry-preserves-the-encrypted-draft', async () => {
+    const { draft, draftDeadline } = await page.evaluate(async () => {
+      await create('pr08b-scope-expiry', {}, { pollIntervalMs: 60_000 }, null);
+      cache.unlockWindowMs = 6_000;
+      await runtime.unlock('synthetic-password');
+      const draft = await runtime.enqueue(operation('UNSYNCED AT EXPIRY'), ancestry, 1);
+      return { draft, draftDeadline: runtime.windows()[0].expiresAt };
+    });
+    await page.waitForFunction(deadline => Date.now() >= deadline - 3_000, draftDeadline, { timeout: 10_000 });
+    const windows = await page.evaluate(async () => {
+      await runtime.unlockLearning('synthetic-password');
+      const reference = learningReference();
+      await runtime.cacheLearning(reference, hydrate(reference, 'STILL READABLE'));
+      return runtime.windows();
+    });
+    assert.equal(windows.find(w => w.scope === 'drafts')?.expiresAt, draftDeadline);
+    assert(windows.find(w => w.scope === 'learning')?.expiresAt > draftDeadline);
+    await page.waitForFunction(() => !runtime.snapshot().unlocked, null, { timeout: 10_000 });
+    const learning = await page.evaluate(async draft => {
+      await expectCode(runtime.readDraft(draft), 'LOCKED');
+      return new TextDecoder().decode(await runtime.readLearning(learningReference()));
+    }, draft);
+    assert.equal(learning, 'STILL READABLE');
+    await page.waitForFunction(() => !runtime.snapshot().unlockedScopes.length, null, { timeout: 10_000 });
+    const recovered = await page.evaluate(async draft => {
+      await expectCode(runtime.readLearning(learningReference()), 'LOCKED');
+      await runtime.unlock('synthetic-password');
+      return (await runtime.readDraft(draft)).payload.body_markdown;
+    }, draft);
+    assert.equal(recovered, 'UNSYNCED AT EXPIRY');
   });
   await test('learning-change-invalidates-old-content-and-requires-exact-hydration', async () => {
     const result = await page.evaluate(async () => {

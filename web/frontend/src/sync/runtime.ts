@@ -36,6 +36,10 @@ export interface SyncCache extends EventTarget {
   read(reference: CacheReference): Promise<Uint8Array | null>;
   acknowledgeDraft(reference: CacheReference, operationId: string): Promise<void>;
   applyDeletion(notice: DeletionNotice, options: { retainDrafts: true; completeFence?: boolean }): Promise<void>;
+  /** Purposes that currently hold a key and their wall-clock deadlines (TrustedCache provides it). */
+  unlockedScopes?(): Array<{ scope: string; classSessionId: string | null; expiresAt: number }>;
+  /** Closes one purpose's window and leaves the others open (TrustedCache provides it). */
+  closeScope?(scope: 'drafts' | 'learning'): void;
 }
 
 export class SyncError extends Error {
@@ -46,6 +50,9 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const uuid = (value: unknown): value is string => typeof value === 'string' && /^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(value);
+/** A positive safe integer from the whole content revision id (a polynomial hash below 2^48), so time-ordered ids that share a prefix still differ. */
+const canonical = (id: string) => id.toLowerCase();
+const contentGeneration = (id: string) => [...id.toLowerCase()].reduce((hash, char) => (hash * 31 + char.charCodeAt(0)) % 281_474_976_710_597, 7) + 1;
 const positive = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0;
 const errorCode = (error: unknown) => object(error) && typeof error.code === 'string' ? error.code : 'SYNC_FAILED';
 const restrictedRecovery = (error: unknown) => ['AUTHORITY_UNAVAILABLE', 'GONE', 'KEY_REQUIRED'].includes(errorCode(error));
@@ -74,6 +81,11 @@ export class OfflineSyncRuntime extends EventTarget {
   private unlocked = false;
   private scopes = new Set<'drafts' | 'learning'>();
   private learningEpoch = 0;
+  /** Per document: advanced by a refusal, so a read that was in flight when the refusal arrived cannot grant again. */
+  private documentGenerations = new Map<string, number>();
+  /** Counts draft windows that closed on their own, so work they interrupted is not mistaken for lost authority. */
+  private draftExpiries = 0;
+  private defaultRevisions = new Map<string, { revision: number; contentRevisionId: string }>();
   private epoch = 0;
   private closing = false;
   private refreshInProgress = false;
@@ -99,6 +111,7 @@ export class OfflineSyncRuntime extends EventTarget {
     this.unlocked = false;
     this.scopes.clear();
     this.learningEpoch++;
+    this.defaultRevisions.clear();
     this.exactAuthority.clear();
     this.protectedDocuments.clear();
     this.rows.clear();
@@ -106,6 +119,30 @@ export class OfflineSyncRuntime extends EventTarget {
     this.resolutionOutcomes.clear();
     this.dispatchEvent(new Event('locked'));
     this.changed();
+  };
+  /** One purpose's window closed: drop only that purpose's in-memory state, keep the other running. */
+  private readonly onExpired = (event: Event) => {
+    const detail = (event as CustomEvent<{ scope: string; classSessionId: string | null; expiresAt: number }>).detail;
+    if (detail?.scope === 'learning' && this.scopes.has('learning')) {
+      this.scopes.delete('learning');
+      this.learningEpoch++;
+    } else if (detail?.scope === 'drafts' && this.scopes.has('drafts')) {
+      // Draft work in flight stops here. Server authority (verified revisions, protected documents) still
+      // backs the open learning window, so it is kept.
+      this.epoch++;
+      this.draftExpiries++;
+      this.unlocked = false;
+      this.scopes.delete('drafts');
+      this.rows.clear();
+      this.bindings.clear();
+      this.resolutionOutcomes.clear();
+    } else return;
+    this.dispatchEvent(new CustomEvent('expired', { detail }));
+    this.changed();
+  };
+  private readonly onExpiring = (event: Event) => {
+    const detail = (event as CustomEvent<{ scope: string }>).detail;
+    if (detail?.scope === 'learning' || detail?.scope === 'drafts') this.dispatchEvent(new CustomEvent('expiring', { detail }));
   };
   private readonly onOnline = () => { this.cache.lock(); };
 
@@ -116,6 +153,8 @@ export class OfflineSyncRuntime extends EventTarget {
   ) {
     super();
     cache.addEventListener('locked', this.onLocked);
+    cache.addEventListener('expired', this.onExpired);
+    cache.addEventListener('expiring', this.onExpiring);
     if (options.enabled && typeof window !== 'undefined') {
       window.addEventListener('online', this.onOnline);
       this.timer = setInterval(() => { void this.pollChanges(); }, options.pollIntervalMs ?? 5000);
@@ -126,7 +165,78 @@ export class OfflineSyncRuntime extends EventTarget {
     return { unlocked: this.unlocked, unlockedScopes: [...this.scopes], cursor: this.cursor, pending: structuredClone([...this.rows.values()]) };
   }
 
+  /**
+   * The learning reference of one review document as the last authority snapshot describes it: its revision,
+   * its ancestry from the parent chain, and the content revision to cache or read (the adopted one by default).
+   * Null while learning is locked or the snapshot does not list the document.
+   */
+  reviewReference(documentId: string, contentRevisionId?: string | null): LearningReference | null {
+    documentId = canonical(documentId);
+    const projection = this.projections.get(documentId);
+    if (!this.scopes.has('learning') || projection?.object_type !== 'review_document') return null;
+    const remembered = this.defaultRevisions.get(documentId);
+    const content = contentRevisionId ?? projection.adopted_revision_id ?? (remembered?.revision === projection.revision ? remembered.contentRevisionId : null);
+    if (!content || !uuid(content)) return null;
+    // Each content revision of one document version is its own record: the generation is derived from its id.
+    return { scope: 'learning', objectType: 'review_document', objectId: documentId, revision: projection.revision, generation: contentGeneration(content), contentRevisionId: content, ancestry: this.ancestryOf(documentId) };
+  }
+
+  /** The revision the reader opens by default for this document version (adopted, else latest personal, else a candidate). */
+  rememberDefaultRevision(documentId: string, revision: number, contentRevisionId: string) {
+    this.defaultRevisions.set(canonical(documentId), { revision, contentRevisionId });
+  }
+
+  /**
+   * The server refused this document outright (403, 404, 410): its exact grants go now, before any poll
+   * reports the revocation, so no cached copy of it can be authorized again in this session.
+   */
+  revokeDocument(documentId: string) {
+    // Routes may spell a UUID in any case; grants and projections use the server's canonical form.
+    documentId = canonical(documentId);
+    this.documentGenerations.set(documentId, this.documentGeneration(documentId) + 1);
+    for (const key of [...this.exactAuthority]) if ((JSON.parse(key) as unknown[])[1] === documentId) this.exactAuthority.delete(key);
+    this.defaultRevisions.delete(documentId);
+    this.learningEpoch++;
+    this.changed();
+  }
+
+  /** While online, grants the base an offline edit of this document will start from, so a later offline save needs no server read. */
+  async primeEditorBase(documentId: string, contentRevisionId: string | null): Promise<void> {
+    documentId = canonical(documentId);
+    const epoch = this.epoch;
+    if (contentRevisionId) await this.authorizeRevision(documentId, contentRevisionId, epoch);
+    else await this.authorizeNote(documentId, epoch);
+  }
+
+  /** Semester, course and classroom above an object, from the parent chain of the last authority snapshot. */
+  ancestryOf(objectId: string): CacheAncestry {
+    objectId = canonical(objectId);
+    const ancestry: CacheAncestry = { semesterId: null, courseId: null, classSessionId: null };
+    const seen = new Set<string>();
+    for (let parent = this.projections.get(objectId)?.parent_id ?? null; parent && !seen.has(parent); parent = this.projections.get(parent)?.parent_id ?? null) {
+      seen.add(parent);
+      const kind = this.projections.get(parent)?.object_type;
+      if (kind === 'class_session') ancestry.classSessionId = parent;
+      else if (kind === 'course') ancestry.courseId = parent;
+      else if (kind === 'semester') ancestry.semesterId = parent;
+    }
+    return ancestry;
+  }
+
+  /** Open offline windows of this runtime's purposes, for display. */
+  windows(): Array<{ scope: 'drafts' | 'learning'; expiresAt: number }> {
+    return (this.cache.unlockedScopes?.() ?? []).flatMap(window =>
+      (window.scope === 'drafts' || window.scope === 'learning') && this.scopes.has(window.scope) ? [{ scope: window.scope, expiresAt: window.expiresAt }] : []);
+  }
+
   private changed() { this.dispatchEvent(new Event('change')); }
+  /** The server applied a queued write: pages showing server data for that object should read it again. */
+  private applied(objectId: string) { this.dispatchEvent(new CustomEvent('applied', { detail: { objectId } })); }
+  private documentGeneration(documentId: string) { return this.documentGenerations.get(documentId) ?? 0; }
+  /** A refusal of this document arrived while the read was in flight: its answer grants nothing. */
+  private sameDocument(documentId: string, generation: number) {
+    if (this.documentGeneration(documentId) !== generation) throw new SyncError('AUTHORITY_UNAVAILABLE');
+  }
   private enabled() { if (!this.options.enabled || this.closing) throw new SyncError('DISABLED'); }
   private sameEpoch(epoch: number) {
     if (epoch !== this.epoch || this.closing || (this.options.identity && this.options.identity() !== this.identity)) throw new SyncError('LOCKED');
@@ -140,20 +250,28 @@ export class OfflineSyncRuntime extends EventTarget {
     this.enabled();
     if (this.refreshInProgress) throw new SyncError('SYNC_BUSY');
     this.refreshInProgress = true;
-    this.identity = this.options.identity?.();
-    this.cache.lock();
+    // An open learning window of the same session survives a draft unlock; anything else starts from a clean lock.
+    let keepLearning = this.scopes.has('learning') && !!this.cache.closeScope
+      && (!this.options.identity || this.options.identity() === this.identity);
+    if (!keepLearning) { this.identity = this.options.identity?.(); this.cache.lock(); }
     try {
       if (this.flushing) await this.flushing.catch(() => undefined);
       if (this.polling) await this.polling;
-      try { await this.refreshAuthority(); }
-      catch (error) { if (errorCode(error) !== 'CURSOR_EXPIRED') throw error; await this.refreshAuthority(); }
+      try { await this.refreshAuthority(keepLearning); }
+      catch (error) {
+        if (errorCode(error) !== 'CURSOR_EXPIRED') throw error;
+        // A gap in the change feed may hide a revocation: every view and exact grant goes before the rebuild.
+        keepLearning = false;
+        this.cache.lock();
+        await this.refreshAuthority(false);
+      }
       const epoch = this.epoch;
       await this.cache.unlockScope('drafts', password, mfaCode);
       this.sameEpoch(epoch);
       this.unlocked = true;
       this.scopes.add('drafts');
       await this.restore();
-    } catch (error) { this.cache.lock(); throw error; }
+    } catch (error) { if (keepLearning && errorCode(error) !== 'CURSOR_EXPIRED') this.cache.closeScope!('drafts'); else this.cache.lock(); throw error; }
     finally { this.refreshInProgress = false; }
   }
 
@@ -163,6 +281,7 @@ export class OfflineSyncRuntime extends EventTarget {
     if (this.refreshInProgress) throw new SyncError('SYNC_BUSY');
     this.refreshInProgress = true;
     if (!this.scopes.size) this.identity = this.options.identity?.();
+    const keepDrafts = this.scopes.has('drafts') && !!this.cache.closeScope;
     try {
       if (this.flushing) await this.flushing;
       if (this.polling) await this.polling;
@@ -172,7 +291,7 @@ export class OfflineSyncRuntime extends EventTarget {
       this.sameEpoch(epoch);
       this.scopes.add('learning');
       this.changed();
-    } catch (error) { this.cache.lock(); throw error; }
+    } catch (error) { if (keepDrafts && errorCode(error) !== 'CURSOR_EXPIRED') this.cache.closeScope!('learning'); else this.cache.lock(); throw error; }
     finally { this.refreshInProgress = false; }
   }
 
@@ -426,7 +545,9 @@ export class OfflineSyncRuntime extends EventTarget {
   /** Online exact hydration also primes a bounded, memory-only authority grant for offline edits. */
   async readReviewRevision(documentId: string, revisionId: string): Promise<S['ReviewRevision']> {
     this.enabled();
+    documentId = canonical(documentId);
     const epoch = this.epoch;
+    const generation = this.documentGeneration(documentId);
     this.scoped(epoch);
     if (!uuid(revisionId) || this.projections.get(documentId)?.object_type !== 'review_document') throw new SyncError('AUTHORITY_UNAVAILABLE');
     const key = JSON.stringify(['revision', documentId, revisionId]);
@@ -435,7 +556,8 @@ export class OfflineSyncRuntime extends EventTarget {
     try { revision = await this.transport.reviewRevision(revisionId); }
     catch (error) { this.scoped(epoch); this.authorizationFailure(error, key); }
     this.scoped(epoch);
-    if (revision.id !== revisionId || revision.document_id !== documentId || !positive(revision.revision)) throw new SyncError('INCOMPATIBLE_CLIENT');
+    this.sameDocument(documentId, generation);
+    if (revision.id !== revisionId || canonical(revision.document_id) !== documentId || !positive(revision.revision)) throw new SyncError('INCOMPATIBLE_CLIENT');
     this.exactAuthority.add(key);
     return structuredClone(revision);
   }
@@ -457,10 +579,12 @@ export class OfflineSyncRuntime extends EventTarget {
     this.scoped(epoch);
     const key = JSON.stringify(['note', documentId]);
     if (!this.exactAuthority.has(key)) {
+      const generation = this.documentGeneration(documentId);
       let document: S['ReviewDocument'];
       try { document = await this.transport.document(documentId); }
       catch (error) { this.scoped(epoch); this.authorizationFailure(error, key); }
       this.scoped(epoch);
+      this.sameDocument(documentId, generation);
       if (document.id !== documentId || document.kind !== 'note') throw new SyncError('AUTHORITY_UNAVAILABLE');
       this.exactAuthority.add(key);
     }
@@ -471,6 +595,7 @@ export class OfflineSyncRuntime extends EventTarget {
     this.current(epoch);
     const key = JSON.stringify(['conflict', documentId, id]);
     this.protectedDocuments.add(documentId);
+    const generation = this.documentGeneration(documentId);
     let conflict: SyncConflict;
     try { conflict = await this.transport.conflict(id); }
     catch (error) {
@@ -492,6 +617,7 @@ export class OfflineSyncRuntime extends EventTarget {
       return recovered;
     }
     this.current(epoch);
+    this.sameDocument(documentId, generation);
     if (conflict.id !== id || conflict.object_id !== documentId) throw new SyncError('INCOMPATIBLE_CLIENT');
     this.exactAuthority.add(key);
     return conflict;
@@ -738,9 +864,12 @@ export class OfflineSyncRuntime extends EventTarget {
   pollChanges(): Promise<void> {
     if (this.polling) return this.polling;
     if (!this.scopes.size || !this.cursor || this.flushing || this.refreshInProgress || this.closing) return Promise.resolve();
+    const expiries = this.draftExpiries;
     this.polling = this.consumeChanges(this.cursor).then(async () => {
       if (this.scopes.size && this.metadataDirty) await this.refreshChangedMetadata();
     }).catch(error => {
+      // The draft window closed under this poll: the other purpose stays open and the next poll resumes from the cursor.
+      if (errorCode(error) === 'LOCKED' && expiries !== this.draftExpiries && this.scopes.size) return;
       // A transport outage retains the existing deadline. Definitive failures require a fresh unlock.
       if (!['STORAGE_UNAVAILABLE', 'RESULT_UNKNOWN'].includes(errorCode(error))) this.cache.lock();
     }).finally(() => { this.polling = null; });
@@ -831,6 +960,7 @@ export class OfflineSyncRuntime extends EventTarget {
       this.current(epoch);
       this.validateReceipt(receipt, binding);
       if (receipt.status === 'applied') {
+        this.applied(reference.objectId);
         if (binding.operation === 'resolveConflict') this.recordResolutionOutcome(reference, 'applied');
         this.removeRow(reference); this.changed();
       }
@@ -840,7 +970,7 @@ export class OfflineSyncRuntime extends EventTarget {
         const originalHash = await syncFingerprint(conflict.local_operation);
         this.current(epoch);
         if (conflict.id === receipt.conflict_id && conflict.object_id === binding.objectId && conflict.resolved === true
-          && originalHash === binding.requestHash) { this.removeRow(reference); this.changed(); }
+          && originalHash === binding.requestHash) { this.applied(reference.objectId); this.removeRow(reference); this.changed(); }
         else this.row(reference, 'failed', 'DRAFT_UNAVAILABLE');
       }
       else this.row(reference, receipt.status === 'deleted' ? 'restricted' : 'failed', 'DRAFT_UNAVAILABLE');
@@ -882,6 +1012,7 @@ export class OfflineSyncRuntime extends EventTarget {
     this.current(epoch);
     this.validateReceipt(receipt, this.receiptBinding(envelope));
     if (receipt.status === 'applied') {
+      this.applied(reference.objectId);
       if (envelope.kind === 'resolve') {
         this.recordResolutionOutcome(reference, 'applied');
         for (const recovery of envelope.recoveryReferences ?? []) {
@@ -1136,6 +1267,8 @@ export class OfflineSyncRuntime extends EventTarget {
     if (typeof window !== 'undefined') window.removeEventListener('online', this.onOnline);
     if (this.timer) clearInterval(this.timer);
     this.cache.removeEventListener('locked', this.onLocked);
+    this.cache.removeEventListener('expired', this.onExpired);
+    this.cache.removeEventListener('expiring', this.onExpiring);
     this.onLocked(); this.cache.close();
   }
 }

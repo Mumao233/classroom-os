@@ -861,3 +861,184 @@ describe('PR-08b encrypted operation queue', () => {
     expect(await f.runtime.readConflictDrafts(f.reference)).toMatchObject([{ body: 'RACING UNIQUE INPUT', note: 'RACING UNIQUE NOTE' }]);
   });
 });
+
+describe('INT-7 per-purpose expiry', () => {
+  const expire = (cache: EventTarget, scope: string) =>
+    cache.dispatchEvent(new CustomEvent('expired', { detail: { scope, classSessionId: null, expiresAt: Date.now() } }));
+
+  it('INT-7: a closed learning window leaves the draft window open', async () => {
+    const f = fixture();
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    const seen: string[] = [];
+    f.runtime.addEventListener('expired', event => seen.push((event as CustomEvent<{ scope: string }>).detail.scope));
+    expire(f.cache, 'learning');
+    expect(f.runtime.snapshot()).toMatchObject({ unlocked: true, unlockedScopes: ['drafts'] });
+    expect(seen).toEqual(['learning']);
+    await expect(f.runtime.enqueue(operation(), ancestry, 1)).resolves.toBeTruthy();
+  });
+
+  it('INT-7: a closed draft window stops editing but keeps learning open', async () => {
+    const f = fixture();
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    expire(f.cache, 'drafts');
+    expect(f.runtime.snapshot()).toMatchObject({ unlocked: false, unlockedScopes: ['learning'] });
+    await expect(f.runtime.enqueue(operation(), ancestry, 1)).rejects.toMatchObject({ code: 'LOCKED' });
+    expect(f.cache.events).not.toContain('delete');
+  });
+
+  it('INT-7: forwards the pre-expiry warning of its own purposes only', async () => {
+    const f = fixture();
+    await f.runtime.unlock('');
+    const seen: string[] = [];
+    f.runtime.addEventListener('expiring', event => seen.push((event as CustomEvent<{ scope: string }>).detail.scope));
+    for (const scope of ['drafts', 'recording_recovery'])
+      f.cache.dispatchEvent(new CustomEvent('expiring', { detail: { scope, classSessionId: null, expiresAt: Date.now() } }));
+    expect(seen).toEqual(['drafts']);
+  });
+
+  const closable = () => {
+    const f = fixture();
+    (f.cache as SyncCache).closeScope = scope => { f.cache.events.push(`close:${scope}`); expire(f.cache, scope); };
+    return f;
+  };
+
+  it('INT-7: a closed draft window keeps the revision authority behind open learning content', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    const reference: LearningReference = { scope: 'learning', objectType: 'review_document', objectId: id(100), revision: 1, generation: 1, contentRevisionId: id(800), ancestry };
+    await f.runtime.cacheLearning(reference, async () => ({ objectId: id(100), revision: 1, contentRevisionId: id(800), bytes: new TextEncoder().encode('note') }));
+    expire(f.cache, 'drafts');
+    // Offline now: a second revision check would fail.
+    f.transport.reviewRevision = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+    expect(new TextDecoder().decode((await f.runtime.readLearning(reference))!)).toBe('note');
+  });
+
+  it('INT-7: a draft window closing under a poll leaves learning open', async () => {
+    const f = fixture();
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    const locks = f.cache.events.filter(event => event === 'lock').length;
+    f.transport.changes = async () => { expire(f.cache, 'drafts'); return { items: [], next_cursor: 'after', has_more: false }; };
+    await f.runtime.pollChanges();
+    expect(f.cache.events.filter(event => event === 'lock').length).toBe(locks);
+    expect(f.runtime.snapshot().unlockedScopes).toEqual(['learning']);
+  });
+
+  it('INT-7: unlocking drafts keeps an open learning window, and a refused draft unlock closes only drafts', async () => {
+    const f = closable();
+    await f.runtime.unlockLearning('');
+    const locks = f.cache.events.filter(event => event === 'lock').length;
+    await f.runtime.unlock('');
+    expect(f.runtime.snapshot().unlockedScopes.sort()).toEqual(['drafts', 'learning']);
+    f.cache.unlockScope = async () => { throw new SyncError('REAUTH_REQUIRED'); };
+    await expect(f.runtime.unlock('')).rejects.toMatchObject({ code: 'REAUTH_REQUIRED' });
+    expect(f.runtime.snapshot().unlockedScopes).toEqual(['learning']);
+    expect(f.cache.events.filter(event => event === 'lock').length).toBe(locks);
+    expect(f.cache.events).toContain('close:drafts');
+  });
+
+  const reviewSetup = async () => {
+    const f = closable();
+    f.setProjections([projection(id(101), 'class_session'), { ...projection(id(100), 'review_document'), parent_id: id(101), adopted_revision_id: null }]);
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    return f;
+  };
+
+  it('INT-7: each content revision of one document version is its own learning record, and the default one is found offline', async () => {
+    const f = await reviewSetup();
+    const first = f.runtime.reviewReference(id(100), id(800))!, second = f.runtime.reviewReference(id(100), id(801))!;
+    expect(first.generation).not.toBe(second.generation);
+    expect(first.ancestry.classSessionId).toBe(id(101));
+    for (const [reference, text] of [[first, 'one'], [second, 'two']] as const)
+      await f.runtime.cacheLearning(reference, async () => ({ objectId: id(100), revision: 1, contentRevisionId: reference.contentRevisionId, bytes: new TextEncoder().encode(text) }));
+    // No adopted revision: without a remembered default there is nothing to open by default.
+    expect(f.runtime.reviewReference(id(100))).toBeNull();
+    f.runtime.rememberDefaultRevision(id(100), 1, id(801));
+    f.transport.reviewRevision = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+    expect(new TextDecoder().decode((await f.runtime.readLearning(f.runtime.reviewReference(id(100))!))!)).toBe('two');
+    expect(new TextDecoder().decode((await f.runtime.readLearning(first))!)).toBe('one');
+  });
+
+  it('INT-7: a refused document loses its grants at once', async () => {
+    const f = await reviewSetup();
+    const reference = f.runtime.reviewReference(id(100), id(800))!;
+    await f.runtime.cacheLearning(reference, async () => ({ objectId: id(100), revision: 1, contentRevisionId: id(800), bytes: new TextEncoder().encode('one') }));
+    f.runtime.revokeDocument(id(100));
+    f.transport.reviewRevision = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+    await expect(f.runtime.readLearning(reference)).rejects.toBeTruthy();
+  });
+
+  it('INT-7: a revision read in flight when the document is refused grants nothing', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    await f.runtime.unlock('');
+    const original = f.transport.reviewRevision;
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    f.transport.reviewRevision = async revisionId => { await gate; return original(revisionId); };
+    const priming = f.runtime.primeEditorBase(id(100), id(800));
+    f.runtime.revokeDocument(id(100));
+    open();
+    await expect(priming).rejects.toMatchObject({ code: 'AUTHORITY_UNAVAILABLE' });
+    // No grant survived: the next prime has to ask the server again.
+    let reads = 0;
+    f.transport.reviewRevision = async revisionId => { reads++; return original(revisionId); };
+    await f.runtime.primeEditorBase(id(100), id(800));
+    expect(reads).toBe(1);
+  });
+
+  it('INT-7: a refusal through any spelling of the UUID drops the canonical grants', async () => {
+    const f = fixture();
+    const upper = 'ABCDEF00-0000-4000-8000-000000000100', lower = upper.toLowerCase();
+    f.setProjections([projection(lower, 'review_document')]);
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    f.transport.reviewRevision = async revisionId => ({ ...(await (fixture().transport.reviewRevision(revisionId))), document_id: lower });
+    await f.runtime.primeEditorBase(upper, id(800));
+    f.runtime.rememberDefaultRevision(upper, 1, id(800));
+    expect(f.runtime.reviewReference(upper)?.objectId).toBe(lower);
+    f.runtime.revokeDocument(upper);
+    expect(f.runtime.reviewReference(lower)).toBeNull();
+    let reads = 0;
+    f.transport.reviewRevision = async revisionId => { reads++; return { ...(await (fixture().transport.reviewRevision(revisionId))), document_id: lower }; };
+    await f.runtime.primeEditorBase(lower, id(800));
+    expect(reads).toBe(1);
+  });
+
+  it('INT-7: an applied write is announced so pages read server data again', async () => {
+    const f = fixture(); await f.runtime.unlock('');
+    const applied: string[] = [];
+    f.runtime.addEventListener('applied', event => applied.push((event as CustomEvent<{ objectId: string }>).detail.objectId));
+    await f.runtime.enqueue(operation(), ancestry, 1);
+    await f.runtime.flush();
+    expect(applied).toEqual([operation().object_id]);
+  });
+
+  it('INT-7: a base primed online lets an offline edit queue without a server read', async () => {
+    const f = fixture(); f.setProjections([projection(id(100), 'review_document')]);
+    await f.runtime.unlock('');
+    let reads = 0;
+    const original = f.transport.reviewRevision;
+    f.transport.reviewRevision = async revisionId => { reads++; return original(revisionId); };
+    await f.runtime.primeEditorBase(id(100), id(800));
+    expect(reads).toBe(1);
+    f.transport.reviewRevision = async () => { throw new SyncError('STORAGE_UNAVAILABLE'); };
+    await expect(f.runtime.enqueue(personalOperation(), ancestry, 1)).resolves.toBeTruthy();
+  });
+
+  it('INT-7: a cursor gap while unlocking drafts closes learning too and rebuilds from a clean lock', async () => {
+    const f = closable();
+    await f.runtime.unlockLearning('');
+    let first = true;
+    f.transport.changes = async () => { if (first) { first = false; throw new SyncError('CURSOR_EXPIRED'); } return { items: [], next_cursor: 'after', has_more: false }; };
+    const locks = f.cache.events.filter(event => event === 'lock').length;
+    await f.runtime.unlock('');
+    expect(f.cache.events.filter(event => event === 'lock').length).toBeGreaterThan(locks);
+    expect(f.runtime.snapshot().unlockedScopes).toEqual(['drafts']);
+  });
+
+  it('INT-7: a refused learning unlock closes only learning', async () => {
+    const f = closable();
+    await f.runtime.unlock(''); await f.runtime.unlockLearning('');
+    f.cache.unlockScope = async () => { throw new SyncError('REAUTH_REQUIRED'); };
+    await expect(f.runtime.unlockLearning('')).rejects.toMatchObject({ code: 'REAUTH_REQUIRED' });
+    expect(f.runtime.snapshot()).toMatchObject({ unlocked: true, unlockedScopes: ['drafts'] });
+  });
+});

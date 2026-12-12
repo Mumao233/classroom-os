@@ -23,6 +23,10 @@ class LedgerUnavailable(Exception):
     """The independent ledger could not durably accept or return an entry."""
 
 
+class LedgerAppendUncertain(LedgerUnavailable):
+    """The intent may already be durable. Its owner must stay fenced until reconciliation."""
+
+
 class LedgerCorrupt(Exception):
     """The ledger chain is broken, has a gap, or disagrees with local state. Stay closed."""
 

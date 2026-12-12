@@ -26,6 +26,7 @@ if os.environ.get("PR04A_OBJECT_INTEGRATION") != "1":
     collect_ignore.append("test_media_stream_lifecycle.py")
 # PR-04b's runner owns two object services (media and the independent ledger) and enables these.
 if os.environ.get("PR04B_DELETION_INTEGRATION") != "1":
+    collect_ignore.append("test_int7_account_deletion.py")
     collect_ignore.append("test_deletion_lifecycle.py")
     collect_ignore.append("test_deletion_restore.py")
     collect_ignore.append("test_int3_deletion_admission.py")
@@ -49,6 +50,9 @@ if (os.environ.get("PR04B_DELETION_INTEGRATION") != "1"
 # PR-08b's VMware runner supplies the native browser and two owned object services.
 if os.environ.get("PR08B_SYNC_INTEGRATION") != "1":
     collect_ignore.append("test_pr08b_browser.py")
+if not all(os.environ.get(flag) == "1" for flag in (
+        "PR03B_REAL_BROWSER", "PR04B_DELETION_INTEGRATION", "PR08B_SYNC_INTEGRATION")):
+    collect_ignore.append("test_int7_workspace_browser.py")
 if os.environ.get("PR11C_OPERATIONS_INTEGRATION") != "1":
     collect_ignore.append("test_pr11c_operations.py")
 # Manual recovery talks to its control plane over a Windows named pipe authenticated by the
