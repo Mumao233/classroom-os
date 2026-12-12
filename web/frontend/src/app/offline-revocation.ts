@@ -6,8 +6,8 @@ export function watchOfflineRevocations(ledger: Pick<RevocationLedger, 'subscrib
   // Same origin and account only. No draft, deletion or session identifiers are sent.
   const peers = new BroadcastChannel('classroom-os:offline-revocation:' + ownerId);
   peers.onmessage = event => { if (event.data === 'lock') runtime.lockNow(); };
-  const stop = ledger.subscribe(() => {
-    runtime.lockNow();
+  const stop = ledger.subscribe(documentId => {
+    runtime.lockNow(documentId);
     peers.postMessage('lock');
   });
   return () => { stop(); peers.close(); };

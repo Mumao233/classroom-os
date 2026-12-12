@@ -182,11 +182,15 @@ export class OfflineSyncRuntime extends EventTarget {
   reconnected() { if (this.scopes.size) this.cache.lock(); }
 
   /** A workspace denial can concern a source behind any draft. Invalidate even an unfinished unlock. */
-  lockNow() {
+  lockNow(documentId?: string) {
     const hadAccess = this.scopes.size > 0;
     this.accessVersion++;
-    this.cache.lock();
-    this.dispatchEvent(new CustomEvent('authority-changed', { detail: { hadAccess } }));
+    // Learning alone can drop the exact refused document without closing other documents.
+    // Drafts (including pending unlocks) and historical views always require fresh authority.
+    const selective = !!documentId && !this.refreshInProgress && this.scopes.has('learning') && !this.scopes.has('drafts');
+    if (selective) this.revokeDocument(documentId);
+    else this.cache.lock();
+    this.dispatchEvent(new CustomEvent('authority-changed', { detail: { hadAccess: hadAccess && !selective } }));
   }
 
   /** A lock followed by a fresh unlock cannot authorize plaintext prepared in the earlier window. */

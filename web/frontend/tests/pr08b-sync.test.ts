@@ -687,6 +687,18 @@ describe('PR-08b encrypted operation queue', () => {
     } finally { stop(); f.runtime.close(); }
   });
 
+  it('narrows a learning-only denial to the named document but always closes the draft window', async () => {
+    const f = fixture();
+    f.setProjections([projection(id(100), 'review_document'), projection(id(101), 'review_document')]);
+    await f.runtime.unlockLearning('');
+    f.runtime.lockNow(id(100));
+    expect(f.runtime.snapshot().unlockedScopes).toEqual(['learning']);
+    expect(f.runtime.snapshot().revocations).toEqual({ [id(100)]: 1 });
+    await f.runtime.unlock('');
+    f.runtime.lockNow(id(100));
+    expect(f.runtime.snapshot().unlockedScopes).toEqual([]);
+  });
+
   it('locks matching tabs without rebroadcast, affecting neither another account nor a detached runtime', async () => {
     const ledger = createRevocationLedger({ client: new QueryClient(), accountKey: 'student:session' });
     const peer = createRevocationLedger({ client: new QueryClient(), accountKey: 'student:session' });
