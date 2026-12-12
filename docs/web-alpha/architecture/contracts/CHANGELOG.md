@@ -1,5 +1,16 @@
 # Classroom OS契约变更记录
 
+## 0.6.0 · 2026-12-11 · INT-7b 历史缓存 key 恢复
+
+负责人林珈诚（2026-12-11 确认拆包和恢复范围）。依据 [TBD-03 签署](../../coordination/TBD-03-SIGNOFF-20261209.md) 和 [INT-7 设计](../../int7/DESIGN.md)。`Meta.features` 增加必填字段，`ReauthOperation` 封闭枚举增加 `recoverCache`，按 Alpha 次版本成对升级或回退。
+
+- 新增四个操作：`listRecoverableCacheKeys`、`recoverCache`、`resolveRecoverableCacheKey`、`reportCachePending`。列表只有元数据，不含密钥、标题和正文。
+- 源设备最后一个会话结束后（退出、到期、撤销、密码重置），它的草稿和录音 key 成为历史 key。恢复要求此后的完整登录、近期再认证和明确确认，证明绑定源设备、当前设备、`key_id`、正文和幂等键。历史 key 只用于读取，最长 30 分钟。
+- 封装 key 在 `superseded_at` 之后 180 天销毁。用户登记处理结果后 24 小时销毁。学习缓存可以重新下载，其 key 失效后不可恢复。
+- `reportCachePending` 的数量只影响提醒，不缩短也不延长保留期。
+- 提醒沿用 `Notification`：`kind=security`，`message_code` 为 `CACHE_KEY_RECOVERY_DUE` 或 `CACHE_KEY_DESTROYED`，`object_id` 为 key ID。
+- `features.cache_recovery` 默认 false，关闭时四个操作返回 `503 SERVICE_DISABLED`。
+
 ## 0.5.0 · 2026-12-02 · INT-1 联调契约
 
 负责人林珈诚。HTTP 前缀为 `/api/web/v1`。破坏性升级同步版本、Meta、领域模型和共享正反例。以下规则供 INT-2 至 INT-6 实现与来宾验收。
