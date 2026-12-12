@@ -36,13 +36,19 @@ def chunk_dto(chunk, asset, asr_submission='not_submitted'):
 
 
 class CaptureService:
-    def __init__(self, *, auth, database, store, deletion=None, enabled=False):
+    def __init__(self, *, auth, database, store, deletion=None, enabled=False, persistent_recovery=False):
         self.auth, self.database, self.store = auth, database, store
         self.deletion, self.enabled = deletion, enabled
+        self.persistent_recovery = persistent_recovery
         store.validate_private()
 
     def available(self):
         if not self.enabled or self.deletion is None or not self.deletion.ready:
+            raise AuthRejected('SERVICE_DISABLED', 503)
+
+    def require_persistent_recovery(self, repo):
+        if not self.persistent_recovery or not repo.execute(
+                'SELECT public.classroom_web_cache_history_enabled()').scalar_one():
             raise AuthRejected('SERVICE_DISABLED', 503)
 
     @contextmanager
@@ -97,6 +103,11 @@ class CaptureService:
     def acquire_in_transaction(self, repo, principal, policy, classroom, key, body, *, resuming=False):
         if identifier(body['device_id']) != principal.device_id:
             raise AuthRejected('FORBIDDEN', 403)
+        persistent = body.get('persistent_recovery', False)
+        if type(persistent) is not bool:
+            raise AuthRejected('VALIDATION_FAILED', 422)
+        if persistent:
+            self.require_persistent_recovery(repo)
         for kind in ('microphone', 'recovery', 'asr'):
             if body[kind + '_consent_version'] != policy[kind + '_consent_version']:
                 raise AuthRejected('CONSENT_REQUIRED', 403)
@@ -127,8 +138,8 @@ class CaptureService:
         fence = current['fence_token'] + 1 if current else 1
         lost_event = None
         if current and current['released_at'] is None and not resuming:
-            repo.execute("""UPDATE capture_epochs SET status='retired',wall_ended_at=:now
-                WHERE owner_id=:owner AND id=:id""", id=current['capture_epoch_id'], now=now)
+            repo.execute("""UPDATE capture_epochs SET status='retired',wall_ended_at=least(wall_ended_at,:end)
+                WHERE owner_id=:owner AND id=:id""", id=current['capture_epoch_id'], end=min(now, current['expires_at']))
             retired = dict(id=current['capture_epoch_id'], class_session_id=current['class_session_id'])
             repo.gap(retired, 'unknown', 'takeover', wall_end=now)
             lost_event = dict(class_session_id=str(current['class_session_id']), capture_epoch_id=str(current['capture_epoch_id']),
@@ -136,8 +147,10 @@ class CaptureService:
         epoch_id, lease_id = uuid4(), uuid4()
         timeline = repo.timeline_end(identifier(classroom))
         repo.execute("""INSERT INTO capture_epochs(id,owner_id,class_session_id,device_id,fence_token,
-            timeline_offset_ms,wall_started_at,status) VALUES(:id,:owner,:classroom,:device,:fence,:timeline,:now,'recording')""",
-            id=epoch_id, classroom=identifier(classroom), device=principal.device_id, fence=fence, timeline=timeline, now=now)
+            timeline_offset_ms,wall_started_at,status,persistent_recovery)
+            VALUES(:id,:owner,:classroom,:device,:fence,:timeline,:now,'recording',:persistent)""",
+            id=epoch_id, classroom=identifier(classroom), device=principal.device_id, fence=fence, timeline=timeline,
+            now=now, persistent=persistent)
         consent_ids = {}
         for kind in ('microphone', 'recovery', 'asr'):
             consent_ids[kind] = uuid4()
@@ -207,6 +220,7 @@ class CaptureService:
                 # Keep the paused lease intact for admission; the epoch and lease
                 # are replaced together, without emitting a takeover gap or event.
                 acquisition = dict(device_id=str(principal.device_id), confirm_takeover=True, expected_lease_id=str(lease['id']),
+                    persistent_recovery=epoch['persistent_recovery'],
                     **{kind+'_consent_version':policy[kind+'_consent_version'] for kind in ('microphone','recovery','asr')})
                 result = self.acquire_in_transaction(repo, principal, policy, classroom, str(uuid4()), acquisition,
                                                      resuming=True)
@@ -266,16 +280,35 @@ class CaptureService:
             items = [self._read_manifest(repo, classroom, epoch_id, policy) for epoch_id in epoch_ids]
             return dict(items=items, next_cursor=next_cursor)
 
+    def recovery_limit(self, repo, principal, epoch, ended):
+        if not epoch['persistent_recovery']:
+            if principal.device_id != epoch['device_id']:
+                raise AuthRejected('FORBIDDEN', 403)
+            return epoch['hard_expire_at']
+        self.require_persistent_recovery(repo)
+        deadline = min(ended + timedelta(hours=168), epoch['hard_expire_at'])
+        if deadline <= repo.now():
+            raise AuthRejected('GONE', 410)
+        if principal.device_id != epoch['device_id']:
+            # A new login has a new device. A release for another session, key or
+            # capture epoch is never authority to upload into this sealed epoch.
+            until = repo.execute("""SELECT public.classroom_web_recording_release(
+                :owner,:session,:epoch)""", session=principal.session_id, epoch=epoch['id']).scalar_one()
+            if until is None or until <= repo.now():
+                raise AuthRejected('FORBIDDEN', 403)
+            deadline = min(deadline, until)
+        return deadline
+
     def recovery(self, context, classroom, key, body):
         with self.transaction(context, classroom) as (repo, principal, policy):
             epoch = repo.epoch(identifier(body['capture_epoch_id']), identifier(classroom))
             repo.consents(epoch, policy)
-            if principal.device_id != epoch['device_id']:
+            if principal.device_id != epoch['device_id'] and not epoch['persistent_recovery']:
                 raise AuthRejected('FORBIDDEN', 403)
-            lease = repo.lease()
-            if (not body['confirm_retired_epoch'] or (lease and lease['capture_epoch_id'] == epoch['id']
-                    and lease['released_at'] is None and lease['expires_at'] > repo.now())):
+            ended = repo.recording_end(epoch)
+            if not body['confirm_retired_epoch'] or ended is None:
                 raise AuthRejected('LEASE_CONFLICT', 409)
+            limit = self.recovery_limit(repo, principal, epoch, ended)
             if (not 0 < body['known_last_sample'] <= policy['max_epoch_samples']
                     or not 0 <= body['known_last_seq'] < policy['max_chunks']):
                 raise AuthRejected('VALIDATION_FAILED', 422)
@@ -289,9 +322,9 @@ class CaptureService:
             digest = fingerprint(dict(class_session_id=classroom, **body))
             receipt = repo.receipt('authorizeRecovery', identifier(key), digest)
             if epoch['manifest_sha256'] is None:
-                repo.execute("""UPDATE capture_epochs SET status='retired',wall_ended_at=coalesce(wall_ended_at,clock_timestamp()),
+                repo.execute("""UPDATE capture_epochs SET status='retired',wall_ended_at=:ended,
                     last_expected_seq=:seq,end_sample=:sample WHERE owner_id=:owner AND id=:id""",
-                    id=epoch['id'], seq=body['known_last_seq'], sample=body['known_last_sample'])
+                    id=epoch['id'], seq=body['known_last_seq'], sample=body['known_last_sample'], ended=ended)
                 repo.execute('UPDATE capture_epoch_state SET manifest_sha256=:sha WHERE owner_id=:owner AND epoch_id=:id',
                              id=epoch['id'], sha=body['manifest_sha256'])
                 repo.gap(epoch, 'unknown', 'offline_recovery')
@@ -299,7 +332,9 @@ class CaptureService:
                 repo.remember('authorizeRecovery', identifier(key), digest, 'class_session', identifier(classroom),
                               {'capture_epoch_id':str(epoch['id'])}, 200)
             token = secrets.token_urlsafe(32)
-            expiry = min(repo.now() + timedelta(seconds=policy['recovery_seconds']), principal.expires_at, epoch['hard_expire_at'])
+            expiry = min(repo.now() + timedelta(seconds=policy['recovery_seconds']), principal.expires_at, limit)
+            if expiry <= repo.now():
+                raise AuthRejected('GONE', 410)
             repo.execute("""INSERT INTO capture_recovery_grants(id,owner_id,epoch_id,session_id,device_id,security_epoch,
                 token_hash,manifest_sha256,last_seq,last_sample,expires_at)
                 VALUES(:id,:owner,:epoch,:session,:device,:security,:hash,:manifest,:seq,:sample,:expires)""",
@@ -322,6 +357,8 @@ class CaptureService:
                 or row['device_id'] != principal.device_id or row['security_epoch'] != principal.security_epoch
                 or row['expires_at'] <= repo.now() or row['manifest_sha256'] != epoch['manifest_sha256']):
             raise AuthRejected('FORBIDDEN', 403)
+        if epoch['persistent_recovery']:
+            self.recovery_limit(repo, principal, epoch, epoch['wall_ended_at'])
         return row
 
     def prepare(self, context, classroom, key, body, recovery_token=None, requested_chunk_id=None):
@@ -470,17 +507,21 @@ class CaptureRecordingAuthorizer:
     def __init__(self, capture):
         self.capture = capture
 
-    def authorize(self, connection, principal, classroom):
+    def authorize(self, tx, principal, classroom, epoch_id, source_device):
         self.capture.available()
-        from ..infrastructure.repositories import PgCatalogRepository
-        from types import SimpleNamespace
-        tx = SimpleNamespace(connection=connection, catalog=PgCatalogRepository(connection, principal.user_id))
         repo = PgCaptureRepository(tx, principal.user_id)
         policy = repo.scope(classroom)
-        rows = repo.execute("""SELECT e.id FROM capture_epochs e JOIN capture_epoch_state s ON s.epoch_id=e.id
-            WHERE e.owner_id=:owner AND e.class_session_id=:classroom AND e.device_id=:device
-            AND s.hard_expire_at>clock_timestamp() ORDER BY e.created_at DESC LIMIT 1""",
-            classroom=classroom, device=principal.device_id).scalars().all()
-        if not rows:
+        self.capture.require_persistent_recovery(repo)
+        epoch = repo.epoch(epoch_id, classroom)
+        if epoch['device_id'] != source_device:
+            raise AuthRejected('NOT_FOUND', 404)
+        if not epoch['persistent_recovery']:
             raise AuthRejected('CONSENT_REQUIRED', 403)
-        repo.consents(repo.epoch(rows[0], classroom), policy)
+        repo.consents(epoch, policy)
+        ended = repo.recording_end(epoch)
+        if ended is None:
+            return None
+        deadline = ended + timedelta(hours=168)
+        if deadline <= repo.now():
+            raise AuthRejected('GONE', 410)
+        return deadline

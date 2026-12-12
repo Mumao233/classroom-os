@@ -99,6 +99,9 @@ def build_groups(config, shared, stack):
             return result['claimed'] > 0
 
         mail_jobs.append(('cache-digest', partial(admitted, deliver_digests)))
+    else:
+        # Turning off key release must not prolong already-issued recording keys.
+        groups.append(([('recording-expiry', partial(admitted, shared.queue.expire_recordings))], 30))
 
         def try_mail(name, job):
             try:

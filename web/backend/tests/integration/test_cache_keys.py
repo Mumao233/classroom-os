@@ -314,7 +314,7 @@ def test_historical_key_requires_separate_proof_and_current_active_device(cache)
     body = {**request_body(cache), "key_epoch": 2}
     current = unlock(cache, body).json()
     assert current["key_id"] != first["key_id"]
-    # An epoch change alone does not end the source login under 0.6.0.
+    # An epoch change alone does not end the source login under 0.7.0.
     source = cache.session['device_id']
     assert post(cache.a, '/auth/logout', {}, cache.session['csrf_token']).status_code == 200
     cache.session = login(cache.a)
@@ -391,7 +391,8 @@ def test_recording_authorization_port_is_closed_and_classroom_owner_checked(cach
         semester = tx.catalog.create_semester("Synthetic")
         course = tx.catalog.create_course(semester.id, "Synthetic")
         classroom = tx.catalog.create_class_session(course.id, "Synthetic")
-    body = {**request_body(cache), "scope": "recording_recovery", "class_session_id": str(classroom.id)}
+    body = {**request_body(cache), "scope": "recording_recovery", "class_session_id": str(classroom.id),
+            "capture_epoch_id": str(uuid4())}
     assert unlock(cache, body).status_code == 503
     invalid = {**body, "class_session_id": str(uuid4())}
     assert unlock(cache, invalid).status_code == 404

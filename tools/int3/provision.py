@@ -251,11 +251,11 @@ def seed(c, state, config, accounts):
             VALUES(:id,:admin,:digest,'open',clock_timestamp()+interval '7 days')"""),
             dict(id=uuid4(), admin=admin, digest=token_digest(accounts['invitation'])))
     c.execute(sa.text("""INSERT INTO retention_policies(version,media_kind,max_lifetime,approval_reference,synthetic)
-            VALUES('int3-synthetic','audio_chunk',interval '1 hour','VMware synthetic only',true)"""))
+            VALUES('int3-synthetic','audio_chunk',interval '8 days','VMware synthetic only',true)"""))
     c.execute(sa.text('INSERT INTO capture_consent_texts(kind,version,body) VALUES(:kind,:version,:text)'),
               [dict(kind=kind, **consent) for kind, consent in config['capture_consents'].items()])
     c.execute(sa.text("""UPDATE capture_policy SET enabled=true,lease_seconds=30,recovery_seconds=30,
-            max_epoch_samples=57600000,max_chunks=50000,microphone_consent_version=:microphone,
+            max_epoch_samples=115200000,max_chunks=50000,microphone_consent_version=:microphone,
             recovery_consent_version=:recovery,asr_consent_version=:asr,retention_policy_version='int3-synthetic'"""),
             {k: consent['version'] for k,consent in config['capture_consents'].items()})
     flags = dict.fromkeys(('billing','registration','new_capture','asr_streaming','asr_filetrans','ai_interaction','ai_summary'), True)

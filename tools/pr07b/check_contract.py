@@ -102,9 +102,9 @@ def validate_contract(root):
         raise ValueError('Every fixture declares a boolean expectation')
     if {case['expected_valid'] for case in cases} != {True, False}:
         raise ValueError('Both positive and negative contract fixtures are required')
-    if (fixtures['contract_version'] != '0.6.0' or base['info']['version'] != '0.6.0'
-            or base['components']['schemas']['Meta']['properties']['contract_version']['const'] != '0.6.0'):
-        raise ValueError('Expected formal HTTP 0.6.0 and its matching example set')
+    if (fixtures['contract_version'] != '0.7.0' or base['info']['version'] != '0.7.0'
+            or base['components']['schemas']['Meta']['properties']['contract_version']['const'] != '0.7.0'):
+        raise ValueError('Expected formal HTTP 0.7.0 and its matching example set')
     recorded = read_json(root / 'docs/web-alpha/pr11a/CONTRACT-CANDIDATE.json')['base_sha256']
     if recorded != hashlib.sha256(base_path.read_bytes()).hexdigest():
         raise ValueError('The billing candidate record names another contract; run tools/pr11a/contract_candidate.py')

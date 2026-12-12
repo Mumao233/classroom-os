@@ -12,6 +12,11 @@ from ..domain.auth import AuthRejected
 def envelope_aad(row):
     fields = ("id", "owner_id", "device_id", "purpose", "class_session_id", "key_version")
     values = [str(row[field]) if row[field] is not None else None for field in fields]
+    # Preserve all existing learning/draft envelopes, including during KEK rotation.
+    if row["purpose"] == "recording":
+        if not row.get("capture_epoch_id"):
+            raise ValueError("a recording key requires its capture epoch")
+        values.append(str(row["capture_epoch_id"]))
     return json.dumps(["classroom-cache-dek-v1", *values], separators=(",", ":")).encode("ascii")
 
 

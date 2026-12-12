@@ -1,5 +1,5 @@
 {
-  "contract_version": "0.6.0",
+  "contract_version": "0.7.0",
   "description": "Synthetic structural validation cases; stateful transactions require future PG/HTTP/browser tests.",
   "cases": [
     {
@@ -6395,7 +6395,7 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.6.0",
+        "contract_version": "0.7.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
@@ -6439,7 +6439,7 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.6.0",
+        "contract_version": "0.7.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
@@ -6470,7 +6470,7 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.6.0",
+        "contract_version": "0.7.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
@@ -6500,7 +6500,7 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.6.0",
+        "contract_version": "0.7.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
@@ -6540,7 +6540,7 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.6.0",
+        "contract_version": "0.7.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
@@ -6583,7 +6583,7 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.6.0",
+        "contract_version": "0.7.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
@@ -6627,7 +6627,7 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.6.0",
+        "contract_version": "0.7.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
@@ -6671,7 +6671,7 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.6.0",
+        "contract_version": "0.7.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
@@ -6982,7 +6982,7 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.6.0",
+        "contract_version": "0.7.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
@@ -7013,7 +7013,7 @@
         "api_version": "web/v1",
         "schema_revision": "synthetic",
         "minimum_client_build": "synthetic-050",
-        "contract_version": "0.6.0",
+        "contract_version": "0.7.0",
         "server_time": "2026-12-02T00:00:00Z",
         "features": {
           "registration": false,
@@ -7147,9 +7147,10 @@
             "created_at": "2026-12-01T08:00:00Z",
             "reason": "device_revoked",
             "superseded_at": "2026-12-02T08:00:00Z",
-            "destroy_at": "2027-05-31T08:00:00Z",
+            "destroy_at": "2026-12-09T08:00:00Z",
             "reported_pending": null,
-            "requires_new_login": false
+            "requires_new_login": false,
+            "capture_epoch_id": "66666666-6666-4666-8666-666666666666"
           }
         ],
         "next_cursor": null
@@ -7275,6 +7276,263 @@
         }
       },
       "reason": "purpose and body must match"
+    },
+    {
+      "name": "int7b3_memory",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CaptureAcquire",
+      "expected_valid": true,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "microphone_consent_version": "m1",
+        "recovery_consent_version": "r1",
+        "asr_consent_version": "a1",
+        "confirm_takeover": false
+      },
+      "reason": ""
+    },
+    {
+      "name": "int7b3_consent",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CaptureAcquire",
+      "expected_valid": true,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "microphone_consent_version": "m1",
+        "recovery_consent_version": "r1",
+        "asr_consent_version": "a1",
+        "confirm_takeover": false,
+        "persistent_recovery": true
+      },
+      "reason": ""
+    },
+    {
+      "name": "int7b3_invalid_consent",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CaptureAcquire",
+      "expected_valid": false,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "microphone_consent_version": "m1",
+        "recovery_consent_version": "r1",
+        "asr_consent_version": "a1",
+        "confirm_takeover": false,
+        "persistent_recovery": "yes"
+      },
+      "reason": "consent must be boolean"
+    },
+    {
+      "name": "int7b3_Unlock_ok",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheUnlockRequest",
+      "expected_valid": true,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_epoch": 1,
+        "scope": "recording_recovery",
+        "class_session_id": "55555555-5555-4555-8555-555555555555",
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666"
+      },
+      "reason": ""
+    },
+    {
+      "name": "int7b3_Unlock_missing_epoch",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheUnlockRequest",
+      "expected_valid": false,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_epoch": 1,
+        "scope": "recording_recovery",
+        "class_session_id": "55555555-5555-4555-8555-555555555555"
+      },
+      "reason": "missing recording epoch"
+    },
+    {
+      "name": "int7b3_Unlock_missing_class",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheUnlockRequest",
+      "expected_valid": false,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_epoch": 1,
+        "scope": "recording_recovery",
+        "class_session_id": null,
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666"
+      },
+      "reason": "missing recording class"
+    },
+    {
+      "name": "int7b3_Unlock_extraneous_epoch",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheUnlockRequest",
+      "expected_valid": false,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_epoch": 1,
+        "scope": "drafts",
+        "class_session_id": null,
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666"
+      },
+      "reason": "draft keys have no epoch"
+    },
+    {
+      "name": "int7b3_Unlock_result",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheUnlockResult",
+      "expected_valid": true,
+      "value": {
+        "key_epoch": 1,
+        "key_id": "44444444-4444-4444-8444-444444444444",
+        "scope": "recording_recovery",
+        "key_material_b64": "c3ludGhldGlj",
+        "expires_at": "2026-12-02T08:30:00Z",
+        "cache_policy_revision": "test",
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666",
+        "recording_destroy_at": null
+      },
+      "reason": ""
+    },
+    {
+      "name": "int7b3_Unlock_missing_deadline",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheUnlockResult",
+      "expected_valid": false,
+      "value": {
+        "key_epoch": 1,
+        "key_id": "44444444-4444-4444-8444-444444444444",
+        "scope": "recording_recovery",
+        "key_material_b64": "c3ludGhldGlj",
+        "expires_at": "2026-12-02T08:30:00Z",
+        "cache_policy_revision": "test",
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666"
+      },
+      "reason": "recording deadline must be supplied"
+    },
+    {
+      "name": "int7b3_Recover_ok",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheRecoverRequest",
+      "expected_valid": true,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_epoch": 1,
+        "source_device_id": "22222222-2222-4222-8222-222222222222",
+        "key_id": "44444444-4444-4444-8444-444444444444",
+        "scope": "recording_recovery",
+        "class_session_id": "55555555-5555-4555-8555-555555555555",
+        "recovery_confirmed": true,
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666"
+      },
+      "reason": ""
+    },
+    {
+      "name": "int7b3_Recover_missing_epoch",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheRecoverRequest",
+      "expected_valid": false,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_epoch": 1,
+        "source_device_id": "22222222-2222-4222-8222-222222222222",
+        "key_id": "44444444-4444-4444-8444-444444444444",
+        "scope": "recording_recovery",
+        "class_session_id": "55555555-5555-4555-8555-555555555555",
+        "recovery_confirmed": true
+      },
+      "reason": "missing recording epoch"
+    },
+    {
+      "name": "int7b3_Recover_missing_class",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheRecoverRequest",
+      "expected_valid": false,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_epoch": 1,
+        "source_device_id": "22222222-2222-4222-8222-222222222222",
+        "key_id": "44444444-4444-4444-8444-444444444444",
+        "scope": "recording_recovery",
+        "class_session_id": null,
+        "recovery_confirmed": true,
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666"
+      },
+      "reason": "missing recording class"
+    },
+    {
+      "name": "int7b3_Recover_extraneous_epoch",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheRecoverRequest",
+      "expected_valid": false,
+      "value": {
+        "device_id": "11111111-1111-4111-8111-111111111111",
+        "key_epoch": 1,
+        "source_device_id": "22222222-2222-4222-8222-222222222222",
+        "key_id": "44444444-4444-4444-8444-444444444444",
+        "scope": "drafts",
+        "class_session_id": null,
+        "recovery_confirmed": true,
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666"
+      },
+      "reason": "draft keys have no epoch"
+    },
+    {
+      "name": "int7b3_Recover_result",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheRecoverResult",
+      "expected_valid": true,
+      "value": {
+        "key_epoch": 1,
+        "key_id": "44444444-4444-4444-8444-444444444444",
+        "scope": "recording_recovery",
+        "key_material_b64": "c3ludGhldGlj",
+        "expires_at": "2026-12-02T08:30:00Z",
+        "cache_policy_revision": "test",
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666",
+        "source_device_id": "22222222-2222-4222-8222-222222222222",
+        "key_version": 1,
+        "recording_destroy_at": "2026-12-09T08:00:00Z"
+      },
+      "reason": ""
+    },
+    {
+      "name": "int7b3_Recover_missing_deadline",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/CacheRecoverResult",
+      "expected_valid": false,
+      "value": {
+        "key_epoch": 1,
+        "key_id": "44444444-4444-4444-8444-444444444444",
+        "scope": "recording_recovery",
+        "key_material_b64": "c3ludGhldGlj",
+        "expires_at": "2026-12-02T08:30:00Z",
+        "cache_policy_revision": "test",
+        "capture_epoch_id": "66666666-6666-4666-8666-666666666666",
+        "source_device_id": "22222222-2222-4222-8222-222222222222",
+        "key_version": 1
+      },
+      "reason": "recording deadline must be supplied"
+    },
+    {
+      "name": "int7b3_metadata_missing_epoch",
+      "schema_file": "openapi.json",
+      "schema_pointer": "#/components/schemas/RecoverableCacheKey",
+      "expected_valid": false,
+      "value": {
+        "key_id": "44444444-4444-4444-8444-444444444444",
+        "source_device_id": "22222222-2222-4222-8222-222222222222",
+        "source_device_name": "图书馆电脑",
+        "scope": "recording_recovery",
+        "class_session_id": "55555555-5555-4555-8555-555555555555",
+        "key_version": 1,
+        "created_at": "2026-12-01T08:00:00Z",
+        "reason": "device_revoked",
+        "superseded_at": "2026-12-02T08:00:00Z",
+        "destroy_at": "2026-12-09T08:00:00Z",
+        "reported_pending": null,
+        "requires_new_login": false
+      },
+      "reason": "recording metadata requires an epoch"
     }
   ],
   "audio_manifest_request_cases": [

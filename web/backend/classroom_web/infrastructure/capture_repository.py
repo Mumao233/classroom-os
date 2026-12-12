@@ -38,6 +38,20 @@ class PgCaptureRepository(PgMediaRepository):
     def lease(self):
         return self.execute('SELECT * FROM capture_leases WHERE owner_id=:owner FOR UPDATE').mappings().one_or_none()
 
+    def recording_end(self, epoch):
+        # The owner capture lock covers this read. An expired lease counts at
+        # its exact expiry, even if no request or worker observed it then.
+        lease = self.lease()
+        ended = epoch['wall_ended_at']
+        if lease and lease['capture_epoch_id'] == epoch['id']:
+            end = min(lease['expires_at'], lease['released_at'] or lease['expires_at'])
+            if ended is None and end > self.now():
+                return None
+            return min(end, ended or end)
+        if ended is None:
+            raise AuthRejected('GONE', 410)
+        return ended
+
     def lock_new_capture_enabled(self):
         # Standalone PR-05b uses capture_policy alone. An installed billing schema
         # must supply the scalar reader; never treat an incomplete upgrade as open.
