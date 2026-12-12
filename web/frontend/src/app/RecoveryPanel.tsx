@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useLocation } from 'react-router';
 import type { AuthClient } from '../api/auth-client';
 import type { components } from '../generated/openapi';
@@ -86,8 +86,17 @@ export function RecoveryPanel({ client, session, offline, online }: { client: Au
     void load().then(value => { if (active) setListing(value); }, () => { if (active) setMessage('暂时无法读取上次登录留下的内容，请稍后刷新。'); });
     return () => { active = false; };
   }, [load, online]);
-  // The key lives only as long as this view: leaving the page closes the window.
+  // The key lives only as long as this view: leaving the page closes the window, also one that is still being unlocked.
+  const unlocking = useRef<HistoricalRecovery | null>(null);
+  useEffect(() => () => { unlocking.current?.close(); unlocking.current = null; }, []);
   useEffect(() => () => { opened?.close(); }, [opened]);
+  // As for the ordinary offline windows (Workspace): the service coming back closes it, with or without a browser event.
+  // An unlock that spans the outage is refused as well.
+  const wasOnline = useRef(online);
+  useEffect(() => {
+    if (online && !wasOnline.current) (opened ?? unlocking.current)?.lockNow();
+    wasOnline.current = online;
+  }, [online, opened]);
   useEffect(() => {
     if (!opened) return;
     const closed = () => { setOpened(null); setMessage('恢复窗口已关闭，内容仍加密保留在本浏览器。'); };
@@ -115,8 +124,12 @@ export function RecoveryPanel({ client, session, offline, online }: { client: Au
     event.preventDefault();
     void run(async () => {
       const recovery = new HistoricalRecovery(client, entry.key);
+      unlocking.current = recovery;
       try { await recovery.unlock(...credentials()); }
       catch (error) { recovery.close(); throw error; }
+      // The page went away meanwhile and has closed it.
+      if (unlocking.current !== recovery) return '';
+      unlocking.current = null;
       setOpened(recovery);
       return '已打开，最多可查看 30 分钟。';
     });

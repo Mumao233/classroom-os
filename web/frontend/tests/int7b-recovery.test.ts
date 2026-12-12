@@ -142,6 +142,45 @@ describe('INT-7b recovery of earlier sign-ins',()=>{
     expect(screen.queryByRole('button',{name:'提交全部'})).toBeNull();
   });
 
+  it('closes the window when the service comes back, also without a browser online event',async()=>{
+    const {RecoveryPanel}=await import('../src/app/RecoveryPanel');
+    const source=key();port.keys=[source];port.local=[leftover(source)];
+    const offline=new Offline();
+    const view=(online:boolean)=>createElement(MemoryRouter,null,createElement(RecoveryPanel,{client:{} as never,session,offline:offline as never,online}));
+    const {rerender}=render(view(true));await screen.findByText(/本浏览器 2 条/);identify();fireEvent.click(button('打开'));
+    await screen.findByText('已打开，最多可查看 30 分钟。');
+    rerender(view(false));
+    expect(button('导出为文件')).toBeDefined();
+    rerender(view(true));
+    await screen.findByText('恢复窗口已关闭，内容仍加密保留在本浏览器。');
+    expect(screen.queryByRole('button',{name:'导出为文件'})).toBeNull();
+    expect((opened() as unknown as {state:{unlocked:boolean}}).state.unlocked).toBe(false);
+  });
+
+  it('locks a recovery whose unlock spans an outage',async()=>{
+    const {RecoveryPanel}=await import('../src/app/RecoveryPanel');
+    const source=key();port.keys=[source];port.local=[leftover(source)];
+    port.next={unlock:()=>new Promise<void>(()=>undefined)};
+    const offline=new Offline();
+    const view=(online:boolean)=>createElement(MemoryRouter,null,createElement(RecoveryPanel,{client:{} as never,session,offline:offline as never,online}));
+    const {rerender}=render(view(true));await screen.findByText(/本浏览器 2 条/);identify();fireEvent.click(button('打开'));
+    const locked=vi.fn();(opened() as unknown as EventTarget).addEventListener('locked',locked);
+    rerender(view(false));expect(locked).not.toHaveBeenCalled();
+    rerender(view(true));expect(locked).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes a recovery that is still unlocking when the page goes away',async()=>{
+    const source=key();port.keys=[source];port.local=[leftover(source)];
+    let answer=()=>undefined as void;
+    port.next={unlock:()=>new Promise<void>(resolve=>{answer=resolve;})};
+    await panel();await screen.findByText(/本浏览器 2 条/);identify();fireEvent.click(button('打开'));
+    expect(opened().closed).toBe(false);
+    cleanup();
+    expect(opened().closed).toBe(true);
+    await act(async()=>{answer();await Promise.resolve();});
+    expect(opened().closed).toBe(true);
+  });
+
   it('deletes unlisted ciphertext only after a second confirmation, and shows nothing when nothing was left',async()=>{
     const gone=key();port.local=[leftover(gone,3)];
     await panel();await screen.findByText(/服务端没有列出它的密钥/);
