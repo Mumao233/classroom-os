@@ -11,8 +11,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Path
 $base = Join-Path $repo 'work\pr03b\vmware-broker'
-$status = Get-Content -LiteralPath (Join-Path $base 'broker.status.json') -Raw | ConvertFrom-Json
+. (Join-Path $PSScriptRoot 'broker-status.ps1')
+# Retries a failed or half-seen read before deciding the broker is down.
+$status = try { Read-BrokerStatus (Join-Path $base 'broker.status.json') } catch { throw "Broker is not running ($($_.Exception.Message))." }
 if ($status.PSObject.Properties['StoppedUtc'] -or -not (Get-Process -Id $status.Pid -ErrorAction SilentlyContinue)) { throw 'Broker is not running.' }
+# The stop file means the broker is stopping, or stopped without publishing StoppedUtc.
+if (Test-Path -LiteralPath (Join-Path $base 'stop')) { throw 'Broker is stopping or stopped (stop file present).' }
 $result = Join-Path $base "done\$Id.result.json"
 if (Test-Path -LiteralPath $result) { throw "Job id '$Id' was already used." }
 $job = [ordered]@{ id = $Id; kind = $Kind; timeoutSeconds = $TimeoutSeconds }

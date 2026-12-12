@@ -12,7 +12,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $broker = Join-Path $BrokerRoot 'work\pr03b\vmware-broker'
-$status = Get-Content -LiteralPath (Join-Path $broker 'broker.status.json') -Raw | ConvertFrom-Json
+. (Join-Path $root 'tools\pr03b\vmware\broker-status.ps1')
+$status = Read-BrokerStatus (Join-Path $broker 'broker.status.json')   # retries a read that races the broker heartbeat
 if ($status.PSObject.Properties['StoppedUtc'] -or -not (Get-Process -Id $status.Pid -ErrorAction SilentlyContinue)) {
     throw 'Existing VMware broker is unavailable.'
 }
