@@ -7,6 +7,7 @@ import type { SyncOperation, SyncReceipt, SyncResolution, SyncTransport } from '
 import { OfflineSyncRuntime, SyncError } from '../src/sync/runtime';
 import { registerExitPage } from '../src/app/exit-page';
 import { createViewerClassroomShell } from '../src/app/viewer-classroom';
+import { exportDraftText } from '../src/sync/historical-recovery';
 import type { SyncCache } from '../src/sync/runtime';
 import type { LearningReference } from '../src/sync/runtime';
 
@@ -846,6 +847,31 @@ describe('PR-08b encrypted operation queue', () => {
     await expect(f.runtime.saveConflictDraft(f.reference, 'unsaved later', 'unsaved note', id(900), 2)).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' });
     await expect(f.runtime.awaitEditorDraftSaves()).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' });
     expect(await f.runtime.readConflictDrafts(f.reference)).toMatchObject([{ body: 'saved earlier' }]);
+  });
+
+  it('INT-7b-2 exports a peer draft written after unlock without sending, acknowledging or changing the queue', async () => {
+    const reader = fixture(), writer = fixture();
+    writer.cache.records = reader.cache.records;
+    await reader.runtime.unlock('');
+    await writer.runtime.unlock('');
+    const reference = await writer.runtime.enqueue(operation(), ancestry, 1);
+    expect(reader.runtime.snapshot().pending).toEqual([]);
+    const result = await exportDraftText(reader.runtime);
+    expect(result.withheld).toBe(0);
+    expect(result.items).toHaveLength(1);
+    expect(JSON.parse(result.items[0].text)).toEqual(operation().payload);
+    expect(reader.runtime.snapshot().pending).toEqual([]);
+    expect(writer.cache.records.has(key(reference))).toBe(true);
+    expect(writer.runtime.snapshot().pending).toHaveLength(1);
+    expect([...reader.received, ...writer.received]).toEqual([]);
+  });
+
+  it('INT-7b-2 rejects an export if the draft window closes during the reference scan', async () => {
+    const f = fixture();
+    await f.runtime.unlock('');
+    f.cache.pendingDraftReferences = async () => { f.cache.lock(); return []; };
+    await expect(exportDraftText(f.runtime)).rejects.toMatchObject({ code: 'LOCKED' });
+    expect(f.received).toEqual([]);
   });
 
   it('INT-7b-2 holds the peer warning through a failed conflict save and a stale retry until the latest save succeeds', async () => {

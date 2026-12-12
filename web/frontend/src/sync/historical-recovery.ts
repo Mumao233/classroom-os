@@ -36,8 +36,8 @@ export async function exportDraftText(runtime: OfflineSyncRuntime): Promise<{ it
   if (!before.unlocked) throw new SyncError('LOCKED');
   const items: RecoveredText[] = [];
   let withheld = 0;
-  for (const row of before.pending) {
-    try { items.push({ id: draftExportId(row.reference), ...describe(await runtime.readDraftPayload(row.reference)) }); }
+  for (const reference of await runtime.draftReferencesForExport()) {
+    try { items.push({ id: draftExportId(reference), ...describe(await runtime.readDraftPayload(reference)) }); }
     catch (error) { if (!runtime.snapshot().unlocked) throw error; withheld++; }
   }
   for (const entry of await runtime.listConflictDraftSources()) {

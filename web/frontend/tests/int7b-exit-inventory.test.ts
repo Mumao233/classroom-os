@@ -121,6 +121,7 @@ describe('INT-7b-2 authorized draft export', () => {
     const state = { unlocked: true, revocations: {}, pending: [original, merged].map(row => ({ reference: row.header })) };
     return {
       snapshot: () => structuredClone(state),
+      draftReferencesForExport: vi.fn(async () => [original.header, merged.header]),
       readDraftPayload: vi.fn(async (reference: CacheHeader) => ({
         object_type: 'personal_revision', payload: { body_markdown: reference.operationId, personal_note: '补充' },
       })),

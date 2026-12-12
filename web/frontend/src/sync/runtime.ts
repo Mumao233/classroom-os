@@ -817,6 +817,16 @@ export class OfflineSyncRuntime extends EventTarget {
     return structuredClone(envelope.operation);
   }
 
+  /** Another tab can queue or acknowledge work after unlock. Enumerate storage without flushing or changing queue state. */
+  async draftReferencesForExport(): Promise<CacheWrite[]> {
+    const epoch = this.epoch;
+    this.current(epoch);
+    const references = await this.cache.pendingDraftReferences();
+    this.current(epoch);
+    // Editor branches have separate source and conflict checks in readConflictDrafts.
+    return references.filter(reference => reference.objectType !== 'sync_editor_recovery');
+  }
+
   /** What the user wrote in one stored draft: a resolution gives its merged text, anything else its own payload. */
   async readDraftPayload(reference: CacheWrite): Promise<SyncOperation> {
     const epoch = this.epoch;
