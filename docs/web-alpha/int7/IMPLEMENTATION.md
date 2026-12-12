@@ -126,3 +126,19 @@ The restore runs after the refresh guard is released, so polls and sends continu
 - access, sessions and devices are revoked at once;
 - media and identity are erased afterwards;
 - course and note records stay disabled and inaccessible, and are **not** physically deleted, because no worker erases relational content yet.
+
+## INT-7b-1 前端：取回上次登录留下的草稿
+
+**分区。** 每次完整登录都是新设备，旧设备的密文留在原来的 `[owner_id, device_id]` 分区。`listLeftovers()` 只读元数据，只看本账号，不统计也不提示其他账号。工作区里有一条提示，账号页列出服务端的历史 key 和本浏览器的数量。
+
+**只读 key。** `HistoricalCache` 用旧设备的分区和 `recoverCache` 的答复，导入的 key 没有加密用途，`put` 和 `saveRecoveryDraft` 一律拒绝。窗口沿用 `windowDeadlines()`，最多 30 分钟；退出、换号、重新联网或关闭页面都会立即锁定。
+
+**提交沿用原队列。** `HistoricalRecovery` 就是建在这个分区上的 `OfflineSyncRuntime`，所以先按原 `op_id` 查回执、冲突和来源授权检查都与平时相同。打开时不会自动提交。来源已删除或无权查看的草稿只计数，不显示也不导出。
+
+**冲突。** 旧 key 不能保存新的处理结果。已信任且已解锁草稿的设备可以用 `moveDraft()` 把原修改移到当前队列（原 `op_id` 不变，新副本保存成功后才删旧副本），再用原有的冲突面板处理。未信任设备只能导出。没有提交过的合并稿也只能导出。
+
+**结束处理。** 先由服务端登记结果，再删除本浏览器里这把 key 的密文。没有得到答复时什么都不删，重试使用同一个幂等键。`synced` 要求分区里已经没有内容，`exported` 要求剩余内容全部写进了导出文件并由用户确认，其余都是 `abandoned`，需要二次确认。
+
+**服务端没有列出的密文。** 可能是那次登录仍然有效，也可能已过恢复期限。页面说明两种可能，只在用户二次确认后删除。
+
+**待处理数量。** 解锁草稿后，`AuthenticatedOfflineSync` 把当前草稿 key 下的数量报给服务端，数量变化时再报。失败不影响任何操作。离线写入后直接关闭浏览器时，服务端的数量可能偏小，因此它只用于提醒，不影响保留期；本浏览器的提示直接读本地元数据。
