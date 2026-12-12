@@ -5,7 +5,7 @@ const prefix = '/api/web/v1';
 const accountPath = '/account/security';
 
 /** Record headers only (no key, no plaintext): what is stored here, and under which device. */
-function storedDrafts(page) {
+export function storedDrafts(page) {
   return page.evaluate(() => new Promise((resolve, reject) => {
     const open = indexedDB.open('classroom-os-trusted-cache');
     open.onerror = () => reject(open.error);
@@ -44,7 +44,7 @@ async function signOutKeepingDraft(run) {
 }
 
 /** One offline edit stays queued under the first sign-in's key, locked again by reconnecting. */
-async function leaveDraft(run, body, retained = [], beforeQueue) {
+export async function leaveDraft(run, body, retained = [], beforeQueue) {
   const { page, expect } = run;
   await run.unlock('learning');
   const [reported] = await Promise.all([answer(page, '/me/cache-pending'), run.unlock('drafts')]);
@@ -66,9 +66,9 @@ async function leaveDraft(run, body, retained = [], beforeQueue) {
 }
 
 /** Signs in again as a new device and opens the earlier one's key from the account page. */
-async function openEarlier(run, draft) {
+export async function openEarlier(run, draft, password = run.password) {
   const { page, expect } = run;
-  await run.signInAgain();
+  await run.signInAgain(password);
   assert.notEqual(run.session.device_id, draft.deviceId);
   await run.spa('/');
   await expect(page.getByText('上次登录在这个浏览器里留下 1 条未提交的内容')).toBeVisible();
@@ -92,7 +92,7 @@ async function openEarlier(run, draft) {
   return panel;
 }
 
-async function finish(run, button, draft, outcome) {
+export async function finish(run, button, draft, outcome) {
   const [resolved] = await Promise.all([answer(run.page, `/me/cache-recovery/${draft.keyId}/resolve`), button.click()]);
   assert.equal(resolved.status(), 200);
   assert.equal((await resolved.json()).outcome, outcome);

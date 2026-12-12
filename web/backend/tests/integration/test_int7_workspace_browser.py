@@ -1,4 +1,5 @@
 """INT-7 production workspace over loopback HTTPS in the synthetic VMware guest."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -111,17 +112,17 @@ def _workspace_app(account, deployment, origin, dist, spool):
     return app
 
 
-def _run_driver(node, config, environment, diagnostics):
+def _run_driver(node, config, environment, diagnostics, *, script='workspace-browser.mjs', timeout=480):
     # Keep the browser, its TLS key and all diagnostics outside the exported
     # evidence. Only the driver's synthetic screenshots and result go in the zip.
     with diagnostics.open('w', encoding='utf-8') as log:
         process = subprocess.Popen(
-            [node, str(ROOT / 'tools/int7/workspace-browser.mjs')], cwd=FRONT, env=environment,
+            [node, str(ROOT / 'tools/int7' / script)], cwd=FRONT, env=environment,
             stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True, encoding='utf-8',
             start_new_session=os.name != 'nt',
         )
         try:
-            process.communicate(json.dumps(config), timeout=480)
+            process.communicate(json.dumps(config), timeout=timeout)
         finally:
             if process.poll() is None:
                 if os.name == 'nt':
@@ -133,7 +134,8 @@ def _run_driver(node, config, environment, diagnostics):
     return process.returncode
 
 
-def test_production_workspace_offline_and_account_deletion(auth, deploy, tmp_path):
+@contextmanager
+def workspace_server(auth, deploy, tmp_path):
     node = shutil.which('node')
     vite = FRONT / 'node_modules/vite/bin/vite.js'
     playwright = FRONT / 'node_modules/@playwright/test/index.mjs'
@@ -148,13 +150,6 @@ def test_production_workspace_offline_and_account_deletion(auth, deploy, tmp_pat
     )
 
     run_id = uuid4().hex[:12]
-    other = new_user(SimpleNamespace(pg=auth.pg, a=auth))
-    # Each crash/closure scenario starts with no leases or historical keys. Keep
-    # uploaded audio out of the original account-deletion test's zero-byte assertion.
-    recorders = {name: new_user(SimpleNamespace(pg=auth.pg, a=auth)) for name in RECORDINGS}
-    # guest.in.ps1 archives outputs/pr11b-backend even when the runner fails.
-    output = ROOT / 'outputs/pr11b-backend/int7-workspace' / run_id
-    output.mkdir(parents=True)
     cert, key, spki = _certificate(tmp_path, 'int7-https', run_id)
     spool = tmp_path / 'media-spool'
     spool.mkdir()
@@ -183,16 +178,30 @@ def test_production_workspace_offline_and_account_deletion(auth, deploy, tmp_pat
             assert meta.json()['features']['cache_recovery'] is True
             assert meta.json()['features']['persistent_recovery'] is True
             assert meta.json()['features']['asr'] is False
-            exit_code = _run_driver(
-                node, dict(origin=origin, spki=spki, playwrightModule=str(playwright), email=auth.email,
-                           recorderEmails={name: user.email for name, user in recorders.items()},
-                           otherEmail=other.email, password=PASSWORD, output=str(output)),
-                {**os.environ, 'NODE_EXTRA_CA_CERTS': str(cert)}, tmp_path / 'driver.log',
-            )
+            yield SimpleNamespace(node=node, origin=origin, spki=spki, playwright=playwright,
+                                  environment={**os.environ, 'NODE_EXTRA_CA_CERTS': str(cert)})
         finally:
             server.should_exit = True
             thread.join(15)
             assert not thread.is_alive(), 'owned loopback HTTPS listener did not stop'
+
+
+def test_production_workspace_offline_and_account_deletion(auth, deploy, tmp_path):
+    run_id = uuid4().hex[:12]
+    other = new_user(SimpleNamespace(pg=auth.pg, a=auth))
+    # Each crash/closure scenario starts with no leases or historical keys. Keep
+    # uploaded audio out of the original account-deletion test's zero-byte assertion.
+    recorders = {name: new_user(SimpleNamespace(pg=auth.pg, a=auth)) for name in RECORDINGS}
+    # guest.in.ps1 archives outputs/pr11b-backend even when the runner fails.
+    output = ROOT / 'outputs/pr11b-backend/int7-workspace' / run_id
+    output.mkdir(parents=True)
+    with workspace_server(auth, deploy, tmp_path) as server:
+        exit_code = _run_driver(
+            server.node, dict(origin=server.origin, spki=server.spki, playwrightModule=str(server.playwright),
+                              email=auth.email, recorderEmails={name: user.email for name, user in recorders.items()},
+                              otherEmail=other.email, password=PASSWORD, output=str(output)),
+            server.environment, tmp_path / 'driver.log',
+        )
 
     assert (output / 'result.json').is_file(), f'no driver report (exit {exit_code}); see {tmp_path / "driver.log"}'
     report = json.loads((output / 'result.json').read_text(encoding='utf-8'))

@@ -11,7 +11,7 @@ const room = run => '/class-sessions/' + run.doc.class_session_id;
 const manifest = (run, epoch) => run.api(room(run) + '/audio-manifest?capture_epoch_id=' + epoch);
 
 // Inspect real commits, including the checkpoint, without reading unencrypted audio or obtaining a key.
-async function recordingRows(page) {
+export async function recordingRows(page) {
   return page.evaluate(async () => {
     const name = 'classroom-os-trusted-cache';
     if (!(await indexedDB.databases()).some(db => db.name === name)) return [];
@@ -44,7 +44,7 @@ async function recordingRows(page) {
   });
 }
 
-function checkRows(run, recording, rows) {
+export function checkRows(run, recording, rows) {
   const addresses = rows.map(row => JSON.parse(row.address));
   assert.ok(rows.length >= 2);
   const classroom = run.doc.class_session_id;
@@ -58,7 +58,7 @@ function checkRows(run, recording, rows) {
 
 // Let one prepare reach PostgreSQL. For the lost-reply scenario let the PUT reach the object store,
 // then withhold its ACK. A retry on this page must not accidentally acknowledge that chunk before reload.
-async function start(run, { persist = true, loseReply = false, cancel = false } = {}) {
+export async function start(run, { persist = true, loseReply = false, cancel = false } = {}) {
   const { page, expect } = run;
   const device = run.session.device_id;
   assert.equal((await run.api('/me/devices')).items.find(item => item.id === device)?.trusted, false);
@@ -185,7 +185,7 @@ async function reopen(run, refresh, loseReply = false) {
   return { ...recording, rows, count, observed, leaseMs };
 }
 
-async function choose(run, action) {
+export async function choose(run, action) {
   const { page, expect } = run;
   run.record({ stage: action });
   const panel = page.getByTestId('recording-recovery');
@@ -197,7 +197,7 @@ async function choose(run, action) {
   return submit;
 }
 
-async function release(run, recording, submit) {
+export async function release(run, recording, submit) {
   const { page } = run;
   const history = recording.device !== run.session.device_id;
   const [proof, released] = await Promise.all([response(page, '/auth/reauth'),

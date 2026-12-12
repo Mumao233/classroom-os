@@ -372,6 +372,13 @@ function parseMeta(raw: string): DraftBase | null {
   } catch { return null; }
 }
 
+function draftQueueFailure(error: unknown) {
+  const code = (error as { code?: string } | null)?.code;
+  if (code === 'LOCKED') return '离线草稿已到期或未解锁，请联网后在账号与安全页解锁草稿。';
+  if (code === 'QUOTA_EXCEEDED') return '本设备的草稿空间不足。草稿仍保留在页面上，请先腾出空间再试。';
+  return '请检查内容后重试，草稿仍保留在页面上。';
+}
+
 /** Personal revision editor: the draft survives navigation; saving never overwrites other versions. */
 function PersonalEditor({ doc, basis, fromCopy = false, onSaved, onConflict, onQueued }: { doc: Doc; basis: Revision | null; fromCopy?: boolean; onSaved: (revision: Revision) => void; onConflict: () => void; onQueued: () => void }) {
   const app = useAppData();
@@ -488,7 +495,7 @@ function PersonalEditor({ doc, basis, fromCopy = false, onSaved, onConflict, onQ
       {conflicted && <div className={`${pages.banner} ${pages.bannerWarning}`} role="alert" data-testid="draft-conflict"><div className={pages.stack}><span>保存时资料已在其他地方更新，这次没有生效；提交的内容已另存在版本列表中。</span>
         <div><button type="button" className={pages.buttonSecondary} onClick={rebase}>基于最新版本继续编辑</button></div></div></div>}
       {save.isError && !isConflict(save.error) && <p role="alert" className={pages.error}>{save.error instanceof ApiClientError && save.error.kind === 'network' ? '无法连接服务，草稿仍保留，联网后再保存。' : describeError(save.error)}</p>}
-      {queue.isError && <p role="alert" className={pages.error}>没有存入本设备：{(queue.error as { code?: string }).code === 'LOCKED' ? '离线草稿已到期或未解锁，请联网后在账号与安全页解锁草稿。' : '请检查内容后重试，草稿仍保留在页面上。'}</p>}
+      {queue.isError && <p role="alert" className={pages.error}>没有存入本设备。{draftQueueFailure(queue.error)}</p>}
       <div className={pages.row}><button type="submit" className={pages.button} disabled={(queueOnly && !canQueue) || save.isPending || queue.isPending || !body.trim()}>{save.isPending || queue.isPending ? '正在保存…' : canQueue ? '加密保存在本设备' : '保存为个人稿'}</button>
         <button type="button" className={pages.buttonGhost} onClick={() => setOpen(false)}>收起（保留草稿）</button></div>
     </form>}
