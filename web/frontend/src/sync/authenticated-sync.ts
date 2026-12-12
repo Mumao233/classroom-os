@@ -58,6 +58,8 @@ export class AuthenticatedOfflineSync extends OfflineSyncRuntime {
     const session = await this.auth.bootstrap();
     if (!session) throw new SyncError('LOCKED');
     await super.unlock(password, mfaCode);
+    // An empty queue restores without a change event, and that empty answer is what stops later reminders.
+    void this.reportPending();
   }
 
   override async unlockLearning(password: string, mfaCode?: string) {

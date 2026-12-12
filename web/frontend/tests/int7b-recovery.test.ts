@@ -151,6 +151,30 @@ describe('INT-7b recovery of earlier sign-ins',()=>{
   });
 });
 
+describe('INT-7b pending report',()=>{
+  it('reports an empty queue when drafts are unlocked, and reports again only after a change',async()=>{
+    const {AuthenticatedOfflineSync}=await import('../src/sync/authenticated-sync');
+    const {OfflineSyncRuntime}=await import('../src/sync/runtime');
+    const sent:unknown[]=[];const keyId=crypto.randomUUID();let stored:unknown[]=[];
+    const auth={subscribeSession:(listener:(value:unknown)=>void)=>{listener(session);return ()=>undefined;},bootstrap:async()=>session,
+      request:async(path:string,body:unknown)=>{sent.push([path,body]);return body;}};
+    const runtime=new AuthenticatedOfflineSync(auth as never,{enabled:true});
+    // An empty queue restores nothing, so the runtime itself announces no change here.
+    const unlock=vi.spyOn(OfflineSyncRuntime.prototype,'unlock').mockImplementation(async function(this:unknown){(this as {unlocked:boolean}).unlocked=true;});
+    Object.assign((runtime as unknown as {cache:object}).cache,{openKeyId:()=>keyId,pendingDraftReferences:async()=>stored});
+    const body=(pending_items:number)=>['/me/cache-pending',{device_id:(session as {device_id:string}).device_id,key_id:keyId,pending_items}];
+    try {
+      await runtime.unlock('synthetic-password');
+      await vi.waitFor(()=>expect(sent).toEqual([body(0)]));
+      runtime.dispatchEvent(new Event('change'));
+      await new Promise(resolve=>setTimeout(resolve,0));
+      expect(sent).toEqual([body(0)]);
+      stored=[{}];runtime.dispatchEvent(new Event('change'));
+      await vi.waitFor(()=>expect(sent).toEqual([body(0),body(1)]));
+    } finally {unlock.mockRestore();runtime.close();}
+  });
+});
+
 describe('INT-7b recoverable key list',()=>{
   it('reads every page once',async()=>{
     const {listRecoverableKeys}=await vi.importActual<typeof import('../src/sync/historical-recovery')>('../src/sync/historical-recovery');
