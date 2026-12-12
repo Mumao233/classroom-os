@@ -97,17 +97,22 @@ def test_only_required_tables_and_contract_columns_exist(pg):
         assert all(row.relrowsecurity and row.relforcerowsecurity for row in owner_tables)
     cache_columns = {column['name']: column['nullable'] for column in inspector.get_columns('cache_keys')}
     assert cache_columns == {'id': False, 'created_at': False, 'owner_id': False, 'device_id': False,
-                             'purpose': False, 'class_session_id': True, 'wrapped_dek': True,
+                             'purpose': False, 'class_session_id': True, 'capture_epoch_id': True, 'wrapped_dek': True,
                              'kek_version': False, 'key_version': False, 'revoked_at': True,
                              **dict.fromkeys(('superseded_at', 'destroy_at', 'destroyed_at', 'resolved_at',
                                               'resolution_outcome', 'reported_pending', 'reported_at',
                                               'last_reminder_day'), True)}
     assert inspector.get_pk_constraint('cache_keys')['constrained_columns'] == ['id']
+    assert {tuple(key['column_names']) for key in inspector.get_unique_constraints('cache_keys')} == {
+        ('owner_id', 'id'),
+        ('owner_id', 'device_id', 'purpose', 'class_session_id', 'capture_epoch_id', 'key_version')}
     assert {(tuple(foreign['constrained_columns']), foreign['referred_table'], tuple(foreign['referred_columns']))
             for foreign in inspector.get_foreign_keys('cache_keys')} == {
                 (('owner_id',), 'users', ('id',)),
                 (('owner_id', 'device_id'), 'devices', ('owner_id', 'id')),
-                (('owner_id', 'class_session_id'), 'class_sessions', ('owner_id', 'id'))}
+                (('owner_id', 'class_session_id'), 'class_sessions', ('owner_id', 'id')),
+                (('owner_id', 'device_id', 'class_session_id', 'capture_epoch_id'),
+                 'capture_epochs', ('owner_id', 'device_id', 'class_session_id', 'id'))}
     contract = json.loads((ROOT / "docs/web-alpha/architecture/contracts/domain-model.json").read_text("utf-8"))
     for table in contract["tables"]:
         if table["name"] in expected | capture_contract_tables:

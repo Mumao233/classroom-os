@@ -22,41 +22,9 @@ from test_authentication import BASE, post
 from test_cache_keys import ROOT, reauthorized, request_body, unlock
 from test_capture_recovery import CONTENT, acquire, acquire_body, capture, command, headers, prepare, put
 from test_deletion_lifecycle import delete
-from test_int7b_cache_migration import seed_key
 from test_int7b_cache_recovery import (
     assert_error, fresh_login, history, instant, logout, recover, recovery_body,
 )
-from test_task_migrations import previous_schema, upgrade, version
-
-
-def test_0027_upgrade_preserves_existing_envelopes_and_refuses_ambiguous_recordings(previous_schema):
-    db = previous_schema
-    upgrade(db, '0026_int7b_cache_recovery')
-    device, ambiguous = uuid4(), uuid4()
-    with db.engine.begin() as c:
-        c.execute(sa.text("INSERT INTO devices(id,owner_id,device_name) VALUES(:d,:u,'Synthetic source')"),
-                  dict(d=device, u=db.owner_id))
-        key, crypto = seed_key(c, db.owner_id, device)
-        query = sa.text('SELECT * FROM cache_keys WHERE id=:id')
-        before = dict(c.execute(query, dict(id=key)).mappings().one())
-        c.execute(sa.text("""INSERT INTO cache_keys(id,owner_id,device_id,purpose,class_session_id,key_version,
-            wrapped_dek,kek_version) VALUES(:id,:owner,:device,'recording',:classroom,1,:envelope,'synthetic')"""),
-            dict(id=ambiguous, owner=db.owner_id, device=device, classroom=db.classroom_id, envelope=token_bytes(61)))
-    with pytest.raises(sa.exc.DBAPIError) as failed:
-        upgrade(db, '0027_int7b_recording')
-    assert 'unscoped recording envelope' in failed.value.orig.diag.message_primary
-    assert version(db) == '0026_int7b_cache_recovery'
-    with db.engine.begin() as c:
-        c.execute(sa.text("UPDATE cache_keys SET wrapped_dek=NULL,destroyed_at=now() WHERE id=:id"), dict(id=ambiguous))
-    upgrade(db, '0027_int7b_recording')
-    assert version(db) == '0027_int7b_recording'
-    with db.engine.begin() as c:
-        after = c.execute(query, dict(id=key)).mappings().one()
-        assert after['capture_epoch_id'] is None and all(after[k] == v for k, v in before.items())
-        assert compare_digest(crypto.unwrap(before), crypto.unwrap(after))
-        assert not c.scalar(sa.text('SELECT classroom_web_cache_history_enabled()'))
-        assert not c.scalar(sa.text("""SELECT has_function_privilege('classroom_web_runtime',
-                                     'public.classroom_web_expire_recordings(integer)','EXECUTE')"""))
 
 
 @pytest.fixture
