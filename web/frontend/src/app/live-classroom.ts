@@ -13,6 +13,8 @@ const REQUEST_TIMEOUT_MS = 15_000;
 export type LiveClassroom = ClassroomShell & {
   /** Metadata only, including earlier classrooms with unconfirmed audio in this page. */
   exitAudio(): { active: boolean; pending: number; unsafe: boolean; fingerprint: string };
+  /** Another tab cannot take over a queue while this page still owns its retries. */
+  hasPendingAudio(): boolean;
   /** A subtitle the server sent on this account's event stream. */
   applyTranscript(event: TranscriptPartial | TranscriptFinal): void;
   /** The class was deleted or access to it ended: stop, send nothing more and forget what was shown. */
@@ -115,6 +117,7 @@ export function createLiveClassroom(options: {
     pendingStops: stops,
     pendingCommands: commands,
     exitAudio,
+    hasPendingAudio: () => session.pendingChunks() > 0,
     unsafeToLeave: () => session.active() || exitAudio().unsafe,
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     version: () => changes,

@@ -170,10 +170,13 @@ export class CaptureRuntime {
     const result = this.uploads.then(async () => {
       const batch = await this.serial(async () => {
         await this.cleanup();
-        const { pending } = this.current();
-        // A backlog beyond the read deadline must not block the next live chunk.
-        const fresh = limit === 1 && this.live.size ? pending.find(item => this.live.has(item.descriptor.seq)) : null;
-        if (fresh) return [fresh];
+        const { pending, lease } = this.current();
+        const writer = 'reader' in this.cache ? this.cache.writer : undefined;
+        // Retry staged predecessors in order while readable. Only a locked backlog may yield to live input.
+        if (limit === 1 && this.live.size && writer && !writer.recordingReadable(lease.class_session_id, lease.capture_epoch_id)) {
+          const fresh = pending.find(item => this.live.has(item.descriptor.seq));
+          if (fresh) return [fresh];
+        }
         return pending.slice(0, limit);
       });
       for (const chunk of batch) {

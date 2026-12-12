@@ -180,6 +180,23 @@ describe('INT-7b-3 live recording', () => {
     expect(session.snapshot()).toMatchObject({ localRecording: 'quota', capture: 'failed', lastSample: 0 });
   });
 
+  it('retries the same staged predecessor before newer live audio while ciphertext remains readable', async () => {
+    vi.useFakeTimers();
+    const r = await recorder();
+    await r.runtime.append(pcm());
+    r.upload.mockRejectedValueOnce(new CaptureError('RESULT_UNKNOWN'));
+    await expect(r.runtime.uploadPending(1)).rejects.toThrow('RESULT_UNKNOWN');
+    await vi.advanceTimersByTimeAsync(16_000);
+    await r.runtime.append(pcm(2));
+    await r.runtime.uploadPending(1);
+    expect(r.upload.mock.calls[1]![0]).toEqual(r.upload.mock.calls[0]![0]);
+    expect(r.cache.readRecording).toHaveBeenCalledWith(r.upload.mock.calls[0]![0].descriptor);
+    expect([...r.chunks.keys()]).toEqual([1]);
+    await r.runtime.uploadPending(1);
+    expect(r.upload.mock.calls.map(([chunk]) => chunk.descriptor.seq)).toEqual([0, 0, 1]);
+    expect(r.state.checkpoint).toBeNull();
+  });
+
   it('uploads live audio after the read deadline without re-reading a locked backlog', async () => {
     vi.useFakeTimers();
     const r = await recorder();

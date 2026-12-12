@@ -43,7 +43,7 @@ ROOT = Path(__file__).resolve().parents[4]
 FRONT = ROOT / 'web/frontend'
 BUILD = 'web-alpha-0.1.0-pr09a'
 RECORDINGS = ('recording_memory', 'recording_refresh', 'recording_relogin', 'recording_deleted',
-              'recording_cancel', 'recording_export_deleted')
+              'recording_cancel', 'recording_export_deleted', 'recording_peer')
 SCENARIOS = ('offline_save', 'lost_response', 'draft_expiry', 'refusal', 'recovery_submit', 'recovery_export',
              'shared_exit', 'account_deletion', *RECORDINGS)
 

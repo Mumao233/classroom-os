@@ -20,7 +20,8 @@ export function registerExitPage(sessionId: string, room: LiveClassroom, trackEd
   let release: (() => void) | undefined;
   const update = () => {
     if (!manager || !name) return;
-    if (!room.unsafeToLeave() && !(trackEdits && room.drafts.pendingEdits()) && !runtime?.hasUnsavedEditorDrafts()) {
+    // The local exit count excludes encrypted audio, but peers must wait for that sender too.
+    if (!room.unsafeToLeave() && !room.hasPendingAudio() && !(trackEdits && room.drafts.pendingEdits()) && !runtime?.hasUnsavedEditorDrafts()) {
       release?.(); release = undefined; return;
     }
     if (release) return;

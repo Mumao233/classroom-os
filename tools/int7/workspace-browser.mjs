@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { offlineSave, lostAnswer } from './workspace-saves.mjs';
 import { draftExpiry, refusal } from './workspace-expiry-refusal.mjs';
 import { recoverySubmit, recoveryExport, sharedExit } from './workspace-recovery.mjs';
-import { recordingCancel, recordingMemory, recordingRefresh, recordingRelogin, recordingDeleted, recordingExportDeleted } from './workspace-recordings.mjs';
+import { recordingCancel, recordingMemory, recordingPeer, recordingRefresh, recordingRelogin, recordingDeleted, recordingExportDeleted } from './workspace-recordings.mjs';
 
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
@@ -172,7 +172,7 @@ async function accountDeletion(run) {
 const cases = { offline_save: offlineSave, lost_response: lostAnswer, draft_expiry: draftExpiry, refusal,
   recovery_submit: recoverySubmit, recovery_export: recoveryExport, shared_exit: sharedExit,
   recording_memory: recordingMemory, recording_refresh: recordingRefresh, recording_relogin: recordingRelogin,
-  recording_deleted: recordingDeleted, recording_cancel: recordingCancel, recording_export_deleted: recordingExportDeleted,
+  recording_deleted: recordingDeleted, recording_cancel: recordingCancel, recording_export_deleted: recordingExportDeleted, recording_peer: recordingPeer,
   account_deletion: accountDeletion };
 const report = { passed: false, scenarios: {}, details: {} };
 const saveReport = () => writeFile(join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');

@@ -249,6 +249,48 @@ export async function recordingCancel(run) {
   return start(run, { cancel: true });
 }
 
+export async function recordingPeer(run) {
+  const recording = await start(run);
+  const { page, expect } = run;
+  const [stopped] = await Promise.all([response(page, room(run) + '/capture/stop'), button(page, '结束课堂').click()]);
+  assert.equal(stopped.status(), 200);
+  const processing = page.getByTestId('processing-items');
+  const pending = processing.getByText(/本机仍有 \d+ 个音频分片待上传/);
+  await expect(processing).toContainText('已停止新的采集');
+  await expect(pending).toBeVisible();
+  const rows = await recordingRows(page);
+  const count = checkRows(run, recording, rows);
+  const discard = async tab => {
+    const panel = tab.getByTestId('recording-recovery');
+    await button(panel, '处理录音').click();
+    await button(panel, '放弃本地片段').click();
+    const confirm = button(panel, '确认删除本地片段');
+    await expect(confirm).toBeDisabled();
+    await panel.getByLabel(/我确认处理这次录音/).check();
+    await confirm.click();
+  };
+  // Stop was confirmed. Only the original page's encrypted automatic retry queue is still outstanding.
+  const sibling = await run.context.newPage();
+  try {
+    await sibling.goto(accountPath);
+    await discard(sibling);
+    await expect(sibling.getByTestId('recording-recovery')).toContainText('其他页面正在处理');
+    assert.deepEqual(await recordingRows(sibling), rows);
+  } finally { await sibling.close(); }
+  await run.spa(accountPath);
+  const [reported] = await Promise.all([response(page, '/me/cache-pending'), discard(page)]);
+  assert.equal(reported.status(), 200);
+  assert.equal(reported.request().postDataJSON().pending_items, 0);
+  assert.equal(reported.request().postDataJSON().key_id, recording.key);
+  await expect(page.getByText(/已从本浏览器删除本次待传片段/)).toBeVisible();
+  assert.deepEqual(await recordingRows(page), []);
+  await run.spa('/classrooms/' + run.doc.class_session_id + '/processing');
+  await expect(processing).toContainText('已停止新的采集');
+  await expect(pending).toHaveCount(0);
+  assert.deepEqual((await manifest(run, recording.epoch)).durable_ranges, []);
+  return { stage: 'complete', peerDiscardBlocked: true, retainedChunks: count, discardedOnSender: true, reportedPending: 0 };
+}
+
 export async function recordingMemory(run) {
   const recording = await start(run, { persist: false });
   await run.closeAndReopen();
