@@ -85,9 +85,15 @@ async function start(run, { persist = true, loseReply = false } = {}) {
     try {
       assert.equal(route.request().method(), 'PUT');
       if (loseReply) {
-        const reply = await route.fetch({ timeout: 10_000, maxRedirects: 0, maxRetries: 0 });
+        // Chromium can attach Fetch Metadata after interception. Forward the same-origin PUT
+        // exactly once, including the original intent, digest and credentials (as for lost_response).
+        const target = new URL(route.request().url());
+        assert.equal(target.origin, new URL(page.url()).origin);
+        const headers = await route.request().allHeaders();
+        const reply = await route.fetch({ headers: { origin: target.origin, 'sec-fetch-site': 'same-origin', ...headers },
+          timeout: 10_000, maxRedirects: 0, maxRetries: 0 });
         try {
-          assert.equal(reply.status(), 200);
+          assert.equal(reply.status(), 200, 'The original PUT must commit before losing the response. HTTP ' + reply.status());
           lost = await reply.json();
           assert.equal(lost.state, 'durable');
           assert.equal(lost.descriptor.sha256, first.sha256);

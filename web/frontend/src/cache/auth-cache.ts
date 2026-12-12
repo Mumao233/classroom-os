@@ -47,8 +47,11 @@ export class AuthenticatedCache extends TrustedCache {
 
   async unlockScope(scope: CacheScope, password: string, mfaCode?: string, classSessionId: string | null = null, epochId?: string): Promise<void> {
     if (scope === 'recording_recovery' ? !epochId || !classSessionId : epochId !== undefined) throw new CacheError('INVALID_INPUT');
+    const expected = this.session;
     const session = await this.auth.bootstrap();
     if (!session) throw new CacheError('LOCKED');
+    if (scope === 'recording_recovery' && (session.session_id !== expected?.session_id
+      || session.device_id !== expected.device_id || session.user.id !== expected.user.id)) throw new CacheError('STALE_OPERATION');
     const devices = await this.auth.request<S['TrustedDevicePage']>('/me/devices');
     const device = devices.items.find(value => value.id === session.device_id);
     if (!device || device.revoked_at || (scope !== 'recording_recovery' && !device.trusted)) throw new CacheError('LOCKED');

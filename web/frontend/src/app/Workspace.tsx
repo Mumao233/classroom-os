@@ -214,6 +214,7 @@ function Content(host: WorkspaceHost) {
   };
   return <AppDataProvider value={appData}>
     {recording.dialog}
+    {recording.warning && bound?.active && <p role="status" className={styles.panel}>{recording.warning}</p>}
     <Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>
       <ExitWorkspace.Provider value={{ runtime: offline, online }}>{security}</ExitWorkspace.Provider>
       {offline && <OfflinePanel runtime={offline} online={online}/>}

@@ -210,6 +210,18 @@ describe('INT-7b-3 per-epoch recording storage', () => {
     expect(metadata()).toHaveLength(2);
   });
 
+  it('never sends recording credentials to a session that replaced this one while checking the cookie', async () => {
+    const session = { session_id: identity.sessionId, user: { id: identity.ownerId }, device_id: identity.deviceId };
+    const change = vi.fn(), request = vi.fn();
+    const auth = { subscribeSession: (fn: (value: typeof session) => void) => { fn(session); return () => {}; },
+      bootstrap: async () => ({ ...session, session_id: crypto.randomUUID() }), change, request } as unknown as AuthClient;
+    const live = new AuthenticatedCache(auth, options);
+    opened.push(live);
+    await expect(live.unlockScope('recording_recovery', 'synthetic', undefined, classroom, epoch)).rejects.toThrow('STALE_OPERATION');
+    expect(change).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it('allows an untrusted device only the authorized epoch and historical read-only recovery up to server destruction', async () => {
     const session = { session_id: identity.sessionId, user: { id: identity.ownerId }, device_id: identity.deviceId };
     const change = vi.fn(async () => grant());
