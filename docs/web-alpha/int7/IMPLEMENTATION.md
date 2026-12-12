@@ -142,3 +142,21 @@ The restore runs after the refresh guard is released, so polls and sends continu
 **服务端没有列出的密文。** 可能是那次登录仍然有效，也可能已过恢复期限。页面说明两种可能，只在用户二次确认后删除。
 
 **待处理数量。** 解锁草稿后，`AuthenticatedOfflineSync` 把当前草稿 key 下的数量报给服务端，数量变化时再报。失败不影响任何操作。离线写入后直接关闭浏览器时，服务端的数量可能偏小，因此它只用于提醒，不影响保留期；本浏览器的提示直接读本地元数据。
+
+## INT-7b-1 后端：历史 key 的保留、恢复与销毁（迁移 `0026_int7b_cache_recovery`）
+
+**开关。** 恢复默认关闭，需要三处同时打开：部署配置 `features.trust_device` 和 `features.cache_recovery`，以及数据库 `identity_control.cache_policy.history_enabled`。任何一处关闭，四个接口和 `recoverCache` 证明都返回 `503 SERVICE_DISABLED`。`/meta` 的 `cache_recovery` 每次读取当前状态。
+
+**保留期的起点。** 一台设备的最后一个会话真正结束时（退出、撤销、空闲或绝对到期中最早的一个），它的 key 记下 `superseded_at`，`destroy_at` 为其后 180 × 24 小时。之后的撤销不会改写更早的结束时间。学习缓存的 key 在此时立即销毁，不可恢复。没有任何会话记录的旧 key 无法证明结束时间，原样保留、不可恢复，也不进入清理候选。0025 时期如果后来的撤销已经覆盖了退出时间，迁移采用审计记录能证明的最早时间。
+
+**恢复条件。** 调用者的完整登录必须晚于 `superseded_at`。更换 Cookie 不算新登录，因为 `established_at` 沿用最初那次登录的时间。此外还要有绑定本次请求的一次性近期证明、`recovery_confirmed` 和匹配的课堂。已撤销、已登记结果、已销毁或到期的 key 不放行。窗口取 30 分钟、会话截止和 `destroy_at` 中最早的一个；放行途中越过第 180 天时整个事务回滚。
+
+**登记结果。** 只有取得过这把 key 的会话可以登记。登记后最多再保留 24 小时，且不晚于原来的 `destroy_at`。同一幂等键重放原答复。
+
+**清理与提醒。** `classroom_web_sweep_cache_keys` 每次处理一个账号，多个 worker 用 `SKIP LOCKED` 分开。提醒点是第 0、30、60、90、120、150、173、179 天，停机后只补最近的一个。已报告 0 条待处理的 key 不提醒。第 30 天起，每个账号每天最多一封加密暂存的摘要邮件，只含数量和最早期限，目前只投递到合成邮箱。清理有自己的线程，邮件故障不影响按期销毁。
+
+**账户注销。** 账户进入 `erasing` 时，触发器立即清空该账户所有未销毁的密钥信封。
+
+**KEK 轮换。** `keys.cache` 可以写成带版本的集合；原来的单文件写法等同 `int3-v1`。先向所有进程分发新旧 KEK 并切换写入版本，再运行 `python -m classroom_web.entrypoints.cache_kek --config <文件> rewrap`，最后用 `check <旧版本>` 确认剩余为 0 才能停用旧 KEK。每个信封替换前都会解开核对，替换用比较并交换，中断后可重跑。配置缺少仍在使用的 KEK 时，进程拒绝启动。
+
+**运维须知。** `history_enabled` 关闭期间不清理也不提醒。重新打开后，已经超过 180 天的 key 会在下一轮清理中直接销毁，不再先提醒。打开前应先查明有多少 key 已到期。
