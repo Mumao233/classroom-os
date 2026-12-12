@@ -1,5 +1,9 @@
 import json
+from contextlib import ExitStack
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -37,6 +41,38 @@ def test_history_requires_trust_and_explicit_enablement():
     with pytest.raises(ConfigurationError, match='requires features.trust_device'):
         Features.from_settings({**LEGACY, 'cache_recovery': True})
     assert Features.from_settings({**LEGACY, 'trust_device': True, 'cache_recovery': True}).cache_recovery
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_recording_worker_is_independent_of_mail_and_release_policy(monkeypatch, tmp_path, enabled):
+    from classroom_web.entrypoints import runtime_worker as worker
+
+    for name in ('PortableTaskWorker', 'PgIdentityRepository', 'PgAuthMailRepository', 'create_engine'):
+        monkeypatch.setattr(worker, name, Mock())
+    config = SimpleNamespace(features=Features(**LEGACY, trust_device=True, cache_recovery=enabled),
+                             database=dict(identity=None, auth_mail=None, billing_operator=None),
+                             private_dir=tmp_path, origin='https://testserver', keys={'mail': bytes(32)},
+                             billing_actor=uuid4())
+    queue = Mock()
+    shared = SimpleNamespace(database=object(), scheduler=object(), lifecycle=object(), queue=queue,
+                             deletion=SimpleNamespace(ready=True), portable_jobs=object())
+    with ExitStack() as stack:
+        # When recovery is enabled even startup mail failures must be isolated.
+        # The legacy path still checks its mailbox at startup.
+        if not enabled:
+            with pytest.raises(worker.WorkerStartupError, match='mailbox'):
+                worker.build_groups(config, shared, stack)
+            (tmp_path / 'mailbox').mkdir()
+        groups = worker.build_groups(config, shared, stack)
+        jobs = {name: action for group, _ in groups for name, action in group}
+        assert ('cache-digest' in jobs) is enabled
+        assert ('recording-expiry' in jobs) is not enabled
+        assert ('cache-retention' in jobs) is enabled
+        if enabled:
+            mail, = [group for group, _ in groups if 'action-mail' in dict(group)]
+            assert worker.poll(mail, Event(), startup=True) is False
+        jobs['cache-retention' if enabled else 'recording-expiry']()
+        (queue.sweep_cache_keys if enabled else queue.expire_recordings).assert_called_once_with()
 
 
 def test_unconfigured_http_app_exposes_four_disabled_operations():

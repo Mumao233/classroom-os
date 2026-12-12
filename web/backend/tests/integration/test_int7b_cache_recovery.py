@@ -1,4 +1,4 @@
-"""Contract 0.6.0 over HTTPS and real role-separated PostgreSQL (synthetic guest only)."""
+"""Contract 0.7.0 over HTTPS and real role-separated PostgreSQL (synthetic guest only)."""
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from secrets import compare_digest
@@ -9,7 +9,6 @@ import pytest
 import sqlalchemy as sa
 
 from classroom_web.application.catalog import CatalogService
-from classroom_web.domain.data import OwnerContext
 from classroom_web.entrypoints.runtime_config import Features
 from classroom_web.entrypoints.runtime_http import deployment_meta
 from classroom_web.infrastructure.auth_crypto import digest, random_token
@@ -177,40 +176,15 @@ def test_login_before_event_remains_too_old_after_cookie_rotation(cache):
     assert_error(recover(cache, body), 403, "REAUTH_REQUIRED")
 
 
-def test_historical_recording_requires_its_exact_classroom(cache):
-    a = cache.a
-    source = cache.session["device_id"]
-    with a.pg.db.transaction(OwnerContext(a.uid)) as tx:
-        semester = tx.catalog.create_semester("Synthetic")
-        course = tx.catalog.create_course(semester.id, "Synthetic")
-        classroom = tx.catalog.create_class_session(course.id, "Synthetic")
-    # 7b-1 can read a historical recording row without issuing a new recording key.
-    key_id = uuid4()
-    metadata = dict(id=key_id, owner_id=a.uid, device_id=source, purpose="recording",
-                    class_session_id=classroom.id, key_version=1)
-    envelope = cache.crypto.create(metadata)
-    with a.pg.admin.begin() as connection:
-        connection.execute(sa.text("""
-            INSERT INTO cache_keys(id,owner_id,device_id,purpose,class_session_id,key_version,wrapped_dek,kek_version)
-            VALUES(:id,:owner_id,:device_id,:purpose,:class_session_id,:key_version,:wrapped_dek,:kek_version)
-        """), dict(metadata, **envelope))
-    logout(cache)
-    fresh_login(cache)
-    [item] = history(cache)["items"]
-    assert item["scope"] == "recording_recovery" and item["class_session_id"] == str(classroom.id)
-    body = dict(recovery_body(cache, source, str(key_id)), scope=item["scope"], class_session_id=item["class_session_id"])
-    assert_error(recover(cache, dict(body, class_session_id=str(uuid4()))), 404, "NOT_FOUND")
-    result = recover(cache, body)
-    assert result.status_code == 200
-    assert compare_digest(result.json()["key_material_b64"], cache.crypto.unwrap(dict(metadata, **envelope)))
-
-
 def test_recovery_target_binding_and_fresh_single_use_proof(cache):
     body, key = activate_history(cache)
-    for change in ({"source_device_id": str(uuid4())}, {"key_id": str(uuid4())},
-                   {"scope": "recording_recovery"}, {"class_session_id": str(uuid4())}):
+    for change in ({"source_device_id": str(uuid4())}, {"key_id": str(uuid4())}):
         assert_error(recover(cache, dict(body, **change)), 404, "NOT_FOUND")
     headers = recovery_headers(cache, body)
+    # 0.7.0 rejects mixed draft/recording shapes at the HTTP boundary, before proof consumption.
+    for change in ({"scope": "recording_recovery"}, {"class_session_id": str(uuid4())},
+                   {"capture_epoch_id": str(uuid4())}):
+        assert_error(recover(cache, dict(body, **change), headers), 422, "VALIDATION_FAILED")
     assert_error(recover(cache, dict(body, device_id=str(uuid4())), headers), 404, "NOT_FOUND")
     assert_error(recover(cache, body, dict(headers, **{"Idempotency-Key": str(uuid4())})), 403, "REAUTH_REQUIRED")
     with cache.a.pg.admin.begin() as connection:
@@ -353,7 +327,7 @@ def test_meta_uses_deployment_and_live_database_history_policy(cache):
     catalog = CatalogService(auth=a.service, database=a.pg.db, deployment_meta=current)
     def feature():
         response = catalog.meta().body
-        assert response["contract_version"] == "0.6.0"
+        assert response["contract_version"] == "0.7.0"
         return response["features"]["cache_recovery"]
 
     assert not feature()

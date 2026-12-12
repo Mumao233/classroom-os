@@ -71,6 +71,8 @@ export type Tombstone = { id: string; namespace: string; kind: string; objectId:
 
 export const LEARNING_LIMITS = Object.freeze({ ageMs: 14 * 24 * 60 * 60 * 1000, classes: 20, bytes: 50_000_000 });
 export const namespaceOf = (identity: CacheIdentity) => JSON.stringify([identity.ownerId, identity.deviceId]);
+export const isCaptureState = (header: CacheHeader) =>
+  header.scope === 'recording_recovery' && header.objectId.startsWith('["capture-state",');
 export const recordId = (namespace: string, reference: CacheReference) => JSON.stringify([
   namespace, reference.scope, reference.objectId, reference.revision, reference.generation,
 ]);

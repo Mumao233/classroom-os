@@ -3,7 +3,7 @@
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "info": {
     "title": "Classroom OS Web Alpha API",
-    "version": "0.6.0",
+    "version": "0.7.0",
     "description": "Classroom OS Web Alpha HTTP 正式契约。服务按实际装配、当前用户授权和费用策略开放。私有响应使用 no-store。"
   },
   "servers": [
@@ -2299,7 +2299,7 @@
         "tags": [
           "me"
         ],
-        "description": "Online reauthentication and active device/key-epoch checks. TLS no-store response; key held in page memory only. Feature disabled until PR-05a security POC approval. Secret-bearing response is never stored in operation_receipts. Recheck identity, authorization, epochs and expiry before reissuing; never replay old key/cookie/ticket.",
+        "description": "Online reauthentication and active device/key-epoch checks. TLS no-store response; key held in page memory only. Feature disabled until PR-05a security POC approval. Secret-bearing response is never stored in operation_receipts. Recheck identity, authorization, epochs and expiry before reissuing; never replay old key/cookie/ticket. Recording keys require separate consent for this class and capture epoch. Only the encrypt capability may continue beyond 30 minutes, bounded by the active capture lease.",
         "responses": {
           "200": {
             "description": "Success",
@@ -2376,7 +2376,7 @@
         "tags": [
           "me"
         ],
-        "description": "The current trusted device reports how many unsynced items it holds under its own current drafts or recording key. Advisory: used only to avoid reminders about empty keys. It never shortens or extends retention.",
+        "description": "The current device reports how many unsynced items it holds under its own current trusted drafts or consented recording key. Advisory: used only to avoid reminders about empty keys. It never shortens or extends retention.",
         "responses": {
           "200": {
             "description": "Success",
@@ -4823,6 +4823,182 @@
             }
           }
         }
+      }
+    },
+    "/class-sessions/{class_session_id}/capture/recording-export": {
+      "get": {
+        "operationId": "checkRecordingExport",
+        "summary": "Revalidate a local recording immediately before export",
+        "tags": [
+          "class-sessions"
+        ],
+        "description": "Read-only check for exactly one ended or expired-lease capture epoch. Requires current classroom and audio access, the original per-epoch opt-in and valid consents, an active recording key on its source device or an unexpired historical key release in the requesting session, and an unexpired local recovery window. Cloud audio expiry alone permits this check. No key, upload or ASR authority is issued. The browser must still enforce its local read window and revocation state. Missing, malformed, repeated or unexpected query parameters fail validation.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordingExportCheck"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Typed failure; no private content in error messages.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "VALIDATION_FAILED. Supply exactly one valid capture_epoch_id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CONSENT_REQUIRED or FORBIDDEN. Consent, key or session-bound release unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NOT_FOUND. Unknown or inaccessible classroom or epoch.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "LEASE_CONFLICT. Recording is still active or paused.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "GONE. Classroom or audio deleted, or the local recording recovery period expired.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "SERVICE_DISABLED or STORAGE_UNAVAILABLE. Recovery is disabled or cannot be checked safely.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "class_session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "capture_epoch_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
       }
     },
     "/class-sessions/{class_session_id}/audio-manifest": {
@@ -10735,7 +10911,7 @@
             "maxLength": 64
           },
           "contract_version": {
-            "const": "0.6.0"
+            "const": "0.7.0"
           },
           "server_time": {
             "type": "string",
@@ -11671,6 +11847,9 @@
                 "type": "null"
               }
             ]
+          },
+          "capture_epoch_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
           }
         },
         "required": [
@@ -11679,7 +11858,40 @@
           "scope",
           "class_session_id"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "if": {
+          "properties": {
+            "scope": {
+              "const": "recording_recovery"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "capture_epoch_id"
+          ],
+          "properties": {
+            "class_session_id": {
+              "$ref": "#/components/schemas/CanonicalUuidV4"
+            }
+          }
+        },
+        "else": {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "capture_epoch_id"
+                ]
+              }
+            ]
+          },
+          "properties": {
+            "class_session_id": {
+              "type": "null"
+            }
+          }
+        }
       },
       "CacheUnlockResult": {
         "type": "object",
@@ -11711,6 +11923,21 @@
           "cache_policy_revision": {
             "type": "string",
             "maxLength": 64
+          },
+          "capture_epoch_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
+          },
+          "recording_destroy_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Server deadline for this recording. Null while the epoch is active. The read grant never exceeds the deadline."
           }
         },
         "required": [
@@ -11721,7 +11948,36 @@
           "scope",
           "cache_policy_revision"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "if": {
+          "properties": {
+            "scope": {
+              "const": "recording_recovery"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "capture_epoch_id",
+            "recording_destroy_at"
+          ]
+        },
+        "else": {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "capture_epoch_id"
+                ]
+              },
+              {
+                "required": [
+                  "recording_destroy_at"
+                ]
+              }
+            ]
+          }
+        }
       },
       "Semester": {
         "type": "object",
@@ -12638,6 +12894,11 @@
                 "type": "null"
               }
             ]
+          },
+          "persistent_recovery": {
+            "type": "boolean",
+            "default": false,
+            "description": "本次采集额外选择加密保留未上传音频。仅在 persistent_recovery 开启时可选，与设备信任无关。"
           }
         },
         "required": [
@@ -12956,6 +13217,29 @@
           "durable_at",
           "asr_submission",
           "receipt_id"
+        ],
+        "additionalProperties": false
+      },
+      "RecordingExportCheck": {
+        "type": "object",
+        "properties": {
+          "class_session_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "capture_epoch_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
+          },
+          "recording_destroy_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Server deadline for the recording key. This check does not extend the deadline or renew the local 30-minute read window."
+          }
+        },
+        "required": [
+          "class_session_id",
+          "capture_epoch_id",
+          "recording_destroy_at"
         ],
         "additionalProperties": false
       },
@@ -19738,7 +20022,7 @@
           "destroy_at": {
             "type": "string",
             "format": "date-time",
-            "description": "The server destroys the wrapped key no later than this (180 days after superseded_at). Ciphertext left on the device can then never be read."
+            "description": "Latest server destruction deadline. Drafts expire 180 days after supersession. Recordings expire 7 days after capture stops or its lease expires, independent of login."
           },
           "reported_pending": {
             "anyOf": [
@@ -19755,6 +20039,9 @@
           "requires_new_login": {
             "type": "boolean",
             "description": "This session was established before superseded_at. Recovery needs a complete new login first."
+          },
+          "capture_epoch_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
           }
         },
         "required": [
@@ -19772,7 +20059,40 @@
           "requires_new_login"
         ],
         "additionalProperties": false,
-        "description": "Metadata of a historical wrapped key. Never key material, draft titles or content. reported_pending is the last advisory count sent by the source device (null: never reported); it only affects reminders, never destruction."
+        "description": "Metadata of a historical wrapped key. Never key material, draft titles or content. reported_pending is the last advisory count sent by the source device (null: never reported); it only affects reminders, never destruction.",
+        "if": {
+          "properties": {
+            "scope": {
+              "const": "recording_recovery"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "capture_epoch_id"
+          ],
+          "properties": {
+            "class_session_id": {
+              "$ref": "#/components/schemas/CanonicalUuidV4"
+            }
+          }
+        },
+        "else": {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "capture_epoch_id"
+                ]
+              }
+            ]
+          },
+          "properties": {
+            "class_session_id": {
+              "type": "null"
+            }
+          }
+        }
       },
       "RecoverableCacheKeyPage": {
         "type": "object",
@@ -19834,6 +20154,9 @@
           },
           "recovery_confirmed": {
             "const": true
+          },
+          "capture_epoch_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
           }
         },
         "required": [
@@ -19846,7 +20169,40 @@
           "recovery_confirmed"
         ],
         "additionalProperties": false,
-        "description": "device_id and key_epoch are the current device; source_device_id, key_id, scope and class_session_id name the historical key exactly as listed. recovery_confirmed records the explicit confirmation and is part of the bound body."
+        "description": "device_id and key_epoch are the current device; source_device_id, key_id, scope and class_session_id name the historical key exactly as listed. recovery_confirmed records the explicit confirmation and is part of the bound body. For recordings, capture_epoch_id must also match.",
+        "if": {
+          "properties": {
+            "scope": {
+              "const": "recording_recovery"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "capture_epoch_id"
+          ],
+          "properties": {
+            "class_session_id": {
+              "$ref": "#/components/schemas/CanonicalUuidV4"
+            }
+          }
+        },
+        "else": {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "capture_epoch_id"
+                ]
+              }
+            ]
+          },
+          "properties": {
+            "class_session_id": {
+              "type": "null"
+            }
+          }
+        }
       },
       "CacheRecoverResult": {
         "type": "object",
@@ -19880,6 +20236,21 @@
           "key_version": {
             "type": "integer",
             "minimum": 1
+          },
+          "capture_epoch_id": {
+            "$ref": "#/components/schemas/CanonicalUuidV4"
+          },
+          "recording_destroy_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Server deadline for this recording. Null while the epoch is active. The read grant never exceeds the deadline."
           }
         },
         "required": [
@@ -19893,7 +20264,36 @@
           "key_version"
         ],
         "additionalProperties": false,
-        "description": "Historical key for reading only: at most 30 minutes, bounded by the session. Clients import it without the encrypt usage and never store it."
+        "description": "Historical key for reading only: at most 30 minutes, bounded by the session. Clients import it without the encrypt usage and never store it.",
+        "if": {
+          "properties": {
+            "scope": {
+              "const": "recording_recovery"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "capture_epoch_id",
+            "recording_destroy_at"
+          ]
+        },
+        "else": {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "capture_epoch_id"
+                ]
+              },
+              {
+                "required": [
+                  "recording_destroy_at"
+                ]
+              }
+            ]
+          }
+        }
       },
       "CacheKeyResolution": {
         "type": "object",

@@ -164,7 +164,8 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
     {unsaved && <p role="alert">合并稿尚未写入本地，退出可能丢失。请重新检查以重试保存。</p>}
     {drafts && local && <p>本次登录有 {drafts.current} 条未同步草稿。{unlocked ? '已解锁。' : '草稿已锁定。'}</p>}
     {!!drafts?.historical && <p>上次登录还留下 {drafts.historical} 条草稿。要同步、导出或放弃这些内容，请取消操作，在“上次登录留下的内容”中单独验证。</p>}
-    {!!drafts?.recordings && <p>另有 {drafts.recordings} 条录音缓存记录。本次操作不会清除录音缓存，当前版本无法取回。</p>}
+    {!!drafts?.recordings && <p>本浏览器还有 {drafts.recordings} 个加密录音片段未确认上传。请取消操作，在“待上传录音”里补传、导出或放弃。
+      {deleting ? '注销后将永久无法解密。' : '退出会锁定录音。请在停止采集或租约失效后 7 天内登录此浏览器处理。'}</p>}
     {page?.elsewhere && <p role="alert">另一个标签页还有未保存的编辑或录音任务，请先回到该页处理。</p>}
     {!!page?.edits && <p role="alert">本页有 {page.edits} 份未保存的编辑。请取消操作，回到个人稿或提问框保存或复制内容。这些编辑只在本页内存中，不会随加密草稿同步、导出或恢复。</p>}
     {audio?.unsafe && <p role="alert">{audio.active ? '采集尚未结束，请取消操作并先结束采集。' : '录音上传、停止确认或转写尚未完成。'}
@@ -208,7 +209,8 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
         confirm === 'page' ? '加密草稿将保留在本浏览器中。' :
         deleting && (local || !!drafts?.historical) ? '注销后会清除本账号在此浏览器中本次和过去登录的未同步草稿，无法找回。' :
         local && '继续后会清除本次登录的未同步草稿，无法找回。上次登录留下的草稿仍保留。'}
-        {!!page?.edits && '本页未保存的编辑将丢失。'}{audio?.unsafe && '未上传的录音将丢失。'}确定要{labels[action]}吗？</p>
+        {!!page?.edits && '本页未保存的编辑将丢失。'}{!!audio?.pending && '仅在内存中的未上传录音将丢失。'}
+        {!!drafts?.recordings && !deleting && '加密录音仍会保留在本浏览器。'}确定要{labels[action]}吗？</p>
       <Button variant="danger" disabled={busy} onClick={() => finish(confirm === 'discard')}>{confirm === 'unknown' ? '确认风险并继续' : '确认放弃并继续'}</Button>
     </>}
     <div className={styles.actions}><Button variant="ghost" disabled={busy} onClick={cancel}>取消操作</Button></div>

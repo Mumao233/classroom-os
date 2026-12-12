@@ -21,6 +21,7 @@ export class AuthenticatedCache extends TrustedCache {
   private unsubscribe: () => void;
   private session: S['SessionContext'] | null = null;
   private epochs = new Map<string, number>();
+  private recordingKeyId: string | null = null;
   private checking = false;
   private generation = 0;
   private poll: ReturnType<typeof setInterval> | null = null;
@@ -31,7 +32,7 @@ export class AuthenticatedCache extends TrustedCache {
     this.unsubscribe = auth.subscribeSession(session => {
       const changed = !session || (this.session && (session.session_id !== this.session.session_id
         || session.user.id !== this.session.user.id || session.device_id !== this.session.device_id));
-      if (changed) { this.generation++; this.epochs.clear(); void this.invalidate().catch(() => this.lock()); }
+      if (changed) { this.generation++; this.epochs.clear(); this.recordingKeyId = null; void this.invalidate().catch(() => this.lock()); }
       this.session = session;
       this.bind(session ? { ownerId: session.user.id, deviceId: session.device_id, sessionId: session.session_id } : null);
     });
@@ -41,23 +42,45 @@ export class AuthenticatedCache extends TrustedCache {
     }
   }
 
-  async unlockScope(scope: CacheScope, password: string, mfaCode?: string, classSessionId: string | null = null): Promise<void> {
+  protected override localDeadline(expiresAt: string) {
+    return Date.parse(onLocalClock(expiresAt, this.auth.serverClockOffset?.() ?? null));
+  }
+
+  async unlockScope(scope: CacheScope, password: string, mfaCode?: string, classSessionId: string | null = null, epochId?: string): Promise<void> {
+    if (scope === 'recording_recovery' ? !epochId || !classSessionId : epochId !== undefined) throw new CacheError('INVALID_INPUT');
+    const expected = this.session;
     const session = await this.auth.bootstrap();
     if (!session) throw new CacheError('LOCKED');
+    if (scope === 'recording_recovery' && (session.session_id !== expected?.session_id
+      || session.device_id !== expected.device_id || session.user.id !== expected.user.id)) throw new CacheError('STALE_OPERATION');
     const devices = await this.auth.request<S['TrustedDevicePage']>('/me/devices');
     const device = devices.items.find(value => value.id === session.device_id);
     if (!device || device.revoked_at || (scope !== 'recording_recovery' && !device.trusted)) throw new CacheError('LOCKED');
     if (this.session?.session_id !== session.session_id) throw new CacheError('STALE_OPERATION');
     const generation = this.generation;
-    const body: S['CacheUnlockRequest'] = { device_id: session.device_id, key_epoch: device.key_epoch, scope, class_session_id: classSessionId };
+    const body: S['CacheUnlockRequest'] = { device_id: session.device_id, key_epoch: device.key_epoch, scope, class_session_id: classSessionId,
+      ...(epochId ? { capture_epoch_id: epochId } : {}) };
+    let recordingKeyId: string | null = null;
     await this.unlock(scope, classSessionId, async () => {
       const grant = await this.auth.change('unlockCache', { kind: 'device', id: session.device_id }, body, password, mfaCode, '/me/cache-unlock') as CacheGrant;
-      if (grant.key_epoch !== device.key_epoch) { grant.key_material_b64 = ''; throw new CacheError('INVALID_GRANT'); }
+      if (grant.key_epoch !== device.key_epoch || grant.capture_epoch_id !== epochId) { grant.key_material_b64 = ''; throw new CacheError('INVALID_GRANT'); }
       grant.expires_at = onLocalClock(grant.expires_at, this.auth.serverClockOffset?.() ?? null);
+      if (epochId && grant.recording_destroy_at === null) recordingKeyId = grant.key_id;
       return grant;
-    });
+    }, epochId);
     if (generation !== this.generation || this.session?.session_id !== session.session_id) throw new CacheError('STALE_OPERATION');
     this.epochs.set(scope, device.key_epoch);
+    if (epochId) this.recordingKeyId = recordingKeyId;
+  }
+
+  /** One writer per epoch. Only the final drain can suppress its future reminders. */
+  reportDrained() {
+    const key = this.recordingKeyId, session = this.session;
+    if (!key || !session || !this.auth.holds(session)) return;
+    this.recordingKeyId = null;
+    void this.auth.request('/me/cache-pending', {
+      device_id: session.device_id, key_id: key, pending_items: 0,
+    }).catch(() => undefined);
   }
 
   /** An unreachable server permits only the existing bounded key window. A definitive rejection locks immediately. */
@@ -78,6 +101,7 @@ export class AuthenticatedCache extends TrustedCache {
   }
 
   override close() {
+    this.recordingKeyId = null;
     this.unsubscribe();
     if (this.poll) clearInterval(this.poll);
     window.removeEventListener('online', this.online);

@@ -295,6 +295,8 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     captureCommand: (id: string, action: 'pause' | 'resume', body: S['CaptureCommand'], key?: string) => post<S['CaptureLease']>(`/class-sessions/${segment(id)}/capture/${action}`, body, key),
     authorizeRecovery: (id: string, body: S['RecoveryAuthorization'], key: string) => post<S['RecoveryAuthorizationResult']>(`/class-sessions/${segment(id)}/capture/recovery-authorize`, body, key),
     stopCapture: (id: string, body: S['CaptureStop'], key?: string) => post<S['AudioManifest']>(`/class-sessions/${segment(id)}/capture/stop`, body, key),
+    checkRecordingExport: (id: string, captureEpochId: string, signal?: AbortSignal) =>
+      get<S['RecordingExportCheck']>(`/class-sessions/${segment(id)}/capture/recording-export`, { capture_epoch_id: captureEpochId }, signal),
     /** One capture epoch's manifest (0.3.0: the epoch is required). Without a known epoch, use audioManifests. */
     audioManifest: (id: string, captureEpochId: string, signal?: AbortSignal) => get<S['AudioManifest']>(`/class-sessions/${segment(id)}/audio-manifest`, { capture_epoch_id: captureEpochId }, signal),
     /**

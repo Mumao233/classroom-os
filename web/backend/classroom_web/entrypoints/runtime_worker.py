@@ -108,6 +108,9 @@ def build_groups(config, shared, stack):
                 return False
 
         mail_jobs = [(name, partial(try_mail, name, job)) for name, job in mail_jobs]
+    else:
+        # Turning off key release must not prolong already-issued recording keys.
+        groups.append(([('recording-expiry', partial(admitted, shared.queue.expire_recordings))], 30))
     operator = create_engine(config.database['billing_operator'], hide_parameters=True,
                              pool_size=1, max_overflow=0, pool_pre_ping=True)
     stack.callback(operator.dispose)

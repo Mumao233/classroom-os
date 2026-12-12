@@ -1374,15 +1374,16 @@ describe('INT-7 per-purpose expiry', () => {
 });
 
 describe('INT-hardening offline window deadlines', () => {
-  it('caps drafts and learning at 30 minutes from the request start, whatever the browser clock says', async () => {
+  it('caps all decrypt windows at 30 minutes from the request start, whatever the browser clock says', async () => {
     const { windowDeadlines } = await import('../src/cache/trusted-cache');
     const minute = 60_000, started = 1_000, wall = 10_000_000;
     // The browser clock is an hour behind: the server's 30-minute grant looks like 90 minutes here.
     expect(windowDeadlines('learning', started, wall, wall + 90 * minute)).toEqual({ deadline: started + 30 * minute, wallDeadline: wall + 30 * minute });
     // An earlier server (or session) deadline still wins.
     expect(windowDeadlines('drafts', started, wall, wall + 10 * minute)).toEqual({ deadline: started + 10 * minute, wallDeadline: wall + 10 * minute });
-    // Recording recovery is not an offline unlock window and keeps the server's deadline.
-    expect(windowDeadlines('recording_recovery', started, wall, wall + 90 * minute).deadline).toBe(started + 90 * minute);
+    // D2: only an encrypt-only key can follow the recording lease beyond 30 minutes.
+    expect(windowDeadlines('recording_recovery', started, wall, wall + 90 * minute)).toEqual({ deadline: started + 30 * minute, wallDeadline: wall + 30 * minute });
+    expect(windowDeadlines('recording_recovery', started, wall, wall + 10 * minute)).toEqual({ deadline: started + 10 * minute, wallDeadline: wall + 10 * minute });
   });
 });
 

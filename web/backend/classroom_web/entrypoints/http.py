@@ -109,8 +109,8 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
         raise ValueError('account deletion requires the shared authenticated deletion service')
     parsed=urlsplit(origin)
     if parsed.scheme!='https' or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:raise ValueError('one exact HTTPS origin is required')
-    if contract.get('info', {}).get('version') != '0.6.0':
-        raise ValueError('approved HTTP contract 0.6.0 required')
+    if contract.get('info', {}).get('version') != '0.7.0':
+        raise ValueError('approved HTTP contract 0.7.0 required')
     recovery_paths = {'/me/cache-recover', '/me/cache-recovery', '/me/cache-recovery/{key_id}/resolve', '/me/cache-pending'}
     if cache is not None and cache.allow_recovery and not trust_device:
         raise ValueError('cache recovery requires trust_device')

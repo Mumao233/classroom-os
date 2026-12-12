@@ -1,6 +1,6 @@
 import { ApiClientError, type ApiClient } from '../api/client';
 import { CaptureClient } from '../capture/client';
-import { CaptureError } from '../capture/ports';
+import { CaptureError, type AuthorizeRecording } from '../capture/ports';
 import { captureClock, createCaptureSession, type CaptureSource } from '../capture/session';
 import { createDraftStore } from '../domain/classroom';
 import type { ClassroomShell, PendingCommand, PendingStop } from '../features/classroom';
@@ -13,6 +13,8 @@ const REQUEST_TIMEOUT_MS = 15_000;
 export type LiveClassroom = ClassroomShell & {
   /** Metadata only, including earlier classrooms with unconfirmed audio in this page. */
   exitAudio(): { active: boolean; pending: number; unsafe: boolean; fingerprint: string };
+  /** Another tab cannot take over a queue while this page still owns its retries. */
+  hasPendingAudio(): boolean;
   /** A subtitle the server sent on this account's event stream. */
   applyTranscript(event: TranscriptPartial | TranscriptFinal): void;
   /** The class was deleted or access to it ended: stop, send nothing more and forget what was shown. */
@@ -35,6 +37,7 @@ export function createLiveClassroom(options: {
   api: () => ApiClient;
   transport: typeof fetch;
   openSource: CaptureSource;
+  recording?: AuthorizeRecording;
   /** Reads the class again after a capture request was told that it is gone: whether it still exists. */
   readClass: (classId: string) => Promise<boolean>;
   notice?: string;
@@ -59,6 +62,14 @@ export function createLiveClassroom(options: {
       read: streamId => coded(api().asrStream(streamId)),
     },
     openSource: options.openSource,
+    recording: options.recording,
+    // Bind the encrypted header to parent tombstones as well as the classroom itself.
+    recordingAncestry: async (classId, signal) => {
+      const classroom = await api().classSession(classId, signal);
+      const course = await api().course(classroom.course_id, signal);
+      if (classroom.id !== classId || course.id !== classroom.course_id || !course.semester_id) throw new CaptureError('SCOPE_MISMATCH');
+      return { classSessionId: classId, courseId: course.id, semesterId: course.semester_id };
+    },
     onGone: classId => { void options.readClass(classId).then(exists => { if (exists) session.readable(classId); }); },
     pendingCommandTime: classId => commands.values.get(classId)?.body.client_monotonic_ms ?? null,
   });
@@ -71,7 +82,8 @@ export function createLiveClassroom(options: {
   };
   const exitAudio = () => {
     const active = session.active();
-    const pending = session.pendingChunks();
+    // Encrypted chunks are counted separately in the account's locked inventory.
+    const pending = session.memoryPendingChunks();
     const unsafe = active || pending > 0 || session.flushing() || session.transcriptionWaiting() || stops.values.size > 0 || commands.values.size > 0;
     // A new chunk can replace a confirmed one without changing the total. Recheck the capture revision too.
     return { active, pending, unsafe, fingerprint: unsafe ? [session.version(), pending, stops.values.size, commands.values.size].join(':') : '' };
@@ -86,9 +98,10 @@ export function createLiveClassroom(options: {
         const state = session.snapshot();
         return state && { classId: state.classId, captureEpochId: state.captureEpochId, fenceToken: state.fenceToken, active: state.active,
           flows: { capture: state.capture, upload: state.upload, asr: state.asr, ai: 'idle', sync: 'synced' },
-          leaseLost: state.leaseLost, classroomRevoked: state.classroomRevoked, consentWithdrawn: state.consentWithdrawn, lastSeq: state.lastSeq, lastSample: state.lastSample };
+          leaseLost: state.leaseLost, classroomRevoked: state.classroomRevoked, consentWithdrawn: state.consentWithdrawn,
+          localRecording: state.localRecording, lastSeq: state.lastSeq, lastSample: state.lastSample };
       },
-      start: (classId, lease, consent) => session.start(classId, lease, consent.asr),
+      start: (classId, lease, consent) => session.start(classId, lease, consent.asr, consent.localRecording),
       pause: () => session.pause(),
       settled: () => session.settled(),
       resume: lease => session.resume(lease),
@@ -96,6 +109,7 @@ export function createLiveClassroom(options: {
       stopLocal: () => session.stop(),
       durableSeqs: (_classId, epochId) => session.durableSeqs(epochId),
       pendingChunks: classId => session.pendingChunks(classId),
+      takeRecording: session.takeRecording,
       liveSegments: transcript.of,
       transcription: { waiting: classId => session.transcriptionWaiting(classId), recovered: classId => session.recoveredChunks(classId), submitRecovered: classId => session.submitRecovered(classId),
         blocked: classId => session.transcriptionBlocked(classId), retry: (classId, reason) => session.retryTranscription(classId, reason) },
@@ -103,6 +117,7 @@ export function createLiveClassroom(options: {
     pendingStops: stops,
     pendingCommands: commands,
     exitAudio,
+    hasPendingAudio: () => session.pendingChunks() > 0,
     unsafeToLeave: () => session.active() || exitAudio().unsafe,
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     version: () => changes,

@@ -88,6 +88,9 @@ class CacheKeyService:
     def release(self, context, body, operation_key, *, recovery=False):
         principal = self._principal(context, write=True, recovery=recovery)
         required = {"device_id", "key_epoch", "scope", "class_session_id"}
+        recording = isinstance(body, dict) and body.get("scope") == "recording_recovery"
+        if recording:
+            required.add("capture_epoch_id")
         if recovery:
             required.update(("key_id", "source_device_id", "recovery_confirmed"))
         if not isinstance(body, dict) or set(body) != required:
@@ -100,6 +103,10 @@ class CacheKeyService:
                 or not isinstance(body["scope"], str) or body["scope"] not in SCOPES):
             raise AuthRejected("VALIDATION_FAILED", 422)
         canonical_uuid(operation_key)
+        epoch = canonical_uuid(body["capture_epoch_id"]) if recording else None
+        classroom = canonical_uuid(body["class_session_id"]) if body["class_session_id"] is not None else None
+        if recording != (classroom is not None):
+            raise AuthRejected("VALIDATION_FAILED", 422)
         if recovery:
             canonical_uuid(body["key_id"])
             canonical_uuid(body["source_device_id"])
@@ -111,32 +118,44 @@ class CacheKeyService:
         authorization = dict(body, purpose=purpose, operation_key=operation_key,
                              reauth_hash=proof["reauth_hash"], commitment=proof["commitment"])
         with self.repository.transaction(principal) as tx:
+            deadline = None
+            allow_create = True
+            if recording:
+                tx.catalog.readable_class_session(classroom, share=False)
+                if not self.recovery_enabled or self.recording_authorizer is None:
+                    raise AuthRejected("SERVICE_DISABLED", 503)
+                source = canonical_uuid(body["source_device_id"]) if recovery else principal.device_id
+                deadline, allow_create = self.recording_authorizer.authorize(tx, principal, classroom, epoch, source)
             grant = self.repository.call(tx.connection, "recover" if recovery else "unlock", principal, authorization)
             expires = datetime.fromisoformat(grant["expires_at"].replace("Z", "+00:00"))
             if recovery:
                 row = self.repository.historical(tx.connection, principal.user_id, body["key_id"])
-                if row["class_session_id"] is not None:
-                    tx.catalog.readable_class_session(row["class_session_id"], share=False)
                 self._check_release(tx.connection, row, expires, recovery=True)
             else:
-                classroom = canonical_uuid(body["class_session_id"]) if body["class_session_id"] is not None else None
-                if (body["scope"] == "recording_recovery") != (classroom is not None):
-                    raise AuthRejected("VALIDATION_FAILED", 422)
-                if classroom is not None:
-                    tx.catalog.readable_class_session(classroom, share=False)
-                    if self.recording_authorizer is None:
-                        raise AuthRejected("SERVICE_DISABLED", 503)
-                    self.recording_authorizer.authorize(tx.connection, principal, classroom)
                 metadata = dict(id=uuid4(), owner_id=principal.user_id, device_id=principal.device_id,
-                                purpose=SCOPES[body["scope"]], class_session_id=classroom, key_version=body["key_epoch"])
-                row = self.repository.get_or_create(tx.connection, metadata, self.crypto)
+                                purpose=SCOPES[body["scope"]], class_session_id=classroom,
+                                capture_epoch_id=epoch, key_version=body["key_epoch"])
+                row = self.repository.get_or_create(tx.connection, metadata, self.crypto, allow_create=allow_create)
+                if recording and row["destroyed_at"] is not None:
+                    raise AuthRejected("GONE", 410)
                 if row["revoked_at"] is not None or row["superseded_at"] is not None or row["wrapped_dek"] is None:
                     raise AuthRejected("FORBIDDEN", 403)
+            if recording:
+                if row["capture_epoch_id"] != epoch or row["device_id"] != source:
+                    raise AuthRejected("NOT_FOUND", 404)
+                if row["destroy_at"] is not None:
+                    deadline = min(deadline or row["destroy_at"], row["destroy_at"])
+                if deadline is not None:
+                    expires = min(expires, deadline)
             material = self.crypto.unwrap(row)
+            if deadline is not None and tx.connection.scalar(sa.text("SELECT clock_timestamp()")) >= deadline:
+                raise AuthRejected("GONE", 410)
             self._check_release(tx.connection, row, expires, recovery=recovery)
             response = dict(key_id=str(row["id"]), key_epoch=body["key_epoch"], key_material_b64=material,
                             expires_at=expires.isoformat(), scope=body["scope"],
                             cache_policy_revision=grant["policy_revision"])
+            if recording:
+                response.update(capture_epoch_id=str(epoch), recording_destroy_at=deadline.isoformat() if deadline else None)
             if recovery:
                 response.update(source_device_id=str(row["device_id"]), key_version=row["key_version"])
         # A failed or uncertain commit never releases the key to the caller.

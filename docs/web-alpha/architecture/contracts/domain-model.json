@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
-  "contract_version": "0.6.0",
-  "status": "Web Alpha HTTP 0.6.0 逻辑模型。课堂语言独立存储由 INT-2 迁移，手动解释和显式重试由 INT-5 实现。",
+  "contract_version": "0.7.0",
+  "status": "Web Alpha HTTP 0.7.0 逻辑模型。课堂语言独立存储由 INT-2 迁移，手动解释和显式重试由 INT-5 实现。",
   "database": "PostgreSQL 17 target; patch/driver lock and actual validation in PR-02",
   "runtime": "Python 3.12 target; independent Web dependency environment",
   "id_strategy": "UUIDv4; no semantic IDs or course-name keys",
@@ -927,6 +927,11 @@
           "nullable": true
         },
         {
+          "name": "capture_epoch_id",
+          "type": "uuid",
+          "nullable": true
+        },
+        {
           "name": "wrapped_dek",
           "type": "bytea",
           "nullable": true
@@ -1000,6 +1005,7 @@
           "device_id",
           "purpose",
           "class_session_id",
+          "capture_epoch_id",
           "key_version"
         ]
       ],
@@ -1043,6 +1049,24 @@
             ]
           },
           "on_delete": "RESTRICT"
+        },
+        {
+          "columns": [
+            "owner_id",
+            "device_id",
+            "class_session_id",
+            "capture_epoch_id"
+          ],
+          "references": {
+            "table": "capture_epochs",
+            "columns": [
+              "owner_id",
+              "device_id",
+              "class_session_id",
+              "id"
+            ]
+          },
+          "on_delete": "RESTRICT"
         }
       ],
       "indexes": [
@@ -1059,21 +1083,27 @@
           "owner_id",
           "device_id",
           "id"
+        ],
+        [
+          "destroy_at",
+          "owner_id",
+          "capture_epoch_id"
         ]
       ],
       "checks": [
         "purpose IN ('learning','draft','recording')",
         "(purpose = 'recording') = (class_session_id IS NOT NULL)",
         "(wrapped_dek IS NULL) = (destroyed_at IS NOT NULL); a live envelope has 61 bytes",
-        "(superseded_at IS NULL) = (destroy_at IS NULL); destroy_at <= superseded_at + 4320 hours",
+        "Non-recording keys only: (superseded_at IS NULL) = (destroy_at IS NULL), destroy_at <= superseded_at + 4320 hours",
         "(resolved_at IS NULL) = (resolution_outcome IS NULL); resolution requires supersession",
         "resolution_outcome IN ('synced','exported','abandoned')",
         "(reported_at IS NULL) = (reported_pending IS NULL); reported_pending BETWEEN 0 AND 100000",
-        "last_reminder_day IN (0,30,60,90,120,150,173,179)"
+        "last_reminder_day IN (0,30,60,90,120,150,173,179)",
+        "For live envelopes: (purpose = 'recording') = (capture_epoch_id IS NOT NULL)"
       ],
       "transactional_invariants": [
         "partial UNIQUE(owner_id,device_id,purpose,key_version) WHERE class_session_id IS NULL",
-        "The last source session end fixes superseded_at. The 180-day deadline may only move earlier after resolution.",
+        "Last source session end fixes superseded_at. Draft retention is at most 180 days after supersession. Recording retention ends 168 hours after capture stops or its lease lapses, even for an active session.",
         "Erasure destroys all wrapped keys. Learning keys retire on supersession. A destroyed key retains its metadata permanently without an envelope.",
         "Recovery consumes a fresh body-bound proof under lock and records the releasing session. Explicitly revoked envelopes cannot be released. KEK rewrap uses compare-and-swap.",
         "Partial indexes cover historical deadlines, live KEK versions and undestroyed source devices."
@@ -1105,6 +1135,11 @@
           "type": "timestamptz",
           "nullable": false,
           "default": "clock_timestamp()"
+        },
+        {
+          "name": "expires_at",
+          "type": "timestamptz",
+          "nullable": true
         }
       ],
       "primary_key": [
@@ -2139,6 +2174,12 @@
           "name": "status",
           "type": "text",
           "nullable": false
+        },
+        {
+          "name": "persistent_recovery",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false"
         }
       ],
       "primary_key": [
@@ -2147,6 +2188,12 @@
       "unique_keys": [
         [
           "owner_id",
+          "id"
+        ],
+        [
+          "owner_id",
+          "device_id",
+          "class_session_id",
           "id"
         ]
       ],

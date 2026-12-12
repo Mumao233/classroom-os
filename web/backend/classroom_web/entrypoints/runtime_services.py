@@ -116,7 +116,8 @@ def build_shared(config: RuntimeConfig, stack: ExitStack, auth=None) -> SharedSe
         if not deletion.ready:
             raise ConfigurationError('deletion admission is closed after ledger verification')
     flags = config.features
-    capture = CaptureService(auth=auth, database=db, store=store, deletion=deletion, enabled=flags.capture)
+    capture = CaptureService(auth=auth, database=db, store=store, deletion=deletion, enabled=flags.capture,
+                             persistent_recovery=flags.cache_recovery)
     asr = AsrService(capture, enabled=flags.asr, price_id=config.prices['asr'])
     filetrans = FiletransService(capture, enabled=flags.filetrans, price_id=config.prices['filetrans'],
                                  lifecycle=lifecycle)

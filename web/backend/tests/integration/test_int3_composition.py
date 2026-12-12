@@ -59,17 +59,18 @@ def admin(runtime):
         yield client
 
 
-@pytest.mark.parametrize(('off', 'asr', 'ai', 'trust', 'cache_policy'), [
-    ((), True, True, True, True), (('billing',), False, False, True, True),
-    (('asr_streaming',), True, True, True, False),
-    (('asr_streaming', 'asr_filetrans'), False, True, False, True),
-    (('ai_interaction', 'ai_summary'), True, False, False, False)])
-def test_meta_offers_only_what_the_operator_allows_now(runtime, off, asr, ai, trust, cache_policy):
+@pytest.mark.parametrize(('off', 'asr', 'ai', 'trust', 'cache_policy', 'capture_policy'), [
+    ((), True, True, True, True, True), (('billing',), False, False, True, True, True),
+    (('asr_streaming',), True, True, True, False, True),
+    (('asr_streaming', 'asr_filetrans'), False, True, False, True, True),
+    (('ai_interaction', 'ai_summary'), True, False, False, False, False),
+    ((), True, True, True, True, False)])
+def test_meta_offers_only_what_the_operator_allows_now(runtime, off, asr, ai, trust, cache_policy, capture_policy):
     flags = {name: name not in off for name in
              ('registration', 'billing', 'asr_streaming', 'asr_filetrans', 'ai_interaction', 'ai_summary')}
     replies = iter(['synthetic', {'flags': flags}])
     connection = SimpleNamespace(scalar=lambda statement: next(replies),
-        execute=lambda statement: SimpleNamespace(one=lambda: (cache_policy, cache_policy)))
+        execute=lambda statement: SimpleNamespace(one=lambda: (cache_policy, cache_policy, capture_policy)))
     shared = SimpleNamespace(database=SimpleNamespace(_runtime_connection=lambda: nullcontext(connection)),
                              media=SimpleNamespace(policy=SimpleNamespace(max_bytes=1)))
     config = replace(runtime, features=replace(runtime.features, trust_device=trust, cache_recovery=trust))
@@ -77,6 +78,7 @@ def test_meta_offers_only_what_the_operator_allows_now(runtime, off, asr, ai, tr
     assert (features['asr'], features['ai']) == (asr, ai)
     assert features['trusted_cache'] is (trust and cache_policy)
     assert features['cache_recovery'] is (trust and cache_policy)
+    assert features['persistent_recovery'] is (trust and cache_policy and runtime.features.capture and capture_policy)
 
 
 def test_a_configured_consent_text_must_be_the_one_the_database_shows(runtime):
@@ -263,9 +265,10 @@ def test_catalog_and_classroom_routes_serve_the_deployed_configuration(runtime, 
     marker = 'INT3 ' + uuid4().hex
     with httpx.Client(base_url=runtime.origin, verify=tls, trust_env=False, timeout=15) as student:
         meta = student.get(PREFIX + '/meta').json()
-        assert meta['schema_revision'] == '0026_int7b_cache_recovery'
+        assert meta['schema_revision'] == '0027_int7b_recording'
         assert meta['minimum_client_build'] == runtime.minimum_client_build
-        assert meta['features'] == dict(registration=True, asr=True, ai=True, persistent_recovery=False,
+        assert meta['features'] == dict(registration=True, asr=True, ai=True,
+                                        persistent_recovery=history and runtime.features.capture,
                                         trusted_cache=trusted_cache_enabled, cache_recovery=history)
         assert meta['limits'] == dict(max_upload_bytes=16_000_000, max_archive_entries=PackageLimits().files, max_audio_chunk_bytes=32_000,
                                       capture_lease_seconds=30, heartbeat_seconds=None)

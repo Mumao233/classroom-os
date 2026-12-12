@@ -38,6 +38,20 @@ class PgCaptureRepository(PgMediaRepository):
     def lease(self):
         return self.execute('SELECT * FROM capture_leases WHERE owner_id=:owner FOR UPDATE').mappings().one_or_none()
 
+    def recording_end(self, epoch):
+        # The owner capture lock covers this read. An expired lease counts at
+        # its exact expiry, even if no request or worker observed it then.
+        lease = self.lease()
+        ended = epoch['wall_ended_at']
+        if lease and lease['capture_epoch_id'] == epoch['id']:
+            end = min(lease['expires_at'], lease['released_at'] or lease['expires_at'])
+            if ended is None and end > self.now():
+                return None
+            return min(end, ended or end)
+        if ended is None:
+            raise AuthRejected('GONE', 410)
+        return ended
+
     def lock_new_capture_enabled(self):
         # Standalone PR-05b uses capture_policy alone. An installed billing schema
         # must supply the scalar reader; never treat an incomplete upgrade as open.
@@ -102,7 +116,8 @@ class PgCaptureRepository(PgMediaRepository):
             cursor = f'{payload}.{self._manifest_signature(classroom, payload)}'
         return [row['id'] for row in rows], cursor
 
-    def epoch(self, epoch_id, classroom):
+    def epoch_metadata(self, epoch_id, classroom):
+        """Locked identity and consent references. This grants no cloud media access."""
         row = self.execute("""SELECT e.*,s.hard_expire_at,s.retention_policy_version,s.manifest_sha256,
             s.microphone_consent_id,s.recovery_consent_id,s.asr_consent_id,
             s.last_local_seq,s.last_sample,s.last_monotonic_ms
@@ -111,6 +126,10 @@ class PgCaptureRepository(PgMediaRepository):
             FOR UPDATE OF e,s""", id=epoch_id, classroom=classroom).mappings().one_or_none()
         if row is None:
             raise AuthRejected('NOT_FOUND', 404)
+        return row
+
+    def epoch(self, epoch_id, classroom):
+        row = self.epoch_metadata(epoch_id, classroom)
         if row['hard_expire_at'] <= self.now():
             raise AuthRejected('GONE', 410)
         return row

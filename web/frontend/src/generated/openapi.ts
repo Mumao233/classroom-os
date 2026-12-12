@@ -598,7 +598,7 @@ export interface paths {
         put?: never;
         /**
          * unlockCache
-         * @description Online reauthentication and active device/key-epoch checks. TLS no-store response; key held in page memory only. Feature disabled until PR-05a security POC approval. Secret-bearing response is never stored in operation_receipts. Recheck identity, authorization, epochs and expiry before reissuing; never replay old key/cookie/ticket.
+         * @description Online reauthentication and active device/key-epoch checks. TLS no-store response; key held in page memory only. Feature disabled until PR-05a security POC approval. Secret-bearing response is never stored in operation_receipts. Recheck identity, authorization, epochs and expiry before reissuing; never replay old key/cookie/ticket. Recording keys require separate consent for this class and capture epoch. Only the encrypt capability may continue beyond 30 minutes, bounded by the active capture lease.
          */
         post: operations["unlockCache"];
         delete?: never;
@@ -618,7 +618,7 @@ export interface paths {
         put?: never;
         /**
          * reportCachePending
-         * @description The current trusted device reports how many unsynced items it holds under its own current drafts or recording key. Advisory: used only to avoid reminders about empty keys. It never shortens or extends retention.
+         * @description The current device reports how many unsynced items it holds under its own current trusted drafts or consented recording key. Advisory: used only to avoid reminders about empty keys. It never shortens or extends retention.
          */
         post: operations["reportCachePending"];
         delete?: never;
@@ -1169,6 +1169,26 @@ export interface paths {
          * @description Resource ownership, tombstones and active account checked on the server. See 04-CONTRACTS-FLOWS.md for transaction semantics.
          */
         post: operations["authorizeRecovery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/class-sessions/{class_session_id}/capture/recording-export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Revalidate a local recording immediately before export
+         * @description Read-only check for exactly one ended or expired-lease capture epoch. Requires current classroom and audio access, the original per-epoch opt-in and valid consents, an active recording key on its source device or an unexpired historical key release in the requesting session, and an unexpired local recovery window. Cloud audio expiry alone permits this check. No key, upload or ASR authority is issued. The browser must still enforce its local read window and revocation state. Missing, malformed, repeated or unexpected query parameters fail validation.
+         */
+        get: operations["checkRecordingExport"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2601,7 +2621,7 @@ export interface components {
             schema_revision: string;
             minimum_client_build: string;
             /** @constant */
-            contract_version: "0.6.0";
+            contract_version: "0.7.0";
             /** Format: date-time */
             server_time: string;
             features: {
@@ -2840,6 +2860,7 @@ export interface components {
             /** @enum {string} */
             scope: "learning" | "drafts" | "recording_recovery";
             class_session_id: string | null;
+            capture_epoch_id?: components["schemas"]["CanonicalUuidV4"];
         };
         CacheUnlockResult: {
             /** Format: uuid */
@@ -2851,6 +2872,9 @@ export interface components {
             /** @enum {string} */
             scope: "learning" | "drafts" | "recording_recovery";
             cache_policy_revision: string;
+            capture_epoch_id?: components["schemas"]["CanonicalUuidV4"];
+            /** @description Server deadline for this recording. Null while the epoch is active. The read grant never exceeds the deadline. */
+            recording_destroy_at?: string | null;
         };
         Semester: {
             /** Format: uuid */
@@ -3061,6 +3085,11 @@ export interface components {
             asr_consent_version: string;
             confirm_takeover: boolean;
             expected_lease_id?: string | null;
+            /**
+             * @description 本次采集额外选择加密保留未上传音频。仅在 persistent_recovery 开启时可选，与设备信任无关。
+             * @default false
+             */
+            persistent_recovery?: boolean;
         };
         CaptureLease: {
             /** Format: uuid */
@@ -3142,6 +3171,16 @@ export interface components {
             asr_submission: "not_submitted" | "submitted" | "unknown" | "completed";
             /** Format: uuid */
             receipt_id: string;
+        };
+        RecordingExportCheck: {
+            /** Format: uuid */
+            class_session_id: string;
+            capture_epoch_id: components["schemas"]["CanonicalUuidV4"];
+            /**
+             * Format: date-time
+             * @description Server deadline for the recording key. This check does not extend the deadline or renew the local 30-minute read window.
+             */
+            recording_destroy_at: string;
         };
         AudioManifest: {
             /** Format: uuid */
@@ -4669,18 +4708,19 @@ export interface components {
             superseded_at: string;
             /**
              * Format: date-time
-             * @description The server destroys the wrapped key no later than this (180 days after superseded_at). Ciphertext left on the device can then never be read.
+             * @description Latest server destruction deadline. Drafts expire 180 days after supersession. Recordings expire 7 days after capture stops or its lease expires, independent of login.
              */
             destroy_at: string;
             reported_pending: number | null;
             /** @description This session was established before superseded_at. Recovery needs a complete new login first. */
             requires_new_login: boolean;
+            capture_epoch_id?: components["schemas"]["CanonicalUuidV4"];
         };
         RecoverableCacheKeyPage: {
             items: components["schemas"]["RecoverableCacheKey"][];
             next_cursor: string | null;
         };
-        /** @description device_id and key_epoch are the current device; source_device_id, key_id, scope and class_session_id name the historical key exactly as listed. recovery_confirmed records the explicit confirmation and is part of the bound body. */
+        /** @description device_id and key_epoch are the current device; source_device_id, key_id, scope and class_session_id name the historical key exactly as listed. recovery_confirmed records the explicit confirmation and is part of the bound body. For recordings, capture_epoch_id must also match. */
         CacheRecoverRequest: {
             device_id: components["schemas"]["CacheDeviceId"];
             key_epoch: number;
@@ -4690,6 +4730,7 @@ export interface components {
             class_session_id: string | null;
             /** @constant */
             recovery_confirmed: true;
+            capture_epoch_id?: components["schemas"]["CanonicalUuidV4"];
         };
         /** @description Historical key for reading only: at most 30 minutes, bounded by the session. Clients import it without the encrypt usage and never store it. */
         CacheRecoverResult: {
@@ -4703,6 +4744,9 @@ export interface components {
             cache_policy_revision: string;
             source_device_id: components["schemas"]["CanonicalUuidV4"];
             key_version: number;
+            capture_epoch_id?: components["schemas"]["CanonicalUuidV4"];
+            /** @description Server deadline for this recording. Null while the epoch is active. The read grant never exceeds the deadline. */
+            recording_destroy_at?: string | null;
         };
         /** @description What the user did with everything left under this key. Sent only after the local ciphertext of this key was handled. */
         CacheKeyResolution: {
@@ -7252,6 +7296,101 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RecoveryAuthorizationResult"];
+                };
+            };
+            /** @description Typed failure; no private content in error messages. */
+            default: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    checkRecordingExport: {
+        parameters: {
+            query: {
+                capture_epoch_id: string;
+            };
+            header?: never;
+            path: {
+                class_session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecordingExportCheck"];
+                };
+            };
+            /** @description CONSENT_REQUIRED or FORBIDDEN. Consent, key or session-bound release unavailable. */
+            403: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description NOT_FOUND. Unknown or inaccessible classroom or epoch. */
+            404: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description LEASE_CONFLICT. Recording is still active or paused. */
+            409: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description GONE. Classroom or audio deleted, or the local recording recovery period expired. */
+            410: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description VALIDATION_FAILED. Supply exactly one valid capture_epoch_id. */
+            422: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description SERVICE_DISABLED or STORAGE_UNAVAILABLE. Recovery is disabled or cannot be checked safely. */
+            503: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
             /** @description Typed failure; no private content in error messages. */

@@ -303,6 +303,9 @@ describe('scenario 5 · one mechanism covers 09b, 10a and 10b projections', () =
     client.setQueryData(key('audio-manifests', 'c1'), page([{ capture_epoch_id: 'e1' }, { capture_epoch_id: 'e2' }]));
     client.setQueryData(key('audio-manifests', 'c2'), page([{ capture_epoch_id: 'e9' }]));
     ledger.revokeAudio('c1', 'e1');
+    expect(ledger.isAudioRevoked('c1', 'e1')).toBe(true);
+    expect(ledger.isAudioRevoked('c1', 'e2')).toBe(false);
+    expect(ledger.isAudioRevoked('c2', 'e1')).toBe(false);
     expect(client.getQueryData(key('audio-manifests', 'c1'))).toBeUndefined();
     expect(client.getQueryState(key('audio-manifests', 'c1'))?.status).toBe('error');
     expect(client.getQueryData(key('audio-manifests', 'c2'))).toBeDefined();

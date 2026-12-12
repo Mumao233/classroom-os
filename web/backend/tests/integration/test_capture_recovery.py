@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from deletion_support import auth, pg, services, deploy, d, new_user, as_user, versions, classroom
 from test_authentication import BASE, login
 from test_deletion_lifecycle import delete
-from classroom_web.application.capture import CaptureService, CaptureRecordingAuthorizer
+from classroom_web.application.capture import CaptureService
 from classroom_web.domain.auth import AuthRejected, BrowserContext
 from classroom_web.entrypoints.http import create_app
 from classroom_web.infrastructure import capture_repository
@@ -422,17 +422,11 @@ def test_deletion_restore_gate_and_audio_revocation_block_all_paths(capture):
     assert error.value.code=='GONE'
 
 
-def test_consent_revocation_blocks_recording_key_and_pending_put(capture):
+def test_consent_revocation_blocks_pending_put(capture):
     m=capture;lease=acquire(m);pending=prepare(m,lease)
-    authorizer=CaptureRecordingAuthorizer(m.capture);principal=m.a.service.principal(m.ctx)
-    with m.pg.db.authorized_transaction(principal) as tx:
-        authorizer.authorize(tx.connection,principal,m.classroom.id)
     with m.pg.admin.begin() as c:
         c.execute(sa.text("UPDATE consent_records SET revoked_at=clock_timestamp() WHERE owner_id=:id AND kind='recovery'"),{'id':m.uid})
     assert put(m,pending).status_code==403
-    with m.pg.db.authorized_transaction(principal) as tx:
-        with pytest.raises(AuthRejected) as error:authorizer.authorize(tx.connection,principal,m.classroom.id)
-        assert error.value.code=='CONSENT_REQUIRED'
 
 
 def test_session_and_device_binding_policy_permissions_and_rls(capture):

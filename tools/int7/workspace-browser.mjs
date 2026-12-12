@@ -6,10 +6,11 @@ import { pathToFileURL } from 'node:url';
 import { offlineSave, lostAnswer } from './workspace-saves.mjs';
 import { draftExpiry, refusal } from './workspace-expiry-refusal.mjs';
 import { recoverySubmit, recoveryExport, sharedExit } from './workspace-recovery.mjs';
+import { recordingCancel, recordingMemory, recordingPeer, recordingRefresh, recordingRelogin, recordingDeleted, recordingExportDeleted } from './workspace-recordings.mjs';
 
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
-const { origin, spki, playwrightModule, email, otherEmail, password, output } = JSON.parse(input);
+const { origin, spki, playwrightModule, email, otherEmail, recorderEmails, password, output } = JSON.parse(input);
 assert.match(origin, /^https:\/\/127\.0\.0\.1:\d+$/);
 const { chromium, request, expect: baseExpect } = await import(pathToFileURL(playwrightModule).href);
 const expect = baseExpect.configure({ timeout: 12_000 });
@@ -169,7 +170,10 @@ async function accountDeletion(run) {
 }
 
 const cases = { offline_save: offlineSave, lost_response: lostAnswer, draft_expiry: draftExpiry, refusal,
-  recovery_submit: recoverySubmit, recovery_export: recoveryExport, shared_exit: sharedExit, account_deletion: accountDeletion };
+  recovery_submit: recoverySubmit, recovery_export: recoveryExport, shared_exit: sharedExit,
+  recording_memory: recordingMemory, recording_refresh: recordingRefresh, recording_relogin: recordingRelogin,
+  recording_deleted: recordingDeleted, recording_cancel: recordingCancel, recording_export_deleted: recordingExportDeleted, recording_peer: recordingPeer,
+  account_deletion: accountDeletion };
 const report = { passed: false, scenarios: {}, details: {} };
 const saveReport = () => writeFile(join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
 const browser = await chromium.launch({ args: ['--no-proxy-server', '--ignore-certificate-errors-spki-list=' + spki] });
@@ -180,20 +184,21 @@ try {
     await mkdir(directory, { recursive: true });
     const context = await browser.newContext({ baseURL: origin, locale: 'zh-CN', viewport: { width: 1440, height: 1000 } });
     context.setDefaultTimeout(12_000);
-    const page = await context.newPage();
+    let page = await context.newPage();
     const details = report.details[name] = {};
     const shot = label => page.screenshot({ path: join(directory, label + '.png'), fullPage: true,
       mask: [page.locator('input[type=password]')], timeout: 8000 });
     const started = Date.now();
     try {
-      await signIn(page);
+      const recorder = recorderEmails[name];
+      await signIn(page, recorder ?? email);
       const readSession = async () => {
         const response = await context.request.get(prefix + '/auth/session');
         assert.equal(response.status(), 200);
         return response.json();
       };
       let session = await readSession();
-      if (name !== 'account_deletion') await trust(page, session);
+      if (!recorder && name !== 'account_deletion') await trust(page, session);
       const api = async (path, body, status = 200) => {
         const response = body === undefined ? await context.request.get(prefix + path)
           : await context.request.post(prefix + path, { data: body, headers: {
@@ -205,12 +210,19 @@ try {
       const panel = page.locator('section').filter({ has: page.getByRole('heading', { name: '离线使用', exact: true }) });
       const seedBody = 'INT-7a synthetic seed for ' + name;
       const doc = await seed(api, name, seedBody);
-      const run = { page, context, doc, seedBody, get session() { return session; }, password, api, expect, panel, shot,
+      const run = { get page() { return page; }, context, doc, seedBody, get session() { return session; }, password, api, expect, panel, shot,
         spa: path => spa(page, path), record: facts => Object.assign(details, facts),
         openCachedOffline: () => openCachedOffline(run),
+        async closeAndReopen() {
+          await page.close();
+          page = await context.newPage();
+          await page.goto(origin + accountPath);
+          await expect(page.getByRole('button', { name: '查看设备' })).toBeVisible();
+          assert.equal((await readSession()).session_id, session.session_id);
+        },
         // The same browser after its session ended: a complete new sign-in, which the server records as a new device.
         async signInAgain() {
-          await signIn(page);
+          await signIn(page, recorder ?? email);
           session = await readSession();
         },
         async signInOther() {

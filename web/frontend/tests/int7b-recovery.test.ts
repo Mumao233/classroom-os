@@ -112,10 +112,10 @@ describe('INT-7b recovery of earlier sign-ins',()=>{
   });
 
   it('says why a key cannot be opened: a login from before the end, recordings, a closed window, a disabled service',async()=>{
-    const early=key({requires_new_login:true}),recording=key({scope:'recording_recovery',class_session_id:crypto.randomUUID()});
+    const early=key({requires_new_login:true}),recording=key({scope:'recording_recovery',class_session_id:crypto.randomUUID(),capture_epoch_id:crypto.randomUUID()});
     port.keys=[early,recording];port.local=[leftover(early),leftover(recording)];
     await panel();await screen.findByText(/需要先退出并重新登录一次/);
-    expect(screen.getByText(/录音恢复尚未开放/)).toBeDefined();
+    expect(screen.getByText(/请在“待上传录音”中单独验证/)).toBeDefined();
     expect(screen.queryByRole('button',{name:'打开'})).toBeNull();
     cleanup();
     const source=key();port.keys=[source];port.local=[leftover(source)];

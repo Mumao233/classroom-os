@@ -1,5 +1,8 @@
 import { CaptureError, manifestSha256, matchesReceipt, sha256 } from './ports';
-import type { Ancestry, CaptureSchemas, CaptureTransport, Lease, PendingChunk, Receipt, RecordingCachePort } from './ports';
+import type { Ancestry, CaptureSchemas, CaptureTransport, Lease, PendingChunk, Receipt, RecordingCachePort, RecordingLease, RecordingReader } from './ports';
+import { readCheckpoint, verifiedPcm } from './checkpoint';
+
+type EncryptedStorage = { reader: RecordingReader; writer?: RecordingLease; acknowledged?: (receipt: Receipt) => void };
 
 export interface CaptureState {
   version: 1;
@@ -22,14 +25,40 @@ export class CaptureRuntime {
   private recoveryToken: string | undefined;
   private queuedBytes = 0;
   private readonly ancestry: Ancestry;
+  // Short live upload queue. Old ciphertext is never decrypted with the write-only key.
+  private live = new Map<number, { bytes: Uint8Array<ArrayBuffer>; timer: ReturnType<typeof setTimeout> }>();
 
-  constructor(private readonly transport: CaptureTransport, private readonly cache: RecordingCachePort,
+  constructor(private readonly transport: CaptureTransport, private readonly cache: RecordingCachePort | EncryptedStorage,
     ancestry: Ancestry, private readonly maxPendingBytes: number) {
     if (!Number.isSafeInteger(maxPendingBytes) || maxPendingBytes < 32000) throw new CaptureError('INVALID_CAPACITY');
     this.ancestry = structuredClone(ancestry);
   }
 
   snapshot(): CaptureState | null { return this.state ? structuredClone(this.state) : null; }
+  pendingCount(): number { return this.state?.pending.length ?? 0; }
+
+  private forget(seq: number) {
+    const item = this.live.get(seq);
+    if (item) { clearTimeout(item.timer); item.bytes.fill(0); this.live.delete(seq); }
+  }
+
+  clearLiveAudio(): void { for (const seq of this.live.keys()) this.forget(seq); }
+
+  /** The session has joined the automatic sender and input flush. The other reader already committed the IDB change. */
+  reconcileRecording(receipt: Receipt | null): void {
+    const state = this.current();
+    if (!('reader' in this.cache) || !['paused', 'stopped'].includes(state.phase)) throw new CaptureError('BUSY');
+    if (receipt) {
+      const chunk = state.pending.find(item => item.descriptor.seq === receipt.descriptor.seq);
+      if (!chunk || !matchesReceipt(chunk.descriptor, receipt)) throw new CaptureError('INVALID_DURABLE_ACK');
+      this.forget(chunk.descriptor.seq);
+      this.state = { ...state, pending: state.pending.filter(item => item !== chunk) };
+    } else {
+      this.clearLiveAudio();
+      this.state = { ...state, pending: [] };
+    }
+    this.recoveryToken = undefined;
+  }
 
   private serial<T>(action: () => Promise<T>): Promise<T> {
     const result = this.tail.then(action);
@@ -44,7 +73,8 @@ export class CaptureRuntime {
 
   private async persist(state: CaptureState): Promise<void> {
     const next = { ...state, generation: state.generation + 1 };
-    await this.cache.saveCaptureState(next.lease.class_session_id, next.lease.capture_epoch_id,
+    // Only append can publish an encrypted checkpoint. Recovery, pause and ACK need no write key.
+    if (!('reader' in this.cache)) await this.cache.saveCaptureState(next.lease.class_session_id, next.lease.capture_epoch_id,
       new TextEncoder().encode(JSON.stringify(next)), this.ancestry, next.lease.fence_token, next.generation);
     this.state = next;
   }
@@ -63,6 +93,12 @@ export class CaptureRuntime {
   restore(classroom: string, epoch: string): Promise<boolean> {
     return this.serial(async () => {
       if (this.state) throw new CaptureError('CAPTURE_ALREADY_PREPARED');
+      if ('reader' in this.cache) {
+        if (classroom !== this.ancestry.classSessionId) throw new CaptureError('SCOPE_MISMATCH');
+        this.state = await readCheckpoint(this.cache.reader, classroom, epoch);
+        this.recoveryToken = undefined;
+        return true;
+      }
       const bytes = await this.cache.readCaptureState(classroom, epoch);
       if (!bytes) return false;
       let state: CaptureState;
@@ -107,28 +143,73 @@ export class CaptureRuntime {
         seq: state.nextSeq, start_sample: state.nextSample, end_sample: state.nextSample + copy.length / 2,
         byte_length: copy.length, sha256: await sha256(copy), encoding: 'pcm_s16le' as const, sample_rate: 16000 as const, channels: 1 as const };
       const chunk = { descriptor, chunkId: crypto.randomUUID(), prepareKey: crypto.randomUUID(), putKey: crypto.randomUUID() };
+      const progress = { ...state, nextSeq: state.nextSeq + 1, nextSample: descriptor.end_sample, pending: [...state.pending, chunk] };
+      if ('reader' in this.cache) {
+        const { writer } = this.cache;
+        if (!writer?.recordingWritable(descriptor.class_session_id, descriptor.capture_epoch_id)) throw new CaptureError('LEASE_REQUIRED');
+        const next = { ...progress, generation: state.generation + 1 };
+        const encoded = new TextEncoder().encode(JSON.stringify(next));
+        try { await writer.putRecordingWithState(descriptor, copy, this.ancestry, state.lease.fence_token, encoded, next.generation); }
+        finally { encoded.fill(0); }
+        this.state = next;
+        if (writer.recordingWritable(descriptor.class_session_id, descriptor.capture_epoch_id)) {
+          // Retain at most one network timeout of new PCM, independently of the 30-minute read grant.
+          this.forget(descriptor.seq - 15);
+          this.live.set(descriptor.seq, { bytes: copy, timer: setTimeout(() => this.forget(descriptor.seq), 15_000) });
+        }
+        return;
+      }
       // A crash between these writes leaves an explicit missing-local-chunk recovery record.
-      await this.persist({ ...state, nextSeq: state.nextSeq + 1, nextSample: descriptor.end_sample, pending: [...state.pending, chunk] });
+      await this.persist(progress);
       await this.cache.putRecording(descriptor, copy, this.ancestry, state.lease.fence_token);
     }).finally(() => { this.queuedBytes -= copy.length; });
   }
 
   /** At most `limit` chunks per call. One upload runs at a time, and recording goes on while the network is slow. */
-  uploadPending(limit = Infinity): Promise<void> {
+  uploadPending(limit = Infinity, beforeSend?: () => void): Promise<void> {
     const result = this.uploads.then(async () => {
-      const batch = await this.serial(async () => { await this.cleanup(); return this.current().pending.slice(0, limit); });
+      const batch = await this.serial(async () => {
+        await this.cleanup();
+        const { pending, lease } = this.current();
+        const writer = 'reader' in this.cache ? this.cache.writer : undefined;
+        // Retry staged predecessors in order while readable. Only a locked backlog may yield to live input.
+        if (limit === 1 && this.live.size && writer && !writer.recordingReadable(lease.class_session_id, lease.capture_epoch_id)) {
+          const fresh = pending.find(item => this.live.has(item.descriptor.seq));
+          if (fresh) return [fresh];
+        }
+        return pending.slice(0, limit);
+      });
       for (const chunk of batch) {
         const { bytes, lease, token } = await this.serial(async () => {
           const state = this.current();
           if (['recovery', 'stopped'].includes(state.phase) && !this.recoveryToken) throw new CaptureError('RECOVERY_AUTHORIZATION_REQUIRED');
-          const stored = await this.cache.readRecording(chunk.descriptor);
-          if (!stored) throw new CaptureError('LOCAL_CHUNK_MISSING');
-          if (stored.length !== chunk.descriptor.byte_length || await sha256(stored) !== chunk.descriptor.sha256) throw new CaptureError('LOCAL_CHUNK_CORRUPT');
-          return { bytes: stored, lease: state.lease, token: this.recoveryToken };
+          const reader = 'reader' in this.cache ? this.cache.reader : this.cache;
+          const writer = 'reader' in this.cache ? this.cache.writer : undefined;
+          const d = chunk.descriptor;
+          if (writer && !writer.recordingUploadAllowed(d)) this.forget(d.seq);
+          const live = this.live.get(d.seq)?.bytes.slice();
+          if (!live && writer && !writer.recordingReadable(d.class_session_id, d.capture_epoch_id)) throw new CaptureError('RECORDING_LOCKED');
+          const bytes = await verifiedPcm(live ?? await reader.readRecording(d), d);
+          if (live && !writer?.recordingUploadAllowed(d)) { bytes.fill(0); this.forget(d.seq); throw new CaptureError('RECORDING_LOCKED'); }
+          return { bytes, lease: state.lease, token: this.recoveryToken };
         });
-        const receipt = await this.transport.upload(chunk, bytes, lease, token);
+        let receipt: Receipt;
+        try {
+          beforeSend?.(); // A read window or upload grant can end during IndexedDB or Web Crypto work.
+          receipt = await this.transport.upload(chunk, bytes, lease, token);
+        }
+        finally { if ('reader' in this.cache) bytes.fill(0); }
         if (!matchesReceipt(chunk.descriptor, receipt)) throw new CaptureError('INVALID_DURABLE_ACK');
         await this.serial(async () => {
+          if ('reader' in this.cache) {
+            this.forget(chunk.descriptor.seq);
+            // The atomic ACK removes just this ciphertext (plus the checkpoint on the very last ACK).
+            // If interrupted, replay from the same checkpoint, keys and descriptor.
+            await this.cache.reader.acknowledgeRecording(receipt);
+            this.state = { ...this.current(), pending: this.current().pending.filter(item => item.descriptor.seq !== chunk.descriptor.seq) };
+            this.cache.acknowledged?.(receipt);
+            return;
+          }
           // First persist the authoritative receipt progress, then let the cache remove confirmed bytes.
           await this.persist({ ...this.current(), pending: this.current().pending.filter(item => item.descriptor.seq !== chunk.descriptor.seq),
             cleanup: [...this.current().cleanup, receipt] });
@@ -141,6 +222,7 @@ export class CaptureRuntime {
   }
 
   private async cleanup(): Promise<void> {
+    if ('reader' in this.cache) return;
     for (const receipt of [...this.current().cleanup]) {
       await this.cache.acknowledgeRecording(receipt);
       await this.persist({ ...this.current(), cleanup: this.current().cleanup.filter(item => item.receipt_id !== receipt.receipt_id) });
@@ -237,7 +319,8 @@ export class CaptureRuntime {
     });
   }
 
-  authorizeRecovery(): Promise<void> {
+  /** Each authorization for the same frozen range may issue a fresh short-lived token. */
+  authorizeRecovery(key: string = crypto.randomUUID()): Promise<string> {
     return this.serial(async () => {
       const state = this.current();
       if (!['recovery', 'stopped'].includes(state.phase) || state.nextSample === 0) throw new CaptureError('RECOVERY_NOT_REQUIRED');
@@ -253,10 +336,13 @@ export class CaptureRuntime {
       }
       const grant = await this.transport.recover(state.lease.class_session_id, { capture_epoch_id: state.lease.capture_epoch_id,
         known_last_seq: state.nextSeq - 1, known_last_sample: state.nextSample,
-        manifest_sha256: await this.manifestHash(), confirm_retired_epoch: true }, crypto.randomUUID());
-      if (grant.asr_authorized !== false || grant.manifest.capture_epoch_id !== state.lease.capture_epoch_id)
+        manifest_sha256: await this.manifestHash(), confirm_retired_epoch: true }, key);
+      if (grant.asr_authorized !== false || grant.manifest?.capture_epoch_id !== state.lease.capture_epoch_id
+        || !grant.recovery_upload_token || ('reader' in this.cache && (!grant.manifest.sealed
+        || grant.manifest.class_session_id !== state.lease.class_session_id || grant.manifest.expected_last_seq !== state.nextSeq - 1)))
         throw new CaptureError('INVALID_RECOVERY_GRANT');
       this.recoveryToken = grant.recovery_upload_token;
+      return grant.expires_at;
     });
   }
 }

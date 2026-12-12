@@ -375,10 +375,12 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
 
     case 'POST /class-sessions/:id/capture/acquire': return leaseChecked(h.idempotent(key, `acquire:${id}`, body, () => {
       const session = findSession(id); if (!session) return notFound();
-      if (!only(body, ['device_id', 'microphone_consent_version', 'recovery_consent_version', 'asr_consent_version', 'confirm_takeover', 'expected_lease_id'])
+      if (!only(body, ['device_id', 'microphone_consent_version', 'recovery_consent_version', 'asr_consent_version', 'confirm_takeover', 'expected_lease_id', 'persistent_recovery'])
+        || ('persistent_recovery' in body && typeof body.persistent_recovery !== 'boolean')
         || !isUuid(body.device_id) || typeof body.confirm_takeover !== 'boolean'
         || !['microphone_consent_version', 'recovery_consent_version', 'asr_consent_version'].every(name => typeof body[name] === 'string' && (body[name] as string).length > 0)) return h.error(400, 'VALIDATION_FAILED', '采集请求无效');
       const consents = meta.capture_consents;
+      if (body.persistent_recovery) return h.error(503, 'SERVICE_DISABLED', '预览未启用录音恢复');
       if (body.microphone_consent_version !== consents.microphone.version || body.recovery_consent_version !== consents.recovery.version || body.asr_consent_version !== consents.asr.version) return h.error(403, 'CONSENT_REQUIRED', '采集授权文本已更新，请重新阅读并同意');
       const holder = store.leases.values().next().value;
       const previous = holder ?? store.releasedLease;

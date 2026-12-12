@@ -70,18 +70,21 @@ class PgCacheKeyRepository:
         return connection.execute(sa.text("""
             SELECT * FROM public.cache_keys WHERE owner_id=:owner_id AND device_id=:device_id
               AND purpose=:purpose AND class_session_id IS NOT DISTINCT FROM CAST(:class_session_id AS uuid)
+              AND capture_epoch_id IS NOT DISTINCT FROM CAST(:capture_epoch_id AS uuid)
               AND key_version=:key_version FOR UPDATE
         """), metadata).mappings().one_or_none()
 
-    def get_or_create(self, connection, metadata, crypto):
+    def get_or_create(self, connection, metadata, crypto, *, allow_create=True):
         existing = self.current(connection, metadata)
         if existing is not None:
             return existing
+        if not allow_create:
+            raise AuthRejected("NOT_FOUND", 404)
         values = {**metadata, **crypto.create(metadata)}
         connection.execute(sa.text("""
-            INSERT INTO public.cache_keys(id,owner_id,device_id,purpose,class_session_id,
+            INSERT INTO public.cache_keys(id,owner_id,device_id,purpose,class_session_id,capture_epoch_id,
                 key_version,wrapped_dek,kek_version)
-            VALUES(:id,:owner_id,:device_id,:purpose,:class_session_id,:key_version,:wrapped_dek,:kek_version)
+            VALUES(:id,:owner_id,:device_id,:purpose,:class_session_id,:capture_epoch_id,:key_version,:wrapped_dek,:kek_version)
             ON CONFLICT DO NOTHING
         """), values)
         return self.current(connection, metadata)

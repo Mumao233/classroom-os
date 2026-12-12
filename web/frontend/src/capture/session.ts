@@ -1,7 +1,7 @@
 import type { components } from '../generated/openapi';
 import { createMemoryRecordings } from './memory-recordings';
 import { CaptureError, matchesReceipt } from './ports';
-import type { CaptureTransport, Lease } from './ports';
+import type { Ancestry, AuthorizeRecording, CaptureTransport, Lease, LocalRecording, RecordingLease, RecordingQueue } from './ports';
 import { CaptureRuntime } from './runtime';
 import { createTranscription, type Transcription, type TranscriptionPort } from './transcription';
 
@@ -13,11 +13,14 @@ export type CaptureSnapshot = {
   classId: string; captureEpochId: string; fenceToken: number; active: boolean;
   capture: S['FlowStates']['capture']; upload: S['FlowStates']['upload']; asr: S['FlowStates']['asr'];
   leaseLost: boolean; classroomRevoked: boolean; consentWithdrawn: boolean; lastSeq: number; lastSample: number; transcriptionStopped: string | null;
+  localRecording: LocalRecording;
 };
 export type CaptureSessionOptions = {
   transport: CaptureTransport;
   transcription: TranscriptionPort;
   openSource: CaptureSource;
+  recording?: AuthorizeRecording;
+  recordingAncestry?: (classId: string, signal: AbortSignal) => Promise<Ancestry>;
   /** The server answered that the class, or something in it, is gone. */
   onGone?: (classId: string) => void;
   /**
@@ -34,7 +37,9 @@ export type CaptureSessionOptions = {
 
 /** One recorded epoch: its audio still being confirmed and transcribed. A resumed class has several. */
 type Epoch = {
-  classId: string; consent: string; binding: Binding; runtime: CaptureRuntime; transcription: Transcription; source: Awaited<ReturnType<CaptureSource>> | null;
+  classId: string; consent: string; binding: Binding; runtime: CaptureRuntime | null; transcription: Transcription; source: Awaited<ReturnType<CaptureSource>> | null;
+  authorization: AbortController; requested: boolean; localRecording: LocalRecording; recording: RecordingLease | null;
+  manual: boolean; uploading: Promise<void>; writingEnded: boolean; reported: boolean;
   lease: Lease; grantedAt: number; broken: boolean; retryAt: number; failures: number; phase: 'recording' | 'paused' | 'closed'; durable: number[]; abandoned: boolean; settling: number; settled: Promise<void>;
 };
 /** Close to the wall clock, but never set back while the page is open. */
@@ -64,36 +69,105 @@ export function createCaptureSession(options: CaptureSessionOptions) {
   const changed = () => { version++; listeners.forEach(listener => listener()); };
   const current = () => epochs[epochs.length - 1] ?? null;
   const active = () => { const epoch = current(); return !!epoch && epoch.phase !== 'closed' && !leaseLost; };
-  const pending = (epoch: Epoch) => epoch.abandoned ? 0 : epoch.runtime.snapshot()?.pending.length ?? 0;
+  const pending = (epoch: Epoch) => epoch.abandoned ? 0 : epoch.runtime?.pendingCount() ?? 0;
 
-  function open(classroom: string, lease: Lease, consent: string): Epoch {
+  function endWriting(epoch: Epoch) {
+    epoch.recording?.endRecordingLease(epoch.classId, epoch.binding.captureEpochId);
+  }
+  function reportIfDrained(epoch: Epoch) {
+    if (!epoch.recording || epoch.abandoned || epoch.reported || !epoch.writingEnded || epoch.broken
+      || epoch.runtime?.pendingCount() !== 0) return;
+    epoch.reported = true;
+    try { epoch.recording.reportDrained?.(); } catch { /* Advisory only. The durable result is final. */ }
+  }
+  function abandon(epoch: Epoch) {
+    epoch.abandoned = true;
+    epoch.authorization.abort();
+    endWriting(epoch);
+    epoch.recording?.close?.();
+    epoch.runtime?.clearLiveAudio();
+  }
+  function failedStorage(epoch: Epoch, error: unknown) {
+    const code = (error as { code?: string } | null)?.code;
+    epoch.localRecording = code === 'QUOTA_EXCEEDED' || code === 'CAPACITY_EXCEEDED' ? 'quota' : 'failed';
+  }
+
+  function open(classroom: string, lease: Lease, consent: string, requested: boolean): Epoch {
     const durable: number[] = [];
     const transcription = createTranscription(options.transcription, { classroom, epoch: lease.capture_epoch_id, fence: lease.fence_token, consent }, now);
     // A chunk counts as confirmed, and may be transcribed, only from its own durable receipt.
     const transport: CaptureTransport = { acquire: (...input) => options.transport.acquire(...input), command: (...input) => options.transport.command(...input),
       stop: (...input) => options.transport.stop(...input), recover: (...input) => options.transport.recover(...input),
       upload: async (chunk, bytes, held, token) => {
+        if (epoch.abandoned) throw new CaptureError('STALE_ACCOUNT');
+        if (epoch.manual) throw new CaptureError('BUSY');
         const receipt = await options.transport.upload(chunk, bytes, held, token);
+        if (epoch.abandoned) throw new CaptureError('STALE_ACCOUNT');
         if (matchesReceipt(chunk.descriptor, receipt) && !durable.includes(chunk.descriptor.seq)) {
           durable.push(chunk.descriptor.seq);
-          transcription[token ? 'recovered' : 'durable']({ id: receipt.id, startSample: chunk.descriptor.start_sample, endSample: chunk.descriptor.end_sample });
+          if (!epoch.manual) transcription[token ? 'recovered' : 'durable']({ id: receipt.id, startSample: chunk.descriptor.start_sample, endSample: chunk.descriptor.end_sample });
         }
         return receipt;
       } };
-    const runtime = new CaptureRuntime(transport, createMemoryRecordings(), { semesterId: null, courseId: null, classSessionId: classroom }, options.maxPendingBytes ?? 64_000_000);
-    const epoch: Epoch = { classId: classroom, consent, grantedAt: now(), broken: false, retryAt: 0, failures: 0, binding: { captureEpochId: lease.capture_epoch_id, fenceToken: lease.fence_token, timelineOffsetMs: lease.timeline_offset_ms }, runtime, lease, source: null,
+    const authorization = new AbortController();
+    const epoch: Epoch = { classId: classroom, consent, grantedAt: now(), broken: false, retryAt: 0, failures: 0, binding: { captureEpochId: lease.capture_epoch_id, fenceToken: lease.fence_token, timelineOffsetMs: lease.timeline_offset_ms }, runtime: null, lease, source: null,
+      authorization, requested, localRecording: requested ? 'authorizing' : 'memory', recording: null,
+      manual: false, uploading: Promise.resolve(), writingEnded: false, reported: false,
       phase: 'recording', durable, abandoned: false, settling: 0, settled: Promise.resolve(), transcription };
     epoch.settled = (async () => {
       try {
+        let ancestry: Ancestry = { semesterId: null, courseId: null, classSessionId: classroom };
+        if (requested) {
+          if (!options.recording) throw new CaptureError('DISABLED');
+          const { signal } = authorization;
+          const recording = await Promise.race([
+            options.recording(lease, signal),
+            new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), { once: true })),
+          ]);
+          if (signal.aborted || epoch.abandoned || epoch.phase !== 'recording') { recording?.close?.(); return; }
+          epoch.recording = recording;
+          if (recording && options.recordingAncestry) {
+            ancestry = await options.recordingAncestry(classroom, signal);
+            if (signal.aborted || epoch.abandoned || epoch.phase !== 'recording') return;
+          }
+          recording?.renewRecordingLease(epoch.lease);
+          epoch.localRecording = recording ? 'encrypted' : 'memory';
+        }
+        const store = epoch.recording ? { reader: epoch.recording, writer: epoch.recording } : createMemoryRecordings();
+        const runtime = new CaptureRuntime(transport, store, ancestry,
+          options.maxPendingBytes ?? (epoch.recording ? 1_000_000_000 : 64_000_000));
+        epoch.runtime = runtime;
         // The runtime checks the lease end against this device's clock, which may be wrong: count from now instead.
-        await runtime.prepare({ ...lease, expires_at: new Date(Date.now() + lease.renew_after_seconds * 2000).toISOString() });
+        await runtime.prepare({ ...epoch.lease, expires_at: new Date(Date.now() + epoch.lease.renew_after_seconds * 2000).toISOString() });
         await runtime.start();
-        // Delivery never waits for storage: the runtime queues in order and bounds what is queued.
-        const source = await options.openSource(async bytes => { runtime.append(bytes).then(changed, () => { epoch.broken = true; }); });
+        if (epoch.abandoned || epoch.phase !== 'recording') return;
+        const source = await options.openSource(async bytes => {
+          if (epoch.abandoned || epoch.broken) return;
+          try {
+            await runtime.append(bytes);
+            if (epoch.recording && epoch.retryAt === Infinity) epoch.retryAt = 0;
+          }
+          catch (error) {
+            epoch.broken = true;
+            if (epoch.recording) failedStorage(epoch, error);
+            if (!epoch.abandoned && epoch === current() && epoch.phase === 'recording') {
+              inputFailed = true;
+              // Closing the worklet drains its outstanding append. Queue the close without awaiting it here.
+              pauseInput(epoch, 'paused');
+            }
+          }
+          changed();
+        });
         epoch.source = source;
         // Paused, stopped or replaced while the input was opening: it must not keep recording.
         if (epoch.phase !== 'recording') await halt(epoch);
-      } catch { inputFailed = true; epoch.phase = epoch.phase === 'recording' ? 'paused' : epoch.phase; await runtime.suspend('paused').catch(() => undefined); }
+      } catch (error) {
+        if (epoch.abandoned || epoch.phase !== 'recording') return;
+        if (epoch.localRecording === 'authorizing') failedStorage(epoch, error);
+        inputFailed = true;
+        epoch.phase = 'paused';
+        await halt(epoch);
+      }
       changed();
     })();
     return epoch;
@@ -102,12 +176,17 @@ export function createCaptureSession(options: CaptureSessionOptions) {
   async function halt(epoch: Epoch) {
     const source = epoch.source;
     epoch.source = null;
-    if (source) await source.stop().catch(() => { inputFailed = true; });
-    await epoch.runtime.suspend('paused').catch(() => undefined);
+    if (source) await source.stop().catch(() => { if (epoch === current()) inputFailed = true; });
+    await epoch.runtime?.suspend('paused').catch(() => undefined);
+    endWriting(epoch);
+    epoch.writingEnded = true;
+    reportIfDrained(epoch);
   }
   function pauseInput(epoch: Epoch, phase: 'paused' | 'closed') {
     if (epoch.phase === 'closed') return;
     epoch.phase = phase;
+    epoch.authorization.abort();
+    if (epoch.localRecording === 'authorizing') epoch.localRecording = 'failed';
     // Even after the phase becomes closed, stop can still deliver the final partial second.
     epoch.settling++;
     epoch.settled = epoch.settled.then(() => halt(epoch)).finally(() => { epoch.settling--; changed(); });
@@ -115,17 +194,27 @@ export function createCaptureSession(options: CaptureSessionOptions) {
 
   async function renew(epoch: Epoch) {
     if (now() < epoch.grantedAt + epoch.lease.renew_after_seconds * 1000) return;
-    const state = epoch.runtime.snapshot();
-    if (!state) return;
+    const state = epoch.runtime?.snapshot();
     const body: S['CaptureCommand'] = { capture_epoch_id: epoch.binding.captureEpochId, fence_token: epoch.binding.fenceToken,
-      last_local_seq: Math.max(0, state.nextSeq - 1), last_sample: state.nextSample, client_monotonic_ms: Math.floor(options.pendingCommandTime?.(epoch.classId) ?? now()) };
-    try { epoch.lease = await options.transport.command(epoch.classId, 'renew', body, crypto.randomUUID()); epoch.grantedAt = now(); }
+      last_local_seq: Math.max(0, (state?.nextSeq ?? 0) - 1), last_sample: state?.nextSample ?? 0, client_monotonic_ms: Math.floor(options.pendingCommandTime?.(epoch.classId) ?? now()) };
+    try {
+      const lease = await options.transport.command(epoch.classId, 'renew', body, crypto.randomUUID());
+      if (epoch !== current() || epoch.abandoned || epoch.phase === 'closed') return;
+      if (lease.class_session_id !== epoch.classId || lease.capture_epoch_id !== epoch.binding.captureEpochId
+        || lease.fence_token !== epoch.binding.fenceToken || lease.id !== epoch.lease.id) throw new CaptureError('STALE_FENCE');
+      epoch.lease = lease;
+      epoch.grantedAt = now();
+      if (epoch.phase === 'recording' && epoch.localRecording === 'encrypted' && epoch.recording) {
+        try { epoch.recording.renewRecordingLease(lease); }
+        catch { lose(false); }
+      }
+    }
     catch (error) {
       const code = error instanceof CaptureError ? error.code : 'RESULT_UNKNOWN';
       if (code === 'CONSENT_REQUIRED') return withdraw(epoch);
       // A renewal that raced the resume or stop of the same epoch is refused; that command already decided.
       if (epoch !== current() || epoch.phase === 'closed' || (options.pendingCommandTime?.(epoch.classId) ?? null) !== null) return;
-      // Only the server's answer ends the lease. Offline, capture goes on and its audio is recovered afterwards.
+      // Memory capture can continue offline. Encrypted input also stops at the writer's lease deadline.
       if (LOST.has(code)) { lose(REVOKED.has(code)); if (REVOKED.has(code)) options.onGone?.(epoch.classId); }
     }
   }
@@ -133,12 +222,17 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     leaseLost = true;
     revoked ||= gone;
     const epoch = current();
-    if (epoch) { pauseInput(epoch, 'closed'); if (gone) for (const item of epochs) if (item.classId === epoch.classId) item.abandoned = true; }
+    if (epoch) {
+      endWriting(epoch);
+      epoch.runtime?.clearLiveAudio();
+      pauseInput(epoch, 'closed');
+      if (gone) for (const item of epochs) if (item.classId === epoch.classId) abandon(item);
+    }
     changed();
   }
   /** The server no longer accepts anything recorded under this epoch's consent, and nothing more is sent under it. */
   function withdraw(epoch: Epoch) {
-    epoch.abandoned = true;
+    abandon(epoch);
     epoch.transcription.stop('CONSENT_REQUIRED');
     withdrawn = epoch.classId;
     if (epoch === current()) lose(false);
@@ -146,21 +240,28 @@ export function createCaptureSession(options: CaptureSessionOptions) {
   }
 
   async function upload(epoch: Epoch) {
-    if (pending(epoch) === 0 || now() < epoch.retryAt) return;
+    if (!epoch.runtime || epoch.manual || pending(epoch) === 0 || now() < epoch.retryAt) return;
     try {
       await epoch.runtime.uploadPending(1);
       epoch.failures = 0;
+      reportIfDrained(epoch);
     } catch (error) {
+      if (epoch.abandoned) return;
       const code = error instanceof CaptureError ? error.code : 'RESULT_UNKNOWN';
       epoch.retryAt = now() + Math.min(5000, 500 * 2 ** epoch.failures++);
+      // Only a fresh chunk can resume live delivery. A new read grant belongs to explicit recovery.
+      if (code === 'RECORDING_LOCKED') { epoch.retryAt = Infinity; return; }
       if (code === 'CONSENT_REQUIRED') return withdraw(epoch);
-      if (REVOKED.has(code)) { epoch.abandoned = true; if (epoch === current()) lose(true); options.onGone?.(epoch.classId); return; }
+      if (REVOKED.has(code)) { abandon(epoch); if (epoch === current()) lose(true); options.onGone?.(epoch.classId); return; }
+      if (epoch.manual) return;
       if (code === 'STALE_FENCE' || code === 'LEASE_CONFLICT' || code === 'FORBIDDEN' || code === 'RECOVERY_AUTHORIZATION_REQUIRED') {
         // The server closed this epoch (paused, stopped or taken over) with audio still here. It only accepts the
         // rest through a recovery authorization for exactly the recorded range, refused while the epoch is live.
         if (epoch.phase === 'recording') { if (code !== 'LEASE_CONFLICT') lose(false); return; }
         await epoch.settled;
+        if (epoch.abandoned || epoch.manual) return;
         await epoch.runtime.suspend('stopped');
+        if (epoch.abandoned || epoch.manual) return;
         await epoch.runtime.authorizeRecovery().then(() => { epoch.retryAt = 0; },
           (refusal: unknown) => { if (refusal instanceof CaptureError && refusal.code === 'CONSENT_REQUIRED') withdraw(epoch); });
       }
@@ -169,23 +270,75 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     changed();
   }
 
+  /** Serialize this page's automatic delivery with a manual action using a separately unlocked cache. */
+  async function takeRecording(classroom: string, epochId: string): Promise<RecordingQueue | undefined> {
+    const epoch = epochs.find(item => item.classId === classroom && item.binding.captureEpochId === epochId);
+    if (!epoch?.recording || !epoch.runtime || epoch.abandoned) return;
+    if (epoch.phase !== 'closed' || epoch.manual) throw new CaptureError('BUSY');
+    const runtime = epoch.runtime;
+    epoch.manual = true;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      epoch.manual = false;
+    };
+    const check = () => {
+      if (released || epoch.abandoned || !epochs.includes(epoch)) throw new CaptureError('STALE_ACCOUNT');
+    };
+    try {
+      await epoch.settled;
+      await epoch.uploading;
+      check();
+    } catch (error) { release(); throw error; }
+    return {
+      acknowledged(receipt) {
+        check();
+        runtime.reconcileRecording(receipt);
+        const { seq } = receipt.descriptor;
+        if (!epoch.durable.includes(seq)) epoch.durable.push(seq);
+        // A partial manual upload remains under the user's control. Never enqueue it for ASR.
+        epoch.retryAt = Infinity;
+        changed();
+      },
+      discarded() {
+        check();
+        runtime.reconcileRecording(null);
+        abandon(epoch);
+        changed();
+      },
+      release,
+    };
+  }
+
   async function renewCurrent() {
     const epoch = current();
     if (!epoch || leaseLost || epoch.phase === 'closed') return;
+    if (epoch.phase === 'recording' && epoch.localRecording === 'encrypted' && epoch.recording
+      && !epoch.recording.recordingWritable(epoch.classId, epoch.binding.captureEpochId)) {
+      lose(false); return;
+    }
     if (epoch.phase === 'recording' && (epoch.broken || epoch.source?.failed())) { inputFailed = true; pauseInput(epoch, 'paused'); changed(); }
     await renew(epoch);
   }
   async function uploadAll() {
     for (const epoch of epochs) for (let left = pending(epoch); left > 0; left = pending(epoch)) {
-      await upload(epoch);
+      if (epoch.manual) break;
+      epoch.uploading = upload(epoch);
+      await epoch.uploading;
       if (pending(epoch) >= left) break;
     }
     // A finished earlier epoch has nothing left to send.
-    epochs = epochs.filter(epoch => epoch === current() || epoch.transcription.blocked() !== null || (!epoch.abandoned && (epoch.settling > 0 || pending(epoch) > 0 || !epoch.transcription.done())));
+    epochs = epochs.filter(epoch => {
+      const keep = epoch === current() || epoch.manual || epoch.transcription.blocked() !== null
+        || (!epoch.abandoned && (epoch.settling > 0 || pending(epoch) > 0 || !epoch.transcription.done()));
+      if (!keep) epoch.recording?.close?.();
+      return keep;
+    });
   }
   async function transcribe() {
     for (const epoch of epochs) {
-      if (epoch.abandoned) continue;
+      if (epoch.abandoned || epoch.manual) continue;
       const was = JSON.stringify(epoch.transcription.state());
       await epoch.transcription.step(epoch === current() && epoch.phase === 'recording').catch(() => undefined);
       const { stopped } = epoch.transcription.state();
@@ -207,12 +360,13 @@ export function createCaptureSession(options: CaptureSessionOptions) {
   return {
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     version: () => version,
+    takeRecording,
     /** Binds a lease the user's explicit start obtained, and opens the input. */
-    start(classroom: string, lease: Lease, asrConsent: string): boolean {
+    start(classroom: string, lease: Lease, asrConsent: string, localRecording = false): boolean {
       const held = current();
-      if (held && held.phase !== 'closed') return false;
+      if ((held && held.phase !== 'closed') || (localRecording && lease.class_session_id !== classroom)) return false;
       classId = classroom; leaseLost = false; revoked = false; inputFailed = false; withdrawn = null;
-      epochs = [...epochs, open(classroom, lease, asrConsent)];
+      epochs = [...epochs, open(classroom, lease, asrConsent, localRecording)];
       changed(); schedule();
       return true;
     },
@@ -227,16 +381,17 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     /** The server retired the paused epoch and issued a new one; the earlier epoch finishes in the background. */
     resume(lease: Lease): boolean {
       const epoch = current();
-      if (!epoch || epoch.phase !== 'paused' || !classId || leaseLost) return false;
+      if (!epoch || epoch.phase !== 'paused' || !classId || leaseLost || lease.class_session_id !== classId
+        || lease.capture_epoch_id === epoch.binding.captureEpochId || lease.fence_token <= epoch.binding.fenceToken) return false;
       epoch.phase = 'closed'; inputFailed = false;
-      epochs = [...epochs, open(classId, lease, epoch.consent)];
+      epochs = [...epochs, open(classId, lease, epoch.consent, epoch.requested)];
       changed(); schedule();
       return true;
     },
     stop() { const epoch = current(); if (epoch) { pauseInput(epoch, 'closed'); changed(); schedule(); } },
     /** The classroom was deleted or access to it revoked: nothing of it is sent any more. */
     revoke(classroom: string) {
-      for (const epoch of epochs) if (epoch.classId === classroom) epoch.abandoned = true;
+      for (const epoch of epochs) if (epoch.classId === classroom) abandon(epoch);
       if (current()?.classId === classroom) lose(true);
     },
     /** The class can still be read, so it was not deleted. The capture that was refused stays ended. */
@@ -255,11 +410,11 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     snapshot(): CaptureSnapshot | null {
       const epoch = current();
       if (!epoch || !classId) return null;
-      const state = epoch.runtime.snapshot();
+      const state = epoch.runtime?.snapshot();
       const own = epochs.filter(item => item.classId === classId);
       const left = own.reduce((sum, item) => sum + pending(item), 0);
       const asr = epoch.transcription.state();
-      return { classId, captureEpochId: epoch.binding.captureEpochId, fenceToken: epoch.binding.fenceToken, active: active(),
+      return { classId, captureEpochId: epoch.binding.captureEpochId, fenceToken: epoch.binding.fenceToken, active: active(), localRecording: epoch.localRecording,
         capture: inputFailed ? 'failed' : leaseLost ? 'failed' : epoch.phase === 'recording' ? 'recording' : epoch.phase === 'paused' ? 'paused' : 'ended',
         upload: left > 0 ? 'uploading' : own.some(item => item.durable.length) ? 'durable' : 'pending',
         asr: asr.asr, transcriptionStopped: asr.stopped, leaseLost, classroomRevoked: revoked, consentWithdrawn: withdrawn === classId,
@@ -270,6 +425,7 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     flushing: () => epochs.some(item => !item.abandoned && item.settling > 0),
     /** Audio of one class, or of all, that only this page holds. */
     pendingChunks: (classroom?: string) => epochs.reduce((sum, item) => sum + (classroom === undefined || item.classId === classroom ? pending(item) : 0), 0),
+    memoryPendingChunks: () => epochs.reduce((sum, item) => sum + (item.recording ? 0 : pending(item)), 0),
     /** Confirmed audio of one class, or of all, whose transcription this page still has to ask for. */
     transcriptionWaiting: (classroom?: string) => epochs.some(item => !item.abandoned && (classroom === undefined || item.classId === classroom) && item.transcription.waiting()),
     /** Why confirmed audio of this class is not transcribed and will not be until the user decides, or null. */
@@ -295,13 +451,13 @@ export function createCaptureSession(options: CaptureSessionOptions) {
       changed(); schedule();
     },
     durableSeqs: (epochId: string) => [...epochs.find(item => item.binding.captureEpochId === epochId)?.durable ?? []],
-    /** Signing out or closing the page: the input closes now; unconfirmed audio of this page is lost. */
+    /** Stop all inputs and drop temporary bytes. Only authorized ciphertext outlives the page. */
     close() {
       generation++;
       timers.splice(0).forEach(clearTimeout);
       const epoch = current();
       if (epoch) pauseInput(epoch, 'closed');
-      epochs.forEach(item => { item.abandoned = true; });
+      epochs.forEach(abandon);
       epochs = [];
       changed();
     },
