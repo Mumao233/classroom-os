@@ -28,6 +28,8 @@ import { captureInput } from './capture-source';
 import { createEventStream } from './event-stream';
 import { createLiveClassroom } from './live-classroom';
 import { createViewerClassroomShell } from './viewer-classroom';
+import { OWNER_ONLY } from './access';
+import { OwnerLearning } from './OwnerLearning';
 import { ShellHeader, ShellMobileNav, ShellRoutes, SkipLink, navigation, useAppearance, useSearchPalette } from './shell';
 import styles from './Shell.module.css';
 
@@ -234,6 +236,17 @@ function Content(host: WorkspaceHost) {
     classroom, revocation, adminReauth, offline, draftStatus,
     checkRecordingSpace: offline && captureInput ? () => checkRecordingSpace(session.user.id) : undefined,
   };
+  // Keep the session, WSS, revocation and exit lifecycle above. Never mount the
+  // normal router, shortcuts or editing surfaces in the private deployment.
+  if (OWNER_ONLY) return <AppDataProvider value={appData}>
+    <div className={`${styles.app} ${styles.owner}`}>
+      <header className={styles.header}>
+        <div className={styles.ownerBrand}><span className={styles.brandMark} aria-hidden="true"/><strong>课间</strong></div>
+        <ExitWorkspace.Provider value={{ runtime: null, online }}>{security}</ExitWorkspace.Provider>
+      </header>
+      <PageBoundary path="/"><OwnerLearning session={session} onVerify={host.onVerify}/></PageBoundary>
+    </div>
+  </AppDataProvider>;
   return <AppDataProvider value={appData}>
     {recording.dialog}
     {recording.warning && bound?.active && <p role="status" className={styles.panel}>{recording.warning}</p>}

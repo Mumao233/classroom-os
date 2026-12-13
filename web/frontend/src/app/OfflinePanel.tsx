@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { Link } from 'react-router';
+import { OWNER_ONLY } from './access';
 import type { OfflineSyncRuntime } from '../sync/runtime';
 import { unconfirmed } from '../sync/receipt-state';
 import { ConflictPanel, ConflictRecoveryList } from '../sync/ConflictPanel';
@@ -7,7 +8,7 @@ import { useOfflineState } from '../features/offline-review';
 import { Button, Input, Panel, StatusBadge } from '../ui';
 
 /** INT-7: off unless the build enables it for a deployment whose server has trusted devices and cache keys on. */
-export const OFFLINE_ENABLED = import.meta.env.VITE_OFFLINE === 'enabled';
+export const OFFLINE_ENABLED = !OWNER_ONLY && import.meta.env.VITE_OFFLINE === 'enabled';
 
 type Purpose = 'drafts' | 'learning';
 const LABEL: Record<Purpose, string> = { drafts: '草稿', learning: '学习缓存' };

@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import getpass
 import os
-from pathlib import Path
 import re
 import sys
 from uuid import UUID, uuid4
@@ -16,6 +15,7 @@ from ..domain.identity import normalize_email
 from ..infrastructure.auth_crypto import Credentials, ListApproval, LocalPasswordPolicy
 from . import owner_config
 from .owner_config import DIGEST, checked_file, checking, read_json, require
+from .owner_credentials import BOOTSTRAP_NAMES, BOOTSTRAP_UNIT, credential_directory
 
 
 @dataclass(frozen=True, repr=False)
@@ -32,8 +32,6 @@ class Bootstrap:
             def private(name):
                 path = directory / name
                 require(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1, name)
-                if os.name == 'posix':
-                    require(path.stat().st_uid in (0, os.geteuid()) and not path.stat().st_mode & 0o077, name)
                 return path
 
             def value(name):
@@ -110,9 +108,7 @@ def main():
         require(len(sys.argv) == 1 and sys.platform == 'linux' and sys.version_info[:2] == (3, 12)
                 and os.geteuid() != 0 and all(os.isatty(i) for i in (0, 1, 2)), 'private terminal')
         require(not any(name.upper().startswith(('PG', 'AWS_', 'INT3_')) for name in os.environ), 'environment')
-        directory = Path(os.environ['CREDENTIALS_DIRECTORY'])
-        require(directory.parent == Path('/run/credentials') and directory.resolve(strict=True) == directory
-                and directory.is_dir() and not directory.stat().st_mode & 0o077, 'private credentials')
+        directory = credential_directory(BOOTSTRAP_UNIT, BOOTSTRAP_NAMES)
         config = Bootstrap.load(directory)
         engine = sa.create_engine(config.url, poolclass=sa.pool.NullPool, hide_parameters=True,
                                   connect_args={'connect_timeout': 5})

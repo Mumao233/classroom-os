@@ -48,7 +48,7 @@ def pg():
 
 
 @contextmanager
-def installed_fee_control(pg, *, existing_actor=None):
+def installed_fee_control(pg, *, existing_actor=None, open_period=True):
     tag = uuid4().hex[:12]
     names = {key:'pr02a_billing_'+key+'_'+tag for key in ('gateway','operator','reconciler','scheduler')}
     actor,price = existing_actor or uuid4(),uuid4()
@@ -77,7 +77,8 @@ def installed_fee_control(pg, *, existing_actor=None):
     scheduler = PgTaskScheduler(urls['scheduler'])
     lifecycle = BillingTaskLifecycle(reconciler)
     maintenance = BillingMaintenance(operator,actor,lifecycle)
-    maintenance.run_once()
+    if open_period:
+        maintenance.run_once()
     yield SimpleNamespace(pg=pg,gateway=gateway,operator=operator,reconciler=reconciler,scheduler=scheduler,
         lifecycle=lifecycle,maintenance=maintenance,price=price,actor=actor)
     gateway.dispose();operator.dispose();reconciler.dispose();scheduler.dispose()

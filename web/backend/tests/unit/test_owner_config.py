@@ -29,7 +29,7 @@ def bundle(tmp_path, monkeypatch):
         path.write_bytes(value.encode())
         return sha256(path.read_bytes()).hexdigest()
 
-    files = {'index.html': write(frontend / 'index.html', 'static'),
+    files = {'index.html': write(frontend / 'index.html', '<meta name="classroom-access" content="owner-only">'),
              'assets/index-12345678.js': write(frontend / 'assets/index-12345678.js', 'void 0')}
     raw = dict(environment='owner-only', origin='https://class.example.org', user_id=str(uuid4()),
                client_serial='1234567890ABCDEF', build='web-v1', frontend=files,
@@ -52,6 +52,14 @@ def bundle(tmp_path, monkeypatch):
         return OwnerConfig.load(creds, release)
 
     return raw, creds, frontend, load
+
+
+def test_reject_ordinary_build_even_with_matching_manifest(bundle):
+    raw, _, frontend, load = bundle
+    (frontend / 'index.html').write_bytes(b'<html></html>')
+    raw['frontend']['index.html'] = sha256(b'<html></html>').hexdigest()
+    with pytest.raises(ConfigurationError, match='owner frontend build'):
+        load()
 
 
 def test_disjoint_configuration(bundle):

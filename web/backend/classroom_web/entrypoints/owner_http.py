@@ -7,7 +7,7 @@ from pathlib import Path
 import socket
 import sys
 
-from sqlalchemy import text
+from sqlalchemy import event, text
 from starlette.datastructures import Headers
 from starlette.responses import Response
 import uvicorn
@@ -34,7 +34,8 @@ from ..infrastructure.object_store import S3ObjectStore
 from ..infrastructure.ws_admission import WebSocketAdmission
 from .auth_grants import check_authentication_grants
 from .http import PREFIX, create_app
-from .owner_config import OwnerConfig, require
+from .owner_config import OwnerConfig, checking, require
+from .owner_credentials import HTTP_NAMES, HTTP_UNIT, credential_directory
 from .runtime_static import FrontendFiles, SameOriginHeaders
 
 SOCKET = '/run/classroom-os-owner.sock'
@@ -129,8 +130,28 @@ def private_routes(app):
     app.router.redirect_slashes = False
 
 
+def guard_parameters(engine):
+    """Check each physical login, including replacements after a disconnect."""
+    @event.listens_for(engine, 'connect')
+    def check(connection, _record):
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("""SELECT current_user=session_user
+                    AND current_setting('log_parameter_max_length')='0'
+                    AND current_setting('log_parameter_max_length_on_error')='0'""")
+                require(cursor.fetchone() == (True,), 'private database login')
+        finally:
+            connection.rollback()
+
+
 def check_policy(database):
     with database._runtime_connection() as cn:
+        # Match quota()'s lock order. Only the operator opens a new month.
+        with checking('current owner budget'):
+            stage = cn.scalar(text("""SELECT billing_api.lock_budget(
+                date_trunc('month',clock_timestamp() AT TIME ZONE 'Asia/Shanghai')
+                AT TIME ZONE 'Asia/Shanghai')->'stage'"""))
+            require(stage == 10, 'owner budget stage')
         version, schema, capture, trusted, history, flags, billing_current = cn.execute(text("""
             SELECT current_setting('server_version_num')::integer, public.classroom_web_schema_revision(),
                 (SELECT enabled FROM public.capture_policy WHERE id),
@@ -169,6 +190,20 @@ def workspace(config, state, auth, db, deletion):
     return OwnerProxy(app, config.client_serial)
 
 
+def reconcile_checkpoint(deletion, expected):
+    """Only an operator may state a witness. Never overwrite it from a release file."""
+    queue = deletion.queue
+    queue.close_admission()
+    try:
+        require(queue.witness() == expected and deletion.ledger.head() == expected, 'ledger checkpoint')
+        deletion.reconcile()
+        require(deletion.ready and queue.witness() == expected and deletion.ledger.head() == expected,
+                'deletion admission')
+    except Exception:
+        queue.close_admission()
+        raise
+
+
 def build_owner(config, state, stack):
     def owned(resource):
         stack.callback(resource.dispose)
@@ -179,10 +214,14 @@ def build_owner(config, state, stack):
     policy = LocalPasswordPolicy(config.password_list, approval)
     policy.current(approval)
     repository = owned(PgAuthRepository(verifier_url=config.database['verifier'], session_url=config.database['session']))
+    for engine in repository.engines.values():
+        guard_parameters(engine)
     check_authentication_grants(repository, trust_device=False)
     auth = OwnerAuth(repository, credentials, policy, owner_id=config.user_id, hash_gate=HashAdmission(state / 'hash-slots'))
     db = owned(Database(config.database['runtime'], cursor_secret=config.keys['cursor'], pool_size=2, max_overflow=0))
     queue = owned(PgDeletionQueue(config.database['deletion']))
+    for engine in (db.engine, queue.engine, queue.guard_engine):
+        guard_parameters(engine)
     queue.close_admission()
     check_policy(db)
     store = S3ObjectStore(**asdict(config.media))
@@ -191,16 +230,10 @@ def build_owner(config, state, stack):
     ledger = S3DeletionLedger(**asdict(config.ledger))
     stack.callback(ledger.client.close)
     stack.callback(ledger._bounded.close)
-    # Refuse a stale external checkpoint. Do not replace a newer witness stored in PG.
-    require(ledger.head() == config.witness, 'ledger checkpoint')
-    recorded = queue.witness()
-    if recorded is not None:
-        ledger.verify_head(recorded)
     deletion = DeletionService(auth=auth, database=db, queue=queue, store=store, ledger=ledger,
                                confirmation_secret=config.keys['confirmation'])
     app = workspace(config, state, auth, db, deletion)
-    deletion.reconcile(witness=config.witness)
-    require(deletion.ready, 'deletion admission')
+    reconcile_checkpoint(deletion, config.witness)
     return app
 
 
@@ -213,15 +246,12 @@ def main():
         with socket.socket(fileno=3) as listener, ExitStack() as stack:
             require(listener.family == socket.AF_UNIX and listener.getsockname() == SOCKET
                     and listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 'Unix listener')
-            directory = Path(os.environ['CREDENTIALS_DIRECTORY'])
-            require(directory == Path('/run/credentials/classroom-os-owner.service')
-                    and directory.resolve(strict=True) == directory and directory.is_dir()
-                    and not directory.stat().st_mode & 0o077, 'credential directory')
+            directory = credential_directory(HTTP_UNIT, HTTP_NAMES)
             config = OwnerConfig.load(directory, RELEASE)
             app = build_owner(config, STATE, stack)
             server = uvicorn.Server(uvicorn.Config(
                 app, workers=1, proxy_headers=False, access_log=False, server_header=False, log_level='critical',
-                limit_concurrency=16, timeout_graceful_shutdown=20, ws_max_size=4096, ws_max_queue=4))
+                backlog=16, limit_concurrency=16, timeout_graceful_shutdown=20, ws_max_size=4096, ws_max_queue=4))
             server.run(sockets=[listener])
             require(server.started, 'server startup')
     except Exception as error:

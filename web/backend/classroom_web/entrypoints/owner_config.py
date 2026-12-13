@@ -50,6 +50,9 @@ def check_build(frontend, manifest):
             continue
         require(name == 'index.html' or ASSET.fullmatch(name), 'unexpected frontend file')
         content = checked_file(path, manifest.get(name))
+        if name == 'index.html':
+            require(content.count(b'<meta name="classroom-access" content="owner-only">') == 1,
+                    'owner frontend build')
         if name.endswith(('.js', '.html')):
             for marker in ('getUserMedia', 'mockServiceWorker', 'MOCKING_ENABLED', 'MOCK-01',
                            '开发模拟数据', '此构建使用合成音频', '__classroomMock'):

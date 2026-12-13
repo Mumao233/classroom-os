@@ -106,6 +106,8 @@ sql-4 引入的采集开关仍在事务内持有共享行锁，支持管理员 C
 psql -X --set=ON_ERROR_STOP=1 --single-transaction --dbname='service=old_billing_candidate' -f tools/pr11a/check_quota_upgrade.sql
 ```
 
+**已安装 SQL-5 的库。** 先用隔离还原副本验证[增量脚本](../../../tools/pr12c/owner/sql5-to-sql6.sql)和回退方案。仅适用于已独立确认来源、角色和权限的原 SQL-5。核对安装 UUID、历史额度、未知费用、审计和受信迁移权限，停止全部业务写入，取得迁移锁，先迁至 `0029_admin_seat`。保持停服并在设有超时的单一事务中执行脚本，核验函数体、双版本、安装 UUID、ACL、历史与重放行为。失败时回滚该事务并保持关闭，按实际库版本前滚修复。禁止以重装、伪造版本注释、补造首管理员审计或清理未结费用替代。新库无需此增量。
+
 **重建合成库。** 保留旧库和恢复副本，另建独立的空白合成库并按后端既有流程迁至当前 Alembic head。从仓库根目录执行下列命令，在同一事务内安装两份候选 SQL。`test_billing_integration.py` 的 `installed_fee_control` 展示了受限网关的授权方式。网关使用无角色成员关系的 `LOGIN NOINHERIT` 账号，须直接授予 `billing_api` 的 `USAGE` 及 `issue_admin_proof(jsonb)`、`apply_admin(jsonb)`、`read_admin(jsonb)`、`installation_id()` 的 `EXECUTE`。新库通过来宾门禁后，再一并切换网关与运行时的连接配置。
 
 ```powershell

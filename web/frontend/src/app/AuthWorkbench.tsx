@@ -6,11 +6,12 @@ import { Button, Input, Panel } from '../ui';
 import type { WorkspaceHost } from './Workspace';
 import { discardExitInventory } from '../cache/exit-inventory';
 import { ExitReview, type ExitAction, type ExitApproval } from './ExitReview';
+import { OWNER_ONLY } from './access';
 import styles from './AuthWorkbench.module.css';
 
 /** INT-7: both stay off unless the build enables them for a deployment that mounts the matching routes. */
-const TRUST_ENABLED=import.meta.env.VITE_OFFLINE==='enabled';
-const ACCOUNT_DELETION_ENABLED=import.meta.env.VITE_ACCOUNT_DELETION==='enabled';
+const TRUST_ENABLED=!OWNER_ONLY && import.meta.env.VITE_OFFLINE==='enabled';
+const ACCOUNT_DELETION_ENABLED=!OWNER_ONLY && import.meta.env.VITE_ACCOUNT_DELETION==='enabled';
 /** Version of the trust notice shown below; the server records it with the device. */
 export const TRUST_CONSENT_VERSION='tbd03-20261209';
 const bytes=(n:number)=>n<1_000_000?`${Math.ceil(n/1000)} KB`:`${(n/1_000_000).toFixed(1)} MB`;
@@ -80,7 +81,8 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     setSession(value);
   },[]);
   useEffect(()=>{
-    const mailMode=MAIL_PATHS[location.pathname as keyof typeof MAIL_PATHS] as 'reset'|'verify'|'confirm_email'|undefined;
+    if(OWNER_ONLY && (location.pathname!=='/' || location.search || location.hash))history.replaceState(null,'','/');
+    const mailMode=OWNER_ONLY?undefined:MAIL_PATHS[location.pathname as keyof typeof MAIL_PATHS] as 'reset'|'verify'|'confirm_email'|undefined;
     const token=new URLSearchParams(location.hash.slice(1)).get('token');
     if(mailMode&&token){history.replaceState(null,'',location.pathname);if(/^[A-Za-z0-9_-]{43}$/.test(token))setMailIntent({mode:mailMode,token});}
     const client=new AuthClient();api.current=client;let active=true;
@@ -271,6 +273,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   }
   async function accept(value:S['LoginResult']) {
     setSeed(null);
+    if(OWNER_ONLY && (screen==='login' ? value.state!=='mfa_required' : value.state!=='authenticated'))throw new AuthError('INCOMPATIBLE_CLIENT');
     if(value.state==='authenticated') {
       // The challenge alone, a sign-in from another tab or a restored cookie
       // supplies no proof that the issuer just authenticated on this page.
@@ -419,16 +422,18 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   }
   const controls=<><Input label="当前密码" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} maxLength={2048}/>
     {session?.user.mfa_enabled&&<Input label="当前验证器验证码" inputMode="numeric" autoComplete="one-time-code" value={code} onChange={e=>setCode(e.target.value)} maxLength={6}/>}</>;
-  const view=<main className={styles.main} id="main-content"><header className={styles.brand}><span aria-hidden="true">课间</span><p>Classroom OS · Web Alpha</p></header>
+  const inventory=session&&exit?.session===session.session_id&&<ExitReview session={session} client={client()} action={exit.action} enabled={TRUST_ENABLED}
+    cancel={()=>setExit(null)} verify={()=>void verify()} approve={approval=>endSession(exit.action,approval)}/>;
+  const logout=<Button disabled={busy} variant="secondary" onClick={()=>review('logout')}>退出当前会话</Button>;
+  const view=OWNER_ONLY&&screen==='account'&&session?<>{inventory}{logout}{message&&<p role="status">{message}</p>}</>:<main className={styles.main} id="main-content"><header className={styles.brand}><span aria-hidden="true">课间</span><p>Classroom OS · Web Alpha</p></header>
     <Panel className={styles.card}>
       {screen==='loading'?<><h1>正在检查会话…</h1><p role="status">请稍候。</p></>:screen==='unavailable'?<><h1>服务暂不可用</h1><p>无法连接认证服务。请连接可用的服务后重试。</p><Button onClick={()=>{setScreen('loading');setReload(x=>x+1);}}>重新连接</Button></>:
       authorized&&session?<h1>{codesHeld?'核对恢复码':session.user.nickname||session.user.email}</h1>:
-      screen==='account'&&session?<>
-        {exit?.session===session.session_id&&<ExitReview session={session} client={client()} action={exit.action} enabled={TRUST_ENABLED}
-          cancel={()=>setExit(null)} verify={()=>void verify()} approve={approval=>endSession(exit.action,approval)}/>}
+      !OWNER_ONLY&&screen==='account'&&session?<>
+        {inventory}
         <p className={styles.eyebrow}>账户与安全</p><h1>{session.user.nickname||session.user.email}</h1><p>{session.user.role==='admin'?'管理员':'学生'} · {session.user.mfa_enabled?'已启用双重验证':'尚未启用双重验证'}</p>
         {mailIntent&&<p role="status">检测到邮件验证请求。请先退出当前会话，再继续验证。</p>}
-        <div className={styles.actions}><Button disabled={busy} variant="secondary" onClick={()=>review('logout')}>退出当前会话</Button>
+        <div className={styles.actions}>{logout}
           <Button disabled={busy} variant="ghost" onClick={()=>void run(async()=>{const page=await client().request<S['DeviceSessionPage']>('/me/sessions');setSessions(page.items);setMore(m=>({...m,sessions:page.next_cursor}));})}>查看登录会话</Button>
           <Button disabled={busy} variant="ghost" onClick={()=>void run(async()=>{const page=await client().request<S['TrustedDevicePage']>('/me/devices');setDevices(page.items);setMore(m=>({...m,devices:page.next_cursor}));})}>查看设备</Button></div>
         {!!sessions.length&&<ul className={styles.list}>{sessions.map(s=><li key={s.id}><span>{s.device_name} · {s.is_current?'当前会话':s.revoked_at?'已撤销':'其他会话'}</span>{!s.is_current&&!s.revoked_at&&<Button disabled={busy} variant="ghost" onClick={()=>void run(async()=>{await sensitive('revokeSession',{},'/me/sessions/'+s.id+'/revoke',s.id);setSessions([]);setMessage('已撤销该会话。');})}>撤销</Button>}</li>)}</ul>}
@@ -464,6 +469,17 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
             <div className={styles.actions}><Button disabled={busy||!password||!erasureAck} variant="danger" onClick={()=>review('deleteAccount')}>注销账户</Button>
               <Button disabled={busy} variant="ghost" onClick={()=>{setErasure(null);setErasureAck(false);}}>取消</Button></div></>}
         </div>}
+      </>:OWNER_ONLY?<>
+        <h1>{screen==='mfa'?'验证登录':'登录课间'}</h1>
+        <p>仅限管理员本人查看。登录需要密码和验证器验证码。</p>
+        {screen==='login'||screen==='mfa'?<form className={styles.form} onSubmit={submit}>
+          {screen==='login'?<>
+            <Input label="邮箱" type="email" autoComplete="username" required value={email} onChange={e=>setEmail(e.target.value)} maxLength={254}/>
+            <Input label="密码" type="password" autoComplete="current-password" required value={password} onChange={e=>setPassword(e.target.value)} maxLength={2048}/>
+          </>:<Input label="验证器验证码" inputMode="numeric" autoComplete="one-time-code" required value={code} onChange={e=>setCode(e.target.value)} maxLength={6} pattern="[0-9]{6}"/>}
+          <Button type="submit" disabled={busy}>{busy?'正在处理…':screen==='mfa'?'验证':'继续'}</Button>
+        </form>:<p role="alert">当前登录状态不可用，请重新登录。</p>}
+        {screen!=='login'&&<Button variant="ghost" disabled={busy} onClick={()=>void restartLogin()}>重新开始登录</Button>}
       </>:<>
         <h1>{screen==='orphan'?'有未完成的验证器更换':screen==='mfa'?'验证登录':screen==='recovery'?'更换验证器':mode==='register'?'使用邀请注册':mode==='forgot'?'找回密码':mode==='reset'?'重置密码':mode==='verify'?'验证邮箱':mode==='confirm_email'?'确认新邮箱':'登录课间'}</h1>
         {screen==='orphan'&&<><p>此浏览器有一个未完成的验证器更换流程，但页面已重新加载，无法在这里继续。如果另一个标签页仍在进行，请回到那里完成。放弃后可以重新登录；已使用的恢复码不会恢复。</p>
