@@ -7,6 +7,7 @@ param(
     [string]$GuestDeps,
     [string]$GuestWheelhouse,
     [switch]$Pr12aFirst,       # Reserve the milestone before submitting it, retain the guest until host verification.
+    [switch]$Pr12aReassessment, # Also require -Pr12aFirst, with the separate one-time reassessment ledger.
     [switch]$KeepGuest,        # Leave the guest copy and its private state for inspection.
     [string]$BrokerRoot = 'J:\class-assistant\worktrees\web-pr03b-sessions'
 )
@@ -15,6 +16,7 @@ $root = (Resolve-Path -LiteralPath "$PSScriptRoot\..\..").Path
 $dirty = @(git -C $root status --porcelain)
 if ($LASTEXITCODE -or $dirty.Count) { throw 'Commit the source first. Evidence must name one commit.' }
 $commit = (git -C $root rev-parse HEAD).Trim()
+if ($Pr12aReassessment -and !$Pr12aFirst) { throw 'Reassessment must reserve the first attempt' }
 if ($AcceptanceScript) {
     git -C $root cat-file -e "${commit}:$($AcceptanceScript.Replace('\','/'))"
     if ($LASTEXITCODE) { throw 'AcceptanceScript must be a tracked path relative to the worktree' }
@@ -34,7 +36,9 @@ $null = New-Item -ItemType Directory -Path $transfer
 git -C $root archive --format=zip -o "$transfer\source.zip" $commit
 if ($LASTEXITCODE) { throw 'Could not archive the source' }
 if ($Pr12aFirst) {
-    & python -I -B -X utf8 "$root\tools\pr12a\first_run.py" reserve $suite $tag --archive "$transfer\source.zip"
+    $ledgerArgs = @()
+    if ($Pr12aReassessment) { $ledgerArgs += '--reassessment' }
+    & python -I -B -X utf8 "$root\tools\pr12a\first_run.py" @ledgerArgs reserve $suite $tag --archive "$transfer\source.zip"
     if ($LASTEXITCODE) { throw "Could not reserve PR-12a first attempt for $suite" }
 }
 $payload = @{

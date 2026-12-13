@@ -199,7 +199,7 @@ class LedgerSandbox(unittest.TestCase):
         entries[PG + "pytest.xml"] = ET.tostring(tests)
         return entries
 
-    def collect(self, package, entries, *, code=0, complete=True, duplicate=None, encoding="utf8"):
+    def collect(self, package, entries, *, code=0, complete=True, duplicate=None, encoding="utf8", offset=0):
         folder, job = package.folder, package.job
         archive = folder / "evidence.zip"
         with ZipFile(archive, "w") as z:
@@ -213,10 +213,10 @@ class LedgerSandbox(unittest.TestCase):
         copied = job + ("-copy" if package.is_int else "-evidence")
         guest = folder / (job + ".result.json")
         copy = folder / (copied + ".result.json")
-        write(guest, dict(Id=job, BeganUtc=stamp(2), EndedUtc=stamp(4), BrokerError=None,
+        write(guest, dict(Id=job, BeganUtc=stamp(offset + 2), EndedUtc=stamp(offset + 4), BrokerError=None,
                           Result=dict(Action="Run", TransportSucceeded=True, GuestExitCode=code, Succeeded=code == 0,
                                       VmxPath="synthetic.vmx")))
-        write(copy, dict(Id=copied, BeganUtc=stamp(5), EndedUtc=stamp(6), BrokerError=None,
+        write(copy, dict(Id=copied, BeganUtc=stamp(offset + 5), EndedUtc=stamp(offset + 6), BrokerError=None,
                          Result=dict(Action="CopyFromGuest", Succeeded=True, ExitCode=0, VmxPath="synthetic.vmx",
                                      HostPath=rf"J:\example\incoming\{copied}\evidence.zip")))
         if package.is_int:
@@ -346,6 +346,77 @@ class CampaignTests(LedgerSandbox):
         self.assertEqual(read(self.records / "int4.first.json"), first)
         with self.assertRaisesRegex(ValueError, "changed after sealing"):
             self.cli("score")
+
+
+class ReassessmentTests(LedgerSandbox):
+    candidate = "b" * 40
+
+    def setUp(self):
+        super().setUp()
+        self.freeze()
+        self.second = self.records.parent / "reassessment" / self.candidate
+
+    def complete_first(self):
+        for suite in self.ledger.SUITES:
+            p = self.reserve(suite)
+            failed = int(suite == "identity_media")
+            self.collect(p, self.entries(p, suite), code=failed, complete=not failed)
+            self.seal(suite, code=failed)
+        self.assertEqual(self.cli("score")[1]["passed"], 35)
+        self.head = self.candidate
+
+    def reassess(self):
+        return self.cli("--reassessment", "freeze", "--chromium", CHROMIUM, "--chrome", CHROME,
+                        "--edge", EDGE, "--migration", "0001_demo")
+
+    def test_requires_new_commit_and_seven_original_seals(self):
+        with self.assertRaisesRegex(ValueError, "different candidate"):
+            self.reassess()
+        self.head = self.candidate
+        with self.assertRaises(FileNotFoundError):
+            self.reassess()
+        self.assertFalse(self.second.parent.exists())
+
+    def test_unchanged_inventory_and_immutable_original_evidence(self):
+        self.complete_first()
+        write(self.inventory, list(reversed(self.cases)))
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            self.reassess()
+        self.inventory.write_bytes((self.records / "cases.json").read_bytes())
+        self.assertEqual(self.reassess(), (0, None))
+        seal = self.records / "recovery.first.json"
+        seal.write_bytes(seal.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "Previous campaign"):
+            self.cli("--reassessment", "score")
+        write(seal, {})
+        with self.assertRaisesRegex(ValueError, "Original evidence"):
+            self.cli("--reassessment", "score")
+
+    def test_new_ledger_starts_at_zero_and_cannot_replace_either_attempt(self):
+        self.complete_first()
+        old = {p: digest(p) for p in self.records.parent.rglob("*.json")}
+        self.assertEqual(self.reassess(), (0, None))
+        self.assertEqual(read(self.second / "freeze.json")["reassessment_of"]["commit"], COMMIT)
+        self.assertEqual(self.cli("--reassessment", "score")[1]["counts"], {"not_sealed": 40})
+        with self.assertRaisesRegex(ValueError, "Source mismatch"):
+            self.cli("--reassessment", "reserve", "learning", self.prepare("learning").job)
+        package = self.prepare("learning", commit=self.candidate)
+        self.assertEqual(self.cli("--reassessment", "reserve", "learning", package.job), (0, None))
+        self.collect(package, self.entries(package, "learning"), offset=10)
+        self.ledger.utc = lambda: stamp(19)
+        self.assertEqual(self.cli("--reassessment", "seal", "learning"), (0, None))
+        code, report = self.cli("--reassessment", "score")
+        self.assertEqual((code, report["passed"]), (1, 1))
+        self.assertEqual(report["reassessment_of"]["campaign"], digest(self.records.parent / "campaign.json"))
+        with self.assertRaises(FileExistsError):
+            self.cli("--reassessment", "seal", "learning")
+        self.head = "c" * 40
+        with self.assertRaises(FileExistsError):
+            self.reassess()
+        self.assertFalse((self.second.parent / self.head).exists())
+        self.head = COMMIT
+        self.assertEqual(self.cli("score")[1]["passed"], 35)
+        self.assertTrue(all(digest(p) == before for p, before in old.items()))
 
 
 class EvidenceTests(LedgerSandbox):
