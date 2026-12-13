@@ -304,18 +304,22 @@ def node_status(z, tests, key, frozen):
     return "passed"
 
 
-def load_backend(z, ticket, selectors, frozen, require_success):
+def load_backend(z, ticket, selectors, frozen, verified, guest_exit):
     raw = z.read("SOURCE.json")
     info = parse(raw)
     require(sha(raw) == ticket["manifest"] and info["base_sha"] == frozen["commit"]
             and info["changed"] == [] and info["source_zip_sha256"] == ticket["source"], "Wrong returned source")
     suite = ticket["suite"]
-    tests = junit(z, ticket["job"], require_success)
+    tests = junit(z, ticket["job"], verified and guest_exit == 0)
     if suite not in DRIVERS:
         return {key: node_status(z, tests, key, frozen) for key in selectors}, True
     pattern, node = DRIVERS[suite]
     status = node_status(z, tests, node, frozen)
     paths = [p for p in z.namelist() if re.fullmatch(pattern + r"/result\.json", p)]
+    # Fixture setup or browser launch can fail before any scenario is observed.
+    # Seal the failed attempt without inferring individual results or awarding credit.
+    if not paths and guest_exit != 0 and status != "passed":
+        return dict.fromkeys(selectors, "missing"), False
     require(len(paths) == 1, "Need a single browser report")
     report = parse(z.read(paths[0]))
     if suite == "stable":
@@ -356,7 +360,7 @@ def inspect(root, frozen, suite, cases):
     with ZipFile(folder / "evidence.zip") as z:
         require(len(z.namelist()) == len(set(z.namelist())), "Duplicate archive paths")
         rows, complete = (load_int(z, ticket, selected) if suite in INT else
-                          load_backend(z, ticket, selected, frozen, verified and code == 0))
+                          load_backend(z, ticket, selected, frozen, verified, code))
     # An aggregate postcondition (e.g. a database check) may have failed after a browser screenshot.
     # Preserve the raw observations separately. Never infer confirmed passes for a failed collector.
     accepted = verified and complete and code == 0

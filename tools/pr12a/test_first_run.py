@@ -356,13 +356,20 @@ class ReassessmentTests(LedgerSandbox):
         self.freeze()
         self.second = self.records.parent / "reassessment" / self.candidate
 
-    def complete_first(self):
+    def complete_first(self, no_browser=False):
         for suite in self.ledger.SUITES:
             p = self.reserve(suite)
             failed = int(suite == "identity_media")
-            self.collect(p, self.entries(p, suite), code=failed, complete=not failed)
+            if no_browser and suite == "extra":
+                failed = 1
+                files = self.entries(p, suite, outcomes={DRIVER[suite][1]: "failure"})
+                files[PG + "results.json"].update(passed=False, test_exit=1)
+                del files[DRIVER[suite][0] + "/result.json"]
+            else:
+                files = self.entries(p, suite)
+            self.collect(p, files, code=failed, complete=not failed)
             self.seal(suite, code=failed)
-        self.assertEqual(self.cli("score")[1]["passed"], 35)
+        self.assertEqual(self.cli("score")[1]["passed"], 24 if no_browser else 35)
         self.head = self.candidate
 
     def reassess(self):
@@ -376,6 +383,15 @@ class ReassessmentTests(LedgerSandbox):
         with self.assertRaises(FileNotFoundError):
             self.reassess()
         self.assertFalse(self.second.parent.exists())
+
+    def test_original_early_failure_stays_missing_during_reassessment(self):
+        self.complete_first(no_browser=True)
+        self.assertEqual(self.reassess(), (0, None))
+        report = self.cli("--reassessment", "score")[1]
+        self.assertEqual(report["counts"], {"not_sealed": 40})
+        self.assertEqual(report["reassessment_of"]["seals"]["extra"], digest(self.records / "extra.first.json"))
+        self.head = COMMIT
+        self.assertEqual(self.cli("score")[1]["counts"]["missing"], 11)
 
     def test_unchanged_inventory_and_immutable_original_evidence(self):
         self.complete_first()
@@ -483,6 +499,41 @@ class EvidenceTests(LedgerSandbox):
                                           "E2E-27": "missing", "E2E-28": "unverified"})
         self.assertEqual(first["observations"]["E2E-28"], "passed")
         self.assertFalse(first["verified"])
+
+    def test_failed_browser_setup_without_report_is_sealed_without_credit(self):
+        for suite, (folder, node) in DRIVER.items():
+            with self.subTest(suite=suite):
+                p = self.reserve(suite)
+                files = self.entries(p, suite, outcomes={node: "error"})
+                files = {k: v for k, v in files.items() if not k.startswith(folder + "/")}
+                files[PG + "results.json"].update(passed=False, test_exit=1)
+                self.collect(p, files, code=1, complete=False)
+                first = self.seal(suite, code=1)
+                expected = {c["id"]: "missing" for c in self.cases if c["suite"] == suite}
+                self.assertEqual(first["observations"], expected)
+                self.assertEqual(first["scored"], expected)
+                self.assertFalse(first["verified"])
+                with self.assertRaises(FileExistsError):
+                    self.cli("seal", suite)
+        code, report = self.cli("score")
+        self.assertEqual((code, report["passed"], report["counts"]["missing"]), (1, 0, 31))
+
+    def test_missing_report_with_success_or_two_reports_still_block_sealing(self):
+        p = self.reserve("recovery")
+        folder, node = DRIVER["recovery"]
+        key = folder + "/result.json"
+        for exit_code, status in ((0, "error"), (1, "passed")):
+            files = self.entries(p, "recovery", outcomes={node: status})
+            del files[key]
+            self.collect(p, files, code=exit_code, complete=False)
+            with self.assertRaisesRegex(ValueError, "single browser report"):
+                self.cli("seal", "recovery")
+        files = self.entries(p, "recovery", outcomes={node: "failure"})
+        files["int7-workspace/0123456789ab/result.json"] = files[key]
+        self.collect(p, files, code=1, complete=False)
+        with self.assertRaisesRegex(ValueError, "single browser report"):
+            self.cli("seal", "recovery")
+        self.assertFalse((self.records / "recovery.first.json").exists())
 
     def test_missing_browser_journey_disqualifies_aggregate_success(self):
         p = self.reserve("extra")
