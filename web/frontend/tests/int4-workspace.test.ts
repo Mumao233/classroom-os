@@ -205,6 +205,34 @@ async function ownerLogin(state: ReturnType<typeof server>, one: Session, expect
 }
 
 describe('INT-4 end and change of a session', () => {
+  it('closes the event stream before logout and ignores late socket opens', async () => {
+    const state = server(account('a'));
+    const close = vi.fn(), send = vi.fn();
+    const sockets: EventTarget[] = [];
+    vi.stubGlobal('WebSocket', class extends EventTarget {
+      constructor() { super(); sockets.push(this); }
+      close = close;
+      send = send;
+    });
+    state.overrides['POST /ws-tickets'] = () => Response.json({
+      ticket: 't', path: '/api/web/v1/ws/events', expires_at: at, subprotocol: 'classroom.v1',
+    }, { status: 201 });
+    let closedAtRequest = false;
+    state.overrides['POST /auth/logout'] = () => {
+      closedAtRequest = close.mock.calls.length === 1;
+      sockets[0]!.dispatchEvent(new Event('open'));
+      state.current = null;
+      return Response.json({});
+    };
+    open('/account/security');
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    fireEvent.click(await screen.findByRole('button', { name: '退出当前会话' }));
+    await screen.findByRole('heading', { name: '登录课间' });
+    expect(closedAtRequest).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+    expect(state.calls.filter(call => call.path === '/ws-tickets')).toHaveLength(1);
+  });
+
   it.each(['with broadcast', 'without broadcast'])('K5: a delayed anonymous 401 %s never proves ownership', async setup => {
     const one = account('s'), other = account('b'), state = server(one);
     const value = 'k'.repeat(43);

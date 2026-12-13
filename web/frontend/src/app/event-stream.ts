@@ -56,11 +56,12 @@ export function createEventStream(options: {
         const opened = new WebSocket(url, ticket.subprotocol);
         socket = opened;
         opened.addEventListener('open', () => {
+          if (stopped || socket !== opened) return;
           opened.send(JSON.stringify({ type: 'authenticate', ticket: ticket.ticket }));
           if (cursor) opened.send(JSON.stringify({ type: 'resume.after', cursor }));
           else options.onGap();
         });
-        opened.addEventListener('message', message => { if (stopped) return; try { receive(message.data); } catch { opened.close(); } });
+        opened.addEventListener('message', message => { if (stopped || socket !== opened) return; try { receive(message.data); } catch { opened.close(); } });
         opened.addEventListener('close', () => { if (socket === opened) { socket = null; again(); } });
       }
       void connect();
