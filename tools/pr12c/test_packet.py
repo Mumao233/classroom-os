@@ -146,6 +146,22 @@ class Checks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 metrics("zero-critical", {**issues, key: 1})
 
+    def test_device_matrix_can_follow_release_but_capture_and_cost_cannot(self):
+        row = dict(accounts=2, reference_clips=30, capture_seconds=[5400, 5500, 7200],
+                   authorized_microphone=True, capture_on_physical_device=True, compatibility="待小组实测",
+                   real_invoice=True, quality_review=True)
+        metrics("pr12b", row)
+        metrics("pr12b", {**row, "compatibility": "已附实测记录"})
+        for change in (dict(real_devices=True), dict(capture_on_physical_device=1),
+                       dict(capture_on_physical_device=False), dict(compatibility=True),
+                       dict(authorized_microphone=False), dict(real_invoice=False), dict(quality_review=False),
+                       dict(capture_seconds=[5400, 5399, 7200]), dict(reference_clips=29)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                metrics("pr12b", {**row, **change})
+        del row["capture_on_physical_device"]
+        with self.assertRaises(ValueError):
+            metrics("pr12b", row)
+
     def test_follow_up_metrics(self):
         actual = dict(accounts=2, reference_clips=30, capture_seconds=[5400, 5500, 7200], authorized_microphone=True,
                       real_devices=True, real_invoice=True, quality_review=True)

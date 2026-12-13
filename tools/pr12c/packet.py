@@ -239,8 +239,14 @@ def metrics(key, m):
         require(len(m["capture_seconds"]) >= 3)
         for seconds in m["capture_seconds"]:
             count(seconds, 5400, 7200)
-        for label in ("authorized_microphone", "real_devices", "real_invoice", "quality_review"):
+        for label in ("authorized_microphone", "real_invoice", "quality_review"):
             require(m[label] is True)
+        # Earlier records had one device flag. Never infer matrix coverage from it.
+        if "real_devices" in m:
+            require(m["real_devices"] is True and "capture_on_physical_device" not in m and "compatibility" not in m)
+        else:
+            require(m.get("capture_on_physical_device") is True)
+            require(m.get("compatibility") in ("待小组实测", "已附实测记录"))
     elif key == "zero-critical":
         for label in ("P0", "P1", "leaks", "auth_bypasses", "lost_saves", "uncontrolled_charges"):
             require_zero(m[label])

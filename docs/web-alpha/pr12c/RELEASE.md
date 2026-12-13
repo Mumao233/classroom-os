@@ -56,8 +56,8 @@ if ($LASTEXITCODE) { throw 'Evidence integrity failed' }
 | 阶段 | 主题 | 核对范围 |
 |---|---|---|
 | Gate 0 | `baseline-contracts`、`isolated-integration`、`review-0` | 原 Windows Python、九套 Node、HTTP、DPAPI、Web 全量、契约和 CI，Astra 独立复审，隔离合成联调，缺项与本 Gate 确认 |
-| Gate 1 | `pr12a`、`pr12b`、`zero-critical` | 2–3 内部账号、安全与认证全流程、首测清单、真实设备、语料、长时、性能和账单，所有问题清零证据 |
-| Gate 1 | `restore-replay`、`compatible-build`、`versions-browsers`、`cost-and-privacy` | 独立备份恢复、删除复演、兼容旧版切换、正式构建和真机矩阵、费用及合规，详见下文 |
+| Gate 1 | `pr12a`、`pr12b`、`zero-critical` | 2–3 内部账号、安全与认证全流程、首测清单、真实采集、语料、长时、性能和账单，关键风险清零证据 |
+| Gate 1 | `restore-replay`、`compatible-build`、`versions-browsers`、`cost-and-privacy` | 独立备份恢复、删除复演、兼容旧版切换、正式构建和已验证环境、费用及合规，详见下文 |
 | Gate 1 | `TBD-01` 至 `TBD-11`、`review-1` | 逐项按决策表确认全部证据。只签数值或分部分签署的事项需补齐余项。通过后才具备向 10 人发邀请的条件 |
 | Gate 2 | `ten-users`、`ten-cost`、`review-2` | 10 名受邀者各完成两节独立课堂和一次复习，统计无提示完成和有机会自愿复用，核对实际成本后决定是否分批扩至 30 人 |
 | Gate 3 | `thirty-followup`、`beta-decision`、`review-3` | 跟踪 30 人，尽量覆盖不同学科、设备、中英及混合、约四个教学周，记录是否进入更大 Beta 的正式决定。仍不开放公开注册 |
@@ -65,7 +65,8 @@ if ($LASTEXITCODE) { throw 'Evidence integrity failed' }
 以下 `metrics` 采用实际整数和布尔值，其他主题用空对象。
 
 - `pr12a` 填 `frozen`、`first_pass`、`unverified`。至少 40 个预定义用例，首次成功率目标不低于 95%，未验证数为零。未通过项单列分析，复跑不能改写首测。
-- `pr12b` 填 `accounts`、`reference_clips`、`capture_seconds`、`authorized_microphone`、`real_devices`、`real_invoice`、`quality_review`。至少 30 段同源材料，附对应 WER、CER、混合与术语指标、首字幕和稳定结果 P50/P95、人工事实核对。列出至少三次各 5,400–7,200 秒的独立真实采集，另列所有失败与中断。合成加速的容量测量不能计入。
+- `pr12b` 填 `accounts`、`reference_clips`、`capture_seconds`、`authorized_microphone`、`capture_on_physical_device`、`compatibility`、`real_invoice`、`quality_review`。至少 30 段同源材料，附对应 WER、CER、混合与术语指标、首字幕和稳定结果 P50/P95、人工事实核对。列出至少三次各 5,400–7,200 秒的独立真实采集，另列所有失败与中断。合成加速的容量测量不能计入。
+- `capture_on_physical_device` 只证实三轮使用获准的真实采集设备，可以在同一设备分时完成。`compatibility` 有未测项时填「待小组实测」，已有完整实测材料时填「已附实测记录」。两者均可提交复核，状态本身不表示通过。旧签署保留原字段 `real_devices=true` 和原始摘要，不与这两个新字段混用，不能据此推断已完成兼容性覆盖。
 - `zero-critical` 填 `P0`、`P1`、`leaks`、`auth_bypasses`、`lost_saves`、`uncontrolled_charges`。所有未解决数必须为零。发现过的问题及其修复、复审、复测记录不能省略。
 - `ten-users` 填 `two_classes_and_review`、`unaided`、`opportunities`、`voluntary_returns`。核验 10 人、8 人、至少 6 人有下次机会且至少 6 人自愿回访。人数不重复计算，不强迫使用。`thirty-followup` 填 `participants`。
 
@@ -79,7 +80,8 @@ python -I -B -X utf8 tools/pr12c/packet.py $job --source $source --gate 1
 ## 上线前独立复核
 
 - 在 `versions-browsers` 记录正式 Web 包 `0.1.0-alpha.N`、计划标签 `web-v0.1.0-alpha.N`、递增 N 的决定、正式前端构建标识、协议最低版本、前后端产物和镜像摘要、部署依赖版本、worker 任务版本、数据库可读写范围、授权文案版本、价格版本、每个真实模型、地域、参数、提示和输出 schema。当前项目真实版本以实测清单为准。沿用旧前端标识不能证明跨版本兼容，不替项目确定 N 或发 tag。保持 Windows 本地 v1.3.0 独立。
-- 填实测日期、真机型号、操作系统及浏览器完整版本。分列 Windows Chrome/Edge 和 macOS Chrome，另列 Safari、Firefox、iOS 和 Android 的已测能力与限制。不能用捆绑 Chromium 代填，不能承诺锁屏持续录音。
+- 林珈诚后续组织小组完成[跨设备真机兼容性清单](../pr12b/QUALITY.md)。保留 Windows Chrome/Edge、macOS Chrome、Safari、Firefox、iOS 和 Android 的已测能力、限制与失败原件，逐项附实测日期、机型、系统和浏览器版本。未测项标为「待小组实测」，不计通过，不阻塞合并和上线，无需凑齐设备。不能用捆绑 Chromium 代填，不能承诺锁屏持续录音。
+- `versions-browsers` 仍须签核实际构建、已验证环境、版本及支持边界。TBD-09 的其余要求、无障碍、安全、隐私、数据完整性、真实长时采集及费用控制仍须独立验收。任何已知的安全、丢失或费用问题不能按兼容性缺项处理。本项决定不授权开麦、收费、部署或发布。
 - 在 `cost-and-privacy` 核验计量精度、并发预留、月界、未知敞口、告警和账单。10 人档暂用每月 500 元，基础设施与存储 100、实时 ASR 160、重转写 35、AI 105、安全预留 100。开发实调另计累计 100 元，达到 80 元暂停新增。金额按负责人最新确认和实际配置记录。预算不能替代付费许可。真实麦克风、数据与样本许可、邮件、供应商条款、地域合规、备份责任、上线手续和正式发布均须有相应授权。
 - 验证隔离密钥、私有对象、TLS、WSS、数据库角色与迁移锁、服务就绪、费用和删除告警。默认关闭尚未批准的能力。禁止把合成运行时的测试数据库保护、回环、私有模拟邮箱或供应商替身直接改成生产值。正式适配器若仍缺失，保持不发布。
 
