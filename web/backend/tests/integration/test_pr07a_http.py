@@ -14,6 +14,7 @@ from classroom_web.domain.data import OwnerContext
 from classroom_web.entrypoints.http import create_app
 from classroom_web.infrastructure.qa_provider import FakeProvider
 from classroom_web.infrastructure.qa_repository import PgQaRepository
+from generation_support import SyntheticAdmission
 from test_authentication import auth, login, post, BASE
 from test_persistent_tasks import scheduler
 
@@ -73,7 +74,8 @@ def execute(api, plan, **changes):
 
 def run_worker(api, provider=None):
     provider = provider or FakeProvider()
-    worker = QaWorker(api.a.pg.db, api.scheduler, provider, worker_id='pr07a-http', enabled=True)
+    worker = QaWorker(api.a.pg.db, api.scheduler, provider, worker_id='pr07a-http', enabled=True,
+                      deletion=SyntheticAdmission())
     assert worker.run_once()
     return provider
 
@@ -247,7 +249,8 @@ def test_cancel_before_dispatch_persists_without_provider_call(qa_api):
     assert response.status_code == 200, response.text
     assert response.json()['state'] == 'cancelled'
     provider = FakeProvider()
-    worker = QaWorker(api.a.pg.db, api.scheduler, provider, worker_id='pr07a-http-cancel', enabled=True)
+    worker = QaWorker(api.a.pg.db, api.scheduler, provider, worker_id='pr07a-http-cancel', enabled=True,
+                      deletion=SyntheticAdmission())
     assert worker.run_once() is False
     assert provider.calls == 0
 

@@ -120,6 +120,47 @@ describe('mock backend failure modes used by PR-09b pages', () => {
     expect(call('A', 'POST', `/courses/${mockIds.mp}/delete`, { base_revision: 1, mode: 'cascade', confirmation_token: again.confirmation_token }).status).toBe(202);
   });
 
+  it('K7 · unarchiving between the two course lists invalidates the semester preview', () => {
+    const { call } = harness();
+    const semester = '/semesters/' + mockIds.fall;
+    const course = '/courses/' + mockIds.ds;
+    const list = (archived: boolean) => items<S['Course']>(call('A', 'GET', '/courses', undefined,
+      'semester_id=' + mockIds.fall + '&archived=' + archived)).some(row => row.id === mockIds.ds);
+    expect(call('A', 'PATCH', course, { base_revision: 1, archived: true }).status).toBe(200);
+    const shown = call('A', 'GET', semester + '/deletion-preview').body as S['DeletionPreview'];
+    expect(list(false)).toBe(false);
+    expect(call('A', 'PATCH', course, { base_revision: 2, archived: false }).status).toBe(200);
+    expect(list(true)).toBe(false);
+    const refused = call('A', 'POST', semester + '/delete', {
+      base_revision: shown.revision, mode: 'cascade', confirmation_token: shown.confirmation_token,
+    });
+    expect(err(refused).code).toBe('PLAN_EXPIRED');
+    expect(list(false)).toBe(true);
+  });
+
+  it('K7 · moving children out of a newly created course cannot revive an empty semester preview', () => {
+    const { call } = harness();
+    const term = call('A', 'POST', '/semesters', { name: '临时学期' }).body as S['Semester'];
+    const path = '/semesters/' + term.id;
+    const shown = call('A', 'GET', path + '/deletion-preview').body as S['DeletionPreview'];
+    expect(shown.class_session_count).toBe(0);
+    const late = call('A', 'POST', '/courses', { semester_id: term.id, name: '临时课程' }).body as S['Course'];
+    const room = call('A', 'POST', '/class-sessions', { course_id: late.id, title: '待移动课堂' }).body as S['ClassSession'];
+    const listed = items<S['ClassSession']>(call('A', 'GET', '/class-sessions', undefined, 'course_id=' + late.id));
+    expect(listed.map(row => row.id)).toEqual([room.id]);
+    const course = '/courses/' + late.id;
+    const plan = call('A', 'GET', course + '/deletion-preview').body as S['DeletionPreview'];
+    expect(call('A', 'POST', course + '/delete', {
+      base_revision: plan.revision, mode: 'move_children', destination_id: mockIds.la, confirmation_token: plan.confirmation_token,
+    }).status).toBe(202);
+    const refused = call('A', 'POST', path + '/delete', {
+      base_revision: shown.revision, mode: 'cascade', confirmation_token: shown.confirmation_token,
+    });
+    expect(err(refused).code).toBe('PLAN_EXPIRED');
+    expect(call('A', 'GET', '/class-sessions/' + room.id).body).toMatchObject({ id: room.id, course_id: mockIds.la });
+    expect(call('A', 'GET', path).status).toBe(200);
+  });
+
   it('the deletion token also expires when a classroom moves in and back out after the preview (revocation R2)', () => {
     const { call } = harness();
     const preview = call('A', 'GET', `/courses/${mockIds.mp}/deletion-preview`).body as S['DeletionPreview'];

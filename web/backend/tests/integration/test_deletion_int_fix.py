@@ -155,6 +155,38 @@ def _crash_once(m, monkeypatch, kind, target):
     assert rows(m, 'SELECT 1 FROM deletion_requests WHERE owner_id=:o', o=m.uid) == []
 
 
+def test_resubmit_of_recorded_cascade_with_wider_scope_withdraws_shared_admission(d, monkeypatch):
+    m = d
+    shown = preview(m, 'course', m.course.id).json()
+    proof = m.deletion.admission()
+    conflict = submit(m, 'course', m.course.id, shown, base_revision=shown['revision'] + 1)
+    assert conflict.status_code == 409 and conflict.json()['error']['code'] == 'REVISION_CONFLICT'
+    assert proof is not None and m.deletion.admission() == proof
+
+    _crash_once(m, monkeypatch, 'course', m.course.id)
+    first = _entry(m, m.course.id)
+    late, = _moved_out(m, 1)
+    fresh = preview(m, 'course', m.course.id).json()
+    assert [room['id'] for room in fresh['moved_class_sessions']] == [late]
+    reply = submit(m, 'course', m.course.id, fresh)
+    # The HTTP gate masks an in-flight POST when its verification was withdrawn.
+    assert reply.status_code == 503 and reply.json()['error']['code'] == 'RESULT_UNKNOWN'
+    assert reply.json()['error']['retryable'] is False
+    assert not m.deletion.ready and m.deploy.queue.admission() is None
+    denied = preview(m, 'class_session', m.classroom.id)
+    assert denied.status_code == 503 and denied.json()['error']['code'] == 'SERVICE_DISABLED'
+    assert rows(m, 'SELECT 1 FROM deletion_requests WHERE owner_id=:o', o=m.uid) == []
+    assert _entry(m, m.course.id) == first and first.intent.moved == ()
+    assert m.deletion.reconcile()['unresolved'] == [dict(generation=first.generation, reason='ScopeExpanded')]
+    assert not m.deletion.ready
+
+    # Resolve the extra room separately, then verify that only the original list was replayed.
+    with m.pg.db.transaction(OwnerContext(m.uid)) as tx:
+        PgDeletionRepository(tx, m.uid).apply(DeletionIntent.for_scope(m.uid, 'class_session', UUID(late)), None, 0)
+    assert not m.deletion.reconcile()['unresolved'] and m.deletion.ready
+    assert status(m, first.intent.request_id)['moved_class_session_ids'] == []
+
+
 def test_a_recorded_member_found_outside_the_course_is_still_erased_by_the_replay(d, monkeypatch):
     m = d
     with m.pg.db.transaction(OwnerContext(m.uid)) as tx:

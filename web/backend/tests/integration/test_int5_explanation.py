@@ -12,6 +12,7 @@ from classroom_web.domain.qa import QaRejected
 from classroom_web.infrastructure.qa_provider import FakeProvider
 from classroom_web.infrastructure.qa_repository import PgQaRepository
 from classroom_web.infrastructure.slide_repository import PgSlideRepository
+from generation_support import SyntheticAdmission
 from test_authentication import BASE, auth, post
 from test_billing_integration import fee_control
 from test_persistent_tasks import scheduler, task_db
@@ -26,17 +27,17 @@ def explanation(qa_api, billed_qa):
     api.service.billing = billed_qa.billing
     api.fee_control = billed_qa.fee_control
     # A ready deletion service, as create_app() supplies one when it is mounted.
-    api.service.deletion = SimpleNamespace(ready=True)
+    api.service.deletion = SyntheticAdmission()
     return api
 
 
 def test_explanations_require_a_ready_deletion_service(explanation):
     api = explanation
-    for deletion in (None, SimpleNamespace(ready=False)):
+    for deletion in (None, SyntheticAdmission(ready=False)):
         api.service.deletion = deletion
         refused = prepare(api, body=request())
         assert refused.status_code == 503 and refused.json()['error']['code'] == 'SERVICE_DISABLED'
-    api.service.deletion = SimpleNamespace(ready=True)
+    api.service.deletion = SyntheticAdmission()
     assert prepare(api, body=request()).status_code == 201
 
 
@@ -56,7 +57,7 @@ def test_explanation_work_and_reads_follow_the_deletion_gate(explanation):
     task = execute(api, plan).json()
     # Without a ready gate the worker neither reads nor sends the explanation; its lease lapses.
     held = FakeProvider()
-    for deletion in (None, SimpleNamespace(ready=False)):
+    for deletion in (None, SyntheticAdmission(ready=False)):
         QaWorker(api.a.pg.db, api.scheduler, held, worker_id='int5-held', enabled=True,
                  billing=api.service.billing, deletion=deletion, lease_seconds=1).run_once()
     assert held.calls == 0
@@ -71,12 +72,12 @@ def test_explanation_work_and_reads_follow_the_deletion_gate(explanation):
     listed = lambda: api.client.get(BASE + '/questions', params={'class_session_id': str(api.classroom.id)}).json()['items']
     assert [item['id'] for item in listed()] == [result['result_id']]
     # A closed gate hides the answer and its evidence on every read path, lists included.
-    api.service.deletion = SimpleNamespace(ready=False)
+    api.service.deletion = SyntheticAdmission(ready=False)
     for path in ('/questions/' + result['result_id'], '/source-snapshots/' + result['source_snapshot_id']):
         refused = api.client.get(BASE + path)
         assert refused.status_code == 503 and refused.json()['error']['code'] == 'SERVICE_DISABLED', path
     assert listed() == []
-    api.service.deletion = SimpleNamespace(ready=True)
+    api.service.deletion = SyntheticAdmission()
     assert [item['id'] for item in listed()] == [result['result_id']]
 
 

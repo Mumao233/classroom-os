@@ -127,6 +127,9 @@ class PgDeletionRepository:
             self.execute(f'''SELECT 1 FROM media_assets a WHERE a.owner_id=:owner AND a.class_session_id IN
                 (SELECT s.id FROM class_sessions s WHERE s.owner_id=:owner AND {sessions}) ORDER BY a.id FOR UPDATE''',
                 scope=scope_id)
+        if scope_type in MOVED_SCOPES:
+            return dict(self._cascade_impact(scope_type, scope_id, sessions), revision=target.revision,
+                        moved_class_sessions=self.moved(scope_type, scope_id))
         count = 0 if scope_type == 'audio' else self.execute(
             f'SELECT count(*) FROM class_sessions s WHERE s.owner_id=:owner AND s.deleted_at IS NULL AND {sessions}',
             scope=scope_id).scalar_one()
@@ -136,6 +139,50 @@ class PgDeletionRepository:
               (SELECT s.id FROM class_sessions s WHERE s.owner_id=:owner AND {sessions})''', scope=scope_id).scalar_one()
         return dict(revision=target.revision, class_session_count=count, media_bytes=int(size),
                     moved_class_sessions=self.moved(scope_type, scope_id))
+
+    def _cascade_impact(self, scope_type, scope_id, sessions):
+        """Bind the preview to the exact descendants and their catalog change history.
+
+        A classroom can enter a listing and leave again between preview and submit.
+        Its ID is absent at both ends. 0014 records every course/classroom write
+        transactionally but does not record the previous parent. Conservatively
+        invalidate on edits of those kinds by this owner, even outside the scope.
+        """
+        # One statement snapshot for membership, visible totals and the committed
+        # owner clock. Include empty courses, archived courses and equal-size swaps.
+        row = self.execute(f'''WITH rooms AS (
+              SELECT s.id,s.course_id,s.revision,s.deleted_at FROM class_sessions s
+              WHERE s.owner_id=:owner AND {sessions}
+            ), members AS (
+              SELECT 'course' AS kind,c.id,c.semester_id AS parent,c.revision FROM courses c
+              WHERE :semester AND c.owner_id=:owner AND c.semester_id=:scope
+              UNION ALL SELECT 'class',id,course_id,revision FROM rooms
+            ), clock AS (
+              SELECT coalesce((SELECT next_sequence-1 FROM owner_event_counters WHERE owner_id=:owner),0) AS head
+            )
+            SELECT (SELECT count(*) FROM rooms WHERE deleted_at IS NULL) AS sessions,
+              (SELECT coalesce(sum(size_bytes),0) FROM media_assets
+               WHERE owner_id=:owner AND status IN {_LIVE} AND class_session_id IN (SELECT id FROM rooms)) AS bytes,
+              (SELECT encode(sha256(convert_to(coalesce(string_agg(
+                kind||id::text||':'||parent::text||':'||revision::text,',' ORDER BY kind,id),''),'UTF8')),'hex')
+               FROM members) AS digest,
+              head, ARRAY(SELECT event_sequence FROM outbox_events
+                WHERE owner_id=:owner AND event_sequence > head-512 AND event_sequence <= head
+                  AND NOT (event_type='object.changed' AND
+                           (aggregate_type='class_session' OR (:semester AND aggregate_type='course')))
+                ORDER BY event_sequence DESC) AS unrelated
+            FROM clock''', scope=scope_id, semester=scope_type == 'semester').mappings().one()
+        # Skip only a contiguous, bounded suffix of unrelated events. A missing
+        # row (including pruning), a catalog change or a long burst stops the scan.
+        # Unlike max(event_sequence) over retained catalog rows, this cannot go
+        # backwards or forget a visit to the scope if a later event disappears.
+        version = row['head']
+        for sequence in row['unrelated']:
+            if sequence != version:
+                break
+            version -= 1
+        return dict(class_session_count=row['sessions'], media_bytes=int(row['bytes']),
+                    extent=[row['digest'], version])
 
     def _moved_from(self, scope_type):
         if scope_type == 'course':

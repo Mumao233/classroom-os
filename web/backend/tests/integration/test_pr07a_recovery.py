@@ -12,6 +12,7 @@ import pytest
 import sqlalchemy as sa
 
 from conftest import migrated_database
+from generation_support import SyntheticAdmission
 from test_billing_integration import fee_control
 from test_persistent_tasks import (
     INPUT, WORKER, claim_one, enqueue, expire, persisted, prepared,
@@ -70,7 +71,8 @@ def question_task(qa):
     return execute_question(qa, plan)
 
 
-def qa_worker(qa, provider=None, *, billing=None, enabled=True, worker_id='qa-test-worker', deletion=None):
+def qa_worker(qa, provider=None, *, billing=None, enabled=True, worker_id='qa-test-worker',
+              deletion=SyntheticAdmission()):
     return QaWorker(qa.database, qa.scheduler, provider or FakeProvider(),
                     worker_id=worker_id, enabled=enabled, billing=billing, deletion=deletion)
 
@@ -508,6 +510,7 @@ def test_returned_usage_survives_result_database_failure(billed_qa, monkeypatch)
 QA_RAW_COMMITTED_CRASH = '''
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import sqlalchemy as sa
 from classroom_web.application.billing_tasks import BillingTaskLifecycle
 from classroom_web.application.qa_worker import QaWorker
@@ -528,7 +531,7 @@ database=Database(os.environ['PR07A_RUNTIME_URL'])
 scheduler=PgTaskScheduler(os.environ['PR07A_SCHEDULER_URL'])
 engine=sa.create_engine(os.environ['PR07A_RECONCILER_URL'],hide_parameters=True)
 QaWorker(database,scheduler,JournalProvider(),worker_id='qa-hard-exit',
-         billing=CrashLifecycle(engine),enabled=True).run_once()
+         billing=CrashLifecycle(engine),enabled=True,deletion=SimpleNamespace(admission=lambda: 'synthetic')).run_once()
 raise RuntimeError('expected hard exit after committed question output')
 '''
 

@@ -370,7 +370,7 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
 
   const hasSemesterCascade = () => [...semesters.values()].includes('cascade');
   const hasCascade = () => hasSemesterCascade() || [...courses.values()].includes('cascade');
-  const follow = (moves: Map<string, string>, id: string) => { let current = id; for (let hops = 0; hops < 32 && moves.has(current); hops++) current = moves.get(current)!; return current; };
+  const follow = (moves: Map<string, string>, id: string) => { let current = id; for (let hops = 0; hops < moves.size && moves.has(current); hops++) current = moves.get(current)!; return current; };
   const isEmpty = () => !semesters.size && !courses.size && !classes.size && !documents.size && !versions.size && !audio.size && !deniedRevisionDocs.size && !missingRevisions.size;
   const distrusted = (id: string, marks: Set<string>, strict: Strict) => marks.has(id) || (strict?.distrust === true && !strict.verified.has(id));
 
@@ -712,6 +712,11 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
     const evidence = (value: unknown) => { const classId = str(record(value)?.class_session_id); if (classId) served.add(`class-session:${classId}`); };
     evidence(data);
     for (const item of items(data) ?? []) evidence(item);
+    // readTranscript returns an aggregate. useClassSegments returns its own flat array.
+    // A query key or an empty collection alone is no evidence of a registered classroom.
+    const rows = (values: unknown) => { if (Array.isArray(values)) values.forEach(evidence); };
+    if (kind === 'transcript') { rows(record(data)?.versions); rows(record(data)?.segments); }
+    if (kind === 'class-segments') rows(data);
   };
 
   function revokeClass(classId: string) {
@@ -733,11 +738,24 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
     return { courses: scope.kind === 'semester' ? courseIds : [], classes: classIds };
   };
   /** A new server read through the cache: never joins a read already in flight, whose reply may predate the listing. */
-  const freshRead = async <T>(kind: string, id: string, read: (signal: AbortSignal) => Promise<T>) => {
+  const freshRead = async <T>(kind: 'course' | 'class-session', id: string, read: (signal: AbortSignal) => Promise<T>) => {
     const queryKey = ['account', accountKey, kind, id];
     await client.cancelQueries({ queryKey, exact: true });
-    return client.fetchQuery({ queryKey, queryFn: ({ signal }) => read(signal), staleTime: 0 });
+    const attempt: { signal?: AbortSignal } = {};
+    const result = await client.fetchQuery({ queryKey, staleTime: 0, queryFn: async ({ signal }) => {
+      attempt.signal ??= signal;
+      const detail = await read(signal);
+      const row = record(detail);
+      if (row?.id !== id || !str(row[kind === 'course' ? 'semester_id' : 'course_id'])) throw new ApiClientError('invalid_response');
+      return detail;
+    } });
+    // A competing precheck can cancel this one. TanStack then resolves fetchQuery with
+    // the reverted cache entry. Only our own uninterrupted read can verify a parent.
+    if (!attempt.signal || attempt.signal.aborted) throw new ApiClientError('invalid_response');
+    return result;
   };
+  const unregistered = (id: string, error: unknown) => error instanceof ApiClientError && error.kind === 'http'
+    && (error.code === 'NOT_FOUND' || error.code === 'GONE') && !served.has(`class-session:${id}`);
   /** A classroom confirmed to live elsewhere: cached classroom lists show it there (or not, if filtered to its old course). */
   const reconcileMove = (session: Record<string, unknown>) => quietly(() => {
     const classId = str(session.id);
@@ -775,35 +793,57 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
         // them unresolved (hidden, a bound capture suspended).
         const listed = new Set(members.classes);
         const parents = new Set(scope.kind === 'course' ? [scope.id] : members.courses);
-        const unresolved: string[] = [];
-        // A course cached in the semester but missing from its listing (moved, or deleted elsewhere) is read too.
+        const unresolved = new Set<string>();
+        // The active and archived pages may have missed the same course. A classroom
+        // detail can be the only cached reference to that course, with no semester link.
         const cached = readMembership(client);
-        const missingCourses = scope.kind === 'semester' ? [...cached.courseSemester].filter(([courseId, link]) => link.parent === scope.id && !parents.has(courseId)).map(([courseId]) => courseId) : [];
-        await settleAll(missingCourses.map(async courseId => {
-          try {
-            const course = await freshRead('course', courseId, signal => api.course(courseId, signal));
-            if (course.semester_id === scope.id) unresolved.push(courseId);
-          } catch (error) {
-            if (isUnauthenticated(error)) throw error;
-            if (!isAuthoritativeDenial(error)) unresolved.push(courseId);
+        const missingCourses = new Set<string>();
+        if (scope.kind === 'semester') {
+          const known = new Set(cached.courseSemester.keys());
+          for (const link of cached.classCourse.values()) known.add(follow(movedCourse, link.parent));
+          for (const courseId of known) {
+            const semesterId = parentOf(cached.courseSemester, courseId);
+            if (!courses.has(courseId) && !parents.has(courseId) && (!semesterId || follow(movedSemester, semesterId) === scope.id)) missingCourses.add(courseId);
           }
-        }));
-        const under = new Set([...parents, ...missingCourses]);
+        }
+        // Share a single fresh read across siblings, including a newly discovered
+        // destination. A denied course alone cannot prove that its children are gone.
+        const checks = new Map<string, Promise<void>>();
+        const verifyCourse = (courseId: string) => {
+          const pending = checks.get(courseId);
+          if (pending) return pending;
+          const check = freshRead('course', courseId, signal => api.course(courseId, signal)).then(course => {
+            if (follow(movedSemester, course.semester_id) === scope.id) unresolved.add(courseId);
+          }, error => {
+            if (isUnauthenticated(error)) throw error;
+            unresolved.add(courseId);
+          });
+          checks.set(courseId, check);
+          return check;
+        };
+        await settleAll([...missingCourses].map(verifyCourse));
         const candidates = new Set<string>();
         const bound = hooks.boundClassId?.() ?? null;
         if (bound && !listed.has(bound)) candidates.add(bound);
-        for (const [classId, link] of cached.classCourse) if (!listed.has(classId) && under.has(link.parent)) candidates.add(classId);
+        for (const [classId, link] of cached.classCourse) {
+          const courseId = follow(movedCourse, link.parent);
+          if (!listed.has(classId) && (link.conflict || link.stale || parents.has(courseId) || missingCourses.has(courseId))) candidates.add(classId);
+        }
         await settleAll([...candidates].map(async classId => {
           try {
             const session = await freshRead('class-session', classId, signal => api.classSession(classId, signal));
-            if (parents.has(session.course_id)) unresolved.push(classId);
+            const courseId = follow(movedCourse, session.course_id);
+            if (scope.kind === 'semester' && !parents.has(courseId)) await verifyCourse(courseId);
+            if (parents.has(courseId) || unresolved.has(courseId)) unresolved.add(classId);
             else reconcileMove(session as unknown as Record<string, unknown>);
           } catch (error) {
             if (isUnauthenticated(error)) throw error;
-            if (!isAuthoritativeDenial(error)) unresolved.push(classId);
+            // The guard revokes a previously served classroom. A 403 with no
+            // evidence leaves membership uncertain and must suspend a bound capture.
+            if (!classes.has(classId) && !unregistered(classId, error)) unresolved.add(classId);
           }
         }));
-        return { exempt: null, members, ...(unresolved.length ? { unresolved } : {}) };
+        return { exempt: null, members, ...(unresolved.size ? { unresolved: [...unresolved] } : {}) };
       }
       const bound = hooks.boundClassId?.() ?? null;
       if (!bound) return { exempt: null, unverifiedLinks: true };
@@ -817,7 +857,7 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
         if (isUnauthenticated(error)) throw error;
         // The server does not know this classroom right now (e.g. the demo classroom before registration, with
         // nothing served that names it): this deletion cannot contain it. Other failures leave it unknown.
-        const unknownToServer = error instanceof ApiClientError && error.kind === 'http' && (error.code === 'NOT_FOUND' || error.code === 'GONE') && !served.has(`class-session:${bound}`);
+        const unknownToServer = unregistered(bound, error);
         if (!unknownToServer) unverified.add(bound);
         return { exempt: unknownToServer ? bound : null, unverifiedLinks: true };
       }

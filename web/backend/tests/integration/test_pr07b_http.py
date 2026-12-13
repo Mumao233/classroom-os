@@ -19,6 +19,7 @@ from classroom_web.infrastructure.qa_repository import PgQaRepository
 from classroom_web.infrastructure.review_provider import FakeReviewProvider
 from classroom_web.infrastructure.review_repository import PgReviewRepository
 from conftest import migrated_database
+from generation_support import SyntheticAdmission
 from test_authentication import auth, login, post, BASE, PASSWORD
 from test_billing_integration import fee_api, fee_control, fee_snapshot, headers as billing_headers, reserve, sign_in
 from test_persistent_tasks import scheduler
@@ -95,7 +96,8 @@ def generated(api, **changes):
     submitted = execute(api, prepared.json())
     assert submitted.status_code == 202, submitted.text
     provider = FakeReviewProvider()
-    worker = ReviewWorker(api.a.pg.db, api.scheduler, provider, worker_id='pr07b-http', enabled=True)
+    worker = ReviewWorker(api.a.pg.db, api.scheduler, provider, worker_id='pr07b-http', enabled=True,
+                          deletion=SyntheticAdmission())
     assert worker.run_once()
     assert provider.calls == 1
     response = api.client.get(BASE + '/tasks/' + submitted.json()['id'])
@@ -213,7 +215,8 @@ def test_adoption_is_explicit_and_regeneration_keeps_the_personal_version(review
     assert edited.status_code == 201, edited.text
     submitted = execute(api, prepared.json())
     assert submitted.status_code == 202, submitted.text
-    worker = ReviewWorker(api.a.pg.db, api.scheduler, FakeReviewProvider(), worker_id='pr07b-http-regenerate', enabled=True)
+    worker = ReviewWorker(api.a.pg.db, api.scheduler, FakeReviewProvider(), worker_id='pr07b-http-regenerate', enabled=True,
+                          deletion=SyntheticAdmission())
     assert worker.run_once()
     task = api.client.get(BASE + '/tasks/' + submitted.json()['id']).json()
     assert task['state'] == 'succeeded' and task['result_id'] == original.document['id']
@@ -309,7 +312,8 @@ def test_new_client_traces_multibatch_history_to_every_saved_raw_output(review_a
     submitted = execute(api, plan)
     assert submitted.status_code == 202, submitted.text
     provider = FakeReviewProvider()
-    worker = ReviewWorker(api.a.pg.db, api.scheduler, provider, worker_id='pr07b-http-batches', enabled=True)
+    worker = ReviewWorker(api.a.pg.db, api.scheduler, provider, worker_id='pr07b-http-batches', enabled=True,
+                          deletion=SyntheticAdmission())
     for _ in range(plan['estimated_batches'] + 2):
         calls = provider.calls
         worker.run_once()
@@ -450,7 +454,8 @@ def test_generation_and_note_submission_are_idempotent(review_api):
     assert task.status_code == 202, task.text
     replay = execute(api, first.json(), key=execution_key)
     assert replay.status_code == 202 and replay.json()['id'] == task.json()['id']
-    worker = ReviewWorker(api.a.pg.db, api.scheduler, FakeReviewProvider(), worker_id='pr07b-http-idempotent', enabled=True)
+    worker = ReviewWorker(api.a.pg.db, api.scheduler, FakeReviewProvider(), worker_id='pr07b-http-idempotent', enabled=True,
+                          deletion=SyntheticAdmission())
     assert worker.run_once() and not worker.run_once()
     body = dict(class_session_id=str(api.classroom.id), title='幂等笔记', body_markdown='只保存一次', draft_id=str(uuid4()))
     note_key = str(uuid4())
@@ -589,7 +594,8 @@ def test_qa_and_review_composition_keep_distinct_providers_and_disabled_gates(re
     submitted = execute(api, prepared.json())
     assert submitted.status_code == 202, submitted.text
     provider = FakeProvider()
-    worker = QaWorker(api.a.pg.db, api.scheduler, provider, worker_id='pr07b-http-qa', enabled=True)
+    worker = QaWorker(api.a.pg.db, api.scheduler, provider, worker_id='pr07b-http-qa', enabled=True,
+                      deletion=SyntheticAdmission())
     assert worker.run_once() and provider.calls == 1
     task = api.client.get(BASE + '/tasks/' + submitted.json()['id'])
     assert task.status_code == 200 and task.json()['state'] == 'succeeded'

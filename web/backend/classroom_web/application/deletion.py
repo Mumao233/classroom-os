@@ -115,8 +115,14 @@ class DeletionService:
             raise AuthRejected('NOT_FOUND', 404) from None
         except Gone:
             raise AuthRejected('GONE', 410) from None
-        except (RevisionConflict, ScopeExpanded):
+        except RevisionConflict:
             raise AuthRejected('REVISION_CONFLICT', 409) from None
+        except ScopeExpanded:
+            # A prior append is durable but no longer covers this copy. The owner
+            # transaction has rolled back. Withdraw shared admission until replay
+            # can apply that exact intent without widening the deletion.
+            self._close()
+            raise AuthRejected('STORAGE_UNAVAILABLE', 503) from None
         except MovedListTooLong:
             raise AuthRejected('CAPACITY_EXCEEDED', 422) from None
         except MovedListUnknown:
@@ -131,7 +137,7 @@ class DeletionService:
         message = canonical(dict(owner=str(principal.user_id), session=str(principal.session_id), scope_type=scope_type,
                                  scope_id=str(scope_id), revision=impact['revision'], sessions=impact['class_session_count'],
                                  bytes=impact['media_bytes'], expires=expires,
-                                 **({'extent': impact['extent']} if scope_type == 'account' else {}),
+                                 **({'extent': impact['extent']} if scope_type == 'account' or scope_type in MOVED_SCOPES else {}),
                                  # Every record as shown: a rename or another move needs a fresh preview.
                                  moved=[[str(room['id']), room['title'], str(room['course_id'])]
                                         for room in impact['moved_class_sessions']]))

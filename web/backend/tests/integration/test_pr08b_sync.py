@@ -287,6 +287,36 @@ def test_deleted_ancestor_removes_complete_projection_and_hides_receipts(sync_ap
     assert batch(a,[operation(a)]).json()['receipts'][0]['status']=='deleted'
 
 
+@pytest.mark.parametrize('scope', ['course', 'semester'])
+def test_bootstrap_omits_a_moved_classroom_when_its_material_owner_is_deleted(sync_api, scope):
+    """K2. Only the server knows which moved classrooms still use the old course's material."""
+    a = sync_api
+    with a.auth.pg.db.transaction(a.owner) as tx:
+        new_term = tx.catalog.create_semester('New semester')
+        destination = tx.catalog.create_course(new_term.id, 'Destination')
+        current = tx.catalog.get_class_session(a.classroom.id)
+        tx.catalog.move_class_session(current.id, current.revision, destination.id)
+        sibling = tx.catalog.create_class_session(destination.id, 'Unrelated classroom')
+
+    def snapshot():
+        response = a.client.get(BASE + '/sync/bootstrap')
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result['projection_complete'] is True
+        return {item['object_id']: item for item in result['projections']}
+
+    before = snapshot()
+    assert before[str(a.classroom.id)]['parent_id'] == str(destination.id)
+    assert before[a.note['id']]['parent_id'] == str(a.classroom.id)
+    with a.auth.pg.db.transaction(a.owner) as tx:
+        target = tx.catalog.get_course(a.course.id) if scope == 'course' else tx.catalog.get_semester(a.semester.id)
+        tx.tombstones.revoke(Resource(scope), target.id, target.revision, 1)
+    after = snapshot()
+    assert str(a.classroom.id) not in after and a.note['id'] not in after
+    assert after[str(sibling.id)]['parent_id'] == str(destination.id)
+    assert after[str(destination.id)]['parent_id'] == str(new_term.id)
+
+
 def test_bootstrap_watermark_and_real_change_page(sync_api):
     a=sync_api
     bootstrap=a.client.get(BASE+'/sync/bootstrap')

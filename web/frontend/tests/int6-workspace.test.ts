@@ -142,7 +142,10 @@ describe('INT-6 signed-in classroom', () => {
       if (path.endsWith('/capture/stop')) { classroom.capture_ended_at = at; classroom.flows.capture = 'ended'; return Response.json({ class_session_id: id, capture_epoch_id: epoch, sealed: true, expected_last_seq: 0, durable_ranges: [], missing_ranges: [], unknown_provider_ranges: [], audio_expires_at: null }); }
       return Response.json(empty);
     }));
-    const host = { client: { csrf: session.csrf_token, subscribeSession: (listener: (value: { session_id: string } | null) => void) => { sessions.push(listener); return () => undefined; } }, session, verified: 0, security: createElement('p', null, '账号页'),
+    const host = { client: { csrf: session.csrf_token, subscribeSession: (listener: (value: { session_id: string } | null) => void) => {
+      sessions.push(listener); listener(session);
+      return () => { const index = sessions.indexOf(listener); if (index >= 0) sessions.splice(index, 1); };
+    } }, session, verified: 0, security: createElement('p', null, '账号页'),
       onLeaveSecurity: () => undefined, onVerify: () => undefined, onSessionEnded: vi.fn() } as unknown as WorkspaceHost;
     return { state, id, epoch, host };
   }

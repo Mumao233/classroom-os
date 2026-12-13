@@ -582,7 +582,8 @@ def test_completion_notification_reauthorizes_revoked_snapshot_in_list_read_and_
             connection.execute(sa.text("""UPDATE tasks SET not_before=clock_timestamp()+interval '365 days'
                 WHERE id<>:task AND state='queued'"""), {'task': task.id})
         provider = FakeReviewProvider()
-        worker = ReviewWorker(d.pg.db, scheduler, provider, worker_id='pr11c-completion', enabled=True)
+        worker = ReviewWorker(d.pg.db, scheduler, provider, worker_id='pr11c-completion', enabled=True,
+                              deletion=d.deletion)
         assert worker.run_once() and provider.calls == 1
         path = BASE + f'/tasks/{task.id}'
         assert result(member.client.get(path))['state'] == 'succeeded'

@@ -15,6 +15,7 @@ await build({
 export { TrustedCache } from './src/cache/trusted-cache';
 export { openCacheDatabase, DATABASE_VERSION } from './src/cache/indexed-db';
 export { OfflineSyncRuntime } from './src/sync/runtime';
+export { exportDraftText } from './src/sync/historical-recovery';
 export { AuthenticatedSyncClient, syncFingerprint } from './src/sync/client';
 export { ConflictPanel, ConflictRecoveryList } from './src/sync/ConflictPanel';
 export { default as React } from 'react';

@@ -61,6 +61,8 @@ export type CacheMetadata = {
   header: CacheHeader;
   bytes: number;
   accessedAt: number;
+  /** Metadata only. The pre-v6 cascade could have closed a classroom outside its former course. */
+  legacyCascade?: true;
 };
 export type CipherRecord = CacheMetadata & {
   nonce: Uint8Array<ArrayBuffer>;

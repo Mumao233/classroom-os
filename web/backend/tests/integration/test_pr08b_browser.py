@@ -151,3 +151,42 @@ def test_actual_browser_offline_recovery_conflict_and_deletion(cache, deploy, tm
                                    {'window': original_window})
                 connection.execute(sa.text("UPDATE tasks SET not_before=clock_timestamp()+interval '365 days' WHERE owner_id=:owner"),
                                    {'owner': cache.a.uid})
+
+
+def test_native_cache_legacy_authority():
+    """K1/K2. Separate native IndexedDB and Web Crypto checks from real HTTP evidence."""
+    dependency = Path(os.environ.get('PR05A_DEPENDENCY_ROOT', ROOT))
+    modules = dependency / 'web/frontend/node_modules'
+    node = shutil.which('node') or str(dependency / 'work/pr03b/vmware-broker/payload/node/node.exe')
+    playwright = modules / '@playwright/test/index.mjs'
+    assert playwright.is_file() and Path(os.environ['PLAYWRIGHT_BROWSERS_PATH']).is_dir()
+    output = Path(os.environ.get('PR08B_OUTPUT', ROOT / 'outputs/pr11b-backend/sync'))
+    output.mkdir(parents=True, exist_ok=True)
+    # Chromium's disposable profile must stay out of outputs/ and the supplementary pytest logs.
+    private = ROOT / 'work/pr08b-native' / uuid4().hex[:12]
+    private.mkdir(parents=True)
+    env = {**os.environ, 'PR08B_OUTPUT': str(private), 'PR08B_FRONTEND_MODULES': str(modules),
+           'PR08B_PLAYWRIGHT_MODULE': str(playwright)}
+    subprocess.run([node, str(ROOT / 'tools/pr08b/build.mjs')], env=env, check=True, timeout=30, capture_output=True)
+    process = subprocess.Popen([node, str(ROOT / 'tools/pr08b/browser.mjs')], env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=os.name != 'nt')
+    try:
+        _, stderr = process.communicate(timeout=300)
+    finally:
+        if process.poll() is None:
+            if os.name == 'nt':
+                subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True, timeout=15)
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=10)
+    report = private / 'sync-browser.json'
+    assert report.is_file(), stderr.decode('utf-8', errors='replace')[-1000:]
+    shutil.copyfile(report, output / 'native-cascade.json')
+    result = json.loads(report.read_text(encoding='utf-8'))
+    assert result['native_crypto_indexeddb'] and result['synthetic_transport']
+    failed = [row['name'] for row in result['results'] if not row['passed']]
+    assert process.returncode == 0 and result['passed'] and not failed, failed
+    names = {row['name'] for row in result['results']}
+    assert len(names) == len(result['results']) == 60
+    for version in (2, 5):
+        assert f'v6-upgrades-v{version}-unnamed-cascade-without-reading-restricted-drafts' in names
