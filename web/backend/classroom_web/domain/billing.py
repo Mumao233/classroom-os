@@ -10,6 +10,10 @@ from zoneinfo import ZoneInfo
 
 
 MICROYUAN = 1_000_000
+# Provisional CNY amounts. Update the two standalone SQL assets with
+# tools/pr12b/budget_defaults.py before provisioning a new validation DB.
+ALPHA_MONTH_YUAN = MappingProxyType(dict(total=500, fixed=100, asr=160, filetrans=35, ai=105, safety=100))
+DEVELOPMENT_YUAN = MappingProxyType(dict(total=100, pause=80))
 MAX_INTEGER = 2**63 - 1
 METERS = frozenset(('input_tokens', 'output_tokens', 'audio_duration_ms', 'image_count'))
 PURPOSES = MappingProxyType({
@@ -69,7 +73,10 @@ def quota_limits(stage: int) -> dict[str, int]:
 
 def platform_limits(stage: int) -> dict:
     quota_limits(stage)
-    amounts = (500, 100, 100, 160, 35, 105) if stage == 10 else (2000, 400, 300, 700, 150, 450)
+    if stage == 10:
+        amounts = tuple(ALPHA_MONTH_YUAN[key] for key in ('total', 'safety', 'fixed', 'asr', 'filetrans', 'ai'))
+    else:
+        amounts = (2000, 400, 300, 700, 150, 450)
     total, safety, fixed, asr, filetrans, ai = (amount * MICROYUAN for amount in amounts)
     return dict(total=total, safety=safety, fixed=fixed,
                 pools=dict(asr=asr, filetrans=filetrans, ai=ai))
