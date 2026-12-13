@@ -113,7 +113,28 @@ def preflight():
     return commit, OUTPUT / "pr12a" / commit, cases
 
 
-def freeze(root, commit, args):
+def prior_record(commit, cases):
+    # One separately authorized reassessment. The first campaign is still the
+    # default, and neither its ledger nor the scoring rules can be replaced.
+    base = OUTPUT / "pr12a"
+    first = read(base / "campaign.json")
+    original = first["first_commit"]
+    require(re.fullmatch("[a-f0-9]{40}", original) and original != commit, "Need a different candidate")
+    root = base / original
+    frozen = read(root / "freeze.json")
+    require(first == dict(first_commit=original, inventory=digest(CASES), freeze=digest(root / "freeze.json"))
+            and frozen["paid_calls"] == 0 and frozen["real_microphone"] is False and "reassessment_of" not in frozen
+            and frozen["commit"] == original and frozen["inventory"] == digest(CASES) == digest(root / "cases.json"),
+            "Original inventory changed")
+    seals = {}
+    for suite in SUITES:
+        path = root / (suite + ".first.json")
+        require(read(path) == inspect(root, frozen, suite, cases), "Original evidence changed")
+        seals[suite] = digest(path)
+    return dict(commit=original, campaign=digest(base / "campaign.json"), seals=seals)
+
+
+def freeze(root, commit, args, prior=None):
     for version in (args.chrome, args.chromium, args.edge):
         require(re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version), "Use observed four-part browser versions")
     contract = read(ROOT / "docs/web-alpha/architecture/contracts/openapi.json")["info"]["version"]
@@ -125,6 +146,8 @@ def freeze(root, commit, args):
     frozen = dict(commit=commit, time=utc(), inventory=sha(data), contract=contract,
                   migration=args.migration, chrome=args.chrome, edge=args.edge, chromium=args.chromium,
                   environment="VMware Windows synthetic", paid_calls=0, real_microphone=False)
+    if prior is not None:
+        frozen["reassessment_of"] = prior
     root.parent.mkdir(parents=True, exist_ok=True)
     require(not root.exists(), "First-run directory already exists")
     put(root.parent / "campaign.json", dict(first_commit=commit, inventory=sha(data), freeze=sha(render(frozen))))
@@ -281,18 +304,22 @@ def node_status(z, tests, key, frozen):
     return "passed"
 
 
-def load_backend(z, ticket, selectors, frozen, require_success):
+def load_backend(z, ticket, selectors, frozen, verified, guest_exit):
     raw = z.read("SOURCE.json")
     info = parse(raw)
     require(sha(raw) == ticket["manifest"] and info["base_sha"] == frozen["commit"]
             and info["changed"] == [] and info["source_zip_sha256"] == ticket["source"], "Wrong returned source")
     suite = ticket["suite"]
-    tests = junit(z, ticket["job"], require_success)
+    tests = junit(z, ticket["job"], verified and guest_exit == 0)
     if suite not in DRIVERS:
         return {key: node_status(z, tests, key, frozen) for key in selectors}, True
     pattern, node = DRIVERS[suite]
     status = node_status(z, tests, node, frozen)
     paths = [p for p in z.namelist() if re.fullmatch(pattern + r"/result\.json", p)]
+    # Fixture setup or browser launch can fail before any scenario is observed.
+    # Seal the failed attempt without inferring individual results or awarding credit.
+    if not paths and guest_exit != 0 and status != "passed":
+        return dict.fromkeys(selectors, "missing"), False
     require(len(paths) == 1, "Need a single browser report")
     report = parse(z.read(paths[0]))
     if suite == "stable":
@@ -333,7 +360,7 @@ def inspect(root, frozen, suite, cases):
     with ZipFile(folder / "evidence.zip") as z:
         require(len(z.namelist()) == len(set(z.namelist())), "Duplicate archive paths")
         rows, complete = (load_int(z, ticket, selected) if suite in INT else
-                          load_backend(z, ticket, selected, frozen, verified and code == 0))
+                          load_backend(z, ticket, selected, frozen, verified, code))
     # An aggregate postcondition (e.g. a database check) may have failed after a browser screenshot.
     # Preserve the raw observations separately. Never infer confirmed passes for a failed collector.
     accepted = verified and complete and code == 0
@@ -360,7 +387,8 @@ def score(root, frozen, cases):
     critical = {c["id"]: c["critical"] for c in cases if c["critical"] and statuses[c["id"]] != "passed"}
     incomplete = n - passed - counts["failed"]
     numeric = passed * 100 >= n * 95
-    print(json.dumps(dict(commit=frozen["commit"], total=n, counts=counts, passed=passed,
+    link = {"reassessment_of": frozen["reassessment_of"]} if "reassessment_of" in frozen else {}
+    print(json.dumps(dict(commit=frozen["commit"], total=n, counts=counts, passed=passed, **link,
           percent=round(100 * passed / n, 2), numeric_target_met=numeric, incomplete=incomplete,
           mandatory_blockers=critical, unsealed=missing, cases=statuses, release_authorized=False,
           separate_review_required=["security", "loss", "cost", "P0/P1", "regressions", "CI", "Astra"]),
@@ -370,6 +398,8 @@ def score(root, frozen, cases):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reassessment", action="store_true",
+                        help="One separately authorized candidate, after all original results are sealed")
     commands = parser.add_subparsers(dest="command", required=True)
     f = commands.add_parser("freeze")
     for option in ("chromium", "chrome", "edge", "migration"):
@@ -382,10 +412,15 @@ def main():
     commands.add_parser("score")
     args = parser.parse_args()
     commit, root, cases = preflight()
+    prior = None
+    if args.reassessment:
+        prior = prior_record(commit, cases)
+        root = root.parent / "reassessment" / commit
     if args.command == "freeze":
-        freeze(root, commit, args)
+        freeze(root, commit, args, prior)
         return 0
     frozen = read(root / "freeze.json")
+    require(frozen.get("reassessment_of") == prior, "Previous campaign mismatch")
     require(read(root.parent / "campaign.json") == dict(first_commit=commit, inventory=digest(CASES),
                                                       freeze=digest(root / "freeze.json")),
             "Working tree no longer matches the first PR-12a campaign")
