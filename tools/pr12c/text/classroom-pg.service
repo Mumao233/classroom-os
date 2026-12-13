@@ -1,0 +1,43 @@
+[Unit]
+Description=Classroom text beta private PostgreSQL
+After=local-fs.target
+
+[Service]
+Type=notify
+User=classroom-pg
+Group=classroom-pg
+UMask=0077
+RuntimeDirectory=classroom-pg
+RuntimeDirectoryMode=0700
+StateDirectory=classroom-pg
+StateDirectoryMode=0700
+Environment=LD_LIBRARY_PATH=/opt/classroom-text/pg/usr/lib/x86_64-linux-gnu
+ExecStart=/opt/classroom-text/pg/usr/lib/postgresql/17/bin/postgres -D /var/lib/classroom-pg/data
+KillSignal=SIGINT
+TimeoutStopSec=180
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+SocketBindDeny=any
+SocketBindAllow=ipv4:tcp:55437
+MemoryHigh=240M
+MemoryMax=320M
+CPUQuota=60%
+TasksMax=48
+IOWeight=30
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

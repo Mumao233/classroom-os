@@ -1,0 +1,57 @@
+[Unit]
+Description=Classroom text beta serve
+Requires=classroom-text.socket classroom-pg.service
+After=classroom-text.socket classroom-pg.service
+
+[Service]
+Type=exec
+User=classroom-text
+Group=classroom-text
+SupplementaryGroups=classroom-passwords
+StateDirectory=classroom-text
+StateDirectoryMode=0700
+CPUQuota=80%
+MemoryHigh=320M
+MemoryMax=432M
+ExecStart=/opt/classroom-text/venv/bin/python -I -B /opt/classroom-text/current/tools/pr12c/text/site_ops.py serve
+LoadCredential=db-runtime:/etc/classroom-text/db-runtime
+LoadCredential=db-verifier:/etc/classroom-text/db-verifier
+LoadCredential=db-session:/etc/classroom-text/db-session
+LoadCredential=key-encryption:/etc/classroom-text/key-encryption
+LoadCredential=key-commitment:/etc/classroom-text/key-commitment
+LoadCredential=key-cursor:/etc/classroom-text/key-cursor
+LoadCredential=passwords-approval:/etc/classroom-text/passwords-approval
+LoadCredential=release:/etc/classroom-text/release
+WorkingDirectory=/opt/classroom-text/current
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+SocketBindDeny=any
+InaccessiblePaths=/var/tmp -/etc/letsencrypt -/etc/nginx -/var/www /var/lib/classroom-pg -/opt/personal-web
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=64M,nr_inodes=4096
+MemorySwapMax=0
+TasksMax=48
+LimitNOFILE=512
+IOWeight=40
+LimitCORE=0
+CoredumpFilter=0x0
+StandardOutput=null
+StandardError=null
+TimeoutStopSec=60s
+Restart=no

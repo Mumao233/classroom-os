@@ -1,0 +1,11 @@
+[Unit]
+Description=Maintain the existing Classroom text beta budget period
+
+[Timer]
+OnCalendar=*-*-* 00:00:00 Asia/Shanghai
+OnCalendar=*-*-* 00:05:00 Asia/Shanghai
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

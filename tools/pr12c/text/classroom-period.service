@@ -1,0 +1,46 @@
+[Unit]
+Description=Classroom text beta period
+Requires=classroom-pg.service
+After=classroom-pg.service
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+CPUQuota=30%
+MemoryMax=112M
+ExecStart=/opt/classroom-text/venv/bin/python -I -B /opt/classroom-text/current/tools/pr12c/text/site_ops.py period
+LoadCredential=db-period:/etc/classroom-text/db-period
+LoadCredential=period-actor:/etc/classroom-text/period-actor
+WorkingDirectory=/opt/classroom-text/current
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+SocketBindDeny=any
+InaccessiblePaths=/var/tmp -/etc/letsencrypt -/etc/nginx -/var/www /var/lib/classroom-pg -/opt/personal-web
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=64M,nr_inodes=4096
+MemorySwapMax=0
+TasksMax=48
+LimitNOFILE=512
+IOWeight=40
+LimitCORE=0
+CoredumpFilter=0x0
+StandardOutput=null
+StandardError=null
+TimeoutStopSec=60s
+Restart=no
