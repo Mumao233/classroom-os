@@ -360,6 +360,8 @@ def run_guest(action, acceptance):
                  '-q','-p','no:cacheprovider','-p','composition_report','--tb=no','--show-capture=no',
                  '--basetemp='+str(STATE/('pytest-'+run_id))],cwd=ROOT/'web/backend',timeout=600)
             if acceptance:
+                if identity:
+                    call('pr12a-list-tests', [os.environ['INT3_NODE'], '--test', ROOT/'tools/int6/pages.test.mjs'])
                 tools = {'.mjs':[os.environ['INT3_NODE']],'.js':[os.environ['INT3_NODE']],
                          '.py':[sys.executable,'-B'],'.ps1':['powershell.exe','-NoProfile','-File']}
                 call('provided-acceptance', [*tools[acceptance.suffix.lower()],acceptance], timeout=2400)

@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { acceptance, accounts, check, login, origin, person, register, step, visit } from '../int4/stack.mjs';
+import { allRows } from '../int6/pages.mjs';
 
 const prefix = '/api/web/v1';
 const synthetic = process.env;
@@ -41,10 +42,8 @@ async function read(page, path, options) {
   return (await request(page, path, 200, options)).json();
 }
 
-async function list(page, path) {
-  const value = await read(page, path + (path.includes('?') ? '&' : '?') + 'limit=100');
-  check(!value.next_cursor && Array.isArray(value.items), 'incomplete list');
-  return value.items;
+function list(page, path, options) {
+  return allRows(url => read(page, url), path, options);
 }
 
 function observe(page, path, status, method = 'POST') {
@@ -202,10 +201,11 @@ async function records(page, data, stage) {
   const marks = await list(page, data.path + '/marks');
   check(marks.length === 1 && marks[0].class_session_id === data.id && marks[0].kind === 'important' &&
     shape.test(marks[0].id), 'mark missing');
-  const manifests = await list(page, data.path + '/audio-manifests');
+  const manifests = await list(page, data.path + '/audio-manifests', { key: 'capture_epoch_id' });
   check(manifests.length && manifests.at(-1).sealed && manifests.every(m => m.class_session_id === data.id &&
     m.durable_ranges.length && !m.missing_ranges.length && !m.unknown_provider_ranges.length), 'incomplete audio manifest');
-  const tasks = await list(page, data.tasks);
+  // Force a traversal even on a fast guest. A completed class has at least ASR, QA and summary.
+  const tasks = await list(page, data.tasks, { limit: 2 });
   const asr = tasks.filter(t => t.kind === 'asr_live');
   check(asr.length && tasks.every(t => t.class_session_id === data.id && t.state === 'succeeded'), 'missing or unfinished class work');
   const children = new Set(tasks.flatMap(t => (t.batch_tasks ?? []).filter(b => b.task_id !== t.id).map(b => b.task_id)));
