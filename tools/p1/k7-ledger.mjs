@@ -23,7 +23,8 @@ const result = (condition, facts) => ({ outcome: condition ? 'passed' : 'failed'
 const blocked = facts => ({ outcome: 'blocked', facts });
 const refused = err => err instanceof ApiClientError && (
   (err.status === 404 && err.code === 'NOT_FOUND') || (err.status === 410 && err.code === 'GONE'));
-const disabled = err => err instanceof ApiClientError && err.status === 503 && err.code === 'SERVICE_DISABLED';
+const disabled = err => err instanceof ApiClientError && err.kind === 'http' &&
+  err.status === 503 && err.code === 'SERVICE_DISABLED';
 const stalePlan = err => err instanceof ApiClientError && (
   (err.status === 409 && ['PLAN_EXPIRED', 'REVISION_CONFLICT'].includes(err.code)) ||
   (err.status === 422 && err.code === 'VALIDATION_FAILED'));
@@ -134,6 +135,21 @@ async function archiveRace({ api, semester, course, room, shell }) {
     : facts.serverGone && facts.revoked && !facts.cacheRetained, facts);
 }
 
+// A refusal never proves the bulk move itself works. Re-read the formal API
+// without relying on the ledger, which may temporarily hide an uncertain write.
+async function blockedMove(api, s, facts, lesson, from, to) {
+  const current = await api.classSession(lesson.id);
+  facts.parentUnchanged = current.id === lesson.id && current.course_id === from.id;
+  const courses = [from, to];
+  const latest = await Promise.all(courses.map(c => api.course(c.id)));
+  facts.catalogUnchanged = current.revision === lesson.revision &&
+    latest.every((c, i) => c.id === courses[i].id && c.revision === courses[i].revision &&
+      c.semester_id === courses[i].semester_id);
+  facts.revoked = s.ledger.isClassRevoked(lesson.id);
+  must(facts.parentUnchanged && facts.catalogUnchanged && !facts.revoked, 'disabled-move');
+  return blocked(facts);
+}
+
 // Keep the exact bulk operation separate from the supported single-classroom race.
 // The latter moves a classroom whose material belongs to the surviving course.
 async function postPreview({ api, semester, course, room, move, shell }, bulk) {
@@ -176,9 +192,8 @@ async function postPreview({ api, semester, course, room, move, shell }, bulk) {
   try { await s.submit(preview); }
   catch (err) {
     if (facts.disabled) {
-      facts.parentUnchanged = (await api.classSession(lesson.id)).course_id === source.id;
-      must(facts.parentUnchanged && facts.listed, 'disabled-move');
-      return blocked(facts);
+      must(facts.listed, 'listed-before-refusal');
+      return blockedMove(api, s, facts, lesson, source, destination);
     }
     if (!stalePlan(err)) throw err;
     facts.rejected = true;
@@ -208,9 +223,8 @@ async function moveChain({ api, semester, course, room, shell, deleteRoom }) {
     catch (err) {
       if (!disabled(err)) throw err;
       Object.assign(facts, { disabled: true, http: err.status, code: err.code });
-      facts.parentUnchanged = (await api.classSession(lesson.id)).course_id === from.id;
-      must(facts.parentUnchanged, 'chain-disabled');
-      return blocked(facts);
+      must(facts.moves === 0, 'partial-chain');
+      return blockedMove(api, s, facts, lesson, from, to);
     }
     must((await api.classSession(lesson.id)).course_id === to.id, 'confirmed-move');
     facts.moves++;

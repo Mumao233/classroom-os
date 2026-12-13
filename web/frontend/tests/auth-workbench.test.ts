@@ -93,16 +93,26 @@ describe('authentication UI context recovery',()=>{
 
 describe('authentication UI outcomes that must not be lost or misreported',()=>{
   const reauth=()=>Response.json({reauth_token:'p'.repeat(43),expires_at:'2026-11-12T00:00:00Z'});
-  it('keeps once-only recovery codes on screen when the follow-up bootstrap fails',async()=>{
+  it('keeps once-only recovery codes hidden across a failed bootstrap, reconnect and MFA retry',async()=>{
+    const fresh={...session,user:{...user,mfa_enabled:true},session_id:crypto.randomUUID(),device_id:crypto.randomUUID(),csrf_token:'f'.repeat(43)};
+    let online=false,verified=false,attempts=0,issues=0;
     const codes=['k'.repeat(43),'m'.repeat(43)];const enrollment=crypto.randomUUID();let confirmed=false;
     vi.stubGlobal('fetch',vi.fn(async(url:RequestInfo|URL)=>{
       const path=String(url);
       // The server has committed and ended the session; the next request never arrives.
-      if(confirmed&&(path.endsWith('/auth/session')||path.endsWith('/auth/csrf')))throw new TypeError('synthetic network failure');
+      if(confirmed&&!online&&(path.endsWith('/auth/session')||path.endsWith('/auth/csrf')))throw new TypeError('synthetic network failure');
+      if(confirmed&&path.endsWith('/auth/session'))return verified?Response.json(fresh):unauthenticated();
+      if(path.endsWith('/auth/csrf'))return bootstrap(verified?fresh.csrf_token:anonymous);
+      if(path.endsWith('/auth/login'))return Response.json({state:'mfa_required',challenge_id:crypto.randomUUID(),user:null,device_id:null,csrf_token:null,receiver_challenge:'v'.repeat(43)});
+      if(path.endsWith('/auth/login/mfa')){
+        if(++attempts===1)return unauthenticated();
+        verified=true;
+        return Response.json({state:'authenticated',challenge_id:null,user:fresh.user,device_id:fresh.device_id,csrf_token:fresh.csrf_token});
+      }
       if(path.endsWith('/auth/session'))return Response.json(session);
       if(path.endsWith('/auth/reauth'))return reauth();
       if(path.endsWith('/auth/mfa/enroll'))return Response.json({enrollment_id:enrollment,expires_at:'2026-11-12T00:00:00Z',otpauth_uri:'otpauth://totp/synthetic'});
-      if(path.endsWith('/auth/mfa/confirm')){confirmed=true;return Response.json({codes,shown_once:true});}
+      if(path.endsWith('/auth/mfa/confirm')){issues++;confirmed=true;return Response.json({codes,shown_once:true});}
       throw new Error('unexpected route');
     }));
     render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
@@ -111,9 +121,22 @@ describe('authentication UI outcomes that must not be lost or misreported',()=>{
     enter('当前密码','synthetic-password');enter('新验证器验证码','123456');
     fireEvent.click(screen.getByRole('button',{name:'确认新验证器'}));
     await screen.findByRole('heading',{name:'服务暂不可用'});
+    for(const value of codes)expect(screen.queryByText(value)).toBeNull();
+    expect(screen.getByRole('heading',{name:'恢复码已暂时隐藏'})).toBeDefined();
+    online=true;
+    fireEvent.click(screen.getByRole('button',{name:'重新连接'}));
+    await screen.findByRole('heading',{name:'登录课间'});
+    enter('邮箱',user.email);enter('密码','synthetic-password');
+    fireEvent.click(screen.getByRole('button',{name:'继续'}));
+    await screen.findByRole('heading',{name:'验证登录'});
+    for(const value of codes)expect(screen.queryByText(value)).toBeNull();
+    enter('验证器验证码','123456');fireEvent.click(screen.getByRole('button',{name:'验证'}));
+    await screen.findByText(/凭据无效或已过期/);
+    for(const value of codes)expect(screen.queryByText(value)).toBeNull();
+    enter('验证器验证码','234567');fireEvent.click(screen.getByRole('button',{name:'验证',exact:true}));
+    await screen.findByRole('heading',{name:'恢复码只展示这一次'});
     for(const value of codes)expect(screen.getByText(value)).toBeDefined();
-    expect(screen.getByRole('heading',{name:'恢复码只展示这一次'})).toBeDefined();
-    expect(screen.getByRole('button',{name:'重新连接'})).toBeDefined();
+    expect(issues).toBe(1);expect(attempts).toBe(2);
   });
   it('adopts the account another tab signed in before a session-ending answer arrived, without the codes of the account before it',async()=>{
     // The server no longer expires the cookie in that answer, so the jar keeps the newer session.

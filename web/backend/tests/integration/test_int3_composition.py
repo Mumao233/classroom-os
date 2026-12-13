@@ -21,6 +21,7 @@ from classroom_web.domain.data import OwnerContext
 from classroom_web.domain.portable import PackageLimits
 from classroom_web.entrypoints.http import PREFIX
 from classroom_web.entrypoints.runtime_config import ConfigurationError, RuntimeConfig
+from classroom_web.entrypoints.runtime_diagnostics import GuestErrors, format_request_error, parse_request_error
 from classroom_web.entrypoints.runtime_http import build_app, deployment_meta
 from classroom_web.entrypoints.runtime_services import check_database_settings
 from classroom_web.entrypoints.runtime_static import FrontendFiles
@@ -30,6 +31,24 @@ from classroom_web.infrastructure.qa_repository import PgQaRepository
 
 # Exact operation IDs, never a path prefix: PATCH and GET can have different owners.
 PENDING = {'listSecurityEvents', 'correctTranscript', 'adoptTranscriptCorrection', 'setAutomaticExplanation'}
+
+
+def test_guest_rejections_retain_the_original_error_without_private_detail():
+    errors = GuestErrors(maxlen=1)
+    errors.append(dict(kind='AuthRejected', stage='websocket', code='UNAUTHENTICATED', message='private'))
+    line = format_request_error(errors[0])
+    assert 'private' not in line
+    assert parse_request_error(line) == dict(kind='AuthRejected', frames=[], stage='websocket',
+                                             code='UNAUTHENTICATED', observed_ns=errors[0]['observed_ns'])
+    errors.append(dict(kind='AuthRejected', stage='private', code='PRIVATE'))
+    assert len(errors) == 1 and 'private' not in format_request_error(errors[0]).lower()
+    prefix = 'INT-3 HTTPS request failed (AuthRejected)'
+    for suffix in ('', ' rejection=private'):
+        assert parse_request_error(prefix + suffix) == dict(kind='AuthRejected', frames=[])
+    assert parse_request_error(prefix + ' rejection=private,PRIVATE,1800000000000000000') == dict(
+        kind='AuthRejected', frames=[], stage='unknown', code='OTHER', observed_ns=1800000000000000000)
+    assert parse_request_error('INT-3 HTTPS request failed (ValueError) run:42') == dict(
+        kind='ValueError', frames=['run:42'])
 
 
 @pytest.fixture(scope='module')

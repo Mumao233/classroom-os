@@ -40,6 +40,7 @@ from ..infrastructure.review_provider import FakeReviewProvider
 from ..infrastructure.ws_admission import WebSocketAdmission
 from .http import create_app
 from .runtime_config import ConfigurationError, RuntimeConfig, checking
+from .runtime_diagnostics import GuestErrors, format_request_error
 from .runtime_services import build_shared, owned
 from .runtime_static import FrontendFiles, SameOriginHeaders
 from .runtime_worker import make_asr_worker
@@ -184,6 +185,7 @@ async def serve(config, certfile, keyfile, stop_file):
             raise ConfigurationError(f'{name} must be a TLS file outside paths.frontend')
     with ExitStack() as resources:
         app = build_app(config, resources)
+        app.state.errors = GuestErrors(app.state.errors, maxlen=app.state.errors.maxlen)
         server = uvicorn.Server(uvicorn.Config(
             app, host='127.0.0.1', port=urlsplit(config.origin).port,
             ssl_certfile=str(certfile), ssl_keyfile=str(keyfile), proxy_headers=False,
@@ -208,8 +210,7 @@ async def serve(config, certfile, keyfile, stop_file):
                 await asyncio.gather(monitor, return_exceptions=True)
             # Where requests failed unexpectedly: exception types and code positions, never their text.
             for error in app.state.errors:
-                places = ' '.join(f"{frame['function']}:{frame['line']}" for frame in error.get('frames', ()))
-                print(f"INT-3 HTTPS request failed ({error['kind']}) {places}".rstrip(), file=sys.stderr)
+                print(format_request_error(error), file=sys.stderr)
 
 
 def main():

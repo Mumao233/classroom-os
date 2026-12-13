@@ -167,10 +167,29 @@ async function cascade(run) {
   const entry = byId(run.page, 'continue');
   await run.expect(home).toContainText('Synthetic course');
   await run.expect(entry.locator('a[href*="' + run.doc.class_session_id + '"],a[href*="' + run.doc.id + '"]').first()).toBeVisible();
+  // An idle dashboard does not probe reachability. Trigger a fresh application read,
+  // then return to the already loaded dashboard without reloading the page.
+  const query = 'offline-dashboard-probe';
+  const isProbe = req => {
+    const url = new URL(req.url());
+    return req.method() === 'GET' && url.origin === run.origin && url.pathname === prefix + '/courses'
+      && url.searchParams.get('q') === query;
+  };
   await run.context.setOffline(true);
-  await run.expect(home).toContainText('首页只显示本次已读取的课程与课堂元数据');
-  await run.expect(home).toContainText('离线时不能新建课程');
-  await run.context.setOffline(false);
+  try {
+    const [failed] = await Promise.all([
+      run.page.waitForEvent('requestfailed', { predicate: isProbe }),
+      run.spa('/courses?q=' + query),
+    ]);
+    assert.match(failed.failure()?.errorText, /INTERNET_DISCONNECTED/);
+    await run.expect(byId(run.page, 'offline-banner')).toBeVisible();
+    await run.spa('/dashboard');
+    await run.expect(home).toContainText('Synthetic course');
+    await run.expect(home).toContainText('首页只显示本次已读取的课程与课堂元数据');
+    await run.expect(home).toContainText('离线时不能新建课程');
+  } finally {
+    await run.context.setOffline(false);
+  }
   await run.expect(home).not.toContainText('离线时不能新建课程');
   const course = await overview(run);
   await button(run.page, '删除…').click();

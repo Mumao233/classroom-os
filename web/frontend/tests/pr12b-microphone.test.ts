@@ -1,0 +1,216 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { CaptureTransport, Lease } from '../src/capture/ports';
+import { createCaptureSession, type InputScope } from '../src/capture/session';
+import type { TranscriptionPort } from '../src/capture/transcription';
+import { createMicrophoneSource } from '../src/capture/microphone-source';
+import { attachPcmWorklet } from '../src/capture/worklet';
+
+vi.mock('../src/capture/worklet', () => ({ attachPcmWorklet: vi.fn() }));
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.resetAllMocks(); });
+
+function fixture() {
+  const host = Object.assign(new EventTarget(), { isSecureContext: true, top: null as EventTarget | null });
+  host.top = host;
+  const page = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+  const track = Object.assign(new EventTarget(), { kind: 'audio', readyState: 'live', muted: false, enabled: true, stop: vi.fn() });
+  const stream = Object.assign(new EventTarget(), { getTracks: () => [track] }) as unknown as MediaStream;
+  const getUserMedia = vi.fn(async () => stream);
+  const activation = { isActive: true };
+  const close = vi.fn(async () => undefined);
+  class Audio extends EventTarget {
+    get audioWorklet() { return {}; }
+    state = 'running';
+    async resume() {}
+    close = close;
+    createMediaStreamSource = vi.fn(() => ({}));
+  }
+  vi.stubGlobal('window', host);
+  vi.stubGlobal('document', page);
+  vi.stubGlobal('navigator', { userActivation: activation, mediaDevices: { getUserMedia } });
+  vi.stubGlobal('AudioContext', Audio);
+  const tail = new Uint8Array([1, 2]);
+  const stop = vi.fn(async () => undefined);
+  vi.mocked(attachPcmWorklet).mockImplementation(async (_context, _node, append) => ({
+    status: () => ({ failed: false, bufferedBytes: 0, disconnected: false }),
+    async stop() { await stop(); await append(tail); },
+  }));
+  const epoch = new AbortController();
+  const scope: InputScope = { classId: 'room', captureEpochId: 'epoch', fenceToken: 12, signal: epoch.signal, canOpen: () => true };
+  const event = { isTrusted: true, type: 'click', currentTarget: {} } as Event;
+  let allow!: (event: Event) => void;
+  let decline!: () => void;
+  const dismiss = vi.fn();
+  const prompt = vi.fn((_scope: InputScope, accept: typeof allow, reject: typeof decline) => {
+    allow = accept;
+    decline = reject;
+    return dismiss;
+  });
+  const open = createMicrophoneSource(prompt);
+  const append = vi.fn<Parameters<typeof open>[0]>().mockResolvedValue(undefined);
+  return { host, page, activation, track, stream, getUserMedia, close, stop, epoch, scope, event, open, prompt, dismiss, append,
+    click: () => allow(event), decline: () => decline() };
+}
+
+describe('PR-12b isolated microphone adapter with synthetic devices', () => {
+  it('requires a fresh click per epoch, stops tracks immediately, drains just once', async () => {
+    const f = fixture();
+    const input = f.open(f.append, f.scope);
+    expect(f.prompt).toHaveBeenCalledOnce();
+    expect(f.getUserMedia).not.toHaveBeenCalled();
+    f.click(); f.click();
+    const source = await input;
+    expect(f.getUserMedia).toHaveBeenCalledOnce();
+    expect(f.getUserMedia).toHaveBeenCalledWith({ audio: { channelCount: 1 }, video: false });
+    expect(f.dismiss).toHaveBeenCalledOnce();
+    expect(source.failed()).toBe(false);
+    f.epoch.abort();
+    expect(f.track.stop).toHaveBeenCalledOnce();
+    await Promise.all([source.stop(), source.stop()]);
+    expect(f.stop).toHaveBeenCalledOnce();
+    expect(f.close).toHaveBeenCalledOnce();
+    expect(f.append).toHaveBeenCalledOnce();
+    expect(f.append).toHaveBeenCalledWith(new Uint8Array([1, 2]));
+  });
+
+  it.each(['insecure', 'frame', 'hidden', 'aborted', 'stale'])('refuses %s before a prompt', async mode => {
+    const f = fixture();
+    if (mode === 'insecure') f.host.isSecureContext = false;
+    if (mode === 'frame') f.host.top = null;
+    if (mode === 'hidden') f.page.visibilityState = 'hidden';
+    if (mode === 'aborted') f.epoch.abort();
+    if (mode === 'stale') f.scope.canOpen = () => false;
+    await expect(f.open(f.append, f.scope)).rejects.toMatchObject({ code: 'MICROPHONE_UNAVAILABLE' });
+    expect(f.prompt).not.toHaveBeenCalled();
+    expect(f.getUserMedia).not.toHaveBeenCalled();
+  });
+
+  it.each(['decline', 'cancel', 'activation', 'untrusted', 'stale'])('rejects %s and ignores late clicks', async mode => {
+    const f = fixture();
+    const input = f.open(f.append, f.scope);
+    if (mode === 'decline') f.decline();
+    if (mode === 'cancel') f.epoch.abort();
+    if (mode === 'activation') f.activation.isActive = false;
+    if (mode === 'untrusted') Object.assign(f.event, { isTrusted: false });
+    if (mode === 'stale') f.scope.canOpen = () => false;
+    f.click();
+    await expect(input).rejects.toMatchObject({ code: 'MICROPHONE_UNAVAILABLE' });
+    f.click();
+    expect(f.dismiss).toHaveBeenCalledOnce();
+    expect(f.getUserMedia).not.toHaveBeenCalled();
+  });
+
+  it('stops an eventual permission grant even if the session closed while the browser prompt was pending', async () => {
+    const f = fixture();
+    let grant!: (stream: MediaStream) => void;
+    f.getUserMedia.mockImplementation(() => new Promise(resolve => { grant = resolve; }));
+    const session = createCaptureSession({ openSource: f.open, transport: {} as CaptureTransport, transcription: {} as TranscriptionPort });
+    const lease: Lease = { id: 'lease', class_session_id: 'room', capture_epoch_id: 'epoch', fence_token: 12,
+      expires_at: new Date(Date.now() + 30_000).toISOString(), renew_after_seconds: 15, timeline_offset_ms: 0,
+      sample_rate: 16000, channel_count: 1, encoding: 'pcm_s16le' };
+    try {
+      expect(session.start('room', lease, 'synthetic')).toBe(true);
+      await vi.waitFor(() => expect(f.prompt).toHaveBeenCalledOnce());
+      const [binding] = f.prompt.mock.calls[0]!;
+      expect(binding).toMatchObject({ classId: 'room', captureEpochId: 'epoch', fenceToken: 12 });
+      expect(binding.canOpen()).toBe(true);
+      f.click();
+      session.stop();
+      await session.settled();
+      expect(binding.signal.aborted).toBe(true);
+      expect(binding.canOpen()).toBe(false);
+      grant(f.stream);
+      await vi.waitFor(() => expect(f.track.stop).toHaveBeenCalledOnce());
+      expect(attachPcmWorklet).not.toHaveBeenCalled();
+      expect(session.snapshot()).toMatchObject({ lastSample: 0, active: false });
+    } finally { session.close(); }
+  });
+
+  it('hides browser errors and never substitutes synthetic audio after a refusal', async () => {
+    const f = fixture();
+    f.getUserMedia.mockRejectedValue(new Error('private device label'));
+    const input = f.open(f.append, f.scope);
+    f.click();
+    await expect(input).rejects.toMatchObject({ message: 'MICROPHONE_UNAVAILABLE' });
+    expect(attachPcmWorklet).not.toHaveBeenCalled();
+    expect(f.append).not.toHaveBeenCalled();
+  });
+
+  it.each(['mute', 'ended', 'pagehide', 'hidden', 'addtrack', 'removetrack'])('treats %s as interruption and never restarts itself', async reason => {
+    const f = fixture();
+    const input = f.open(f.append, f.scope);
+    f.click();
+    const source = await input;
+    if (reason === 'hidden') { f.page.visibilityState = 'hidden'; f.page.dispatchEvent(new Event('visibilitychange')); }
+    else if (reason === 'addtrack' || reason === 'removetrack') f.stream.dispatchEvent(new Event(reason));
+    else (reason === 'pagehide' ? f.host : f.track).dispatchEvent(new Event(reason));
+    expect(f.track.stop).toHaveBeenCalledOnce();
+    expect(source.failed()).toBe(true);
+    await source.stop();
+    f.page.visibilityState = 'visible';
+    f.page.dispatchEvent(new Event('visibilitychange'));
+    expect(f.getUserMedia).toHaveBeenCalledOnce();
+  });
+
+  it('discards a stale permission grant before starting the audio graph', async () => {
+    const f = fixture();
+    const input = f.open(f.append, f.scope);
+    f.click();
+    f.scope.canOpen = () => false;
+    await expect(input).rejects.toMatchObject({ code: 'MICROPHONE_UNAVAILABLE' });
+    expect(f.track.stop).toHaveBeenCalledOnce();
+    expect(attachPcmWorklet).not.toHaveBeenCalled();
+  });
+
+  it('discards pre-activation bytes if authorization expires while the worklet attaches', async () => {
+    const f = fixture();
+    vi.mocked(attachPcmWorklet).mockImplementationOnce(async (_audio, _node, append) => {
+      f.scope.canOpen = () => false;
+      return {
+        status: () => ({ failed: false, bufferedBytes: 0, disconnected: false }),
+        async stop() { await append(new Uint8Array([1, 2])); },
+      };
+    });
+    const input = f.open(f.append, f.scope);
+    f.click();
+    await expect(input).rejects.toMatchObject({ code: 'MICROPHONE_UNAVAILABLE' });
+    expect(f.track.stop).toHaveBeenCalledOnce();
+    expect(f.close).toHaveBeenCalledOnce();
+    expect(f.append).not.toHaveBeenCalled();
+  });
+
+  it('stops every track when permission returns unexpected media', async () => {
+    const f = fixture();
+    const other = { kind: 'video', stop: vi.fn() };
+    f.getUserMedia.mockResolvedValue({ getTracks: () => [f.track, other] } as unknown as MediaStream);
+    const input = f.open(f.append, f.scope);
+    f.click();
+    await expect(input).rejects.toMatchObject({ code: 'MICROPHONE_UNAVAILABLE' });
+    expect(f.track.stop).toHaveBeenCalledOnce();
+    expect(other.stop).toHaveBeenCalledOnce();
+    expect(attachPcmWorklet).not.toHaveBeenCalled();
+  });
+
+  it('releases a live track if audio setup hangs after permission', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    vi.mocked(attachPcmWorklet).mockImplementation(() => new Promise(() => {}));
+    const input = f.open(f.append, f.scope);
+    const denied = expect(input).rejects.toMatchObject({ code: 'MICROPHONE_UNAVAILABLE' });
+    f.click();
+    await vi.advanceTimersByTimeAsync(10_001);
+    await denied;
+    expect(f.track.stop).toHaveBeenCalledOnce();
+    expect(f.close).toHaveBeenCalledOnce();
+  });
+
+  it('closes input and context on worklet setup failure', async () => {
+    const f = fixture();
+    vi.mocked(attachPcmWorklet).mockRejectedValue(new Error('synthetic setup failure'));
+    const input = f.open(f.append, f.scope);
+    f.click();
+    await expect(input).rejects.toMatchObject({ code: 'MICROPHONE_UNAVAILABLE' });
+    expect(f.track.stop).toHaveBeenCalledOnce();
+    expect(f.close).toHaveBeenCalledOnce();
+    expect(f.append).not.toHaveBeenCalled();
+  });
+});

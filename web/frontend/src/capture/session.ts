@@ -6,8 +6,12 @@ import { CaptureRuntime } from './runtime';
 import { createTranscription, type Transcription, type TranscriptionPort } from './transcription';
 
 type S = components['schemas'];
+/** One source opening, after acquisition. Stopping or revoking this epoch cancels pending input requests. */
+export type InputScope = {
+  classId: string; captureEpochId: string; fenceToken: number; signal: AbortSignal; canOpen(): boolean;
+};
 /** Opens an input and delivers 16 kHz mono PCM16 until stopped; stopping flushes the last partial second. */
-export type CaptureSource = (append: (bytes: Uint8Array<ArrayBuffer>) => Promise<void>) => Promise<{ stop(): Promise<void>; failed(): boolean }>;
+export type CaptureSource = (append: (bytes: Uint8Array<ArrayBuffer>) => Promise<void>, scope: InputScope) => Promise<{ stop(): Promise<void>; failed(): boolean }>;
 export type Binding = { captureEpochId: string; fenceToken: number; timelineOffsetMs: number };
 export type CaptureSnapshot = {
   classId: string; captureEpochId: string; fenceToken: number; active: boolean;
@@ -157,6 +161,11 @@ export function createCaptureSession(options: CaptureSessionOptions) {
             }
           }
           changed();
+        }, {
+          classId: classroom, captureEpochId: epoch.binding.captureEpochId, fenceToken: epoch.binding.fenceToken,
+          signal: authorization.signal,
+          canOpen: () => current() === epoch && !epoch.abandoned && !leaseLost && epoch.phase === 'recording'
+            && epoch.lease.class_session_id === classroom && now() < epoch.grantedAt + epoch.lease.renew_after_seconds * 2000,
         });
         epoch.source = source;
         // Paused, stopped or replaced while the input was opening: it must not keep recording.

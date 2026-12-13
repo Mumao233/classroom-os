@@ -21,6 +21,8 @@ for (const path of output) {
     // The site only runs scripts of its own origin, so an inlined one could never load.
     if (/data:(?:text|application)\/(?:x-)?javascript/.test(contents)) violations.push(`Inlined script in ${path.pathname}`);
     if (process.env.VITE_CAPTURE_SOURCE !== 'synthetic' && contents.includes('此构建使用合成音频')) violations.push(`Synthetic capture source in ${path.pathname}`);
+    // PR-12b has no authorized device build yet, including when a caller sets an unsupported Vite flag.
+    if (contents.includes('getUserMedia')) violations.push(`Device input in ${path.pathname}`);
     for (const marker of ['mockServiceWorker.js', 'MOCK-01', '开发模拟数据', 'MOCKING_ENABLED']) {
       if (contents.includes(marker)) violations.push(`${marker} in ${path.pathname}`);
     }

@@ -130,6 +130,7 @@ def run_guest(action, acceptance):
     import httpx
     from provision import generated, migration, save
     from smoke import SmokeFailure, smoke
+    from classroom_web.entrypoints.runtime_diagnostics import parse_request_error
     from tools.overnight.executor import _WindowsJob
 
     check_owned()
@@ -180,10 +181,9 @@ def run_guest(action, acceptance):
                                            r'(\.[a-z_]+)?(?:\.| )',line)
                         error = re.fullmatch(r'(?:INT-3 HTTPS startup failed|worker startup or execution failed|'
                                              r'[a-z_-]+ startup check failed) \(([A-Za-z_][A-Za-z0-9_]*)\)',line)
-                        request = re.fullmatch(r'INT-3 HTTPS request failed \(([A-Za-z_][A-Za-z0-9_]*)\)((?: [A-Za-z_<>]'
-                                               r'[A-Za-z0-9_<>]*:[0-9]+)*)',line)
+                        request = parse_request_error(line)
                         if request:
-                            report(name+'-request-error',kind=request[1],frames=request[2].split())
+                            report(name+'-request-error', **request)
                         elif setting:
                             report(name+'-configuration',setting=setting[1]+(setting[2] or ''))
                         elif error:
@@ -360,6 +360,8 @@ def run_guest(action, acceptance):
                  '-q','-p','no:cacheprovider','-p','composition_report','--tb=no','--show-capture=no',
                  '--basetemp='+str(STATE/('pytest-'+run_id))],cwd=ROOT/'web/backend',timeout=600)
             if acceptance:
+                if identity:
+                    call('pr12a-list-tests', [os.environ['INT3_NODE'], '--test', ROOT/'tools/int6/pages.test.mjs'])
                 tools = {'.mjs':[os.environ['INT3_NODE']],'.js':[os.environ['INT3_NODE']],
                          '.py':[sys.executable,'-B'],'.ps1':['powershell.exe','-NoProfile','-File']}
                 drill = acceptance.resolve() == ROOT/'tools/pr12c/drill.py'

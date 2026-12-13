@@ -39,7 +39,8 @@ class ResponseHold:
         path,method=scope['path'],scope['method']
         if path in ('/__test/arm','/__test/release','/__test/state','/__test/blank'):return await self.control(scope,receive,send,path)
         with self.lock:
-            rule=self.rule if self.rule and self.rule['state']=='armed' and self.rule['path']==path and method=='POST' else None
+            allowed=method=='POST' or (method=='GET' and path=='/api/web/v1/auth/session')
+            rule=self.rule if allowed and self.rule and self.rule['state']=='armed' and self.rule['path']==path else None
             if rule:rule['state']='taken'
         if rule is not None:return await self.hold(rule,scope,receive,send)
         return await self.inner(scope,receive,send)
@@ -98,10 +99,10 @@ def test_late_session_ending_answers_keep_the_newer_session_of_another_tab(auth,
     browsers=os.environ.get('PLAYWRIGHT_BROWSERS_PATH') or str(ROOT/'work/pr03b/vmware-broker/payload/ms-playwright')
     assert (dist/'index.html').is_file(),'build the frontend first (run the frontend checks)'
     assert module.is_file() and Path(node).is_file() and Path(browsers).is_dir(),'prepare node, Playwright and its Chromium first'
-    other=a.email.replace('@','-b@')
+    other,third,fourth=(a.email.replace('@','-'+suffix+'@') for suffix in ('b','c','d'))
     with a.pg.admin.begin() as c:
         c.execute(sa.text("INSERT INTO users(id,normalized_email,password_hash,role,state,email_verified_at) VALUES(:id,:email,:phc,'student','active',clock_timestamp())"),
-                  dict(id=uuid4(),email=other,phc=a.crypto.hash(PASSWORD)))
+                  [dict(id=uuid4(),email=email,phc=a.crypto.hash(PASSWORD)) for email in (other,third,fourth)])
 
     port=_port();origin=f'https://127.0.0.1:{port}'
     cert,key,pin=_certificate(tmp_path,'leaf',tag)
@@ -112,7 +113,7 @@ def test_late_session_ending_answers_keep_the_newer_session_of_another_tab(auth,
     server=uvicorn.Server(uvicorn.Config(served,host='127.0.0.1',port=port,ssl_certfile=str(cert),ssl_keyfile=str(key),proxy_headers=False,access_log=False,
         log_level='warning',ws='websockets-sansio',ws_max_size=4096,timeout_graceful_shutdown=3))
     thread=threading.Thread(target=server.run,daemon=True)
-    config=dict(playwrightModule=str(module),spki=pin,origin=origin,first=a.email,second=other,password=PASSWORD)
+    config=dict(playwrightModule=str(module),spki=pin,origin=origin,first=a.email,second=other,third=third,fourth=fourth,password=PASSWORD)
     thread.start()
     try:
         until=time.monotonic()+15
@@ -129,7 +130,7 @@ def test_late_session_ending_answers_keep_the_newer_session_of_another_tab(auth,
     print(json.dumps(browser,ensure_ascii=False,indent=1))  # no secrets: statuses, emails of synthetic accounts, step names
     scenarios=browser.get('scenarios',{})
     # Every hold was released after the browser had read the newer session, never by the timeout, and then delivered.
-    for name in ('control','late_logout','late_confirm_mfa'):
+    for name in ('control','late_logout','late_confirm_mfa','late_code_probe'):
         hold=scenarios.get(name,{}).get('hold') or {}
         assert hold.get('released_by')=='browser_read_newer_session' and hold.get('delivered') is True,(name,hold)
     control=scenarios['control']
@@ -141,6 +142,8 @@ def test_late_session_ending_answers_keep_the_newer_session_of_another_tab(auth,
         assert scenarios[name]['hold']['status']==200 and scenarios[name]['hold']['writes_auth_cookie'] is False,(name,scenarios[name])
     assert scenarios['late_logout']['passed'],browser
     assert scenarios['late_confirm_mfa']['passed'],browser
+    assert scenarios['late_code_probe']['hold']['status']==401 and scenarios['late_code_probe']['passed'],browser
+    assert scenarios['owner_relogin']['passed'],browser
     assert run.returncode==0 and browser['passed'],browser
     assert browser['secret_values_exported'] is False and browser['external_web_requests_allowed'] is False
     assert not thread.is_alive()

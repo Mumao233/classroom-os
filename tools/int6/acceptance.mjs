@@ -3,6 +3,7 @@
 // simulated services. No microphone is opened and nothing leaves the guest.
 import { readFile } from 'node:fs/promises';
 import { acceptance, accounts, check, login, person, refused, step, visit } from '../int4/stack.mjs';
+import { allRows } from './pages.mjs';
 
 const stamp = Date.now().toString(36);
 const names = { classroom: `合成课堂 ${stamp}`, question: `合成问题 ${stamp}？` };
@@ -22,13 +23,16 @@ const phase = (page, text) => page.getByTestId('capture-phase').filter({ hasText
 const finals = page => page.getByTestId('transcript-timeline').locator('li[data-status="final"]');
 /** The page needs to submit nothing more at this point. The server may still be working on the last window. */
 async function transcribed(page, classroom) {
+  const read = path => page.evaluate(async path => {
+    const reply = await fetch('/api/web/v1' + path, { cache: 'no-store' });
+    if (!reply.ok) throw new Error('classroom read failed');
+    return reply.json();
+  }, path);
   for (const deadline = Date.now() + SERVER.timeout; Date.now() < deadline; await page.waitForTimeout(1000)) {
-    const done = await page.evaluate(async id => {
-      const read = async path => (await fetch('/api/web/v1' + path, { cache: 'no-store' })).json();
-      const { items } = await read(`/tasks?class_session_id=${id}`);
-      return items.filter(task => task.kind === 'asr_live').every(task => task.state === 'succeeded') && (await read(`/class-sessions/${id}`)).flows.asr === 'succeeded';
-    }, classroom);
-    if (done) return;
+    const items = await allRows(read, `/tasks?class_session_id=${classroom}`);
+    const asr = items.filter(task => task.kind === 'asr_live');
+    if (asr.length && asr.every(task => task.class_session_id === classroom && task.state === 'succeeded') &&
+        (await read(`/class-sessions/${classroom}`)).flows.asr === 'succeeded') return;
   }
   check(false, 'the transcription did not finish');
 }
