@@ -382,8 +382,8 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
     return moved;
   }
   /**
-   * Moves into or out of a scope since its preview, counted per course and semester: a classroom that moved in and
-   * back out leaves the same members but may have been listed in between, so the token expires too.
+   * A course or classroom can be listed between two edits even if the final membership is unchanged.
+   * Track creation, archive switches and bulk moves as well as individual changes of parent.
    */
   const scopeMoves = new WeakMap<Store, Map<string, number>>();
   const moves = (store: Store, key: string) => scopeMoves.get(store)?.get(key) ?? 0;
@@ -420,7 +420,7 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
     return {
       sessions: () => store.sessions,
       saveSession: next => { store.sessions = store.sessions.map(item => item.id === next.id ? next : item); },
-      addSession: next => { store.sessions = [...store.sessions, next]; },
+      addSession: next => { store.sessions = [...store.sessions, next]; countMove(store, [next.course_id], []); },
       courseExists: id => Boolean(findCourse(store, id)),
       firstCourseId: () => liveCourses(store).find(course => !course.archived)?.id ?? null,
       quota: () => store.quota,
@@ -567,6 +567,7 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
           if (body.mode === 'move_children') {
             const target = typeof body.destination_id === 'string' ? findSemester(store, body.destination_id) : undefined;
             if (!target || target.id === id) return error(400, 'VALIDATION_FAILED', '请选择另一个学期接收课程');
+            if (children.length) countMove(store, [], [id, target.id]);
             store.courses = store.courses.map(course => course.semester_id === id ? touch({ ...course, semester_id: target.id }) : course);
           } else {
             moved = closeMovedOut(store, 'semester', id);
@@ -600,6 +601,7 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
         const created = { ...base(newId(), now()), semester_id: String(body.semester_id), name: String(body.name).trim(), english_name: String(body.english_name ?? ''), language: (body.language ?? 'auto') as S['Course']['language'],
           teacher: String(body.teacher ?? ''), room: String(body.room ?? ''), color_token: String(body.color_token ?? 'blue'), icon_token: String(body.icon_token ?? 'book'), archived: false };
         store.courses.push(created);
+        countMove(store, [], [created.semester_id]);
         // Assumption recorded in PR09B-SCOPE-GAPS §3.1: the server creates an empty revision-1 material.
         store.materials.push(material(newId(), created.id, now()));
         return ok(courseView(store, created), 201);
@@ -617,6 +619,7 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
         const conflict = cas(found, body); if (conflict) return conflict;
         const { base_revision: _ignored, ...change } = body; void _ignored;
         if ('semester_id' in change && change.semester_id !== found.semester_id) countMove(store, [], [found.semester_id, String(change.semester_id)]);
+        else if ('archived' in change && change.archived !== found.archived) countMove(store, [], [found.semester_id]);
         const next = touch({ ...found, ...change }) as Store['courses'][number];
         store.courses = store.courses.map(course => course.id === id ? next : course);
         return ok(courseView(store, next));
@@ -634,6 +637,7 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
             const target = typeof body.destination_id === 'string' ? findCourse(store, body.destination_id) : undefined;
             if (!target || target.id === id) return error(400, 'VALIDATION_FAILED', '请选择另一门课程接收课堂');
             // Moving keeps the original start/capture times and history; only ownership changes.
+            if (liveSessions(store).some(item => item.course_id === id)) countMove(store, [id, target.id], []);
             store.sessions = store.sessions.map(item => item.course_id === id && item.deleted_at === null ? touch({ ...item, course_id: target.id }) : item);
           } else {
             moved = closeMovedOut(store, 'course', id);

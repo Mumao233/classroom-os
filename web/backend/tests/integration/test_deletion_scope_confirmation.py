@@ -114,3 +114,21 @@ def test_other_owner_catalog_and_unrelated_event_do_not_stale_a_course_preview(d
     with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
         tx.catalog.create_semester('Unrelated empty semester')
     assert submit(d, 'course', d.course.id, shown).status_code == 202
+
+
+@pytest.mark.parametrize('kind', ['course', 'semester'])
+def test_disabled_bulk_move_neither_transfers_nor_deletes_children(d, kind):
+    # PR-04b R6. This verifies refusal, not the success path exercised by the UI mock.
+    destination, _ = _outside(d)
+    target = getattr(d, kind).id
+    move_to = destination.id if kind == 'course' else destination.semester_id
+    shown = preview(d, kind, target).json()
+    proof = d.deletion.admission()
+    reply = submit(d, kind, target, shown, mode='move_children', destination_id=str(move_to))
+    assert reply.status_code == 503 and reply.json()['error']['code'] == 'SERVICE_DISABLED'
+    assert proof is not None and d.deletion.admission() == proof
+    assert not rows(d, 'SELECT id FROM deletion_requests WHERE owner_id=:o', o=d.uid)
+    assert not any(e.intent.owner_id == d.uid for e in d.deploy.ledger.entries())
+    with d.pg.db.transaction(OwnerContext(d.uid)) as tx:
+        assert tx.catalog.get_course(d.course.id).semester_id == d.semester.id
+        assert tx.catalog.readable_class_session(d.classroom.id).course_id == d.course.id
