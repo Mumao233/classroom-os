@@ -1,5 +1,5 @@
 import type { components } from '../generated/openapi';
-import { isClassComplete } from './flows';
+import { isClassComplete, type PresentedFlows } from './flows';
 
 /** Pure PR-10a classroom logic: no DOM, network, storage or runtime imports. */
 type S = components['schemas'];
@@ -188,7 +188,9 @@ export function parseLayout(raw: string | null): LayoutPrefs {
 export type ProcessingTone = 'success' | 'info' | 'warning' | 'danger';
 export type ProcessingItem = { key: string; tone: ProcessingTone; title: string; detail: string };
 export type ProcessingInput = {
-  session: S['ClassSession'];
+  session: Omit<S['ClassSession'], 'flows'> & { flows: PresentedFlows };
+  /** A page-only draft can coexist with another outstanding generation or conflict. */
+  unsavedEdit?: boolean;
   /** Every capture epoch's manifest, read to the last page; null while not (fully) read or after a failure. */
   manifests: readonly S['AudioManifest'][] | null;
   /** The read failed because some epoch's audio expired or was deleted (GONE): no refresh brings it back. */
@@ -294,22 +296,34 @@ export function assessProcessing(input: ProcessingInput): ProcessingAssessment {
   else if (asr === 'failed' || asr === 'unknown') { items.push({ key: 'asr', tone: asr === 'failed' ? 'danger' : 'warning', title: asr === 'failed' ? '转写失败' : '转写结果未知', detail: '未完成的部分不会自动重新识别。' }); missing.push('转写未完成'); }
   else { items.push({ key: 'asr', tone: 'info', title: asr === 'idle' ? '转写未开始' : '转写仍在处理', detail: '可以等待，也可以对已有内容生成部分范围总结。' }); missing.push('转写仍在处理'); }
   const sync = session.flows.sync;
-  if (sync !== 'synced') items.push({ key: 'sync', tone: sync === 'failed' || sync === 'conflict' ? 'danger' : 'warning', title: sync === 'conflict' ? '有版本冲突待处理' : sync === 'failed' ? '同步失败' : '仍有内容未同步', detail: '处理前两个版本都会保留。' });
+  if (sync !== 'synced') {
+    const [title, detail] = {
+      conflict: ['有版本冲突待处理', '请对照版本后再决定如何处理。'],
+      failed: ['同步失败', '请检查提交结果和当前权限。'],
+      local_only: ['仍有内容未同步', '本设备有加密草稿待提交。'],
+      syncing: ['同步中', '正在等待服务端确认。'],
+      editing: ['当前页面有未保存的修改', '请在原编辑器中保存后再关闭页面。'],
+      unconfirmed: ['同步状态待核对', '联网后请核对提交结果和本设备上的草稿。'],
+    }[sync];
+    items.push({ key: 'sync', tone: sync === 'failed' || sync === 'conflict' ? 'danger' : 'warning', title, detail });
+  }
   const unknownTasks = input.tasks.filter(task => task.state === 'unknown');
   for (const task of unknownTasks) items.push({ key: `task:${task.id}`, tone: 'warning', title: '有任务结果未知，可能已计费', detail: '请先核对结果，系统不会自动重试。' });
   const failed = input.tasks.filter(task => task.state === 'failed');
   if (failed.length) items.push({ key: 'failed', tone: 'danger', title: `${failed.length} 个任务失败`, detail: '失败任务保留原记录。' });
   // All five flows (AI included) plus every task: a queued, running, failed or unknown task is unfinished work.
   const unfinishedTasks = input.tasks.filter(task => task.state === 'queued' || task.state === 'running' || task.state === 'failed' || task.state === 'unknown' || task.state === 'cancel_requested');
-  const complete = stopped && !input.localStopPending && input.localPendingChunks === 0 && !waiting && recovered === 0 && blocked === null && isClassComplete(session.flows)
+  const complete = !input.unsavedEdit && stopped && !input.localStopPending && input.localPendingChunks === 0 && !waiting && recovered === 0 && blocked === null && isClassComplete(session.flows)
     && unfinishedTasks.length === 0 && audioListed && missingChunks === 0;
   // The server does not tell which stored audio was never transcribed: only this page knows, until it is closed.
   const undecided = recovered > 0 || blocked !== null;
-  const canLeaveSafely = stopped && !input.localStopPending && input.localPendingChunks === 0 && !waiting && !undecided;
-  const leaveWarning = input.localPendingChunks > 0 ? `本机仍有 ${input.localPendingChunks} 个音频分片未上传，离开或关闭页面可能丢失。`
+  const unsavedEdit = input.unsavedEdit || sync === 'editing';
+  const canLeaveSafely = !unsavedEdit && stopped && !input.localStopPending && input.localPendingChunks === 0 && !waiting && !undecided;
+  const captureWarning = input.localPendingChunks > 0 ? `本机仍有 ${input.localPendingChunks} 个音频分片未上传，离开或关闭页面可能丢失。`
     : input.localStopPending ? '停止范围尚未被服务端确认，离开前请先重试确认。'
       : waiting ? '还有录音没有提交转写，离开或关闭页面后这部分不会继续转写。'
         : undecided ? '部分录音还没有转写。录音已保存在服务器，但关闭或刷新后，本页不再显示哪些录音没有转写，也不能再从这里转写它们。' : null;
+  const leaveWarning = unsavedEdit ? (captureWarning ?? '') + '这节课还有修改仅保留在当前页面。请先保存再关闭。' : captureWarning;
   return { items, complete, canLeaveSafely, leaveWarning, missing, unknownTasks };
 }
 
@@ -363,7 +377,11 @@ export function createDraftStore() {
       const key = classroomId + '\u0000' + field;
       if (values.get(key) === sent && edits.delete(key)) notify();
     },
-    pendingEdits: () => new Set(edits.values()).size,
+    pendingEdits: (classroomId?: string) => {
+      if (!classroomId) return new Set(edits.values()).size;
+      const prefix = classroomId.toLowerCase() + '\u0000';
+      return new Set([...edits.values()].filter(value => value.toLowerCase().startsWith(prefix))).size;
+    },
     clear: () => { values.clear(); edits.clear(); notify(); },
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     version: () => version,

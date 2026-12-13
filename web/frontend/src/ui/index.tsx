@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from 'react';
+import { createContext, useContext, useId, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import styles from './Aurora.module.css';
 
@@ -38,11 +38,16 @@ export function EmptyState({ title, description, children }: { title: string; de
   return <div className={styles.empty}><h3>{title}</h3><p>{description}</p>{children}</div>;
 }
 
+/** A modal traps focus and hides the capture bar. Keep the session's stop action inside the trap. */
+export const DialogCapture = createContext<{ stop?: () => void; warning?: string }>({});
+
 export function Dialog({ open, onOpenChange, title, description, children, onStopCapture }: {
   open: boolean; onOpenChange: (open: boolean) => void; title: string; description: string; children: ReactNode;
   /** Supply only while an active simulated capture must remain stoppable. */
   onStopCapture?: () => void;
 }) {
+  const capture = useContext(DialogCapture);
+  const stop = onStopCapture ?? capture.stop;
   const returnFocus = useRef<HTMLElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   return <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
@@ -55,7 +60,10 @@ export function Dialog({ open, onOpenChange, title, description, children, onSto
         <DialogPrimitive.Title>{title}</DialogPrimitive.Title>
         <DialogPrimitive.Description>{description}</DialogPrimitive.Description>
         <DialogPrimitive.Close asChild><IconButton className={styles.close} aria-label="关闭">×</IconButton></DialogPrimitive.Close>
-        {onStopCapture && <div className={styles.dialogCritical}><Button variant="danger" onClick={() => { onStopCapture(); contentRef.current?.focus(); }}>停止模拟课堂</Button></div>}
+        {stop && <div className={styles.dialogCritical}><Button variant="danger" onClick={() => { stop(); contentRef.current?.focus(); }}>
+          {onStopCapture ? '停止模拟课堂' : '停止本页采集'}
+        </Button></div>}
+        {capture.warning && <p role="alert">{capture.warning}</p>}
         {children}
       </DialogPrimitive.Content>
     </DialogPrimitive.Portal>

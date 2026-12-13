@@ -32,10 +32,11 @@ async function queueEditor(run) {
   await run.expect(run.page.getByTestId('review-notice')).toContainText('个人稿已加密保存在本设备');
 }
 
-async function reconnectAndSubmit(run, body) {
+async function reconnectAndSubmit(run, body, whileLocked) {
   const { page, panel } = run;
   await run.context.setOffline(false);
   await run.expect(page.getByRole('alert').filter({ hasText: '已重新联网。离线保存的修改仍加密保留在本设备' })).toBeVisible();
+  if (whileLocked) await whileLocked();
   await run.spa('/account/security');
   await run.expect(panel.getByText('未解锁', { exact: true })).toHaveCount(2);
   const [response] = await Promise.all([
@@ -65,6 +66,19 @@ export async function offlineSave(run) {
   const before = await readVersions(run);
   await run.unlock('learning');
   await run.unlock('drafts');
+  const recordPath = '/classrooms/' + run.doc.class_session_id + '/record';
+  const statusOfDraft = run.page.getByTestId('classroom-flows').locator('[data-flow="sync"]');
+  const observed = [];
+  const expectSync = async expected => {
+    await run.expect(statusOfDraft).toHaveAttribute('data-state', expected);
+    const actual = await statusOfDraft.getAttribute('data-state');
+    assert.equal(actual, expected);
+    observed.push(actual);
+    run.record({ classroomSync: [...observed] });
+  };
+  // Warm the real class projection. The encrypted editor works on this classroom's document.
+  await run.spa(recordPath);
+  await expectSync('synced');
   await run.openCachedOffline();
   await run.shot('offline-copy');
   const body = 'INT-7a synthetic personal draft written from the encrypted copy.';
@@ -74,8 +88,19 @@ export async function offlineSave(run) {
   await editor.fill(body);
   await queueEditor(run);
   await run.shot('offline-copy-queued');
+  await run.spa(recordPath);
+  await expectSync('local_only');
+  await run.expect(statusOfDraft).toContainText('仅本机，未同步');
+  await run.shot('classroom-draft-local');
 
-  const operation = await reconnectAndSubmit(run, body);
+  const operation = await reconnectAndSubmit(run, body, async () => {
+    // The application is reachable again, but the user has not yet unlocked the queue for submission.
+    const locked = await readVersions(run);
+    assert.equal(locked.document.revision, before.document.revision);
+    assert.equal(locked.items.length, before.items.length);
+    await expectSync('unconfirmed');
+    await run.shot('classroom-draft-locked');
+  });
   const after = await readVersions(run);
   const revisionId = verifySingleWrite(before, after, body);
   const status = run.panel.getByRole('status').filter({ hasText: /^草稿已解锁。/ });
@@ -85,6 +110,9 @@ export async function offlineSave(run) {
     versionsAfter: after.items.length, panelMessage: await status.innerText() };
   run.record(result);
   assert.equal(result.panelMessage, submittedMessage, 'The panel must count the single acknowledged operation');
+  await run.spa(recordPath);
+  await expectSync('synced');
+  await run.shot('classroom-draft-receipt');
   return result;
 }
 

@@ -106,7 +106,7 @@ describe('INT-6 signed-in classroom', () => {
       flows: { capture: 'idle', upload: 'pending', asr: 'idle', ai: 'idle', sync: 'synced' } };
     const consents = (n: number) => ({ microphone: { version: `m${n}`, text: `麦克风原文 ${n}` }, recovery: { version: `r${n}`, text: `恢复原文 ${n}` }, asr: { version: `a${n}`, text: `识别原文 ${n}` } });
     const sessions: ((value: { session_id: string } | null) => void)[] = [];
-    const state = { version: 1, refuse: false, lose: false, signedOut: false, deleted: false, quota: false, held: null as string | null, replaceOnChunk: false, calls: [] as { method: string; path: string; body: Record<string, unknown> | null; key: string | null }[], classroom };
+    const state = { version: 1, refuse: false, lose: false, loseStop: false, signedOut: false, deleted: false, quota: false, held: null as string | null, replaceOnChunk: false, calls: [] as { method: string; path: string; body: Record<string, unknown> | null; key: string | null }[], classroom };
     const chunks = new Map<string, Record<string, unknown>>();
     vi.stubGlobal('fetch', vi.fn(async (target: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(target), 'https://classroom.test').pathname.replace('/api/web/v1', '');
@@ -139,6 +139,7 @@ describe('INT-6 signed-in classroom', () => {
       if (method === 'PUT') return Response.json({ ...chunks.get(path.split('/')[2]!)!, state: 'durable', durable_at: at });
       if (path.endsWith('/asr-streams') && state.quota) return Response.json({ error: { code: 'QUOTA_EXCEEDED' } }, { status: 409 });
       if (path.endsWith('/asr-streams')) return Response.json({ id: crypto.randomUUID(), state: 'succeeded', submitted_end_sample: 16000 }, { status: 201 });
+      if (path.endsWith('/capture/stop') && state.loseStop) { state.loseStop = false; throw new TypeError('Failed to fetch'); }
       if (path.endsWith('/capture/stop')) { classroom.capture_ended_at = at; classroom.flows.capture = 'ended'; return Response.json({ class_session_id: id, capture_epoch_id: epoch, sealed: true, expected_last_seq: 0, durable_ranges: [], missing_ranges: [], unknown_provider_ranges: [], audio_expires_at: null }); }
       return Response.json(empty);
     }));
@@ -186,6 +187,87 @@ describe('INT-6 signed-in classroom', () => {
     expect(state.calls.find(call => call.path.endsWith('/capture/stop'))!.body).toMatchObject({ capture_epoch_id: epoch, last_local_seq: 0, last_sample: 16000, manifest_sha256: await manifestSha256(epoch, 0, 16000) });
     expect(input.closed).toBe(1);
     await waitFor(() => expect(screen.queryByTestId('capture-bar')).toBeNull());
+  });
+
+  it.each([
+    ['搜索', ''], ['课堂详情', '详情'], ['课件图片', '课件'],
+  ])('PR-12a: %s can end the active capture inside the modal', async (name, trigger) => {
+    const { state, id, epoch, host } = server();
+    await start(id, host);
+    await waitFor(() => expect(input.opened).toBe(1));
+    if (trigger) fireEvent.click(within(await screen.findByTestId('classroom-toolbar')).getByRole('button', { name: trigger }));
+    else fireEvent.keyDown(window, { ctrlKey: true, key: 'k' });
+    const dialog = await screen.findByRole('dialog', { name });
+    const stop = within(dialog).getByRole('button', { name: /停止.*采集/ });
+    expect((stop as HTMLButtonElement).type).toBe('button');
+    expect(input.closed).toBe(0);
+    fireEvent.click(stop);
+    const stops = () => state.calls.filter(call => call.path.endsWith('/capture/stop'));
+    await waitFor(() => expect(stops()).toHaveLength(1));
+    expect(stops()[0]).toMatchObject({ method: 'POST', path: `/class-sessions/${id}/capture/stop`,
+      body: { capture_epoch_id: epoch, fence_token: 1, last_sample: 0 } });
+    expect(input.closed).toBe(1);
+    expect(screen.queryByTestId('capture-bar')).toBeNull();
+    expect(screen.queryByRole('button', { name: /停止.*采集/ })).toBeNull();
+    if (trigger) expect(screen.getByRole('dialog', { name })).toBe(dialog);
+    else expect(screen.queryByRole('dialog', { name })).toBeNull();
+    expect(state.calls.filter(call => call.method === 'POST' && !['/ws-tickets', '/capture/acquire', '/capture/stop']
+      .some(end => call.path.endsWith(end)))).toEqual([]);
+  });
+
+  it('PR-12a: losing the stop reply preserves the form and retry reuses the exact range and key', async () => {
+    const { state, id, host } = server();
+    state.loseStop = true;
+    await start(id, host);
+    await waitFor(() => expect(input.opened).toBe(1));
+    fireEvent.click(within(await screen.findByTestId('classroom-toolbar')).getByRole('button', { name: '课件' }));
+    const modal = await screen.findByRole('dialog', { name: '课件图片' });
+    fireEvent.click(within(modal).getByRole('button', { name: '停止本页采集' }));
+    await within(modal).findByText(/服务端尚未确认.*前往课后处理核对/);
+    expect(within(modal).queryByRole('link', { name: '前往课后处理核对' })).toBeNull();
+    expect(location.pathname).toBe(`/classrooms/${id}/live`);
+    expect(within(modal).getByTestId('slides-panel')).toBeTruthy();
+    expect(input.closed).toBe(1);
+    const stops = () => state.calls.filter(call => call.path.endsWith('/capture/stop'));
+    expect(stops()).toHaveLength(1);
+    expect(stops()[0]!.key).toBeTruthy();
+    fireEvent.click(within(modal).getByRole('button', { name: '关闭' }));
+    fireEvent.click(await screen.findByRole('link', { name: '前往课后处理核对' }));
+    const confirm = await screen.findByRole('button', { name: '重试确认停止范围' });
+    await waitFor(() => expect((confirm as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(stops()).toHaveLength(2));
+    expect(stops()[1]).toEqual(stops()[0]);
+    await waitFor(() => expect(screen.queryByRole('link', { name: '前往课后处理核对' })).toBeNull());
+    expect(input.opened).toBe(1);
+  });
+
+  it('PR-12a: closing the details dialog without choosing stop keeps the capture and restores focus', async () => {
+    const { state, id, host } = server();
+    await start(id, host);
+    await waitFor(() => expect(input.opened).toBe(1));
+    const trigger = within(await screen.findByTestId('classroom-toolbar')).getByRole('button', { name: '详情' });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const modal = await screen.findByRole('dialog', { name: '课堂详情' });
+    await within(modal).findByRole('button', { name: '停止本页采集' });
+    fireEvent.keyDown(modal, { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByTestId('capture-bar')).toBeTruthy();
+    expect(state.calls.some(call => call.path.endsWith('/capture/stop'))).toBe(false);
+    expect(input.closed).toBe(0);
+  });
+
+  it('PR-12a: the search palette has no capture action before starting', async () => {
+    const { id, host } = server();
+    history.replaceState(null, '', `/classrooms/${id}/live`);
+    render(createElement(Workspace, host));
+    await screen.findByTestId('classroom-prep');
+    fireEvent.keyDown(window, { ctrlKey: true, key: 'k' });
+    const dialog = await screen.findByRole('dialog', { name: '搜索' });
+    expect(within(dialog).queryByRole('button', { name: /停止.*采集/ })).toBeNull();
+    expect(input.opened).toBe(0);
   });
 
   it('asks again when the server published other consent texts, and opens no input before that', async () => {

@@ -12,7 +12,10 @@ import { ShellSearchPalette } from '../pages/search/ShellSearchPalette';
 import { createConnectivity } from './connectivity';
 import { stopCapture, useClassroomShell } from '../features/classroom';
 import { CaptureBar } from './CaptureBar';
+import { DialogCapture } from '../ui';
 import { registerExitPage } from './exit-page';
+import { hasClassDraft } from '../cache/classroom-drafts';
+import { shareDraftChanges } from '../features/classroom-sync';
 import { watchOfflineRevocations } from './offline-revocation';
 import { ExitWorkspace } from './ExitReview';
 import { OFFLINE_ENABLED, OfflineNotice, OfflinePanel } from './OfflinePanel';
@@ -208,11 +211,17 @@ function Content(host: WorkspaceHost) {
   }, [online, offline]);
   const adminReauth = useMemo(() => createHttpAdminReauth(api, () => session.user.role === 'admin' ? session.user.id : null), [api, session.user.role, session.user.id]);
 
+  const draftStatus = useMemo(() => ({
+    channel: 'classroom-os:draft-status:' + JSON.stringify([session.user.id, session.device_id]),
+    read: (id: string) => hasClassDraft(session.user.id, session.device_id, id),
+  }), [session.user.id, session.device_id]);
+  useEffect(() => offline ? shareDraftChanges(draftStatus, offline) : undefined, [draftStatus, offline]);
+
   const appData: AppData = {
     api, accountKey, online, now: () => Date.now(),
     capture: { active: bound?.active === true, classSessionId: bound?.active ? bound.classId : null, title: null },
     localRisk: null, dataSourceLabel: null, accountPath: ACCOUNT_PATH,
-    classroom, revocation, adminReauth, offline,
+    classroom, revocation, adminReauth, offline, draftStatus,
     checkRecordingSpace: offline && captureInput ? () => checkRecordingSpace(session.user.id) : undefined,
   };
   return <AppDataProvider value={appData}>
@@ -237,7 +246,7 @@ function Frame({ session, security, noticeToken, onVerify, offline }: { session:
   useEffect(() => { if (foreign) onVerify(); }, [foreign, onVerify]);
   // A queued offline write the server applied (sent from any page) makes the account's server data stale.
   const client = useQueryClient();
-  const { accountKey } = useAppData();
+  const { accountKey, api, revocation } = useAppData();
   useEffect(() => {
     if (!offline) return;
     const stale = () => { void client.invalidateQueries({ queryKey: ['account', accountKey] }); };
@@ -246,18 +255,42 @@ function Frame({ session, security, noticeToken, onVerify, offline }: { session:
   }, [offline, client, accountKey]);
   const { pathname } = useLocation();
   const nav = navigation(me.data ? me.data.role === 'admin' && !me.isError : session.user.role === 'admin');
-  const bound = useClassroomShell().capture.bound();
+  const shell = useClassroomShell();
+  const bound = shell.capture.bound();
+  // Never navigate out of an open form on a lost reply. The processing page can retry the
+  // original stop, with its original key, when the user chooses to leave the form.
+  const [unconfirmed, setUnconfirmed] = useState<{ epoch: string; key?: string } | null>(null);
+  const stop = !foreign && bound?.active ? () => {
+    const current = shell.capture.bound();
+    if (!current?.active || current.classId !== bound.classId || current.captureEpochId !== bound.captureEpochId
+      || current.fenceToken !== bound.fenceToken || revocation?.isClassRevoked(current.classId)) return;
+    const failed = () => {
+      if (shell.capture.bound()?.captureEpochId === current.captureEpochId) {
+        setUnconfirmed({ epoch: current.captureEpochId, key: shell.pendingStops.get(current.classId)?.key });
+      }
+    };
+    void stopCapture(api, shell, current.classId, () => crypto.randomUUID())
+      .then(result => { if (!result.confirmed) failed(); }, failed)
+      .finally(() => void client.invalidateQueries({ queryKey: ['account', accountKey] }));
+  } : undefined;
+  const warning = !foreign && bound && !bound.active && !bound.classroomRevoked && !revocation?.isClassRevoked(bound.classId)
+    && unconfirmed?.epoch === bound.captureEpochId && (!unconfirmed.key || shell.pendingStops.get(bound.classId)?.key === unconfirmed.key)
+    ? { text: '本页已停止采集，服务端尚未确认。', to: `/classrooms/${bound.classId}/${unconfirmed.key ? 'processing' : 'live'}`,
+      label: unconfirmed.key ? '前往课后处理核对' : '返回课堂核对' } : null;
   const liveTarget = bound?.active ? `/classrooms/${bound.classId}/live` : '/classrooms';
   const name = (me.data?.nickname ?? session.user.nickname) || session.user.email;
   return <div className={styles.app}>
     <SkipLink/>
     <ShellHeader nav={nav} liveTarget={liveTarget} account={{ to: ACCOUNT_PATH, label: '账号与安全', initial: [...name][0]?.toUpperCase() ?? '·' }}/>
     {foreign ? <main id="main-content" className={styles.page}><p role="status">正在核对当前账号…</p></main>
-      : <PageBoundary path={pathname}><ShellRoutes appearance={appearance} noticeToken={noticeToken} extra={<Route path={ACCOUNT_PATH} element={security}/>}/></PageBoundary>}
+      : <DialogCapture.Provider value={{ stop, warning: warning ? `${warning.text}请先保存当前工作，关闭对话框后${warning.label}。` : undefined }}>
+        <PageBoundary path={pathname}><ShellRoutes appearance={appearance} noticeToken={noticeToken} extra={<Route path={ACCOUNT_PATH} element={security}/>}/></PageBoundary>
+      </DialogCapture.Provider>}
+    {warning && <p className={styles.panel} role="alert">{warning.text}<Link to={warning.to}>{warning.label}</Link></p>}
     {offline && !foreign && <OfflineNotice runtime={offline} accountPath={ACCOUNT_PATH} className={styles.panel}/>}
     {offline && !foreign && <LeftoverNotice session={session} accountPath={ACCOUNT_PATH} className={styles.panel}/>}
     {bound?.active && !foreign && <CaptureBar bound={bound}/>}
-    {!foreign && <ShellSearchPalette open={palette.open} onClose={palette.close}/>}
+    {!foreign && <ShellSearchPalette open={palette.open} onClose={palette.close} onStopCapture={stop}/>}
     <ShellMobileNav nav={nav} liveTarget={liveTarget}/>
   </div>;
 }

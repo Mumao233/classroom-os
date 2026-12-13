@@ -99,6 +99,7 @@ function Overview({ course }: { course: S['Course'] }) {
   const open = questions.items.filter(item => !item.understood && item.state === 'succeeded');
   const docs = documents.data?.items ?? [];
   return <div className={styles.stack}>
+    {latest && <p className={styles.small}>课堂列表显示上次读取的云端状态。本机或其他设备可能还有未提交的修改。</p>}
     <div className={styles.lowerGrid}>
       <section className={styles.panel} aria-labelledby="ov-continue"><h3 id="ov-continue">继续学习</h3>
         {latest ? <><p className={styles.wrap}><strong>{latest.title || '未命名课堂'}</strong></p><p className={`${styles.small} ${styles.muted}`}>{formatDateTime(latest.started_at ?? latest.created_at)}</p><FlowSummaryView flows={latest.flows} />
@@ -135,6 +136,7 @@ function Classrooms({ course }: { course: S['Course'] }) {
   if (sessions.isPending) return <Loading label="正在读取课堂…" />;
   const list = recentSessions(sessions.data.items, [course], 1000);
   return <section className={styles.panel}>
+    {list.length > 0 && <p className={styles.small}>课堂列表显示上次读取的云端状态。本机或其他设备可能还有未提交的修改。</p>}
     {list.length === 0 ? <Empty title="还没有课堂" description="开始课堂后会自动归入这门课程；此处不会显示计划排课。" /> :
       <div className={styles.tableWrap}><table className={styles.table} data-testid="classroom-table"><caption className={styles.srOnly}>{course.name} 的课堂</caption>
         <thead><tr><th scope="col">课堂</th><th scope="col">时间</th><th scope="col">有效时长</th><th scope="col">处理状态</th><th scope="col">操作</th></tr></thead>

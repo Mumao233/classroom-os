@@ -2,6 +2,7 @@ import { createContext, useContext, type ReactNode } from 'react';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiClientError, type ApiClient } from '../api/client';
 import type { CaptureView, LocalRisk } from '../domain/dashboard';
+import type { DraftStatusPort } from './classroom-sync';
 import type { ClassroomShell } from './classroom';
 import type { RevocationLedger } from './revocation';
 import type { AdminReauthPort } from './admin';
@@ -33,6 +34,8 @@ export type AppData = {
   revocation?: RevocationLedger;
   /** INT-7: this session's offline runtime (learning cache and draft queue); absent where offline use is off. */
   offline?: OfflineSyncRuntime | null;
+  /** Signed-in pages check the current partition for outstanding edits, even while the keys are locked. */
+  draftStatus?: DraftStatusPort;
   /** Session-bound check before acquiring an optional persistent capture. */
   checkRecordingSpace?: () => Promise<void>;
   /** PR-11b: purpose-bound reauthentication for admin writes; absent means admin writes are unavailable. */

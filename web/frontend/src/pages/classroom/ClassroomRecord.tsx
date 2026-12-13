@@ -7,6 +7,7 @@ import { DataSourceNote } from '../common';
 import { FeedbackLink } from '../../features/feedback/FeedbackLink';
 import { TranscriptTimeline } from './TranscriptTimeline';
 import { SlidesPanel } from './SlidesPanel';
+import { useClassroomSync } from '../../features/classroom-sync';
 import { FlowStrip } from './ClassroomLive';
 import styles from './classroom.module.css';
 
@@ -19,6 +20,7 @@ export function ClassroomRecord() {
   const app = useAppData();
   const shell = useClassroomShell();
   const session = useClassSession(classId);
+  const local = useClassroomSync(classId, session.data?.flows.sync, session.isError);
   const course = useCourse(session.data?.course_id ?? '', Boolean(session.data));
   const transcript = useTranscript(classId);
   const marks = useMarks(classId);
@@ -53,7 +55,7 @@ export function ClassroomRecord() {
   return <ReadOnlyWhile stale={session.isError}><main ref={page} id="main-content" className={styles.page}>
     <header className={styles.header}>
       <div><p className={styles.eyebrow}>{course.data?.name ?? '课程'} · 课堂记录</p><h1 ref={heading} tabIndex={-1}>{data.title || '未命名课堂'}</h1><p className={`${styles.small} ${styles.muted}`} data-testid="audio-status">{audio}</p></div>
-      <FlowStrip flows={data.flows} />
+      <FlowStrip flows={{ ...data.flows, sync: local.sync }} />
       <FeedbackLink within={page} className={styles.buttonSecondary} source={{ object_type: 'class_session', object_id: classId, class_session_id: classId, locator: `classroom/${classId}` }} />
     </header>
     <DataSourceNote />
