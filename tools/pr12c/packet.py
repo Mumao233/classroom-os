@@ -175,6 +175,15 @@ def validate(drill, job, source):
     return build
 
 
+def check_browser(browser):
+    logout = browser["logout"]
+    require(browser["passed"] is True and browser["stage"] == "logout"
+            and re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", browser["chromium"])
+            and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", browser["node"])
+            and logout["active"] is True and logout["drained"] is True
+            and logout["status"] == 200 and logout["session"] == 401)
+
+
 def packet(job, archive):
     require(re.fullmatch(JOB, job) and archive.name == "source.zip" and archive.parent.name == job)
     folder = ROOT / "outputs/int3" / job
@@ -194,9 +203,7 @@ def packet(job, archive):
         check_stages([parse(line) for line in z.read("stages.jsonl").splitlines()])
         n = check_composition(parse(z.read("composition.json")))
         browser = parse(z.read("browser.json"))
-        require(browser["passed"] is True and browser["stage"] == "logout"
-                and re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", browser["chromium"])
-                and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", browser["node"]))
+        check_browser(browser)
         inventory = validate(parse(z.read("acceptance.json")), job, source)
     with ZipFile(archive) as z:
         require(z.comment == source["commit"].encode() and len(set(z.namelist())) == len(z.namelist()))

@@ -353,8 +353,11 @@ def run_guest(action, acceptance):
                 INT3_MAILBOX=str(STATE/'runtime/mailbox'), INT3_TEST_CA=str(STATE/'test-ca.pem'),
                 INT3_EVIDENCE_DIR=str(evidence), INT3_NODE_MODULES=str(WORK/'node_modules'),
                 NODE_EXTRA_CA_CERTS=str(STATE/'test-ca.pem'), PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
-            call('chromium-login-refresh',[os.environ['INT3_NODE'],ROOT/'tools/int3/browser.mjs',STATE/'localhost.pem'],
-                 timeout=90)
+            drill = acceptance is not None and acceptance.resolve() == ROOT/'tools/pr12c/drill.py'
+            probe = [os.environ['INT3_NODE'], ROOT/'tools/int3/browser.mjs', STATE/'localhost.pem']
+            if drill:
+                probe.append(STATE/'runtime/ws-total')
+            call('chromium-login-refresh', probe, timeout=90)
             os.environ['PYTHONPATH'] = os.pathsep.join((str(Path(__file__).parent),os.environ['PYTHONPATH']))
             call('composition-pytest',[sys.executable,'-B','-m','pytest','tests/integration/test_int3_composition.py',
                  '-q','-p','no:cacheprovider','-p','composition_report','--tb=no','--show-capture=no',
@@ -364,7 +367,6 @@ def run_guest(action, acceptance):
                     call('pr12a-list-tests', [os.environ['INT3_NODE'], '--test', ROOT/'tools/int6/pages.test.mjs'])
                 tools = {'.mjs':[os.environ['INT3_NODE']],'.js':[os.environ['INT3_NODE']],
                          '.py':[sys.executable,'-B'],'.ps1':['powershell.exe','-NoProfile','-File']}
-                drill = acceptance.resolve() == ROOT/'tools/pr12c/drill.py'
                 if drill:
                     call('pr12c-policy', [sys.executable,'-B',ROOT/'tools/pr12c/test_packet.py'])
                 call('provided-acceptance', [*tools[acceptance.suffix.lower()],acceptance], timeout=2400)

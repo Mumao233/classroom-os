@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from packet import (COMPOSITION, FLAGS, GATES, audit, check_composition, check_stages, digest, instant,
+from packet import (COMPOSITION, FLAGS, GATES, audit, check_browser, check_composition, check_stages, digest, instant,
                     metrics, parse, receipts, rendered, validate, write_new)
 
 HASH = "a" * 64
@@ -68,6 +68,14 @@ class Checks(unittest.TestCase):
                        [*rows, dict(step="extra", exit_code=False)], [*rows, dict(step="extra", exit_code=1)]):
             with self.assertRaises(ValueError):
                 check_stages(broken)
+
+    def test_logout_must_drain_active_events_and_verify_the_revoked_session(self):
+        logout = dict(active=True, drained=True, status=200, session=401)
+        row = dict(passed=True, stage="logout", chromium="156.0.8078.4", node="24.0.0", logout=logout)
+        check_browser(row)
+        for key, value in (("active", False), ("drained", False), ("drained", 1), ("status", 403), ("session", 200)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_browser({**row, "logout": {**logout, key: value}})
 
     def test_composition_requires_the_baseline_even_with_extra_tests(self):
         items = [dict(name=key, outcome="passed", phase="call") for key in COMPOSITION.elements()]
