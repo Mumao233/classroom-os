@@ -413,6 +413,81 @@ describe('INT-4 end and change of a session', () => {
     await screen.findAllByText(`课程-${one.user.nickname}`);
   });
 
+  it.each([
+    ['/verify-email', '/auth/verify-email', '验证邮箱'],
+    ['/confirm-email', '/auth/email/confirm', '确认新邮箱'],
+    ['/reset-password', '/auth/password/reset', '重置密码'],
+  ])('K4: discards a superseded account read after %s without replaying the mail action', async (route, path, title) => {
+    const old = account('a'), fresh = account('b');
+    const state = server(null), other = tabs();
+    let release: ((response: Response) => void) | undefined;
+    state.overrides['POST ' + path] = () => {
+      state.current = old;
+      state.overrides['GET /auth/session'] = () => new Promise<Response>(resolve => { release = resolve; });
+      return Response.json({ accepted: true });
+    };
+    open(route + '#token=' + 't'.repeat(43));
+    await screen.findByRole('heading', { name: title });
+    if (route === '/reset-password') type('新密码', 'synthetic-new-password');
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    await waitFor(() => expect(release).toBeDefined());
+    state.current = fresh; delete state.overrides['GET /auth/session'];
+    await other.say(active(fresh));
+    await act(async () => { release!(Response.json(old)); });
+    fireEvent.click(await nav());
+    await screen.findByRole('heading', { name: fresh.user.nickname });
+    expect(other.told).toContainEqual(active(fresh));
+    expect(other.told).not.toContainEqual(active(old));
+    expect(state.calls.filter(c => c.path === path && c.method === 'POST')).toHaveLength(1);
+    expect(location.hash).toBe('');
+  });
+
+  it('K4: does not mount a signed-out account when the mail action session read arrives late', async () => {
+    const old = account('a'), state = server(null), other = tabs();
+    let release: ((response: Response) => void) | undefined;
+    state.overrides['POST /auth/verify-email'] = () => {
+      state.overrides['GET /auth/session'] = () => new Promise<Response>(resolve => { release = resolve; });
+      return Response.json({ accepted: true });
+    };
+    open('/verify-email#token=' + 't'.repeat(43));
+    await screen.findByRole('heading', { name: '验证邮箱' });
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    await waitFor(() => expect(release).toBeDefined());
+    delete state.overrides['GET /auth/session'];
+    await other.say(ended(old));
+    await act(async () => { release!(Response.json(old)); });
+    const submit = await screen.findByRole('button', { name: '继续' }) as HTMLButtonElement;
+    await waitFor(() => expect(submit.disabled).toBe(false));
+    expect(screen.getByRole('heading', { name: '登录课间' })).toBeDefined();
+    expect(other.told).not.toContainEqual(active(old));
+    expect(state.calls.filter(c => c.path === '/auth/verify-email')).toHaveLength(1);
+  });
+
+  it('K4: offers reconnect after three disputed reads, without consuming the link again', async () => {
+    const old = account('a'), fresh = account('b'), state = server(null), other = tabs();
+    const answers: ((response: Response) => void)[] = [];
+    state.overrides['POST /auth/verify-email'] = () => {
+      state.overrides['GET /auth/session'] = () => new Promise<Response>(resolve => { answers.push(resolve); });
+      return Response.json({ accepted: true });
+    };
+    open('/verify-email#token=' + 't'.repeat(43));
+    await screen.findByRole('heading', { name: '验证邮箱' });
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    for (let i = 0; i < 3; i++) {
+      await waitFor(() => expect(answers).toHaveLength(i + 1));
+      await other.say(active(fresh));
+      await act(async () => { answers[i]!(Response.json(old)); });
+    }
+    const reconnect = await screen.findByRole('button', { name: '重新连接' });
+    expect(answers).toHaveLength(3);
+    expect(other.told).not.toContainEqual(active(old));
+    delete state.overrides['GET /auth/session']; state.current = fresh;
+    fireEvent.click(reconnect);
+    fireEvent.click(await nav());
+    await screen.findByRole('heading', { name: fresh.user.nickname });
+    expect(state.calls.filter(c => c.path === '/auth/verify-email')).toHaveLength(1);
+  });
+
   it('opens the application, not a used email link, after signing in', async () => {
     const one = account('a');
     const state = server(null);

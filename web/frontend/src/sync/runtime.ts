@@ -30,6 +30,7 @@ export interface SyncCache extends EventTarget {
   unlockScope(scope: 'drafts' | 'learning', password: string, mfaCode?: string): Promise<void>;
   reconcileLearning(projections: Projection[], options?: { preserveKeys?: boolean }): Promise<void>;
   pendingDraftReferences(): Promise<CacheWrite[]>;
+  bindLegacyDraftAuthority?(check: (header: CacheWrite) => boolean): void;
   put(write: CacheWrite, plaintext: Uint8Array, replacement?: RejectedResolutionReplacement): Promise<void>;
   saveRecoveryDraft(write: CacheWrite, plaintext: Uint8Array): Promise<void>;
   retryRecoveryDrafts(): Promise<Array<{ objectId: string; generation: number; error?: unknown }>>;
@@ -363,6 +364,7 @@ export class OfflineSyncRuntime extends EventTarget {
       this.sameEpoch(epoch);
       this.unlocked = true;
       this.scopes.add('drafts');
+      this.cache.bindLegacyDraftAuthority?.(header => this.legacyDraftAvailable(header, epoch));
       await this.restore();
     } catch (error) { if (keepLearning && errorCode(error) !== 'CURSOR_EXPIRED') this.cache.closeScope!('drafts'); else this.cache.lock(); throw error; }
     finally { this.refreshInProgress = false; }
@@ -619,6 +621,21 @@ export class OfflineSyncRuntime extends EventTarget {
         }
       }
     }
+  }
+
+  /** The full bootstrap filters classrooms against both the current and material-owning courses.
+   * Recheck its live projection on every access, including historical and conflict-editor drafts. */
+  private legacyDraftAvailable(header: CacheWrite, epoch: number): boolean {
+    if (epoch !== this.epoch || !this.unlocked || this.closing
+      || (this.options.identity && this.options.identity() !== this.identity)) return false;
+    const objectId = header.objectType === 'sync_editor_recovery' ? header.recoverySourceObjectId : header.objectId;
+    if (!objectId || !this.permitted({ ...header, objectId })) return false;
+    const source = this.projections.get(objectId)!;
+    const classroom = header.ancestry.classSessionId;
+    if (source.object_type === 'preferences' || source.object_type === 'course') return classroom === null;
+    return (source.object_type === 'review_document' || source.object_type === 'mark')
+      && !!source.parent_id && (!classroom || classroom === source.parent_id)
+      && this.projections.get(source.parent_id)?.object_type === 'class_session';
   }
 
   private permitted(reference: CacheWrite, operation?: SyncOperation): boolean {

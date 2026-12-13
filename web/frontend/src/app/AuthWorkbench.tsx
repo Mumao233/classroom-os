@@ -39,7 +39,7 @@ const MAIL_PATHS={'/reset-password':'reset','/verify-email':'verify','/confirm-e
  * Sign-in, recovery and account security. With `workspace`, a signed-in account sees the application and
  * the security page becomes one of its routes; without it the security page is shown on its own.
  */
-export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHost)=>ReactNode}={}) {
+export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHost)=>ReactNode}) {
   const api=useRef<AuthClient|null>(null);
   const [reload,setReload]=useState(0),[screen,setScreen]=useState<Screen>('loading');
   const [session,setSession]=useState<S['SessionContext']|null>(null),[challenge,setChallenge]=useState<Challenge|null>(null);
@@ -225,6 +225,22 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     else if(value.state==='mfa_required'){setChallenge(value);setScreen('mfa');}
     else {setChallenge(null);setScreen('recovery');}
   }
+  // A sign-in or sign-out announced during either read invalidates the pair.
+  // Repeat reads only. The mail action or session-ending command already succeeded.
+  async function settleAfterChange(ending?:string) {
+    let news=0;
+    const listen=shared&&typeof BroadcastChannel!=='undefined'?new BroadcastChannel(SIGN_IN_CHANNEL):null;
+    if(listen)listen.onmessage=(event:MessageEvent<Announcement>)=>{
+      if(!(ending&&event.data?.ended&&event.data.session===ending))news++;
+    };
+    try{
+      for(let attempt=0;attempt<3;attempt++){
+        const seen=news,current=await client().settle();
+        if(news===seen)return current;
+      }
+      throw new AuthError('SERVICE_UNAVAILABLE',503);
+    }finally{listen?.close();}
+  }
   /**
    * Who holds the browser's session once this page's session has ended: 'none' (the sign-in form is
    * shown), 'same' (this account signed in again elsewhere; adopted, its codes kept) or 'other'
@@ -243,21 +259,8 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     // and this account's codes are dropped by adopt(); a pending recovery flow gets its own screen; only
     // a jar with neither shows the sign-in form.
     let holder:'none'|'same'|'other'='none';
-    // This page no longer listens for sign-in announcements (its session is gone). Another tab may
-    // sign in or out while the reads are on their way, and then the browser's cookie is no longer the
-    // session they report: any such announcement voids the reads, which are repeated before anything
-    // is adopted. Only the end of this page's own session is no news.
-    const mine=last.current?.session;let news=0;
-    const listen=shared&&typeof BroadcastChannel!=='undefined'?new BroadcastChannel(SIGN_IN_CHANNEL):null;
-    if(listen)listen.onmessage=(event:MessageEvent<Announcement>)=>{if(!(event.data?.ended&&event.data.session===mine))news++;};
     try{
-      let current:Awaited<ReturnType<AuthClient['settle']>>;
-      for(let attempt=1;;attempt++){
-        const seen=news;current=await client().settle();
-        if(news===seen)break;
-        // Still changing after a few reads: offer to reconnect rather than adopt a guess.
-        if(attempt===3)throw new AuthError('SERVICE_UNAVAILABLE',503);
-      }
+      const current=await settleAfterChange(last.current?.session);
       if(current){holder=current.user.id===owner?'same':'other';adopt(current);setScreen('account');}else setScreen(client().orphanedRecovery?'orphan':'login');
     }
     catch(error){
@@ -267,7 +270,6 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
       setScreen('unavailable');
       if(!issued.length)throw error;
     }
-    finally{listen?.close();}
     if(hold)void checkCodes();
     return holder;
   }
@@ -297,8 +299,11 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
           // The answer leaves the browser's session alone: another tab may have signed in meanwhile,
           // and the action may have used up this page's pre-authentication context. Read both again;
           // the action itself is never repeated.
-          try{const current=await client().settle();if(current){adopt(current);setScreen('account');}else if(client().orphanedRecovery)setScreen('orphan');}
-          catch{/* the action succeeded; the next request reconciles the context */}
+          try{
+            const current=await settleAfterChange();
+            if(current){adopt(current);setMessage('');setScreen('account');}
+            else if(client().orphanedRecovery)setScreen('orphan');
+          }catch{client().clear();setScreen('unavailable');}
         }
       } else if(screen==='mfa'&&challenge) {
         await accept(recoveryCode?await client().recover(challenge,code):await client().totp(challenge.challenge_id,code));

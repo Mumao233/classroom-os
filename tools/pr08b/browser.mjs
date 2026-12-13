@@ -1343,7 +1343,7 @@ try {
       await other.close();
     }
   });
-  // Named for v4; the current version (v5, INT fix A1) must also fence every older opener.
+  // The current version must also fence older openers that do not enforce the draft marker.
   await test('v4-preserves-v3-ciphertext-and-excludes-stale-cache-openers', async () => {
     const oldPage = await context.newPage();
     const name = 'pr08b-v3-to-v4-deletion-boundary';
@@ -1404,25 +1404,25 @@ try {
           return { sealed, version: db.version, plaintext: new TextDecoder().decode(await ordinary.read(reference)) };
         } finally { ordinary.close(); }
       }, legacy);
-      assert.equal(await page.evaluate(() => lib.DATABASE_VERSION), 5);
-      assert.deepEqual(upgraded, { sealed: legacy.sealed, version: 5, plaintext: legacy.plaintext });
+      assert.equal(await page.evaluate(() => lib.DATABASE_VERSION), 6);
+      assert.deepEqual(upgraded, { sealed: legacy.sealed, version: 6, plaintext: legacy.plaintext });
       const closed = await oldPage.evaluate(async ({ options, reference }) => {
         let oldTransaction;
         try { v3Connection.transaction('records', 'readonly'); } catch (error) { oldTransaction = error.name; }
         await expectCode(v3Cache.read(reference), 'STORAGE_UNAVAILABLE');
         const reopen = version => new Promise(resolve => {
-          const request = indexedDB.open(options.databaseName, version);
+          const request = legacyNativeOpen.call(indexedDB, options.databaseName, version);
           request.onerror = () => resolve(request.error.name);
           request.onsuccess = () => { request.result.close(); resolve(null); };
         });
         const reopenError = await reopen(3);
         // A v4 page completes a cascade fence without its moved classrooms: it is fenced too.
-        const v4Error = await reopen(4);
+        const v4Error = await reopen(4), v5Error = await reopen(5);
         window.legacyFenceLocked = false;
         v3Cache.addEventListener('locked', () => { legacyFenceLocked = true; });
-        return { oldTransaction, reopenError, v4Error, versionchange: v3Upgrade };
+        return { oldTransaction, reopenError, v4Error, v5Error, versionchange: v3Upgrade };
       }, legacy);
-      assert.deepEqual(closed, { oldTransaction: 'InvalidStateError', reopenError: 'VersionError', v4Error: 'VersionError', versionchange: [3, 5] });
+      assert.deepEqual(closed, { oldTransaction: 'InvalidStateError', reopenError: 'VersionError', v4Error: 'VersionError', v5Error: 'VersionError', versionchange: [3, 6] });
 
       await page.evaluate(async name => {
         await create(name, {}, {}, null);
@@ -1486,10 +1486,10 @@ try {
             tx.oncomplete = () => resolve(); tx.onabort = () => reject(tx.error);
           });
         } finally { v4?.close(); IDBFactory.prototype.open = nativeOpen; }
-        const v5 = await lib.openCacheDatabase(name);
-        try { return { version: v5.version, ...await read(v5) }; } finally { v5.close(); }
+        const upgraded = await lib.openCacheDatabase(name);
+        try { return { version: upgraded.version, ...await read(upgraded) }; } finally { upgraded.close(); }
       }, name);
-      assert.equal(result.version, 5);
+      assert.equal(result.version, 6);
       assert.deepEqual(result.states, [
         { id: 'ns-a', generation: 8, pendingDeletionIds: ['d-open', 'd-course'] },
         { id: 'ns-b', generation: 1, pendingDeletionIds: ['d-semester'] },
@@ -1503,6 +1503,129 @@ try {
         { id: 'c-course', namespace: 'ns-c', kind: 'course', objectId: 'c2' }]);
     } finally { await v4Page.close(); }
   });
+  for (const version of [2, 5]) {
+    await test('v6-upgrades-v' + version + '-unnamed-cascade-without-reading-restricted-drafts', async () => {
+      const result = await page.evaluate(async version => {
+        const name = 'pr08b-unnamed-v' + version;
+        const identity = { ownerId: ids.owner, deviceId: ids.device, sessionId: ids.session };
+        const namespace = JSON.stringify([ids.owner, ids.device]);
+        const liveRoom = crypto.randomUUID(), liveDocument = crypto.randomUUID();
+        const extra = [['class_session', liveRoom, ids.course], ['review_document', liveDocument, liveRoom]]
+          .map(([object_type, object_id, parent_id]) => ({ object_type, object_id, parent_id, revision: 1,
+            adopted_revision_id: null, updated_at: new Date().toISOString() }));
+        const options = { pollIntervalMs: 120000 };
+        await create(name + '-seed', {}, options, null);
+        transport.projections.push(...extra);
+        await runtime.unlock('synthetic-password');
+        const moved = await runtime.enqueue(operation('MOVED DRAFT'), ancestry, 1);
+        const live = await runtime.enqueue({ ...operation('LIVE DRAFT'), object_id: liveDocument },
+          { ...ancestry, classSessionId: liveRoom }, 1);
+        const ordinary = { ...moved, operationId: crypto.randomUUID(), objectId: crypto.randomUUID() };
+        await cache.put(ordinary, new TextEncoder().encode('LEGACY NON-SYNC DRAFT'));
+        const branch = { ...moved, operationId: crypto.randomUUID(), objectId: crypto.randomUUID(),
+          objectType: 'sync_editor_recovery', recoveryFor: moved.operationId, recoveryConflictId: ids.conflict,
+          recoverySourceObjectId: moved.objectId };
+        // A restricted branch must never reach the decoder, even before its source is rediscovered.
+        await cache.saveRecoveryDraft(branch, new TextEncoder().encode('RESTRICTED BRANCH'));
+        await cache.unlockScope('learning');
+        for (let i = 0; i < 12; ++i) {
+          await cache.put({ ...learningReference(), generation: i + 1, verifiedAt: Date.now() },
+            new TextEncoder().encode('REPLACEABLE ' + i));
+        }
+        const other = new NativeTrustedCache({ enabled: true, databaseName: name + '-seed' });
+        other.bind({ ...identity, deviceId: crypto.randomUUID() });
+        await other.unlockScope('learning');
+        await other.put({ ...learningReference(), verifiedAt: Date.now() }, new TextEncoder().encode('OTHER DEVICE'));
+        other.close();
+        const seed = await records(name + '-seed');
+        runtime.close();
+        const stone = { id: 'old', namespace, objectId: crypto.randomUUID(), kind: version === 2 ? 'course' : 'semester',
+          ...(version === 5 ? { deletionIds: [] } : {}) };
+        await new Promise((resolve, reject) => {
+          const opening = indexedDB.open(name, version);
+          opening.onerror = () => reject(opening.error);
+          opening.onupgradeneeded = () => {
+            const db = opening.result;
+            const records = db.createObjectStore('records', { keyPath: 'id' });
+            const nonces = db.createObjectStore('nonces', { keyPath: 'id' });
+            db.createObjectStore('namespaces', { keyPath: 'id' });
+            const tombstones = db.createObjectStore('tombstones', { keyPath: 'id' });
+            tombstones.put(stone);
+            let metadata;
+            if (version === 5) {
+              metadata = db.createObjectStore('metadata', { keyPath: 'id' });
+              metadata.createIndex('namespace', 'namespace');
+              metadata.createIndex('pool', ['namespace', 'header.scope']);
+              metadata.createIndex('objectVersion', ['namespace', 'header.scope', 'header.objectId', 'header.revision', 'header.generation']);
+              tombstones.put({ ...stone, id: 'complete', objectId: crypto.randomUUID(), deletionIds: [ids.deletion] });
+            }
+            for (const row of seed) {
+              records.put(row);
+              nonces.put({ id: row.header.keyId + ':' + Array.from(row.nonce).join('.'), namespace: row.namespace });
+              const { ciphertext, nonce, ...routing } = row;
+              metadata?.put(routing);
+            }
+          };
+          opening.onsuccess = () => { opening.result.close(); resolve(); };
+        });
+        const upgraded = await lib.openCacheDatabase(name);
+        const counts = await new Promise((resolve, reject) => {
+          const tx = upgraded.transaction(['records', 'metadata', 'nonces']);
+          const records = tx.objectStore('records').getAll(), metadata = tx.objectStore('metadata').getAll();
+          const nonces = tx.objectStore('nonces').count();
+          tx.onabort = () => reject(tx.error);
+          tx.oncomplete = () => resolve({ records: records.result.length, metadata: metadata.result.length,
+            remainingLearning: records.result.filter(row => row.namespace === namespace && row.header.scope === 'learning').length,
+            foreignLearning: records.result.filter(row => row.namespace !== namespace && row.header.scope === 'learning').length,
+            guarded: metadata.result.filter(row => row.legacyCascade === true).length, nonces: nonces.result });
+        });
+        upgraded.close();
+        const legacy = new NativeTrustedCache({ enabled: true, databaseName: name });
+        legacy.bind(identity);
+        await legacy.unlockScope('drafts');
+        await create(name, {}, options, null);
+        const decrypt = crypto.subtle.decrypt;
+        let calls = 0;
+        crypto.subtle.decrypt = function(...args) { ++calls; return decrypt.apply(this, args); };
+        try {
+          await expectCode(legacy.read(ordinary), 'GONE');
+          await expectCode(legacy.acknowledgeDraft(ordinary, ordinary.operationId), 'GONE');
+          await expectCode(legacy.migrate(ordinary), 'GONE');
+          await cache.unlockScope('drafts');
+          await expectCode(cache.read(moved), 'GONE');
+          await expectCode(cache.acknowledgeDraft(moved, moved.operationId), 'GONE');
+          // A complete projection cannot authorize a missing classroom or a different document parent.
+          transport.projections.push(...extra);
+          if (version === 2) transport.projections = transport.projections.filter(row => row.object_id !== ids.classroom);
+          else transport.projections.find(row => row.object_id === ids.document).parent_id = liveRoom;
+          await runtime.unlock('synthetic-password');
+          const before = calls;
+          await expectCode(cache.read(moved), 'GONE');
+          await expectCode(cache.read(branch), 'GONE');
+          await expectCode(cache.acknowledgeDraft(moved, moved.operationId), 'GONE');
+          if (calls !== before || before !== 1) throw new Error('A restricted draft reached Web Crypto');
+          if ((await runtime.readDraft(live)).op_id !== live.operationId) throw new Error('Live sibling incorrectly restricted');
+          const exported = await lib.exportDraftText(runtime);
+          cache.lock();
+          await cache.unlockScope('drafts');
+          await expectCode(cache.read(live), 'GONE');
+          await runtime.unlock('synthetic-password');
+          await runtime.flush();
+          const remaining = await records(name);
+          const sameBytes = (a, b) => JSON.stringify([...new Uint8Array(a)]) === JSON.stringify([...new Uint8Array(b)]);
+          const kept = seed.filter(row => [ordinary.operationId, branch.operationId, moved.operationId].includes(row.header.operationId));
+          return { counts, exported: exported.items.length, withheld: exported.withheld,
+            liveOnly: exported.items[0]?.text.startsWith('LIVE DRAFT') && !JSON.stringify(exported).includes('MOVED DRAFT'),
+            syncedOnlyLive: transport.pushes.length === 1 && transport.pushes[0].operation.op_id === live.operationId,
+            retained: kept.length === 3 && kept.every(row => remaining.some(after => after.id === row.id
+              && sameBytes(after.ciphertext, row.ciphertext) && sameBytes(after.nonce, row.nonce))),
+            appliedRemoved: !remaining.some(row => row.header.operationId === live.operationId) };
+        } finally { crypto.subtle.decrypt = decrypt; legacy.close(); }
+      }, version);
+      assert.deepEqual(result, { counts: { records: 5, metadata: 5, remainingLearning: 0, foreignLearning: 1, guarded: 4, nonces: 17 },
+        exported: 1, withheld: 3, liveOnly: true, syncedOnlyLive: true, retained: true, appliedRemoved: true });
+    });
+  }
   await test('ordinary-change-preserves-unsent-merge-body-and-note-after-reopen', async () => {
     await page.evaluate(() => editable('pr08b-editor-ordinary', {}, true));
     await page.getByRole('textbox', { name: '合并正文', exact: true }).fill('UNSENT ORDINARY MERGE');
@@ -1766,7 +1889,7 @@ try {
   await context.close();
   await new Promise(resolve => server.close(resolve));
   await writeFile(join(output, 'sync-browser.json'), JSON.stringify({ chromium: browserVersion, synthetic_transport: true,
-    native_crypto_indexeddb: true, results, passed: results.length === 57 && results.every(result => result.passed) }, null, 2));
+    native_crypto_indexeddb: true, results, passed: results.length === 60 && results.every(result => result.passed) }, null, 2));
 }
 console.log(JSON.stringify({ tests: results.length, passed: results.filter(result => result.passed).length, results }));
-if (results.length !== 57 || results.some(result => !result.passed)) process.exitCode = 1;
+if (results.length !== 60 || results.some(result => !result.passed)) process.exitCode = 1;

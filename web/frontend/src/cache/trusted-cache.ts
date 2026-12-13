@@ -40,6 +40,7 @@ type Writer = {
 type MemoryKey = {
   key: CryptoKey | null; slot: string; id: string; version: number; deadline: number; wallDeadline: number;
   generation: number; recoveryGeneration: number; epochId?: string; destroyAt?: string | null; writer?: Writer;
+  allowsLegacyDraft?: (header: CacheWrite) => boolean;
 };
 /** Each purpose warns this long before its own window closes (half the window when shorter). */
 export const EXPIRY_WARNING_MS = 5 * 60 * 1000;
@@ -445,13 +446,26 @@ export class TrustedCache extends EventTarget {
     };
   }
 
-  private guard(tx: IDBTransaction, auth: Authorized, header: CacheHeader, next: () => void, fail: (error: CacheError) => void) {
+  /** Only the sync runtime has a current projection. The check expires with this exact key. */
+  bindLegacyDraftAuthority(check: (header: CacheWrite) => boolean) {
+    this.requireSyncAuthority();
+    this.authorized('drafts', null).key.allowsLegacyDraft = check;
+  }
+
+  private guard(tx: IDBTransaction, auth: Authorized, header: CacheHeader, next: (legacyCascade: boolean) => void,
+    fail: (error: CacheError) => void, inserting = false) {
     this.guardNamespace(tx, auth, () => {
+      // Read the marker and tombstones in the record's transaction. Evaluate the actual
+      // ciphertext header, never caller-supplied ancestry or a stale projection on disk.
+      const draft = header.scope === 'drafts' ? tx.objectStore('metadata').get(recordId(auth.namespace, header)) : null;
       const request = tx.objectStore('tombstones').getAll();
       request.onsuccess = () => {
+        if (draft && !draft.result && !inserting) { fail(new CacheError('CORRUPT_RECORD')); return; }
+        const legacy = (draft?.result as CacheMetadata | undefined)?.legacyCascade === true;
+        const denied = legacy && !auth.key.allowsLegacyDraft?.(header);
         const deleted = (request.result as Tombstone[]).some(value => value.namespace === auth.namespace && this.matchesDeletion(header, value));
-        if (deleted) fail(new CacheError('GONE'));
-        else next();
+        if (denied || deleted) fail(new CacheError('GONE'));
+        else next(legacy);
       };
     }, fail);
   }
@@ -564,6 +578,17 @@ export class TrustedCache extends EventTarget {
                 const own = request.result as CacheMetadata[];
                 const versions = own.filter(item => item.header.objectType === 'sync_editor_recovery' && item.header.objectId === record.header.objectId);
                 if (versions.some(item => item.header.generation >= record.header.generation)) { done(); return; }
+                if (versions.some(item => item.legacyCascade)) {
+                  // A sealed editor save may arrive after a lock. It cannot discard an older,
+                  // still-restricted branch merely because it has a newer generation.
+                  const current = this.keys.get(slot('drafts', null));
+                  if (!this.identity || namespaceOf(this.identity) !== record.namespace || current?.id !== record.header.keyId
+                    || (stored?.generation ?? 0) !== current.generation || stored?.pendingDeletionIds?.length
+                    || performance.now() >= current.deadline || Date.now() >= current.wallDeadline
+                    || versions.some(item => item.legacyCascade && (item.header.keyId !== current.id || !current.allowsLegacyDraft?.(item.header)))) {
+                    fail(new CacheError('GONE')); return;
+                  }
+                }
                 try { this.makeRoom(tx, own.filter(item => !versions.includes(item)), record); }
                 catch (error) { fail(error as CacheError); return; }
                 for (const version of versions) deleteCacheRecord(tx, version.id);
@@ -640,6 +665,7 @@ export class TrustedCache extends EventTarget {
                 || canonicalize(metadata.header) !== canonicalize(old.header)) {
                 fail(new CacheError('REVISION_CONFLICT')); return;
               }
+              if (metadata.legacyCascade && !auth.key.allowsLegacyDraft?.(old.header)) { fail(new CacheError('GONE')); return; }
               versions.push(metadata);
             }
             if (retainedRecovery) {
@@ -658,7 +684,7 @@ export class TrustedCache extends EventTarget {
             done(undefined);
           };
         };
-      }, fail);
+      }, fail, true);
     }, this.trackFor(auth));
     this.check(auth);
     if (existing) {
@@ -1047,14 +1073,14 @@ export class TrustedCache extends EventTarget {
     }
     finally { plain.fill(0); }
     await cacheTransaction<void>(this.databaseName, 'readwrite', (tx, done, fail) => {
-      this.guard(tx, auth, record.header, () => {
+      this.guard(tx, auth, record.header, legacy => {
         const store = tx.objectStore('records');
         const request = store.get(record.id);
         request.onsuccess = () => {
           const current = request.result as CipherRecord | undefined;
           if (!current || !equalBytes(new Uint8Array(current.ciphertext), new Uint8Array(record.ciphertext))) { fail(new CacheError('REVISION_CONFLICT')); return; }
           tx.objectStore('nonces').add({ id: `${replacement.header.keyId}:${Array.from(replacement.nonce).join('.')}`, namespace: auth.namespace });
-          putCacheRecord(tx, replacement); done();
+          putCacheRecord(tx, replacement, legacy); done();
         };
       }, fail);
     }, this.trackFor(auth));
