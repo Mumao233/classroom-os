@@ -138,7 +138,12 @@ def guard_parameters(engine):
             with connection.cursor() as cursor:
                 cursor.execute("""SELECT current_user=session_user
                     AND current_setting('log_parameter_max_length')='0'
-                    AND current_setting('log_parameter_max_length_on_error')='0'""")
+                    AND current_setting('log_parameter_max_length_on_error')='0'
+                    AND NOT EXISTS (
+                        SELECT FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+                        WHERE (n.nspname,p.proname) IN (('public','classroom_web_state_ledger_witness'),
+                                                      ('billing_api','maintain_period'))
+                          AND has_function_privilege(current_user,p.oid,'EXECUTE'))""")
                 require(cursor.fetchone() == (True,), 'private database login')
         finally:
             connection.rollback()
