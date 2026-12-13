@@ -4,6 +4,7 @@ The release composition permits deterministic simulated providers. Every send
 intent commits before provider I/O. Saved output is validated and published
 locally, including after an expired lease or a process restart.
 """
+from contextlib import contextmanager
 from uuid import uuid4
 
 from sqlalchemy import text
@@ -29,26 +30,38 @@ class QaWorker(TaskWorker):
         if type(enabled) is not bool:
             raise ValueError('question execution requires an explicit boolean gate')
         self.enabled = enabled
-        # The browser's deletion gate: explanation evidence is neither read, sent nor
-        # published while a restored copy may still hold content the ledger erased.
         self.deletion = deletion
 
-    def explanations_ready(self):
-        return self.deletion is not None and self.deletion.ready
+    def _admission(self):
+        check = getattr(self.deletion, 'admission', None)
+        return check() if callable(check) else None
 
-    def _held(self, task):
-        return task.kind == 'ai_explanation' and not self.explanations_ready()
+    @contextmanager
+    def _generation_transaction(self, owner, admission):
+        # Check after obtaining the owner lock, then again before committing.
+        # A close/reopen is a new verification, even if it now says ready.
+        with self.database.transaction(owner) as tx:
+            if admission is None or self._admission() != admission:
+                raise StaleFence('deletion admission withdrawn')
+            yield tx
+            if self._admission() != admission:
+                raise StaleFence('deletion admission withdrawn')
 
     def reconcile_saved(self):
+        admission = self._admission()
+        if admission is None:
+            return 0
         completed = 0
         for claim in self.scheduler.generation_results(schema_version=self.schema_version):
             try:
-                with self.database.transaction(OwnerContext(claim.owner_id)) as tx:
+                with self._generation_transaction(OwnerContext(claim.owner_id), admission) as tx:
                     task = tx.tasks.get(claim.id)
-                    if task.schema_version != self.schema_version or self._held(task):
+                    if task.schema_version != self.schema_version:
                         continue
                     result = tx.tasks.reconcile_result(task.id, uuid4())
-                    completed += int(result.state in ('succeeded', 'failed'))
+                completed += int(result.state in ('succeeded', 'failed'))
+            except StaleFence:
+                break
             except (Gone, InactiveOwner, NotFound, RevisionConflict, ResultConflict, QaRejected):
                 continue
             finally:
@@ -57,7 +70,8 @@ class QaWorker(TaskWorker):
         return completed
 
     def _send_intent(self, tx, task, attempt, claim):
-        if self._held(task):
+        admission = self._admission()
+        if admission is None:
             # The gate closed after the claim: nothing is sent; the lapsed lease requeues it.
             return None
         # This rechecks and locks all frozen sources before the send boundary.
@@ -67,6 +81,8 @@ class QaWorker(TaskWorker):
         except QaRejected:
             tx.tasks.fail_unsent(task.id, claim.lease_token, self.worker_id, 'SOURCE_UNAVAILABLE')
             return None
+        if self._admission() != admission:
+            raise StaleFence('deletion admission withdrawn')
         destination = values['destination']
         if (getattr(self.provider, 'provider', None) != destination['provider']
                 or getattr(self.provider, 'model', None) != destination['model']):
@@ -97,8 +113,13 @@ class QaWorker(TaskWorker):
     def run_once(self):
         if not self.enabled:
             return False
+        admission = self._admission()
+        if admission is None:
+            return False
         self.recover_expired()
         reconciled = self.reconcile_saved()
+        if self._admission() != admission:
+            return bool(reconciled)
         claims = self.scheduler.claim(self.worker_id, self.lease_seconds, 1,
                                       schema_version=self.schema_version)
         if not claims:
@@ -106,18 +127,20 @@ class QaWorker(TaskWorker):
         claim = claims[0]
         owner = OwnerContext(claim.owner_id)
         try:
-            with self.database.transaction(owner) as tx:
+            with self._generation_transaction(owner, admission) as tx:
                 task = tx.tasks.get(claim.id)
                 if task.schema_version != self.schema_version:
                     raise UnsafeRetry('question worker requires a question generation plan')
-                if self._held(task):
-                    # Left claimed: the lease lapses and recovery requeues it once the gate is open.
-                    return True
                 attempt = tx.tasks.prepare_attempt(task.id, claim.lease_token, self.worker_id)
             if attempt.raw_output_ref is None:
-                with self.database.transaction(owner) as tx:
+                with self._generation_transaction(owner, admission) as tx:
                     request = self._send_intent(tx, task, attempt, claim)
                 if request is None:
+                    return True
+                # The intent is durable. Never call the provider under an old
+                # verification, clear that intent or make it eligible for resend.
+                if self._admission() != admission:
+                    self._unknown(owner, claim, attempt)
                     return True
                 # No surrounding transaction, SDK retry, or fallback provider.
                 try:
@@ -142,10 +165,9 @@ class QaWorker(TaskWorker):
                     return True
                 if result.conflict_sha256 is not None:
                     return True
-            if self._held(task):
-                # The saved reply waits for reconciliation once the gate is open again.
-                return True
-            with self.database.transaction(owner) as tx:
+            # The durable reply and usage above survive a rollback here. Only
+            # publication waits for reconciliation under a valid verification.
+            with self._generation_transaction(owner, admission) as tx:
                 tx.tasks.publish_result(task.id, attempt.id, claim.lease_token, self.worker_id)
         except (StaleFence, Gone, NotFound, InactiveOwner, UnsafeRetry,
                 ResultConflict, RevisionConflict, BillingBlocked, QaRejected):

@@ -14,6 +14,7 @@ import pytest
 import sqlalchemy as sa
 
 from conftest import migrated_database
+from generation_support import SyntheticAdmission
 from test_billing_integration import fee_control
 from test_persistent_tasks import expire, persisted, scheduler, task_db
 
@@ -74,9 +75,10 @@ def review_task(review):
     return execute_review(review, prepare_review(review))
 
 
-def review_worker(review, provider=None, *, billing=None, enabled=True, worker_id='review-recovery'):
+def review_worker(review, provider=None, *, billing=None, enabled=True, worker_id='review-recovery',
+                  deletion=SyntheticAdmission()):
     return ReviewWorker(review.database, review.scheduler, provider or FakeReviewProvider(),
-        worker_id=worker_id, enabled=enabled, billing=billing)
+        worker_id=worker_id, enabled=enabled, billing=billing, deletion=deletion)
 
 
 def send_intent(review, task, worker, *, save=False):
@@ -727,6 +729,7 @@ def test_revoked_regeneration_target_terminates_saved_result_and_settles_usage(b
 REVIEW_HARD_EXIT = '''
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import sqlalchemy as sa
 from classroom_web.application.billing_tasks import BillingTaskLifecycle
 from classroom_web.application.review_worker import ReviewWorker
@@ -749,7 +752,7 @@ database=Database(os.environ['PR07B_RUNTIME_URL'])
 scheduler=PgTaskScheduler(os.environ['PR07B_SCHEDULER_URL'])
 engine=sa.create_engine(os.environ['PR07B_RECONCILER_URL'],hide_parameters=True)
 ReviewWorker(database,scheduler,JournalProvider(),worker_id='review-hard-exit',
-             billing=CrashLifecycle(engine),enabled=True).run_once()
+             billing=CrashLifecycle(engine),enabled=True,deletion=SimpleNamespace(admission=lambda: 'synthetic')).run_once()
 raise RuntimeError('expected hard exit at the selected review boundary')
 '''
 

@@ -18,21 +18,27 @@ class ReviewWorker(QaWorker):
     repository_type = PgReviewGenerationRepository
 
     def __init__(self, database, scheduler, provider, *, worker_id,
-                 billing=None, enabled=False, lease_seconds=30):
+                 billing=None, enabled=False, lease_seconds=30, deletion=None):
         super().__init__(database, scheduler, provider, worker_id=worker_id,
-                         billing=billing, enabled=enabled, lease_seconds=lease_seconds)
+                         billing=billing, enabled=enabled, lease_seconds=lease_seconds, deletion=deletion)
         self.batch_worker = ReviewBatchWorker(database, scheduler, provider, worker_id=worker_id,
-            billing=billing, enabled=enabled, lease_seconds=lease_seconds)
+            billing=billing, enabled=enabled, lease_seconds=lease_seconds, deletion=deletion)
 
     def advance_pending(self):
+        admission = self._admission()
+        if admission is None:
+            return False
         changed = False
         for claim in self.scheduler.review_pending():
             identities = []
             try:
-                with self.database.transaction(OwnerContext(claim.owner_id)) as tx:
+                # The coordinator can reserve a new batch or publish the final
+                # candidates directly, without going through provider dispatch.
+                with self._generation_transaction(OwnerContext(claim.owner_id), admission) as tx:
                     repository = PgReviewGenerationRepository(tx)
                     identities = repository.synchronization_ids(claim.id)
-                    changed |= repository.advance(claim.id)
+                    advanced = repository.advance(claim.id)
+                changed |= advanced
             except (Gone, InactiveOwner, NotFound, QaRejected):
                 self.scheduler.recover_revoked(claim.id, claim.lease_token)
             except (StaleFence, RevisionConflict):

@@ -75,7 +75,7 @@ def test_http_explanation_retry_requires_csrf_and_returns_distinct_question(d, b
         original_id = submit.json()['id']
         provider = FakeProvider(output='{}')
         # Explanations run only behind a ready deletion gate.
-        worker = qa_worker(context, provider, billing=context.billing, deletion=SimpleNamespace(ready=True))
+        worker = qa_worker(context, provider, billing=context.billing, deletion=d.deletion)
         assert worker.run_once() and provider.calls == 1
         original = client.get(BASE + '/tasks/' + original_id).json()
         assert original['error_code'] == 'OUTPUT_INVALID' and original['result_id'] is None
