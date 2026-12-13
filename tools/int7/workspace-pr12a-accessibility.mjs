@@ -231,7 +231,7 @@ async function reflow({ page, doc, seedBody, shot, details }, theme) {
   }
 }
 
-async function forcedColors({ page, context, details, shot, origin }) {
+async function forcedColors({ page, context, details, shot, origin, spa }) {
   details.stage = 'forced-colors';
   await page.emulateMedia({ forcedColors: 'active', reducedMotion: 'reduce' });
   await dashboard(page);
@@ -246,19 +246,22 @@ async function forcedColors({ page, context, details, shot, origin }) {
   await expect(page.getByTestId('course-list')).toContainText('Synthetic course');
   await expect(link(nav, '课程')).toHaveAttribute('aria-current', 'page');
   details.stage = 'offline-notice';
+  // Open a fresh filter directly, independently of input focus, debounce and
+  // router transitions. Record only the synthetic probe and network error.
+  const query = 'offline-probe';
+  const isProbe = req => {
+    const url = new URL(req.url());
+    return req.method() === 'GET' && url.origin === origin && url.pathname === '/api/web/v1/courses'
+      && url.searchParams.get('q') === query;
+  };
+  page.on('request', req => { if (isProbe(req)) details.probeSent = true; });
   await context.setOffline(true);
   try {
-    // Workspace reports service reachability from its own transport. A browser
-    // going offline while an already-loaded list is idle produces no request.
-    const query = 'offline-probe';
     const [failed] = await Promise.all([
-      page.waitForEvent('requestfailed', { predicate: req => {
-        const url = new URL(req.url());
-        return req.method() === 'GET' && url.origin === origin && url.pathname === '/api/web/v1/courses'
-          && url.searchParams.get('q') === query;
-      } }),
-      page.getByRole('searchbox', { name: '搜索课程' }).fill(query),
+      page.waitForEvent('requestfailed', { predicate: isProbe }),
+      spa('/courses?q=' + query),
     ]);
+    assert.equal(details.probeSent, true);
     details.offlineRead = failed.failure()?.errorText;
     assert.match(details.offlineRead, /INTERNET_DISCONNECTED/);
     const warning = page.getByTestId('offline-banner');
