@@ -289,6 +289,44 @@ class QualityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.score()
 
+    def test_only_known_zero_gaps_count_toward_three_long_captures(self):
+        # Exercise the real-input branch with in-memory test doubles only.
+        self.p["kind"] = self.a["kind"] = "real"
+        self.a["proofs"] = {key: h(key) for key in q.REQUIRED_PROOFS | {"filetrans"}}
+        for device in self.d["devices"]:
+            device["physical"] = True
+        for capture in self.d["captures"]:
+            capture["microphone"] = True
+        baseline = self.score()
+        self.assertEqual(baseline["issues"], [])
+        self.assertTrue(all(item["complete"] for item in baseline["captures"]))
+        self.assertIn("| 0 | True |", q.summary(baseline))
+
+        row = self.d["captures"][0]
+        for gaps in (None, 1, row["samples"]):
+            with self.subTest(gaps=gaps):
+                row["gaps"] = gaps
+                result = self.score()
+                expected = {"long_capture_needs_review", "three_long_captures_missing"}
+                if gaps is None:
+                    expected.add("unknown_gap_samples")
+                self.assertEqual(set(result["issues"]), expected)
+                self.assertEqual([item["complete"] for item in result["captures"]], [False, True, True])
+                self.assertEqual(result["captures"][0]["gap_samples"], gaps)
+                label = "未知，待核" if gaps is None else str(gaps)
+                self.assertIn(f"| {label} | False |", q.summary(result))
+                self.assertEqual(result["billing"], baseline["billing"])
+
+    def test_gaps_must_be_explicit_null_or_bounded_integer(self):
+        row = self.d["captures"][0]
+        for gaps in (-1, row["samples"] + 1, False, True, "0", 0.0, [], {}):
+            with self.subTest(gaps=gaps), self.assertRaises(ValueError):
+                row["gaps"] = gaps
+                self.score()
+        del row["gaps"]
+        with self.assertRaises(ValueError):
+            self.score()
+
     def test_missing_stable_version_and_authorization_limits(self):
         self.d["devices"].pop(1)
         self.a["max_requests"] -= 1
@@ -331,11 +369,13 @@ class QualityTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 run("seal", BASE)
             self.d["seal"] = q.load(out / "seal.json")[1]
+            self.d["captures"][0]["gaps"] = None
             q.write(source / "observations.json", self.d)
             self.assertEqual(run("score", NOW), 2)
             with self.assertRaises(FileExistsError):
                 run("score", NOW)
             report, report_sha = q.load(out / "report.json")
+            self.assertIsNone(report["captures"][0]["gap_samples"])
             self.assertFalse((out / "threshold-review.json").exists())
             limit = dict(WER_max_ppm=0, CER_max_ppm=0, MER_max_ppm=0, terms_min_ppm=1_000_000)
             q.write(source / "rubric.json", dict(report=report_sha, signed_at=NOW.isoformat(),
@@ -345,6 +385,7 @@ class QualityTest(unittest.TestCase):
             final = q.load(out / "threshold-review.json")[0]
             self.assertFalse(final["quality_approved"] or final["release_authorized"])
             self.assertIn("synthetic_only", final["issues"])
+            self.assertIn("unknown_gap_samples", final["issues"])
             with (source / "approval.json").open("a", encoding="utf8") as stream:
                 stream.write(" ")
             with self.assertRaises(ValueError):

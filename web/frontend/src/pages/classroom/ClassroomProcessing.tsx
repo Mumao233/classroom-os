@@ -48,6 +48,7 @@ export function ClassroomProcessing() {
   const transcription = shell.capture.transcription;
   const localTranscription = transcription && { waiting: transcription.waiting(classId), recovered: transcription.recovered(classId), blocked: transcription.blocked(classId) };
   const assessment = session.data ? assessProcessing({
+    interruptedEpochs: shell.capture.interruptedEpochs?.(classId),
     session: { ...session.data, flows: { ...session.data.flows, sync: local.sync } }, unsavedEdit: local.edited,
     manifests: manifests.isSuccess && manifests.fetchStatus === 'idle' ? manifests.data.items : null, manifestsUnavailable: manifests.error instanceof ApiClientError && manifests.error.code === 'GONE', localStopPending: pendingStop !== null, localPendingChunks: localPending, localTranscription, tasks: tasks.data?.items ?? [] }) : null;
   const unsafe = assessment !== null && !assessment.canLeaveSafely;

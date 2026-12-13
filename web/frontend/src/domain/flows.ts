@@ -1,15 +1,26 @@
 import type { components } from '../generated/openapi';
+import type { InputWait } from '../capture/session';
 
 export type FlowStates = components['schemas']['FlowStates'];
-// Display-only qualifications. Never send either label over HTTP or write it into the server projection.
-export type PresentedFlows = Omit<FlowStates, 'sync'> & { sync: FlowStates['sync'] | 'editing' | 'unconfirmed' };
+// Local presentation only. These values are never sent to the server.
+export type PresentedFlows = Omit<FlowStates, 'sync' | 'capture'> & {
+  sync: FlowStates['sync'] | 'editing' | 'unconfirmed';
+  capture: FlowStates['capture'] | InputWait;
+};
+export const inputWaitLabel: Record<InputWait, string> = {
+  verification: '等待录音恢复验证', permission: '等待麦克风授权', starting: '正在准备音频输入',
+};
 export type FlowKey = keyof FlowStates;
 export type FlowTone = 'neutral' | 'success' | 'info' | 'warning' | 'danger' | 'recording' | 'offline';
 export type FlowItem = { key: FlowKey; name: string; label: string; tone: FlowTone; abnormal: boolean };
 
 const names: Record<FlowKey, string> = { capture: '录音', upload: '上传', asr: '转写', ai: 'AI', sync: '同步' };
 const labels: { [K in FlowKey]: Record<PresentedFlows[K], [string, FlowTone, boolean]> } = {
-  capture: { idle: ['未开始', 'neutral', false], recording: ['采集中', 'recording', false], paused: ['已暂停', 'info', false], local_only: ['仅本地采集', 'warning', true], failed: ['采集故障', 'danger', true], ended: ['已结束', 'neutral', false] },
+  capture: {
+    verification: [inputWaitLabel.verification, 'info', false], permission: [inputWaitLabel.permission, 'info', false],
+    starting: [inputWaitLabel.starting, 'info', false], idle: ['未开始', 'neutral', false], recording: ['采集中', 'recording', false],
+    paused: ['已暂停', 'info', false], local_only: ['仅本地采集', 'warning', true], failed: ['采集故障', 'danger', true], ended: ['已结束', 'neutral', false],
+  },
   upload: { pending: ['待上传', 'info', false], uploading: ['上传中', 'info', false], durable: ['已持久确认', 'success', false], failed: ['上传失败', 'danger', true] },
   asr: { idle: ['未开始', 'neutral', false], streaming: ['转写中', 'info', false], catching_up: ['追赶中', 'info', false], draining: ['收尾中', 'info', false], succeeded: ['已完成', 'success', false], failed: ['转写失败', 'danger', true], unknown: ['结果未知', 'warning', true] },
   ai: { idle: ['无任务', 'neutral', false], queued: ['排队中', 'info', false], running: ['生成中', 'info', false], succeeded: ['已完成', 'success', false], failed: ['生成失败', 'danger', true], unknown: ['结果未知，可能已计费', 'warning', true], cancel_requested: ['正在取消', 'info', false], cancelled: ['已取消', 'neutral', false] },

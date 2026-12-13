@@ -8,7 +8,7 @@ import { describeError, useAppData, useCourse, useInvalidateAccount, useMeta, us
 import { CONSENT_TEXT, commandCapture, reconcileCommand, startCapture, startUnconfirmed, stopCapture, textDigest, useClassSession, useClassroomShell, useMarks, useSlides, useTranscript, type BoundCapture, type CaptureConsent } from '../../features/classroom';
 import { buildTimeline, currentThoughtGroup, formatClock, preparationQuotaLines, transcriptionStopText } from '../../domain/classroom';
 import { useClassroomSync } from '../../features/classroom-sync';
-import { flowItems, type PresentedFlows } from '../../domain/flows';
+import { flowItems, inputWaitLabel, type PresentedFlows } from '../../domain/flows';
 import { DataSourceNote } from '../common';
 import { TranscriptTimeline } from './TranscriptTimeline';
 import { Workspace } from './Workspace';
@@ -21,7 +21,7 @@ type S = components['schemas'];
 type Phase = 'prep' | 'live' | 'stopped_here' | 'ended' | 'elsewhere';
 
 const toneClass: Record<string, string> = { success: styles.toneSuccess, warning: styles.toneWarning, danger: styles.toneDanger, info: styles.toneInfo, recording: styles.toneRecording };
-const CAPTURE_LABEL: Record<S['FlowStates']['capture'], string> = { idle: '未开始', recording: '采集中', paused: '已暂停', local_only: '仅本地采集（离线）', failed: '采集故障', ended: '已结束 · 处理中' };
+const CAPTURE_LABEL: Record<PresentedFlows['capture'], string> = { ...inputWaitLabel, idle: '未开始', recording: '采集中', paused: '已暂停', local_only: '仅本地采集（离线）', failed: '采集故障', ended: '已结束 · 处理中' };
 
 /**
  * The capture view of this classroom. While capturing here, the local runtime wins over the server
@@ -101,7 +101,8 @@ export function ClassroomLive() {
   const data = session.data;
   const capture = effectiveFlows(data, boundHere, shell.capture.pendingChunks(classId));
   // Sync has its own queue and receipts, independent of capture progress.
-  const flows = { ...capture, sync };
+  const waiting = boundHere?.active ? boundHere.inputWait : null;
+  const flows = { ...capture, capture: waiting ?? capture.capture, sync };
   // An answer to the start that never arrived may have been a lease for this page: it is asked for again, not left to expire.
   const unconfirmed = startUnconfirmed(shell, classId);
   const phase: Phase = boundHere?.active ? 'live'
@@ -170,18 +171,21 @@ export function ClassroomLive() {
       <div>
         <p className={styles.eyebrow}>{course.data?.name ?? '课程'} · 课堂</p>
         <h1 ref={heading} tabIndex={-1}>{data.title || '未命名课堂'}</h1>
-        <p className={styles.small}><span className={`${styles.badge} ${phase === 'live' ? styles.toneRecording : ''}`} data-testid="capture-phase">{phase === 'live' ? CAPTURE_LABEL[flows.capture] : phase === 'prep' ? '准备中 · 未开始采集' : phase === 'elsewhere' ? '正在其他设备或页面采集' : phase === 'stopped_here' ? '本机已停止 · 等待服务端确认' : '已结束 · 处理中'}</span></p>
+        <p className={styles.small}><span className={`${styles.badge} ${phase === 'live' && flows.capture === 'recording' ? styles.toneRecording : ''}`} data-testid="capture-phase">{phase === 'live' ? CAPTURE_LABEL[flows.capture] : phase === 'prep' ? '准备中 · 未开始采集' : phase === 'elsewhere' ? '正在其他设备或页面采集' : phase === 'stopped_here' ? '本机已停止 · 等待服务端确认' : '已结束 · 处理中'}</span></p>
       </div>
       <FlowStrip flows={flows} />
     </header>
     <DataSourceNote />
+    {bound?.classId === classId && !revoked && !!bound.interruptions?.length && <p className={styles.bannerDanger} role="alert">
+      本页检测到 {bound.interruptions.length} 次音频中断，缺失时长待核对。请检查课堂录音后再使用转写结果。
+    </p>}
     {bound?.classId === classId && !revoked && bound.localRecording === 'encrypted' && <p className={styles.small} role="status">待上传录音已启用本机加密。停止后可在“账号与安全”补传或导出。</p>}
     {bound?.classId === classId && !revoked && bound.localRecording === 'memory' && bound.active && <p className={styles.small}>待上传录音只保存在本页内存，关闭页面后无法取回。</p>}
     {bound?.classId === classId && !revoked && (bound.localRecording === 'failed' || bound.localRecording === 'quota') &&
       <p className={styles.bannerDanger} role="alert">{bound.localRecording === 'quota' ? '录音空间不足，已停止采集。' : '录音授权或写入未完成，采集已中断。'}已加密的片段仍保留。请结束本次采集后，前往“账号与安全”检查。</p>}
     {session.isError && !revoked && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div><strong>课堂状态刷新失败</strong>：{describeError(session.error)} 以下为上次读取的内容。</div></div>}
     {!app.online && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div><strong>当前离线</strong>：已加载的字幕可以继续阅读；开始采集、AI 请求和上传图片已停用。</div></div>}
-    {otherActive && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="other-capture"><div>另一节课堂正在采集。同一时间只能采集一节课堂。<Link to={`/classrooms/${otherActive.classId}/live`}>返回正在采集的课堂</Link></div></div>}
+    {otherActive && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="other-capture"><div>{otherActive.inputWait ? `另一节课堂${inputWaitLabel[otherActive.inputWait]}。` : '另一节课堂正在采集。'}同一时间只能采集一节课堂。<Link to={`/classrooms/${otherActive.classId}/live`}>{otherActive.inputWait ? '返回该课堂' : '返回正在采集的课堂'}</Link></div></div>}
     {bound?.classId === classId && bound.consentWithdrawn && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert" data-testid="consent-withdrawn"><div><strong>采集授权说明已更新</strong>：本机已停止采集，原授权下还没有上传的录音不再发送。继续采集需要重新阅读并同意。</div></div>}
     {lostHere && !revoked && !bound.consentWithdrawn && <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div><strong>采集租约已失效</strong>：本机已停止采集。已采集的音频仍会尝试上传，重新开始需要明确操作。</div></div>}
     {transcriptionBlocked !== null && transcriptionBlocked !== 'CONSENT_REQUIRED' && !revoked && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="transcription-blocked"><div><strong>转写已停止</strong>：{transcriptionStopText(transcriptionBlocked)}录音仍会保存。<TranscriptionRetry reason={transcriptionBlocked} disabled={!app.online} onRetry={reason => shell.capture.transcription!.retry(classId, reason)}/></div></div>}
@@ -197,7 +201,7 @@ export function ClassroomLive() {
         <Workspace panels={panels} focus={focus} />
         <div className={styles.toolbar} role="toolbar" aria-label="课堂工具栏" data-testid="classroom-toolbar">
           <div className={styles.toolbarGroup}>
-            {phase === 'live' && (flows.capture === 'paused'
+            {phase === 'live' && !waiting && (flows.capture === 'paused'
               ? <button type="button" className={styles.button} disabled={busy} onClick={() => void pauseOrResume('resume')}><IconPlayerPlay size={17} aria-hidden="true" /> 继续</button>
               : <button type="button" className={styles.buttonSecondary} disabled={busy} onClick={() => void pauseOrResume('pause')}><IconPlayerPause size={17} aria-hidden="true" /> 暂停</button>)}
             {phase === 'live' && <button type="button" className={styles.buttonDanger} disabled={busy} onClick={() => void stop()}><IconPlayerStop size={17} aria-hidden="true" /> 结束课堂</button>}
@@ -312,6 +316,8 @@ function ClassroomDetails({ session, flows, bound }: { session: S['ClassSession'
       <dt>开始时间</dt><dd>{session.started_at?.replace('T', ' ').slice(0, 16) ?? '尚未开始'}</dd>
       <dt>本机采集</dt><dd>{bound ? `批次 ${bound.captureEpochId.slice(0, 8)} · 租约序号 ${bound.fenceToken}${bound.active ? '' : '（已停止）'}` : '本机没有绑定采集'}</dd>
       <dt>已知中断</dt><dd>{session.known_gap_count} 段{session.unknown_gap_count ? `；未知缺口 ${session.unknown_gap_count} 段` : ''}</dd>
+      {!!bound?.interruptions?.length && <><dt>本页输入中断</dt><dd>{bound.interruptions.map(item =>
+        <div key={item.captureEpochId}>批次 {item.captureEpochId.slice(0, 8)} · {item.lastSample === null ? '正在核对尾帧' : `已记录 ${item.lastSample} 个采样点`} · 缺失时长待核对</div>)}</dd></>}
     </dl>
     <h3>标记</h3>
     {marks.isError ? <p className={styles.error} role="alert">{describeError(marks.error)}</p> : (marks.data?.items.length ?? 0) === 0 ? <p className={`${styles.small} ${styles.muted}`}>还没有标记。</p>
