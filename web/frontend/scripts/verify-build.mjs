@@ -1,6 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 
-const root = new URL('../../../work/pr09a/dist/', import.meta.url);
+const evidence = process.argv.includes('--text-evidence');
+const root = new URL(evidence ? '../../../outputs/pr11b-backend/text/site/' : '../../../work/pr09a/dist/', import.meta.url);
 async function files(dir) {
   const all = [];
   for (const entry of await readdir(dir, { withFileTypes: true })) {
@@ -13,10 +14,14 @@ async function files(dir) {
 const violations = [];
 const output = await files(root);
 const owner = process.argv.includes('--owner');
-const synthetic = !owner && process.env.VITE_CAPTURE_SOURCE === 'synthetic';
+const text = process.argv.includes('--text');
+const synthetic = !owner && !text && process.env.VITE_CAPTURE_SOURCE === 'synthetic';
+if (text && owner) violations.push('Conflicting private modes');
+if (evidence && !text) violations.push('--text-evidence requires --text');
 const index = await readFile(new URL('index.html', root), 'utf8');
 const access = index.match(/<meta\s+name="classroom-access"[^>]*>/g) ?? [];
-if (owner ? access.length !== 1 || access[0] !== '<meta name="classroom-access" content="owner-only">' : access.length !== 0) {
+const expected = text ? 'text-only' : 'owner-only';
+if (owner || text ? access.length !== 1 || access[0] !== `<meta name="classroom-access" content="${expected}">` : access.length !== 0) {
   violations.push('Unexpected access mode in index.html');
 }
 let buildIdFound = false;
@@ -28,7 +33,10 @@ for (const path of output) {
     // The site only runs scripts of its own origin, so an inlined one could never load.
     if (/data:(?:text|application)\/(?:x-)?javascript/.test(contents)) violations.push(`Inlined script in ${path.pathname}`);
     if (!synthetic && contents.includes('此构建使用合成音频')) violations.push(`Synthetic capture source in ${path.pathname}`);
-    if (owner && contents.includes('__classroomMock')) violations.push(`Mock access in ${path.pathname}`);
+    if ((owner || text) && contents.includes('__classroomMock')) violations.push(`Mock access in ${path.pathname}`);
+    if (text && /\/capture\/|\/media\/uploads|\/asr-streams|\/generation-plans|\/ws-tickets|\/auth\/register|AudioWorklet|MediaRecorder|indexedDB/.test(contents)) {
+      violations.push(`Unexpected capability in ${path.pathname}`);
+    }
     // PR-12b has no authorized device build yet, including when a caller sets an unsupported Vite flag.
     if (contents.includes('getUserMedia')) violations.push(`Device input in ${path.pathname}`);
     for (const marker of ['mockServiceWorker.js', 'MOCK-01', '开发模拟数据', 'MOCKING_ENABLED']) {

@@ -50,7 +50,7 @@ function canonical(value: unknown): string {
 async function sha(value: string) { return crypto.subtle.digest('SHA-256', bytes(value)); }
 
 /** Cookies remain HttpOnly. CSRF, pending seeds, codes and private keys are memory-only. */
-export class AuthClient {
+export class SessionClient {
   csrf = '';
   /** The server is still in automatic-recovery scope, but this page no longer holds the
    * memory-only receiver key (for example after a reload), so the flow cannot continue here. */
@@ -73,8 +73,6 @@ export class AuthClient {
     listener(this.session);
     return () => { this.sessionListeners.delete(listener); };
   }
-  createTrustedCache(options: CacheOptions = {}) { return new AuthenticatedCache(this, options); }
-  createOfflineSync(options: OfflineSyncOptions = {}) { return new AuthenticatedOfflineSync(this, options); }
   /** Answers to requests already sent no longer reach this page (another account took the cookie). */
   abandonPending() { this.generation++; }
   clear() { this.generation++; this.csrf = ''; this.receiver = undefined; this.recovery = undefined; this.orphanedRecovery = false; this.publishSession(null); }
@@ -271,4 +269,10 @@ export class AuthClient {
     // Abandoned meanwhile (another account took the cookie): the page may already hold that account's session.
     try { await this.request('/auth/logout',{}); } finally { if (generation === this.generation) this.clear(); }
   }
+}
+
+/** Only the full client links the offline stores and recording codecs. */
+export class AuthClient extends SessionClient {
+  createTrustedCache(options: CacheOptions = {}) { return new AuthenticatedCache(this, options); }
+  createOfflineSync(options: OfflineSyncOptions = {}) { return new AuthenticatedOfflineSync(this, options); }
 }
