@@ -283,8 +283,10 @@ def benchmark(plan, modes, clips, rows, bounds, bills, issues):
     return result
 
 
-def devices(rows, plan, bounds, issues):
+def devices(rows, plan, bounds):
+    # Track cross-device coverage separately from the evidence for each recording.
     seen = {k: set() for k in PRIMARY + OTHER}
+    pending = []
     targets = index(rows, "id")
     for key, row in targets.items():
         fields(row, "id hardware os_build platform version physical checked_at proof checked capabilities")
@@ -298,20 +300,23 @@ def devices(rows, plan, bounds, issues):
         require(type(row["physical"]) is bool and type(row["checked"]) is list)
         require(plan["kind"] == "real" or not row["physical"])
         require(set(row["checked"]) <= CHECKS and len(set(row["checked"])) == len(row["checked"]))
-        if not row["physical"] or set(row["checked"]) != CHECKS:
-            issues.add("device_evidence_incomplete")
         needed = ({"classroom", "sync", "review"} if platform in PRIMARY else
                   {"course", "notes"} if platform == "desktop_firefox" else
                   {"permission_format"} if platform == "mac_safari" else {"reading", "management", "review", "foreground"})
         require(type(row["capabilities"]) is list and set(row["capabilities"]) <= needed
                 and len(set(row["capabilities"])) == len(row["capabilities"]))
-        if not needed <= set(row["capabilities"]):
-            issues.add("device_coverage_missing")
-        seen[platform].add(int(row["version"].split(".")[0]))
-    if (any(not set(plan["stable_majors"][k]) <= seen[k] for k in PRIMARY)
-            or any(not seen[k] for k in OTHER)):
-        issues.add("browser_matrix_incomplete")
-    return targets
+        if row["physical"]:
+            seen[platform].add(int(row["version"].split(".")[0]))
+            missing = (CHECKS - set(row["checked"])) | (needed - set(row["capabilities"]))
+            if missing:
+                pending.append(dict(platform=platform, version=row["version"], missing=sorted(missing)))
+    for platform, versions in seen.items():
+        if platform in PRIMARY:
+            for major in sorted(set(plan["stable_majors"][platform]) - versions):
+                pending.append(dict(platform=platform, version=str(major), missing=["physical_test"]))
+        elif not versions:
+            pending.append(dict(platform=platform, version=None, missing=["physical_test"]))
+    return targets, dict(status="待小组实测" if pending else "材料已列，待复核", pending=pending)
 
 
 def captures(rows, devices_by_id, bounds, plan, bills, issues):
@@ -338,20 +343,22 @@ def captures(rows, devices_by_id, bounds, plan, bills, issues):
         buffer = integer(row["peak_buffer_bytes"])
         interval, sent = observe(row, plan, "stream", bounds, bills, issues)
         start, stop = interval
-        hardware = devices_by_id[row["device"]]["hardware"]
-        for previous, end, owner, device in intervals:
-            if owner == row["owner"] or device == hardware:
+        device = devices_by_id[row["device"]]
+        hardware = device["hardware"]
+        for previous, end, owner, previous_hardware in intervals:
+            if owner == row["owner"] or previous_hardware == hardware:
                 require(start >= end or stop <= previous)
         intervals.append((start, stop, row["owner"], hardware))
         ok = (5400 * 16000 <= n <= 7200 * 16000 and row["terminal"] and n == durable == sent
-              and row["microphone"] and devices_by_id[row["device"]]["physical"] and gaps == 0
+              and row["microphone"] and device["physical"] and gaps == 0
+              and {"https", "permission", "codec", "upload_playback"} <= set(device["checked"])
               and row["recovered"] == row["disconnects"])
         if ok:
             passed.append(epoch)
         else:
             issues.add("long_capture_needs_review")
         observations.append(dict(seconds=n / 16000, elapsed=(stop-start).total_seconds(), network=row["network"],
-                                 platform=devices_by_id[row["device"]]["platform"], connections=len(row["requests"]),
+                                 platform=device["platform"], connections=len(row["requests"]),
                                  disconnects=row["disconnects"], recoveries=row["recovered"], uncovered=n - sent,
                                  pending_durable=n - durable, gap_samples=gaps,
                                  peak_memory_bytes=peak, peak_buffer_bytes=buffer, complete=ok))
@@ -380,7 +387,7 @@ def report(plan, approval, data, sealed, seal_hash, now):
     require(len(index(data["devices"], "proof")) == len(data["devices"]))
     bills = Bills()
     scores = benchmark(plan, modes, clips, data["clips"], bounds, bills, issues)
-    matrix = devices(data["devices"], plan, bounds, issues)
+    matrix, compatibility = devices(data["devices"], plan, bounds)
     sessions = captures(data["captures"], matrix, bounds, plan, bills, issues)
     fingerprint(data["ledger_sha"])
     if integer(data["ledger_count"]) != len(bills.requests):
@@ -407,7 +414,8 @@ def report(plan, approval, data, sealed, seal_hash, now):
     return dict(package="PR-12b", requirement="ASR-02/QA-01/QA-02/QA-03/A8/A9", candidate=plan["sha"],
                 kind=plan["kind"], tokenization=PROFILE, distinct_sources=len(clips), scores=scores,
                 captures=sessions, devices=sorted((r["platform"], r["version"], r["physical"]) for r in matrix.values()),
-                billing=billing, issues=sorted(issues), release_authorized=False, quality_approved=False)
+                compatibility=compatibility, billing=billing, issues=sorted(issues),
+                release_authorized=False, quality_approved=False)
 
 
 def thresholds(report, rubric, report_sha, created, now):
@@ -468,6 +476,11 @@ def summary(r):
               "", "## 待核事项", "", *["- " + code for code in r["issues"]],
               "- TBD-07 的数值阈值需在正式基准报告后另签。TBD-09、TBD-11 及原件真实性须人工核查。",
              "- 不能用本报告代替真实采集、质量、账单或应用发布授权。"]
+    followup = r["compatibility"]
+    lines += ["", "## 跨设备兼容性", "", followup["status"] + "。未测覆盖不影响上线条件，不计为通过。"]
+    for item in followup["pending"]:
+        version = item["version"] or "版本待定"
+        lines.append(f'- {item["platform"]} {version}（待小组实测） · ' + "、".join(item["missing"]))
     return "\n".join(lines) + "\n"
 
 
@@ -515,7 +528,8 @@ def main():
     rubric, rubric_hash = load(source / "rubric.json")
     failed = thresholds(result, rubric, report_sha, created, now)
     write(out / "threshold-review.json", dict(report_sha256=report_sha, rubric_sha256=rubric_hash,
-          issues=result["issues"], threshold_misses=failed, manual_evidence_check_required=True,
+          issues=result["issues"], compatibility=result["compatibility"], threshold_misses=failed,
+          manual_evidence_check_required=True,
           quality_approved=False, release_authorized=False))
     print("Numerical check only. Manual authentication of records required.")
     return 2 if failed or result["issues"] else 0

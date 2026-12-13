@@ -289,7 +289,7 @@ class QualityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.score()
 
-    def test_only_known_zero_gaps_count_toward_three_long_captures(self):
+    def use_physical_fixture(self):
         # Exercise the real-input branch with in-memory test doubles only.
         self.p["kind"] = self.a["kind"] = "real"
         self.a["proofs"] = {key: h(key) for key in q.REQUIRED_PROOFS | {"filetrans"}}
@@ -297,8 +297,12 @@ class QualityTest(unittest.TestCase):
             device["physical"] = True
         for capture in self.d["captures"]:
             capture["microphone"] = True
+
+    def test_only_known_zero_gaps_count_toward_three_long_captures(self):
+        self.use_physical_fixture()
         baseline = self.score()
         self.assertEqual(baseline["issues"], [])
+        self.assertEqual(baseline["compatibility"]["pending"], [])
         self.assertTrue(all(item["complete"] for item in baseline["captures"]))
         self.assertIn("| 0 | True |", q.summary(baseline))
 
@@ -328,11 +332,47 @@ class QualityTest(unittest.TestCase):
             self.score()
 
     def test_missing_stable_version_and_authorization_limits(self):
+        self.use_physical_fixture()
         self.d["devices"].pop(1)
         self.a["max_requests"] -= 1
         result = self.score()
-        self.assertIn("browser_matrix_incomplete", result["issues"])
+        self.assertEqual(result["compatibility"]["pending"], [
+            dict(platform="windows_chrome", version="101", missing=["physical_test"])])
         self.assertIn("authorization_limit_exceeded", result["issues"])
+
+    def test_partial_compatibility_is_visible_but_does_not_block_a_valid_capture(self):
+        self.use_physical_fixture()
+        self.d["devices"] = self.d["devices"][:1]
+        device = self.d["devices"][0]
+        for row in self.d["captures"]:
+            row["device"] = device["id"]
+        device["capabilities"].remove("review")
+        device["checked"].remove("themes")
+        result = self.score()
+        self.assertEqual(result["issues"], [])
+        self.assertEqual(result["compatibility"]["status"], "待小组实测")
+        self.assertEqual(len(result["compatibility"]["pending"]), 11)
+        self.assertIn("windows_chrome 100.1.2（待小组实测） · review、themes", q.summary(result))
+        self.assertIn("ios_safari", q.summary(result))
+        self.assertFalse(result["release_authorized"] or result["quality_approved"])
+        self.d["layouts"].pop("screen_reader")
+        self.d["reviews"].pop("privacy_review")
+        self.d["faults"].pop("cross_user")
+        self.assertEqual(set(self.score()["issues"]), {"layouts_incomplete", "reviews_incomplete", "faults_incomplete"})
+
+    def test_capture_security_and_durability_still_require_direct_evidence(self):
+        self.use_physical_fixture()
+        device = self.d["devices"][0]
+        for key in ("https", "permission", "codec", "upload_playback"):
+            with self.subTest(missing=key):
+                device["checked"].remove(key)
+                self.assertIn("three_long_captures_missing", self.score()["issues"])
+                device["checked"].append(key)
+        device["physical"] = False
+        self.assertIn("three_long_captures_missing", self.score()["issues"])
+        del self.d["devices"][0]
+        with self.assertRaises(ValueError):
+            self.score()
 
     def test_thresholds_are_post_baseline_and_bound(self):
         self.d["clips"][0]["prediction"].pop()
@@ -385,6 +425,8 @@ class QualityTest(unittest.TestCase):
             final = q.load(out / "threshold-review.json")[0]
             self.assertFalse(final["quality_approved"] or final["release_authorized"])
             self.assertIn("synthetic_only", final["issues"])
+            self.assertEqual(final["compatibility"], report["compatibility"])
+            self.assertEqual(len(final["compatibility"]["pending"]), 11)
             self.assertIn("unknown_gap_samples", final["issues"])
             with (source / "approval.json").open("a", encoding="utf8") as stream:
                 stream.write(" ")
