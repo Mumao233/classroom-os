@@ -102,9 +102,8 @@ class PgIdentityRepository:
         control = tables["identity_capacity"]
         return connection.execute(sa.select(control).where(control.c.id == 1).with_for_update()).mappings().one()
 
-    def _admitted(self, connection, control):
-        active = connection.scalar(sa.select(sa.func.count()).select_from(users).where(
-            users.c.state == "active", users.c.deleted_at.is_(None)))
+    def _admitted(self, connection, control, stage):
+        active = connection.scalar(sa.text("SELECT identity_api.admission_used(:stage)"), {"stage": stage})
         # No disabling/re-enrollment policy is introduced here. Reuse requires
         # an independently reviewed lifecycle policy; admission stays bounded.
         return max(control["activated_count"], active)
@@ -135,7 +134,7 @@ class PgIdentityRepository:
         with self._transaction() as connection:
             self._admin(connection, principal, window)
             control = self._control(connection)
-            count = self._admitted(connection, control)
+            count = self._admitted(connection, control, capacity)
             # The admin row is still locked, but the capacity wait can outlast reauthentication.
             now = self._now(connection)
             self._require_fresh_admin(principal, window, now)
@@ -288,7 +287,7 @@ class PgIdentityRepository:
             if row["email_proof_hash"] != proof_digest or row["consumed_at"] is not None or row["expires_at"] <= now:
                 raise IdentityRejected("VERIFICATION_INVALID")
             self._check_invite(invitation, row["normalized_email"], now)
-            count = self._admitted(connection, control)
+            count = self._admitted(connection, control, control["max_active_users"])
             if count >= control["max_active_users"]:
                 raise IdentityRejected("CAPACITY_FULL")
             user_id = uuid4()

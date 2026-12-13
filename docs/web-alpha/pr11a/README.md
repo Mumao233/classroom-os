@@ -92,7 +92,9 @@ unknown 和 submitted 的 hold 依据最终计量核对。释放入口会锁定�
 
 ### HTTP 0.4.0 管理路由的安装检查与重建
 
-显式注入 `BillingAdmin` 时，应用工厂通过受限网关核对 `billing_api.adjust_quota(uuid,uuid,uuid,bigint,text)` 和 `billing_api.apply_admin(jsonb)` 的版本注释。两份 SQL 的当前要求都是 `classroom-admin-0.4.0-sql-5`。此版调整了额度写入的锁序，并兼容旧应用省略 `target_id` 的开关和额度写入。须安装相应函数体，手工改注释会误报能力。
+显式注入 `BillingAdmin` 时，应用工厂通过受限网关核对 `billing_api.adjust_quota(uuid,uuid,uuid,bigint,text)` 和 `billing_api.apply_admin(jsonb)` 的版本注释。两份 SQL 的当前要求都是 `classroom-admin-0.4.0-sql-6`。保留 sql-5 的额度写入锁序，并兼容旧应用省略 `target_id` 的开关和额度写入。须安装相应函数体，手工改注释会误报能力。
+
+PR-12c 的 10 人档为 10 名学生另加首位管理员。先迁移至 `0029_admin_seat`，再安装匹配的两份计费 SQL。注册激活与恢复账号共用 `identity_api.admission_used`。只在空库首位管理员有专用初始化审计、已验证邮箱和确认的 MFA 等条件齐备时扣除一个活跃名额。既有激活高水位不下调，停用不自动释放学生名额。30 人档和费用策略不变。旧部署不得补造初始化审计。
 
 每次在新库安装时，SQL 生成一个非保密 UUID。挂载时，网关与实际读取额度的运行时连接分别调用 `billing_api.installation_id()`，两个 UUID 必须相同。运行时还须有 `billing_api.authorize_quota(text,uuid)` 的 `EXECUTE` 权限。从备份恢复的克隆库保留同一个 UUID，因此挂载时网关还在自己的事务里持有一个随机的事务级 advisory 锁，运行时必须拿不到这把锁，才算连到同一个在线数据库。运行时事务也不能是只读的，因为额度投影要对用户行加锁。版本、安装标识或权限检查失败，或任一连接不可达，都会阻止管理路由挂载。
 

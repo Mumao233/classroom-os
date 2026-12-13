@@ -2,6 +2,8 @@
 
 项目负责人为林珈诚。对应 RELEASE-01，关联 AUTH-08、QA-01、COST-01–03 和 QUOTA-01。当前交付为工具与待签表，所有 Gate 均待独立核证。工作包合入不改变生产状态。
 
+首个部署范围限本人查看。使用[独立站点与回退模板](../../../tools/pr12c/owner/README.md)和[首管理员初始化流程](OWNER.md)。仅提供学习内容的只读访问和必要的会话管理。不得以预览或内测名额代替合并、上线签署或真实质量证据。开放给学生另行复核 Gate 1、正式邮件、采集和供应商等依赖。
+
 依据见 [版本和 11 项 TBD](../DECISIONS.md)、[发布与迁移](../architecture/06-COST-OPERATIONS.md)、[删除和备份恢复](../architecture/05-SECURITY-OFFLINE.md)、[部署与验收顺序](../architecture/08-IMPLEMENTATION.md)、[联合验收要求](../WEB_TEST_GATES.md) 及 [INT-3 合成来宾](../int3/RUNTIME.md)。
 
 ## 一次性合成演练
