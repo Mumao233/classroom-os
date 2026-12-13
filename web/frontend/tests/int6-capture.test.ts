@@ -340,6 +340,38 @@ describe('INT-6 capture session', () => {
     expect(r.session.snapshot()!.capture).toBe('recording');
   });
 
+  it('retains input loss after a completed epoch leaves the queue, until revoke or sign-out', async () => {
+    const r = rig();
+    const first = r.grant();
+    r.session.start(CLASS, first, 'asr-1');
+    await until(() => r.input.opened === 1, 'input');
+    await r.input.deliver(second());
+    await until(() => r.session.snapshot()?.asr === 'succeeded', 'durable and transcribed');
+    expect(r.session.durableSeqs(first.capture_epoch_id)).toEqual([0]);
+    r.input.broken = true;
+    await until(() => r.session.snapshot()?.capture === 'failed', 'input interrupted');
+    expect(r.session.pause()).toBe(true);
+    await r.session.settled();
+    expect(r.session.resume(r.grant())).toBe(true);
+    await until(() => r.session.durableSeqs(first.capture_epoch_id).length === 0, 'old epoch pruned');
+    const expected = [{ captureEpochId: first.capture_epoch_id, reason: 'source', lastSample: 16000, gapSamples: null }];
+    expect(r.session.snapshot()?.interruptions).toEqual(expected);
+    r.session.snapshot()!.interruptions[0].lastSample = 0;
+    expect(r.session.snapshot()?.interruptions).toEqual(expected);
+    r.session.stop();
+    await r.session.settled();
+    r.session.start(OTHER, { ...r.grant(), class_session_id: OTHER }, 'asr-1');
+    expect(r.session.snapshot()?.interruptions).toEqual([]);
+    expect(r.session.interruptedEpochs(CLASS)).toBe(1);
+    r.session.revoke(CLASS);
+    expect(r.session.interruptedEpochs(CLASS)).toBe(0);
+    await until(() => r.input.opened === 3, 'other classroom input');
+    r.input.broken = true;
+    await until(() => r.session.interruptedEpochs(OTHER) === 1, 'other classroom input interrupted');
+    r.session.close();
+    expect(r.session.interruptedEpochs(OTHER)).toBe(0);
+  });
+
   it('audio of an earlier class keeps counting after another class starts', async () => {
     const r = rig();
     const lease = r.grant();
