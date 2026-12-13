@@ -7,7 +7,8 @@ import { Dialog } from '../../ui';
 import { describeError, useAppData, useCourse, useInvalidateAccount, useMeta, usePreferences, useQuota } from '../../features/data';
 import { CONSENT_TEXT, commandCapture, reconcileCommand, startCapture, startUnconfirmed, stopCapture, textDigest, useClassSession, useClassroomShell, useMarks, useSlides, useTranscript, type BoundCapture, type CaptureConsent } from '../../features/classroom';
 import { buildTimeline, currentThoughtGroup, formatClock, preparationQuotaLines, transcriptionStopText } from '../../domain/classroom';
-import { flowItems } from '../../domain/flows';
+import { useClassroomSync } from '../../features/classroom-sync';
+import { flowItems, type PresentedFlows } from '../../domain/flows';
 import { DataSourceNote } from '../common';
 import { TranscriptTimeline } from './TranscriptTimeline';
 import { Workspace } from './Workspace';
@@ -33,7 +34,7 @@ function effectiveFlows(session: S['ClassSession'], bound: BoundCapture | null, 
   return { ...session.flows, capture: 'ended', upload: localPending > 0 && session.flows.upload === 'durable' ? 'pending' : session.flows.upload };
 }
 
-export function FlowStrip({ flows }: { flows: S['FlowStates'] }) {
+export function FlowStrip({ flows }: { flows: PresentedFlows }) {
   return <ul className={styles.flows} aria-label="五项独立状态" data-testid="classroom-flows">{flowItems(flows).map(item =>
     <li key={item.key}><span className={`${styles.badge} ${toneClass[item.tone] ?? ''}`} data-flow={item.key} data-state={flows[item.key]}>{item.abnormal ? '! ' : ''}{item.name}：{item.label}</span></li>)}</ul>;
 }
@@ -51,6 +52,8 @@ export function ClassroomLive() {
   const bound = shell.capture.bound();
   // A capture that lost its lease (or classroom) is no longer bound here: no stop is pending for it.
   const boundHere = bound?.classId === classId && !bound.leaseLost ? bound : null;
+  const cloud = session.data?.flows.sync;
+  const { sync } = useClassroomSync(classId, cloud === 'synced' && boundHere?.active ? boundHere.flows.sync : cloud, session.isError);
   const lostHere = bound?.classId === classId && bound.leaseLost;
   const otherActive = bound && bound.active && bound.classId !== classId ? bound : null;
   const [focus, setFocus] = useState(false);
@@ -96,7 +99,9 @@ export function ClassroomLive() {
   if (session.isPending) return <main id="main-content" className={styles.page}><p role="status" className={styles.muted}>正在读取课堂…</p></main>;
   if (!session.data || accessLost) return <main id="main-content" className={styles.page}><div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div>{describeError(session.error)} <Link to="/classrooms">返回课堂入口</Link></div></div></main>;
   const data = session.data;
-  const flows = effectiveFlows(data, boundHere, shell.capture.pendingChunks(classId));
+  const capture = effectiveFlows(data, boundHere, shell.capture.pendingChunks(classId));
+  // Sync has its own queue and receipts, independent of capture progress.
+  const flows = { ...capture, sync };
   // An answer to the start that never arrived may have been a lease for this page: it is asked for again, not left to expire.
   const unconfirmed = startUnconfirmed(shell, classId);
   const phase: Phase = boundHere?.active ? 'live'
@@ -298,7 +303,7 @@ function Preparation({ session, courseName, blocked, busy, unconfirmed, occupied
   </section>;
 }
 
-function ClassroomDetails({ session, flows, bound }: { session: S['ClassSession']; flows: S['FlowStates']; bound: BoundCapture | null }) {
+function ClassroomDetails({ session, flows, bound }: { session: S['ClassSession']; flows: PresentedFlows; bound: BoundCapture | null }) {
   const marks = useMarks(session.id);
   const items = flowItems(flows);
   return <div className={styles.stack} data-testid="classroom-details">

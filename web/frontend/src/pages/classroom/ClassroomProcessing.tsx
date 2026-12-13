@@ -8,6 +8,7 @@ import { assessProcessing, batchMembers, TASK_STATE_LABEL } from '../../domain/c
 import { DataSourceNote } from '../common';
 import { PlanDialog } from './PlanDialog';
 import { TaskList } from './AiPanels';
+import { useClassroomSync } from '../../features/classroom-sync';
 import { FlowStrip } from './ClassroomLive';
 import styles from './classroom.module.css';
 import { TranscriptionRetry } from './TranscriptionRetry';
@@ -27,6 +28,7 @@ export function ClassroomProcessing() {
   const shell = useClassroomShell();
   const invalidate = useInvalidateAccount();
   const session = useClassSession(classId);
+  const local = useClassroomSync(classId, session.data?.flows.sync, session.isError);
   const stopped = session.data?.capture_ended_at != null;
   // Every epoch from the server, independent of this device: refresh or another device still sees them all.
   // Only a finished, successful read is evidence: a refresh still traversing (or paused offline) may hold a gap.
@@ -45,7 +47,9 @@ export function ClassroomProcessing() {
   const localPending = shell.capture.pendingChunks(classId);
   const transcription = shell.capture.transcription;
   const localTranscription = transcription && { waiting: transcription.waiting(classId), recovered: transcription.recovered(classId), blocked: transcription.blocked(classId) };
-  const assessment = session.data ? assessProcessing({ session: session.data, manifests: manifests.isSuccess && manifests.fetchStatus === 'idle' ? manifests.data.items : null, manifestsUnavailable: manifests.error instanceof ApiClientError && manifests.error.code === 'GONE', localStopPending: pendingStop !== null, localPendingChunks: localPending, localTranscription, tasks: tasks.data?.items ?? [] }) : null;
+  const assessment = session.data ? assessProcessing({
+    session: { ...session.data, flows: { ...session.data.flows, sync: local.sync } }, unsavedEdit: local.edited,
+    manifests: manifests.isSuccess && manifests.fetchStatus === 'idle' ? manifests.data.items : null, manifestsUnavailable: manifests.error instanceof ApiClientError && manifests.error.code === 'GONE', localStopPending: pendingStop !== null, localPendingChunks: localPending, localTranscription, tasks: tasks.data?.items ?? [] }) : null;
   const unsafe = assessment !== null && !assessment.canLeaveSafely;
   // Closing the tab cannot continue an upload; the browser asks before discarding local-only audio.
   useEffect(() => {
@@ -82,7 +86,7 @@ export function ClassroomProcessing() {
     <header className={styles.header}>
       <div><p className={styles.eyebrow}>课后处理</p><h1 ref={heading} tabIndex={-1}>{data.title || '未命名课堂'}</h1>
         <p className={styles.small} data-testid="processing-headline">{assessment.complete ? '五项处理均已完成。' : '处理尚未全部完成，各项状态分别显示如下。'}</p></div>
-      <FlowStrip flows={data.flows} />
+      <FlowStrip flows={{ ...data.flows, sync: local.sync }} />
     </header>
     <DataSourceNote />
     {session.isError && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="refresh-error"><div><strong>状态刷新失败</strong>：{describeError(session.error)} 以下为上次读取的状态。</div></div>}

@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { Link } from 'react-router';
 import type { OfflineSyncRuntime } from '../sync/runtime';
+import { unconfirmed } from '../sync/receipt-state';
 import { ConflictPanel, ConflictRecoveryList } from '../sync/ConflictPanel';
 import { useOfflineState } from '../features/offline-review';
 import { Button, Input, Panel, StatusBadge } from '../ui';
@@ -23,13 +24,6 @@ const failure = (error: unknown) => {
 };
 const STATE: Record<string, string> = { local_only: '待提交', syncing: '正在提交', synced: '已提交', conflict: '有冲突', failed: '提交失败', restricted: '无权提交' };
 type Row = { reference: { objectId: string; operationId?: string }; state: string; error?: string | null };
-/**
- * Failures that do not establish what the server did (a lost answer, an unavailable service or receipt lookup):
- * the write may already be applied, so the row awaits confirmation instead of being reported as not accepted.
- */
-const UNCONFIRMED = new Set(['SYNC_FAILED', 'RESULT_UNKNOWN', 'RESULT_UNAVAILABLE', 'STORAGE_UNAVAILABLE', 'RATE_LIMITED', 'SERVICE_DISABLED',
-  'CAPACITY_EXCEEDED', 'INVALID_RECEIPT', 'LOCKED', 'PENDING']);
-const unconfirmed = (row: Row) => row.state === 'failed' && UNCONFIRMED.has(row.error ?? 'SYNC_FAILED');
 export const rowState = (row: Row) => unconfirmed(row) ? '待确认' : STATE[row.state] ?? row.state;
 type QueueView = { unlocked: boolean; pending: ReadonlyArray<Row> };
 const rowKey = (row: Row) => JSON.stringify([row.reference.objectId, row.reference.operationId ?? null]);

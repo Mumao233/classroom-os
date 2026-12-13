@@ -27,7 +27,7 @@ export async function person(label) {
   opened.on('pageerror', error => report('page-error', { name: error.name }));
   opened.on('response', response => {
     const url = new URL(response.url());
-    if (response.status() < 400 || opened.expected?.(url, response.status())) return;
+    if (response.status() < 400 || opened.expected?.(url, response.status(), response.request())) return;
     const detail = { method: response.request().method(), path: url.pathname.replace(id, '{id}'), status: response.status(),
       ms: Math.round(response.request().timing().responseStart), at: Date.now() - started };
     report('response', detail);

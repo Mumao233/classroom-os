@@ -26,7 +26,7 @@ export function OfflineBanner({ scope }: { scope: string }) {
   const { online } = useAppData();
   if (online) return null;
   return <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="offline-banner">
-    <IconWifiOff size={18} aria-hidden="true" /><div><strong>当前离线</strong>：{scope} 学习缓存与离线同步尚未启用（PR-08a/08b），新建、编辑、归档、删除和改归属均已停用。</div>
+    <IconWifiOff size={18} aria-hidden="true" /><div><strong>当前离线</strong>：{scope} 新建、归档、删除和改归属等在线操作暂不可用。</div>
   </div>;
 }
 
@@ -50,7 +50,7 @@ export function FlowSummaryView({ flows, expandAll = false }: { flows: FlowState
   const summary = summarizeFlows(flows);
   const shown = expandAll ? flowItems(flows) : summary.abnormal;
   return <div data-testid="flow-summary" data-complete={String(summary.complete)}>
-    <Badge tone={summary.tone}>{summary.complete ? '✓ ' : summary.abnormal.length ? '! ' : '◌ '}{summary.headline}</Badge>
+    <Badge tone={summary.tone}>{summary.complete ? '✓ ' : summary.abnormal.length ? '! ' : '◌ '}{summary.complete ? '云端处理已完成' : summary.headline}</Badge>
     {shown.length > 0 && <ul className={styles.flows} aria-label="五项独立状态">{shown.map(item => <li key={item.key}><Badge tone={item.tone}>{item.name}：{item.label}</Badge></li>)}</ul>}
   </div>;
 }

@@ -58,6 +58,7 @@ export function Dashboard() {
     <div className={styles.stack}>
       <OfflineBanner scope="首页只显示本次已读取的课程与课堂元数据；不能开始新课堂或修改内容。" />
       <DataSourceNote />
+      {!isNew && <p className={styles.small}>课堂列表显示上次读取的云端状态。本机或其他设备可能还有未提交的修改。</p>}
       <div className={styles.dashGrid}>
         <section className={styles.panel} aria-labelledby="dash-continue" data-module="continue">
           <div className={styles.sectionHead}><h2 id="dash-continue"><IconBook2 size={18} aria-hidden="true" /> 继续学习</h2></div>

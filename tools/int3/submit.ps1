@@ -6,6 +6,8 @@ param(
     [string]$AcceptanceScript, # A tracked file, relative to the worktree.
     [string]$GuestDeps,
     [string]$GuestWheelhouse,
+    [switch]$Pr12aFirst,       # Reserve the milestone before submitting it, retain the guest until host verification.
+    [switch]$Pr12aReassessment, # Also require -Pr12aFirst, with the separate one-time reassessment ledger.
     [switch]$KeepGuest,        # Leave the guest copy and its private state for inspection.
     [string]$BrokerRoot = 'J:\class-assistant\worktrees\web-pr03b-sessions'
 )
@@ -14,9 +16,17 @@ $root = (Resolve-Path -LiteralPath "$PSScriptRoot\..\..").Path
 $dirty = @(git -C $root status --porcelain)
 if ($LASTEXITCODE -or $dirty.Count) { throw 'Commit the source first. Evidence must name one commit.' }
 $commit = (git -C $root rev-parse HEAD).Trim()
+if ($Pr12aReassessment -and !$Pr12aFirst) { throw 'Reassessment must reserve the first attempt' }
 if ($AcceptanceScript) {
     git -C $root cat-file -e "${commit}:$($AcceptanceScript.Replace('\','/'))"
     if ($LASTEXITCODE) { throw 'AcceptanceScript must be a tracked path relative to the worktree' }
+}
+if ($Pr12aFirst) {
+    if (!$AcceptanceScript -or $AcceptanceScript.Replace('\','/') -cnotmatch '^tools/(int4|int6)/acceptance\.mjs$') {
+        throw 'PR-12a requires the INT-4 or INT-6 acceptance script'
+    }
+    $suite = $Matches[1]
+    $KeepGuest = $true
 }
 $tag = 'int3-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,8)
 $base = Join-Path $BrokerRoot 'work\pr03b\vmware-broker'
@@ -25,10 +35,17 @@ $transfer = Join-Path $base $tag
 $null = New-Item -ItemType Directory -Path $transfer
 git -C $root archive --format=zip -o "$transfer\source.zip" $commit
 if ($LASTEXITCODE) { throw 'Could not archive the source' }
+if ($Pr12aFirst) {
+    $ledgerArgs = @()
+    if ($Pr12aReassessment) { $ledgerArgs += '--reassessment' }
+    & python -I -B -X utf8 "$root\tools\pr12a\first_run.py" @ledgerArgs reserve $suite $tag --archive "$transfer\source.zip"
+    if ($LASTEXITCODE) { throw "Could not reserve PR-12a first attempt for $suite" }
+}
 $payload = @{
     Tag = $tag; Commit = $commit; Keep = [bool]$KeepGuest; Acceptance = $AcceptanceScript
     Sha256 = (Get-FileHash -LiteralPath "$transfer\source.zip").Hash.ToLowerInvariant(); Arguments = @{ Action = 'Once' }
 }
+if ($Pr12aFirst) { $payload.FirstRun = $true }
 if ($GuestDeps) { $payload.Arguments.Deps = $GuestDeps }
 if ($GuestWheelhouse) { $payload.Arguments.Wheelhouse = $GuestWheelhouse }
 $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($payload | ConvertTo-Json -Compress)))
@@ -69,6 +86,7 @@ try {
     $artifact = "$root\outputs\int3\$($job.Tag)\evidence.zip"
     if (Test-Path -LiteralPath $artifact -PathType Leaf) {
         if (@(& subst.exe) -contains 'J:\: => C:\j') { $artifact = Join-Path 'C:\j' $artifact.Substring(3) }
+        if ($job.FirstRun) { Write-Output "INT3-SHA256=$((Get-FileHash -LiteralPath $artifact).Hash.ToLowerInvariant())" }
         Write-Output "INT3-EVIDENCE=$artifact"
     }
     if (!$job.Keep) {
@@ -89,16 +107,35 @@ Set-Content -LiteralPath $script -Value $guest.Replace('__ARGUMENTS__',$encoded)
 & $submit -Id $tag -Script $script -TimeoutSeconds 3600 -TailLines 12
 $testCode = $LASTEXITCODE
 $record = Get-Content -Raw -LiteralPath (Join-Path $base "done\$tag.result.json") | ConvertFrom-Json
+if ($Pr12aFirst) {
+    $output = Join-Path $root "outputs\int3\$tag"
+    New-Item -ItemType Directory -Path $output | Out-Null
+    Copy-Item -LiteralPath "$base\done\$tag.result.json" -Destination $output
+    if ($record.BrokerError -or !$record.Result.TransportSucceeded) { throw "Transport failed for $tag" }
+    Copy-Item -LiteralPath $record.Result.StdOutPath -Destination "$output\guest.stdout.log"
+    Copy-Item -LiteralPath $record.Result.StdErrPath -Destination "$output\guest.stderr.log"
+}
 $lines = @(Get-Content -LiteralPath $record.Result.StdOutPath | Where-Object { $_ -cmatch '^INT3-EVIDENCE=' })
 if ($lines.Count -ne 1) { throw "No completed evidence archive for $tag; see broker output" }
 $artifact = $lines[0].Substring('INT3-EVIDENCE='.Length)
 if (!$artifact.EndsWith("\outputs\int3\$tag\evidence.zip", [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected evidence path' }
 $copyId = "$tag-copy"
 & $submit -Id $copyId -Kind copyFrom -GuestPath $artifact -TimeoutSeconds 120
+if ($Pr12aFirst) {
+    $copyExit = $LASTEXITCODE
+    Copy-Item -LiteralPath "$base\done\$copyId.result.json" -Destination $output
+    $copyReceipt = Get-Content -Raw -LiteralPath "$output\$copyId.result.json" | ConvertFrom-Json
+    if ($copyExit -or $copyReceipt.BrokerError -or !$copyReceipt.Result.Succeeded) { throw "Copy failed for $tag" }
+}
 if (!(Test-Path -LiteralPath (Join-Path $base "incoming\$copyId\evidence.zip"))) { throw 'Could not collect guest evidence' }
 $output = Join-Path $root "outputs\int3\$tag"
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $base "incoming\$copyId\evidence.zip") -Destination $output
+if ($Pr12aFirst) {
+    $hash = (Get-FileHash -LiteralPath "$output\evidence.zip").Hash.ToLowerInvariant()
+    $seen = @(Get-Content -LiteralPath "$output\guest.stdout.log" | Where-Object { $_ -cmatch '^INT3-SHA256=' })
+    if ($seen.Count -ne 1 -or $seen[0] -cne "INT3-SHA256=$hash") { throw 'INT evidence digest mismatch' }
+}
 Expand-Archive -LiteralPath "$output\evidence.zip" -DestinationPath $output
 $source = (Get-Content -Raw -LiteralPath "$output\results.json" | ConvertFrom-Json).source
 if ($source.commit -ne $commit -or $source.archive_sha256 -ne $payload.Sha256) { throw 'Evidence names another source' }

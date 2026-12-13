@@ -390,13 +390,40 @@ def test_expired_ingress_rolls_back_real_SQL_before_commit(auth):
     import time
     from classroom_web.infrastructure.auth_deadlines import DEADLINE
     from classroom_web.infrastructure.auth_crypto import digest,random_token
-    a=auth;identifier=uuid4();token=DEADLINE.set(time.monotonic()+.05)
+    identifier = uuid4()
+    payload = dict(action='create', id=str(identifier), token_hash=digest('preauth', random_token()))
+    # The remaining ingress budget also caps the real SQL statement. Allow the INSERT
+    # to finish first, then cross the same absolute deadline immediately before commit.
+    deadline = time.monotonic() + 2
+    reached_commit = False
+
+    def expire():
+        nonlocal reached_commit
+        left = deadline - time.monotonic()
+        assert left > 0
+        reached_commit = True
+        time.sleep(left + .025)
+
+    def count():
+        with auth.pg.admin.connect() as connection:
+            return connection.scalar(sa.text('SELECT count(*) FROM auth_challenges WHERE id=:id'), dict(id=identifier))
+
+    token = DEADLINE.set(deadline)
     try:
         with pytest.raises(AuthRejected) as error:
-            a.repository.call('protocol_context',dict(action='create',id=str(identifier),token_hash=digest('preauth',random_token())),before_commit=lambda:time.sleep(.075))
-        assert error.value.code=='RATE_LIMITED'
-    finally:DEADLINE.reset(token)
-    with a.pg.admin.connect() as c:assert c.scalar(sa.text('SELECT count(*) FROM auth_challenges WHERE id=:id'),dict(id=identifier))==0
+            auth.repository.call('protocol_context', payload, before_commit=expire)
+        assert reached_commit
+        assert (error.value.code, error.value.status) == ('RATE_LIMITED', 429)
+    finally:
+        DEADLINE.reset(token)
+    assert count() == 0
+    # The same write succeeds without the expired budget, ruling out an unrelated rejection.
+    try:
+        assert auth.repository.call('protocol_context', payload)['expires_at']
+        assert count() == 1
+    finally:
+        with auth.pg.admin.begin() as connection:
+            connection.execute(sa.text("DELETE FROM auth_challenges WHERE id=:id AND kind='preauth'"), dict(id=identifier))
 
 
 def test_course_read_uses_current_session_and_touches_only_success(auth):
