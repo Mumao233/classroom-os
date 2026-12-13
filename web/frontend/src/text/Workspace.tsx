@@ -65,7 +65,8 @@ export function Workspace({ book, close, dirty, writing, locked, onEdit }: Props
         setPending(undefined);
         setConflict(true);
         setError('这篇笔记已有新版本。本页仍保留你的修改，可以另存一篇，或重新读取最新版本。');
-      } else if (action.kind !== 'read' && (!status || status >= 500)) {
+      } else if (action.kind !== 'read' && (!status || status >= 500
+          || (cause instanceof AuthError && cause.code === 'RESULT_UNKNOWN'))) {
         // Retry the identical operation with its original idempotency key.
         // In particular, a lost GET after a successful POST is not a new draft.
         setPending(action);

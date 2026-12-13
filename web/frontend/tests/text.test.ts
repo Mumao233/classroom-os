@@ -22,7 +22,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function server(options: { signed?: boolean; admin?: boolean; pending?: boolean; lose?: boolean; conflict?: boolean; throttle?: boolean } = {}) {
+function server(options: { signed?: boolean; admin?: boolean; pending?: boolean; lose?: boolean; truncated?: boolean; conflict?: boolean; throttle?: boolean } = {}) {
   const user = { ...row(), email: 'reader@example.test', nickname: '', school: '', major: '', role: options.admin ? 'admin' : 'student',
     status: 'active', mfa_enabled: !!options.admin };
   const session = { user, session_id: crypto.randomUUID(), device_id: crypto.randomUUID(), csrf_token: 's'.repeat(43) };
@@ -36,7 +36,7 @@ function server(options: { signed?: boolean; admin?: boolean; pending?: boolean;
   const writes: { path: string; key: string | null; payload: Record<string, unknown> }[] = [];
   const reads: string[] = [];
   const unexpected: string[] = [];
-  const state = { signed: options.signed ?? true, pending: options.pending ?? false, fail: !!options.lose, created: false,
+  const state = { signed: options.signed ?? true, pending: options.pending ?? false, fail: !!options.lose || !!options.truncated, created: false,
     throttle: !!options.throttle };
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), location.href);
@@ -79,14 +79,18 @@ function server(options: { signed?: boolean; admin?: boolean; pending?: boolean;
       }
       if (path === '/review-revisions/' + content.id) return Response.json(content);
       const pages = { '/semesters': [semester], '/courses': [course], '/class-sessions': [lesson],
-        '/review-documents': (options.lose || options.throttle) && !state.created ? [] : [note] };
+        '/review-documents': (options.lose || options.truncated || options.throttle) && !state.created ? [] : [note] };
       if (path in pages) return Response.json({ items: pages[path as keyof typeof pages], next_cursor: null });
     }
     if (path === '/review-documents' && write) {
       note.title = payload.title;
       content.body_markdown = payload.body_markdown;
       state.created = true;
-      if (state.fail) { state.fail = false; throw new Error('lost receipt'); }
+      if (state.fail) {
+        state.fail = false;
+        if (options.truncated) return new Response('{"id":', { status: 201 });
+        throw new Error('lost receipt');
+      }
       return Response.json(note, { status: 201 });
     }
     if (path === '/review-documents/' + note.id + '/personal-revisions' && write) {
@@ -129,7 +133,7 @@ it('requires a fresh TOTP proof and a password change before the first catalog r
   expect(api.unexpected).toEqual([]);
 });
 
-it.each([{ lose: true }, { throttle: true }])('keeps the exact key and draft until a create has been verified %j', async options => {
+it.each([{ lose: true }, { truncated: true }, { throttle: true }])('keeps the exact key and draft until a create has been verified %j', async options => {
   const api = server(options);
   render(createElement(TextApp));
   await screen.findByLabelText('笔记标题');
