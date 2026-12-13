@@ -44,6 +44,7 @@ if os.environ.get("PR05B_CAPTURE_INTEGRATION") != "1":
 # PR-06c's Filetrans suite uses both the deletion and capture fixtures.
 if (os.environ.get("PR04B_DELETION_INTEGRATION") != "1"
         or os.environ.get("PR05B_CAPTURE_INTEGRATION") != "1"):
+    collect_ignore.append("test_deletion_storage_restore.py")
     collect_ignore.append("test_int7b_recording.py")
     collect_ignore.append("test_int7b_worker_startup.py")
     collect_ignore.append("test_filetrans.py")
