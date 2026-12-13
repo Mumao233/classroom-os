@@ -176,7 +176,87 @@ function tabs() {
 const proof = () => Response.json({ reauth_token: 'p'.repeat(43), expires_at: at });
 const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label, { exact: true }), { target: { value } });
 
+const challenge = () => Response.json({ state: 'mfa_required', challenge_id: crypto.randomUUID(),
+  user: null, device_id: null, csrf_token: null, receiver_challenge: 'v'.repeat(43) });
+const authenticated = (current: Session) => Response.json({ state: 'authenticated', challenge_id: null,
+  user: current.user, device_id: current.device_id, csrf_token: current.csrf_token });
+
+async function ownerLogin(state: ReturnType<typeof server>, one: Session, expected: string, wrongDevice = false) {
+  const next = { ...one, device_id: crypto.randomUUID(), session_id: crypto.randomUUID(), csrf_token: 'f'.repeat(43) };
+  state.overrides['POST /auth/login'] = challenge;
+  state.overrides['POST /auth/login/mfa'] = () => {
+    state.current = wrongDevice ? { ...next, device_id: crypto.randomUUID() } : next;
+    return authenticated(next);
+  };
+  type('邮箱', one.user.email); type('密码', 'synthetic-password');
+  fireEvent.click(screen.getByRole('button', { name: '继续' }));
+  await screen.findByRole('heading', { name: '验证登录' });
+  expect(document.body.textContent).not.toContain(expected);
+  expect(screen.getByRole('heading', { name: '恢复码已暂时隐藏' })).toBeDefined();
+  type('验证器验证码', '234567');
+  fireEvent.click(screen.getByRole('button', { name: '验证' }));
+  await screen.findByRole('heading', { name: one.user.nickname });
+  if (!wrongDevice) await screen.findByText(expected);
+  else {
+    expect(document.body.textContent).not.toContain(expected);
+    expect(screen.queryByRole('button', { name: '核对后显示' })).toBeNull();
+  }
+  return next;
+}
+
 describe('INT-4 end and change of a session', () => {
+  it.each(['with broadcast', 'without broadcast'])('K5: a delayed anonymous 401 %s never proves ownership', async setup => {
+    const one = account('s'), other = account('b'), state = server(one);
+    const value = 'k'.repeat(43);
+    if (setup === 'with broadcast') tabs();
+    state.overrides['POST /auth/reauth'] = proof;
+    state.overrides['POST /auth/mfa/enroll'] = () => Response.json({ enrollment_id: crypto.randomUUID(), expires_at: at, otpauth_uri: 'otpauth://totp/synthetic' });
+    state.overrides['POST /auth/mfa/confirm'] = () => {
+      state.current = null; one.user.mfa_enabled = true;
+      return Response.json({ codes: [value], shown_once: true });
+    };
+    open('/account/security');
+    await screen.findByRole('heading', { name: one.user.nickname });
+    type('当前密码', 'synthetic-password');
+    fireEvent.click(screen.getByRole('button', { name: '启用验证器' }));
+    await screen.findByText('otpauth://totp/synthetic');
+    type('当前密码', 'synthetic-password'); type('新验证器验证码', '123456');
+    fireEvent.click(screen.getByRole('button', { name: '确认新验证器' }));
+    await screen.findByRole('heading', { name: '登录课间' });
+    expect(document.body.textContent).not.toContain(value);
+    let release: ((response: Response) => void) | undefined;
+    state.overrides['GET /auth/session'] = () => new Promise<Response>(resolve => { release = resolve; });
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await waitFor(() => expect(release).toBeDefined());
+    const stale = unauthenticated();
+    // No message was sent. The owner of the browser cookie has already changed.
+    state.current = other;
+    await act(async () => { release!(stale); });
+    expect(document.body.textContent).not.toContain(value);
+    expect(screen.queryByRole('button', { name: '核对后显示' })).toBeNull();
+    delete state.overrides['GET /auth/session'];
+    // A fresh read of a signed-in owner still cannot authorize display on this page.
+    state.current = { ...one, session_id: crypto.randomUUID() };
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(document.body.textContent).not.toContain(value);
+    state.current = null;
+    await ownerLogin(state, one, value, true);
+    // The cookie is for this user on a different device. The hidden reminder must
+    // not trap the user outside the workspace or bypass the exit provider.
+    expect((await screen.findAllByRole('link', { name: '课程' })).length).toBeGreaterThan(0);
+    expect(screen.queryByText(value)).toBeNull();
+    state.overrides['POST /auth/logout'] = () => { state.current = null; return Response.json({}); };
+    fireEvent.click(screen.getByRole('button', { name: '退出当前会话' }));
+    await screen.findByRole('heading', { name: '登录课间' });
+    await ownerLogin(state, one, value);
+    expect(state.calls.filter(c => c.path === '/auth/mfa/confirm')).toHaveLength(1);
+    expect(state.calls.some(c => c.path === '/auth/mfa/recovery-codes')).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '我已妥善保存' }));
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(document.body.textContent).not.toContain(value);
+  });
+
+
   it('never shows recovery codes to another account, also when they arrive after it signed in', async () => {
     const one = account('m', 'admin'), two = account('b');
     const state = server(one), other = tabs();
@@ -342,10 +422,13 @@ describe('INT-4 end and change of a session', () => {
     expect(document.body.textContent).not.toContain(one.user.nickname);
     await act(async () => { answer(Response.json({ codes, shown_once: true })); });
     await screen.findByRole('heading', { name: '登录课间' });
-    expect(document.body.textContent).toContain(codes[0]);
-    // Their own account signing in elsewhere leaves them, another one does not.
+    expect(document.body.textContent).not.toContain(codes[0]);
+    // A sign-in elsewhere does not authorize display on this page.
     await other.say(active({ ...one, session_id: crypto.randomUUID() }));
-    expect(document.body.textContent).toContain(codes[0]);
+    expect(await screen.findByRole('heading', { name: '恢复码已暂时隐藏' })).toBeDefined();
+    expect(document.body.textContent).not.toContain(codes[0]);
+    await ownerLogin(state, one, codes[0]!);
+    state.current = two;
     await other.say(active(two));
     await waitFor(() => expect(document.body.textContent).not.toContain(codes[0]));
   });
@@ -363,9 +446,62 @@ describe('INT-4 end and change of a session', () => {
     type('当前密码', 'synthetic-password');
     fireEvent.click(screen.getByRole('button', { name: '生成或轮换恢复码' }));
     await screen.findByText('k'.repeat(43));
+    expect(screen.queryByRole('button', { name: '退出当前会话' })).toBeNull();
     expect(screen.getAllByRole('heading', { name: one.user.nickname })).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: '我已妥善保存' }));
     expect((await screen.findByLabelText('草稿') as HTMLInputElement).value).toBe('还没有发送的问题');
+  });
+
+  it.each(['pending','shown'])('K5: pagehide clears %s recovery codes across back navigation', async phase => {
+    const one = account('m', 'admin'), state = server(one), value = 'x'.repeat(43);
+    let deliver: (response: Response) => void;
+    state.overrides['POST /auth/reauth'] = proof;
+    state.overrides['POST /auth/mfa/recovery-codes'] = () => new Promise<Response>(resolve => { deliver = resolve; });
+    open('/account/security');
+    await screen.findByRole('heading', { name: one.user.nickname });
+    expect(screen.getByText(/未收到或丢失恢复码/)).toBeDefined();
+    type('当前密码', 'synthetic-password');
+    fireEvent.click(screen.getByRole('button', { name: '生成或轮换恢复码' }));
+    await waitFor(() => expect(deliver).toBeDefined());
+    const answer = () => act(async () => { deliver(Response.json({ codes: [value], shown_once: true })); });
+    if (phase === 'shown') { await answer(); await screen.findByText(value); }
+    await act(async () => { window.dispatchEvent(new Event('pagehide')); });
+    expect(document.body.textContent).not.toContain(value);
+    if (phase === 'pending') await answer();
+    await act(async () => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); window.dispatchEvent(new Event('focus')); });
+    await screen.findByRole('button', { name: '退出当前会话' });
+    expect(document.body.textContent).not.toContain(value);
+    expect(screen.queryByRole('heading', { name: '恢复码已暂时隐藏' })).toBeNull();
+  });
+
+  it.each(['核对后显示','清除本页暂存并返回'])('K5: %s never exposes a workspace after a silent account change', async action => {
+    const one = account('m', 'admin'), two = account('b'), state = server(one), value = 'x'.repeat(43);
+    state.overrides['POST /auth/reauth'] = proof;
+    state.overrides['POST /auth/mfa/recovery-codes'] = () => Response.json({ codes: [value], shown_once: true });
+    open('/account/security');
+    await screen.findByRole('heading', { name: one.user.nickname });
+    type('当前密码', 'synthetic-password');
+    fireEvent.click(screen.getByRole('button', { name: '生成或轮换恢复码' }));
+    await screen.findByText(value);
+    await act(async () => { window.dispatchEvent(new Event('blur')); });
+    state.current = two;
+    let answer!: (response: Response) => void;
+    let probe = action === '核对后显示';
+    state.overrides['GET /auth/session'] = () => {
+      if (probe) { probe = false; return Response.json(two); }
+      return new Promise<Response>(resolve => { answer = resolve; });
+    };
+    fireEvent.click(screen.getByRole('button', { name: action }));
+    await screen.findByRole('heading', { name: '正在核对当前账号' });
+    expect(screen.queryByRole('heading', { name: one.user.nickname })).toBeNull();
+    expect(screen.queryByRole('link', { name: '个人设置' })).toBeNull();
+    expect(document.body.textContent).not.toContain(value);
+    await waitFor(() => expect(answer).toBeDefined());
+    delete state.overrides['GET /auth/session'];
+    await act(async () => { answer(Response.json(two)); });
+    await waitFor(() => expect(location.pathname).toBe('/dashboard'));
+    expect(document.body.textContent).not.toContain(one.user.nickname);
+    expect(document.body.textContent).not.toContain(value);
   });
 
   it('leaves the account when a request outside the cache learns that the session is over', async () => {
@@ -577,7 +713,8 @@ describe('INT-4 end and change of a session', () => {
     type('新验证器验证码', '123456');
     fireEvent.click(screen.getByRole('button', { name: '确认新验证器' }));
     await screen.findByRole('heading', { name: '登录课间' });
-    await screen.findByText(codes[0]!);
+    expect(document.body.textContent).not.toContain(codes[0]);
+    const signed = await ownerLogin(state, one, codes[0]!);
     expect(other.told.length).toBeGreaterThan(0);
     const answers: ((response: Response) => void)[] = [];
     state.overrides['GET /auth/session'] = () => new Promise<Response>(resolve => { answers.push(resolve); });
@@ -586,9 +723,12 @@ describe('INT-4 end and change of a session', () => {
     fireEvent.click(screen.getByRole('button', { name: '核对后显示' }));
     await waitFor(() => expect(answers).toHaveLength(2));
     // The first answer may predate a sign-in that the second one will report: it shows nothing.
-    await act(async () => { answers[0]!(unauthenticated()); });
+    await act(async () => { answers[0]!(Response.json(signed)); });
     expect(document.body.textContent).not.toContain(codes[0]);
     await act(async () => { answers[1]!(unauthenticated()); });
+    expect(document.body.textContent).not.toContain(codes[0]);
+    delete state.overrides['GET /auth/session'];
+    fireEvent.click(screen.getByRole('button', { name: '核对后显示' }));
     await screen.findByText(codes[0]!);
   });
 
@@ -627,7 +767,8 @@ describe('INT-4 end and change of a session', () => {
     type('当前密码', 'synthetic-password');
     type('新验证器验证码', '123456');
     fireEvent.click(screen.getByRole('button', { name: '确认新验证器' }));
-    await screen.findByText(codes[0]!);
+    await screen.findByRole('heading', { name: '登录课间' });
+    await ownerLogin(state, one, codes[0]!);
     // An answer that names an account but is not a complete session proves nothing.
     state.overrides['GET /auth/session'] = () => Response.json({ user: { id: 'unknown' } });
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
@@ -635,8 +776,16 @@ describe('INT-4 end and change of a session', () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
     expect(document.body.textContent).not.toContain(codes[0]);
     state.overrides['GET /auth/session'] = unauthenticated;
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '核对后显示' })); });
+    expect(document.body.textContent).not.toContain(codes[0]);
+    delete state.overrides['GET /auth/session'];
     fireEvent.click(screen.getByRole('button', { name: '核对后显示' }));
     await screen.findByText(codes[0]!);
+    await act(async () => { window.dispatchEvent(new Event('blur')); });
+    fireEvent.click(await screen.findByRole('button', { name: '清除本页暂存并返回' }));
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await screen.findByRole('button', { name: '退出当前会话' });
+    expect(document.body.textContent).not.toContain(codes[0]);
   });
 
   it('INT fix: codes answered after another account signed in are never shown to it', async () => {

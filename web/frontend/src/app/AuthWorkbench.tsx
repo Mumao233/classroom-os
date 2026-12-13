@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import type { components } from '../generated/openapi';
 import { AuthClient, AuthError, sessionContext } from '../api/auth-client';
 import { Button, Input, Panel } from '../ui';
@@ -15,6 +16,13 @@ export const TRUST_CONSENT_VERSION='tbd03-20261209';
 const bytes=(n:number)=>n<1_000_000?`${Math.ceil(n/1000)} KB`:`${(n/1_000_000).toFixed(1)} MB`;
 
 type S = components['schemas'];
+// A confirmation revokes the session that received these codes. Only a fresh MFA
+// sign-in on this page can bind them to a session. Rotation already checked both factors.
+type CodeDelivery = {owner:string;session:string|null;values:string[];shown:boolean};
+function unshown(value:CodeDelivery|null) {
+  if(!value||value.shown)return null;
+  return value.session?{...value,session:null}:value;
+}
 type Challenge = Extract<S['LoginResult'], {state:'mfa_required'}>;
 type Screen = 'loading'|'unavailable'|'login'|'mfa'|'recovery'|'orphan'|'account';
 const messages: Record<string,string> = {
@@ -47,7 +55,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   const [email,setEmail]=useState(''),[password,setPassword]=useState(''),[code,setCode]=useState('');
   const [newPassword,setNewPassword]=useState(''),[remember,setRemember]=useState(false),[recoveryCode,setRecoveryCode]=useState(false);
   const [seed,setSeed]=useState<S['MfaEnrollment']|S['RecoveryReceiverEnrollment']|null>(null),[newCode,setNewCode]=useState('');
-  const [codes,setCodes]=useState<string[]>([]),[sessions,setSessions]=useState<S['DeviceSession'][]>([]);
+  const [codes,setCodes]=useState<CodeDelivery|null>(null),[sessions,setSessions]=useState<S['DeviceSession'][]>([]);
   const [devices,setDevices]=useState<S['TrustedDevice'][]>([]),[newEmail,setNewEmail]=useState('');
   const [more,setMore]=useState<{sessions:string|null;devices:string|null}>({sessions:null,devices:null});
   const [erasure,setErasure]=useState<S['DeletionPreview']|null>(null),[erasureAck,setErasureAck]=useState(false);
@@ -66,8 +74,8 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
       setExit(null);
       setSeed(null);setSessions([]);setDevices([]);setErasure(null);setErasureAck(false);setMore({sessions:null,devices:null});setNewEmail('');
       setPassword('');setCode('');setNewPassword('');setNewCode('');setMessage('');
-      // Codes shown only once stay in front of their own account, also after it signed in again elsewhere.
-      if(before.user!==value.user.id)setCodes([]);
+      // A new session cannot inherit permission to view another session's secrets.
+      setCodes(previous=>previous?.owner===value.user.id&&value.user.mfa_enabled?unshown(previous):null);
     }
     setSession(value);
   },[]);
@@ -83,7 +91,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   const held=useRef<S['SessionContext']|null>(null);held.current=session;
   const verifying=useRef(false),verifyAgain=useRef(false),[verified,setVerified]=useState(0);
   // The session another tab says is over or replaced. Nothing of it is shown until the server has answered.
-  const [doubt,setDoubt]=useState<{session:string;failed:boolean}|null>(null);
+  const [doubt,setDoubt]=useState<{session:string;failed:boolean;keepDrafts?:boolean}|null>(null);
   // A command of this page may end its own session, and its answer may hold codes that are shown only once.
   // What other requests learn about the session meanwhile waits until that answer was read.
   const working=useRef(false),waiting=useRef<'verify'|'ended'|null>(null);
@@ -91,7 +99,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     if(!held.current)return;
     if(working.current){waiting.current='ended';setDoubt({session:held.current.session_id,failed:false});return;}
     held.current=null;setExit(null);
-    api.current?.clear();setSession(null);setChallenge(null);setSeed(null);setCodes([]);setSessions([]);setDevices([]);
+    api.current?.clear();setSession(null);setChallenge(null);setSeed(null);setCodes(unshown);setSessions([]);setDevices([]);
     setPassword('');setCode('');setNewPassword('');setNewCode('');
     setMessage('会话已结束，请重新登录。');setScreen('loading');setReload(value=>value+1);
   },[]);
@@ -159,41 +167,83 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     window.addEventListener('focus',onReturn);document.addEventListener('visibilitychange',onReturn);
     return ()=>{clearTimeout(later);announce(true);channel?.close();window.removeEventListener('focus',onReturn);document.removeEventListener('visibilitychange',onReturn);};
   },[shared,signedIn,owner,verify,replaced]);
-  // Codes issued by a command that also ended the session stay on the sign-in page, for their own account only.
-  const issued=codes.length>0;
+  const issued=codes!==null;
+  const authorized=!!codes&&screen==='account'&&!!session&&session.user.mfa_enabled
+    &&session.user.id===codes.owner&&session.session_id===codes.session;
   useEffect(()=>{
     if(!shared||signedIn||!issued||typeof BroadcastChannel==='undefined')return;
     const channel=new BroadcastChannel(SIGN_IN_CHANNEL);
-    channel.onmessage=(event:MessageEvent<Announcement>)=>{if(!event.data.ended&&event.data.user!==last.current?.user)setCodes([]);};
+    channel.onmessage=(event:MessageEvent<Announcement>)=>{
+      if(!event.data.ended)setCodes(value=>value?.owner===event.data.user?value:null);
+    };
     return ()=>channel.close();
   },[shared,signedIn,issued]);
-  const [codesHeld,setCodesHeld]=useState(false);
-  // Only the latest check for the codes on screen may show them again: an older answer may predate a sign-in.
+  const [codesHeld,setCodesHeld]=useState(true);
   const codesProbe=useRef(0);
-  useEffect(()=>{codesProbe.current++;},[codes]);
+  const pageVisit=useRef(0);
+  // Keep drafts mounted but hidden until the cookie still names the same session.
+  const dismissCodes=useCallback(()=>{
+    codesProbe.current++;
+    setCodes(null);setCodesHeld(true);
+    const prior=held.current;
+    if(prior){
+      setDoubt({session:prior.session_id,failed:false,keepDrafts:true});
+      void verify();
+    }
+  },[verify]);
+  useEffect(()=>{
+    // Back/forward cache may restore this document, including commands still in flight.
+    const leave=()=>{
+      pageVisit.current++;codesProbe.current++;
+      flushSync(()=>{
+        setCodes(null);setCodesHeld(true);
+        if(authorized&&held.current)setDoubt({session:held.current.session_id,failed:false,keepDrafts:true});
+      });
+    };
+    const restore=(event:PageTransitionEvent)=>{if(event.persisted&&held.current)void verify();};
+    window.addEventListener('pagehide',leave);
+    window.addEventListener('pageshow',restore);
+    return ()=>{window.removeEventListener('pagehide',leave);window.removeEventListener('pageshow',restore);};
+  },[authorized,verify]);
+  const pendingValues=codes?.values,issuer=codes?.owner,bound=codes?.session;
   const checkCodes=useCallback(async()=>{
-    const current=api.current;if(!current)return;
+    const current=api.current,before=held.current;
+    if(!current||!pendingValues)return;
     const probe=++codesProbe.current;
     setCodesHeld(true);
     try{
       const now=sessionContext(await current.request('/auth/session'));
-      if(probe!==codesProbe.current)return;
-      // Only a complete answer naming another account discards the codes; anything else keeps them hidden.
-      if(!now)return;
-      if(now.user.id!==last.current?.user)setCodes([]);
-      setCodesHeld(false);
-    }catch(error){
-      // Nobody is signed in: the codes are still their owner's. Any other failure keeps them hidden, not lost.
-      if(probe===codesProbe.current&&error instanceof AuthError&&error.status===401)setCodesHeld(false);
-    }
-  },[]);
+      if(probe!==codesProbe.current||api.current!==current||!now)return;
+      if(now.user.id!==issuer){
+        setCodes(previous=>previous?.values===pendingValues?null:previous);
+        if(before&&held.current?.session_id===before.session_id){
+          setDoubt({session:before.session_id,failed:false});
+          replaced();
+        }
+        return;
+      }
+      if(authorized&&before&&now.user.mfa_enabled&&now.session_id===bound
+          &&now.device_id===before.device_id&&now.csrf_token===before.csrf_token
+          &&current.holds(before)&&document.visibilityState==='visible'){
+        setCodes(previous=>previous?.values===pendingValues&&!previous.shown?{...previous,shown:true}:previous);
+        setCodesHeld(false);
+      }
+    }catch{/* A 401, unreadable answer or lost connection cannot authorize a disclosure. */}
+  },[pendingValues,issuer,bound,authorized,replaced]);
   useEffect(()=>{
-    if(!shared||signedIn||!issued)return;
-    const onReturn=()=>{if(document.visibilityState==='visible')void checkCodes();};
-    window.addEventListener('focus',onReturn);document.addEventListener('visibilitychange',onReturn);
-    return ()=>{window.removeEventListener('focus',onReturn);document.removeEventListener('visibilitychange',onReturn);};
-  },[shared,signedIn,issued,checkCodes]);
-  useEffect(()=>{if(!issued)setCodesHeld(false);},[issued]);
+    if(!issued)return;
+    const invalidate=()=>{codesProbe.current++;};
+    const cover=()=>{invalidate();setCodesHeld(true);};
+    const onReturn=()=>{if(document.visibilityState==='visible')void checkCodes();else cover();};
+    if(authorized)void checkCodes();
+    window.addEventListener('blur',cover);window.addEventListener('focus',onReturn);
+    document.addEventListener('visibilitychange',onReturn);
+    return ()=>{
+      invalidate();
+      window.removeEventListener('blur',cover);window.removeEventListener('focus',onReturn);
+      document.removeEventListener('visibilitychange',onReturn);
+    };
+  },[issued,authorized,checkCodes]);
   useEffect(()=>{if(screen==='login'&&mailIntent){setMode(mailIntent.mode);setLinkToken(mailIntent.token);}},[screen,mailIntent]);
   const client=()=>{if(!api.current)throw new AuthError('STORAGE_UNAVAILABLE');return api.current;};
   async function run(action:()=>Promise<void>) {
@@ -204,7 +254,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
       // A refused or lost request that would have ended the session: only the server knows whether it still exists.
       if(held.current&&api.current&&!api.current.signedIn&&!(error instanceof AuthError&&error.code==='AUTH_CONTEXT_EXPIRED'))await verify();
       if(error instanceof AuthError && error.code==='AUTH_CONTEXT_EXPIRED') {
-        setSession(null);setChallenge(null);setSeed(null);setCodes([]);setSessions([]);setDevices([]);
+        setSession(null);setChallenge(null);setSeed(null);setCodes(unshown);setSessions([]);setDevices([]);
         setScreen('loading');setReload(value=>value+1);
       }
       // An email-link token survives a definitive rejection (for example a new password the
@@ -220,8 +270,26 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     }
   }
   async function accept(value:S['LoginResult']) {
-    setSeed(null);setCodes([]);
-    if(value.state==='authenticated') {const current=await client().bootstrap();if(current)adopt(current);setScreen('account');setChallenge(null);}
+    setSeed(null);
+    if(value.state==='authenticated') {
+      // The challenge alone, a sign-in from another tab or a restored cookie
+      // supplies no proof that the issuer just authenticated on this page.
+      if(!codes){const current=await client().bootstrap();if(current)adopt(current);setScreen('account');setChallenge(null);return;}
+      setChallenge(null);
+      if(value.user.id!==codes.owner)setCodes(null);
+      try {
+        const current=await settleAfterChange();
+        if(!current){setScreen(client().orphanedRecovery?'orphan':'login');return;}
+        adopt(current);
+        if(screen==='mfa'&&!recoveryCode&&value.user.mfa_enabled&&current.user.mfa_enabled
+            &&codes.owner===value.user.id&&current.user.id===value.user.id
+            &&current.device_id===value.device_id&&current.csrf_token===value.csrf_token){
+          setCodesHeld(true);
+          setCodes(pending=>pending===codes?{...codes,session:current.session_id}:pending);
+        }
+        setScreen('account');
+      }catch{client().clear();setScreen('unavailable');}
+    }
     else if(value.state==='mfa_required'){setChallenge(value);setScreen('mfa');}
     else {setChallenge(null);setScreen('recovery');}
   }
@@ -246,14 +314,13 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
    * shown), 'same' (this account signed in again elsewhere; adopted, its codes kept) or 'other'
    * (another account; adopted, this page's codes dropped).
    */
-  async function loggedOut(issued:string[]=[]):Promise<'none'|'same'|'other'> {
+  async function loggedOut(issued:string[]=[],preserve=false):Promise<'none'|'same'|'other'> {
     const owner=last.current?.user;
     // Nothing other requests learned about this session concerns the page any more.
     held.current=null;waiting.current=null;
-    // Another tab may have signed in another account while the answer was on its way: codes
-    // issued with the end of the session stay hidden until a check finds no other account.
-    const hold=shared&&issued.length>0;
-    client().clear();setSession(null);setExit(null);setChallenge(null);setSeed(null);setCodes(issued);setCodesHeld(hold);setSessions([]);setDevices([]);
+    setCodesHeld(true);
+    setCodes(previous=>issued.length&&owner?{owner,values:issued,session:null,shown:false}:preserve?unshown(previous):null);
+    client().clear();setSession(null);setExit(null);setChallenge(null);setSeed(null);setSessions([]);setDevices([]);
     // The server never expires the cookie in an answer, so the jar may already hold a session another
     // tab signed in. Ask whose it is: another account is adopted (its CSRF would refuse a sign-in here)
     // and this account's codes are dropped by adopt(); a pending recovery flow gets its own screen; only
@@ -270,7 +337,6 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
       setScreen('unavailable');
       if(!issued.length)throw error;
     }
-    if(hold)void checkCodes();
     return holder;
   }
   async function restartLogin() {
@@ -282,7 +348,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
       try{await client().logout();}catch{/* already expired or unreachable: the bootstrap below decides */}
       finally{setBusy(false);}
     }
-    client().clear();setSession(null);setChallenge(null);setSeed(null);setCodes([]);setSessions([]);setDevices([]);
+    client().clear();setSession(null);setChallenge(null);setSeed(null);setCodes(unshown);setSessions([]);setDevices([]);
     setPassword('');setCode('');setNewPassword('');setNewCode('');setLinkToken('');setRecoveryCode(false);
     setMailIntent(null);setMode('login');setMessage('请重新输入密码开始登录。');
     setScreen('loading');setReload(value=>value+1);
@@ -324,7 +390,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   }
   async function endSession(action:ExitAction,{recheck,discard}:ExitApproval) {
     if(!session||!client().holds(session)||working.current){setExit(null);return;}
-    const owner=session.user.id,device=session.device_id;
+    const owner=session.user.id,device=session.device_id,visit=pageVisit.current;
     await run(async()=>{
       let issued:string[]=[];
       if(action==='logout')await client().logout();
@@ -334,18 +400,18 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
       else if(action==='revokeDevice')await sensitive(action,{},'/me/devices/'+device+'/revoke',device,recheck);
       else if(action==='confirmMfa'&&seed){
         const value=await sensitive(action,{enrollment_id:seed.enrollment_id,code:newCode},'/auth/mfa/confirm',seed.enrollment_id,recheck) as S['RecoveryCodes'];
-        issued=value.codes;
+        if(visit===pageVisit.current)issued=value.codes;
       }else if(action==='deleteAccount'&&erasure&&erasureAck){
         await sensitive(action,{confirmation_token:erasure.confirmation_token,base_revision:erasure.revision},'/me/delete',undefined,recheck);
         setErasure(null);
       }else throw new AuthError('EXIT_CHANGED');
       // Only a confirmed response permits local cleanup. Preserve one-time codes even if storage fails.
       const cleanup=discard?discardExitInventory(owner,device,discard,action==='deleteAccount').then(()=>true,()=>false):true;
-      const holder=await loggedOut(issued);
+      const holder=await loggedOut(issued,action==='logout'||action==='logoutAll'||action==='revokeDevice');
       const cleaned=await cleanup;
       if(holder==='other'||last.current?.user!==owner)return;
       const text=action==='changePassword'?(holder==='none'?'密码已更改，请重新登录。':'密码已更改。')
-        :action==='confirmMfa'?(holder==='none'?'验证器已启用。请保存下列恢复码，然后重新登录。':'验证器已启用。请保存下列恢复码。')
+        :action==='confirmMfa'?'验证器已启用。登录时，请使用验证器下一轮显示的验证码。'
         :action==='deleteAccount'?'注销已受理，账户访问已关闭。':'';
       setMessage(text+(cleaned?'':'本地清理未完成，请勿假定已清除。'));
     });
@@ -356,6 +422,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   const view=<main className={styles.main} id="main-content"><header className={styles.brand}><span aria-hidden="true">课间</span><p>Classroom OS · Web Alpha</p></header>
     <Panel className={styles.card}>
       {screen==='loading'?<><h1>正在检查会话…</h1><p role="status">请稍候。</p></>:screen==='unavailable'?<><h1>服务暂不可用</h1><p>无法连接认证服务。请连接可用的服务后重试。</p><Button onClick={()=>{setScreen('loading');setReload(x=>x+1);}}>重新连接</Button></>:
+      authorized&&session?<h1>{codesHeld?'核对恢复码':session.user.nickname||session.user.email}</h1>:
       screen==='account'&&session?<>
         {exit?.session===session.session_id&&<ExitReview session={session} client={client()} action={exit.action} enabled={TRUST_ENABLED}
           cancel={()=>setExit(null)} verify={()=>void verify()} approve={approval=>endSession(exit.action,approval)}/>}
@@ -379,8 +446,14 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
           <Input label="新验证器验证码" autoComplete="one-time-code" inputMode="numeric" value={newCode} onChange={e=>setNewCode(e.target.value)} maxLength={6}/>
           <Button disabled={busy||!password||newCode.length!==6} onClick={()=>review('confirmMfa')}>确认新验证器</Button></>:
           <div className={styles.actions}><Button disabled={busy||!password} variant="secondary" onClick={()=>void run(async()=>setSeed(await sensitive('enrollMfa',{},'/auth/mfa/enroll') as S['MfaEnrollment']))}>{session.user.mfa_enabled?'更换验证器':'启用验证器'}</Button>
-            {session.user.mfa_enabled&&<Button disabled={busy||!password} variant="secondary" onClick={()=>void run(async()=>{const value=await sensitive('rotateRecoveryCodes',{},'/auth/mfa/recovery-codes') as S['RecoveryCodes'];setCodes(value.codes);})}>生成或轮换恢复码</Button>}
+            {session.user.mfa_enabled&&<Button disabled={busy||!password} variant="secondary" onClick={()=>void run(async()=>{
+              const visit=pageVisit.current;
+              const value=await sensitive('rotateRecoveryCodes',{},'/auth/mfa/recovery-codes') as S['RecoveryCodes'];
+              if(visit!==pageVisit.current)return;
+              setCodesHeld(true);setCodes({owner:session.user.id,session:session.session_id,values:value.codes,shown:false});
+            })}>生成或轮换恢复码</Button>}
             {session.user.mfa_enabled&&session.user.role==='student'&&<Button disabled={busy||!password} variant="danger" onClick={()=>review('disableMfa')}>关闭双重验证</Button>}</div>}
+          {session.user.mfa_enabled&&<p>未收到或丢失恢复码时，请填写当前密码和新的验证器验证码，再选择“生成或轮换恢复码”。旧码将全部失效。</p>}
         </div>
         {TRUST_ENABLED&&<div className={styles.section}><h2>信任本设备</h2><p>信任后，草稿和学习缓存可以加密保存在本设备上。每种内容联网验证一次后，断网时最多还能继续使用 30 分钟；到期后内容仍保留在本设备上，但要联网重新验证才能打开。只在你自己的设备上信任。信任设备和同意录音是两件事。</p><p>在上方“查看设备”里找到当前设备，填写当前密码后选择“信任本设备”。</p></div>}
         {ACCOUNT_DELETION_ENABLED&&<div className={styles.section}><h2>注销账户</h2>
@@ -412,19 +485,26 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
           <Button variant="ghost" disabled={busy} onClick={()=>{void restartLogin();}}>重新开始登录</Button></>}
         {screen==='login'&&<nav className={styles.links} aria-label="账户入口">{([['login','登录'],['register','邀请注册'],['forgot','忘记密码'],['reset','重置密码'],['verify','验证邮箱']] as const).filter(([value])=>value!==mode).map(([value,label])=><Button variant="ghost" key={value} disabled={busy} onClick={()=>{setMailIntent(null);setMode(value);setPassword('');setLinkToken('');setMessage('');}}>{label}</Button>)}</nav>}
       </>}
-      {!!codes.length&&codesHeld&&<aside className={styles.section}><h2>恢复码已暂时隐藏</h2><p role="status">回到本页后，先核对没有其他账号登录，再显示恢复码。</p><Button variant="secondary" onClick={()=>{void checkCodes();}}>核对后显示</Button></aside>}
-      {!!codes.length&&!codesHeld&&<aside className={styles.section}><h2>恢复码只展示这一次</h2><p>请保存在你自己的安全位置。关闭页面后无法重新查看，下一次轮换会废弃旧码。</p><div className={styles.codes}>{codes.map(value=><code key={value}>{value}</code>)}</div><Button variant="secondary" onClick={()=>setCodes([])}>我已妥善保存</Button></aside>}
+      {codes&&(!authorized||!codes.shown||codesHeld)&&<aside className={styles.section}><h2>恢复码已暂时隐藏</h2>
+        {authorized?<><p role="status">请先核对当前登录。若清除暂存，之后需要重新生成恢复码。</p><Button variant="secondary" disabled={busy} onClick={()=>{void checkCodes();}}>核对后显示</Button>
+          <Button variant="ghost" disabled={busy} onClick={dismissCodes}>清除本页暂存并返回</Button></>:
+          <p role="status">{session?'请先退出当前会话。':''}请在本页用启用验证器的账号和新验证码完整登录，才能查看本次恢复码。请勿刷新或关闭本页。</p>}
+        <p>如果关闭页面或切换账号后丢失了恢复码，请登录后在“账号与安全”页重新生成。原有恢复码将失效。</p>
+      </aside>}
+      {codes&&authorized&&codes.shown&&!codesHeld&&<aside className={styles.section}><h2>恢复码只展示这一次</h2><p>请保存在你自己的安全位置。关闭页面后无法重新查看。如果你在其他页面更换了验证器或轮换了恢复码，请使用最新一组。</p><div className={styles.codes}>{codes.values.map(value=><code key={value}>{value}</code>)}</div><Button variant="secondary" onClick={dismissCodes}>我已妥善保存</Button></aside>}
       {message&&<p role="status" className={styles.message}>{message}</p>}
     </Panel>
   </main>;
-  if(session&&doubt?.session===session.session_id)return <main className={styles.main} id="main-content"><Panel className={styles.card}><h1>正在核对当前账号</h1>
-    <p role="status">{doubt.failed?'暂时无法连接服务。核对完成前不显示任何账号的内容。':'另一个标签页登录或退出了账号，请稍候。'}</p>
-    {doubt.failed&&<Button onClick={()=>{setDoubt({...doubt,failed:false});void verify();}}>重新核对</Button>}</Panel></main>;
+  const checking=session&&doubt?.session===session.session_id?<main className={styles.main} id="main-content"><Panel className={styles.card}><h1>正在核对当前账号</h1>
+    <p role="status">{doubt.failed?'暂时无法连接服务。核对完成前不显示任何账号的内容。':'请稍候。'}</p>
+    {doubt.failed&&<Button onClick={()=>{setDoubt({...doubt,failed:false});void verify();}}>重新核对</Button>}</Panel></main>:null;
+  if(checking&&!doubt?.keepDrafts)return checking;
   // An email link that needs this account to sign out first keeps the security page in front.
   if(workspace&&screen==='account'&&session&&api.current&&!mailIntent) {
-    // So do recovery codes shown only once. The application stays mounted behind them, with its unsent drafts.
-    return <><div style={{display:issued?'none':'contents'}}>{workspace({client:api.current,session,verified,security:issued?null:view,
-      onLeaveSecurity:()=>{setExit(null);setPassword('');setCode('');setNewPassword('');setNewCode('');setMessage('');},onVerify:()=>{void verify();},onSessionEnded:sessionEnded})}</div>{issued&&view}</>;
+    // A session without proof keeps navigation and ExitWorkspace. During delivery only
+    // show the codes panel, not account commands outside the exit inventory provider.
+    return <><div style={{display:authorized||checking?'none':'contents'}}>{workspace({client:api.current,session,verified,security:authorized||checking?null:view,
+      onLeaveSecurity:()=>{setExit(null);setPassword('');setCode('');setNewPassword('');setNewCode('');setMessage('');},onVerify:()=>{void verify();},onSessionEnded:sessionEnded})}</div>{checking||(authorized&&view)}</>;
   }
-  return view;
+  return checking||view;
 }
