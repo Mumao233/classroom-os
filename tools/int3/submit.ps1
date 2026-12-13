@@ -16,17 +16,24 @@ $dirty = @(git -C $root status --porcelain)
 if ($LASTEXITCODE -or $dirty.Count) { throw 'Commit the source first. Evidence must name one commit.' }
 $commit = (git -C $root rev-parse HEAD).Trim()
 if ($AcceptanceScript) {
-    git -C $root cat-file -e "${commit}:$($AcceptanceScript.Replace('\','/'))"
-    if ($LASTEXITCODE) { throw 'AcceptanceScript must be a tracked path relative to the worktree' }
+    # Use the same normalized, tracked path for dispatch, retention and guest execution.
+    if ([IO.Path]::IsPathRooted($AcceptanceScript)) { throw 'AcceptanceScript must be relative to the worktree' }
+    $full = [IO.Path]::GetFullPath($AcceptanceScript, $root)
+    $AcceptanceScript = [IO.Path]::GetRelativePath($root, $full).Replace('\','/')
+    if ($AcceptanceScript -match '^\.\.(/|$)' -or [IO.Path]::IsPathRooted($AcceptanceScript)) {
+        throw 'AcceptanceScript must stay inside the worktree'
+    }
+    $objectType = git -C $root cat-file -t "${commit}:$AcceptanceScript"
+    if ($LASTEXITCODE -or $objectType -cne 'blob') { throw 'AcceptanceScript must be a tracked file relative to the worktree' }
 }
 if ($Pr12aFirst) {
-    if (!$AcceptanceScript -or $AcceptanceScript.Replace('\','/') -cnotmatch '^tools/(int4|int6)/acceptance\.mjs$') {
+    if (!$AcceptanceScript -or $AcceptanceScript -cnotmatch '^tools/(int4|int6)/acceptance\.mjs$') {
         throw 'PR-12a requires the INT-4 or INT-6 acceptance script'
     }
     $suite = $Matches[1]
     $KeepGuest = $true
 }
-$isDrill = $AcceptanceScript -and $AcceptanceScript.Replace('\','/') -ceq 'tools/pr12c/drill.py'
+$isDrill = $AcceptanceScript -ceq 'tools/pr12c/drill.py'
 $collectEvidence = $Pr12aFirst -or $isDrill
 if ($isDrill) { $KeepGuest = $true }
 $tag = 'int3-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,8)

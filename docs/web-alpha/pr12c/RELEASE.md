@@ -10,11 +10,11 @@
 
 ```powershell
 # 宿主在干净工作树根目录执行。按 INT-3 现有运行环境补 -GuestDeps 或 -GuestWheelhouse
-& ./tools/int3/submit.ps1 -AcceptanceScript tools/pr12c/drill.py -KeepGuest
+& ./tools/int3/submit.ps1 -AcceptanceScript .\tools\pr12c\drill.py -KeepGuest
 if ($LASTEXITCODE) { throw 'PR-12c guest failed' }
 ```
 
-1. INT-3 先执行生产模式的 Vite 构建和检查、PG 迁移及计费 SQL 安装、私有桶初始化、正常启动、TLS/WSS、应用重启、Chromium 登录和全套组合测试。仅传入该演练脚本才会加跑 `test_packet.py` 和两段演练。后续重启仅涉及来宾内本作业的 HTTP 与 worker。
+1. 验收路径相对仓库根目录解析。`.\tools\pr12c\drill.py` 和 `tools/pr12c/drill.py` 必须交付同一份受管文件，均保留来宾现场并回收日志、两份回执和 SHA-256。绝对路径及解析到仓库以外的路径应在交付前拒绝。INT-3 先执行生产模式的 Vite 构建和检查、PG 迁移及计费 SQL 安装、私有桶初始化、正常启动、TLS/WSS、应用重启、Chromium 登录和全套组合测试。仅传入该演练脚本才会加跑 `test_packet.py` 和两段演练。后续重启仅涉及来宾内本作业的 HTTP 与 worker。
 2. 从 PG 和 `/meta` 读取实际 Alembic revision，与源码唯一头比对。核对最低客户端构建标识、每一份静态文件的实际 HTTPS 响应、HTTP 版本和事件协议，验证不匹配的构建标识会被拒绝。清单收录代码提交、ZIP、前端构建文件、依赖锁、全部迁移脚本、额外计费 SQL、运行配置源文件、合成价目行、模型和地域、任务与输出版本、提示词和录音告知版本摘要。将 Chromium 实测版本与正式支持矩阵分列。
 3. 在本作业生成的独立合成课堂保存笔记和准备问答。确认匿名和学生都不能读取后台开关。管理员通过密码、TOTP 和绑定操作的近期再认证，一次 PATCH 同时关闭新收费、注册、采集、实时 ASR、Filetrans、AI 互动和总结。原请求同键重放只产生一个新 revision。准备好的问答必须被 `409 BUDGET_BLOCKED` 拒绝，PG 不得出现关联任务。检查 `/meta` 和数据库实际状态，再读课程和笔记正文。
 4. 关停并重启同一个构建的应用，保留数据库和双对象服务。再核查构建摘要、开关 revision、服务端新采集确认函数、笔记和课程。用本作业的有效邀请进行合成注册，确认被拒。仅删除本演练新建的那节合成课堂，随后文档及具体版本必须均返回 404。演练不重新开启任何功能。
