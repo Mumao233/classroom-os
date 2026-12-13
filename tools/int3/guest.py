@@ -130,6 +130,7 @@ def run_guest(action, acceptance):
     import httpx
     from provision import generated, migration, save
     from smoke import SmokeFailure, smoke
+    from classroom_web.entrypoints.runtime_diagnostics import parse_request_error
     from tools.overnight.executor import _WindowsJob
 
     check_owned()
@@ -180,10 +181,9 @@ def run_guest(action, acceptance):
                                            r'(\.[a-z_]+)?(?:\.| )',line)
                         error = re.fullmatch(r'(?:INT-3 HTTPS startup failed|worker startup or execution failed|'
                                              r'[a-z_-]+ startup check failed) \(([A-Za-z_][A-Za-z0-9_]*)\)',line)
-                        request = re.fullmatch(r'INT-3 HTTPS request failed \(([A-Za-z_][A-Za-z0-9_]*)\)((?: [A-Za-z_<>]'
-                                               r'[A-Za-z0-9_<>]*:[0-9]+)*)',line)
+                        request = parse_request_error(line)
                         if request:
-                            report(name+'-request-error',kind=request[1],frames=request[2].split())
+                            report(name+'-request-error', **request)
                         elif setting:
                             report(name+'-configuration',setting=setting[1]+(setting[2] or ''))
                         elif error:

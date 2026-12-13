@@ -83,7 +83,11 @@ const details = {};
 const environment = { capture: 'synthetic' };
 const names = ['archiveRace', 'postPreviewBulk', 'postPreviewSingle', 'moveChain',
   'cancelledRead', 'forbidden', 'transcriptEvidence'];
-await acceptance('K7', async () => {
+// R6 is a separate entrypoint, never inferred from a failed response.
+const r6 = await sameLocation(process.argv[1], join(here, 'k7-r6.mjs'));
+const bulkCases = ['postPreviewBulk', 'moveChain'];
+const refusals = {};
+await acceptance(r6 ? 'K7-R6' : 'K7', async () => {
   step('bundle');
   const source = await buildCases();
   environment.bundleSha256 = createHash('sha256').update(source).digest('hex');
@@ -94,6 +98,12 @@ await acceptance('K7', async () => {
   for (const name of names) {
     step(name);
     let forbiddenProbes = 0;
+    const expectRefusal = r6 && bulkCases.includes(name);
+    let deleteRequests = 0, courseRefusals = 0;
+    const countDelete = request => {
+      const url = new URL(request.url());
+      if (url.origin === origin && request.method() === 'POST' && url.pathname.endsWith('/delete')) deleteRequests++;
+    };
     let guardStatus;
     let phase = 'transcript-fixture';
     const detail = /^\/api\/web\/v1\/class-sessions\/[0-9a-f-]{36}$/;
@@ -104,7 +114,8 @@ await acceptance('K7', async () => {
           (['archiveRace', 'cancelledRead', 'moveChain', 'transcriptEvidence'].includes(name) && [404, 410].includes(status));
       }
       if (/^\/api\/web\/v1\/courses\/[0-9a-f-]{36}\/delete$/.test(url.pathname)) {
-        return ['postPreviewBulk', 'moveChain'].includes(name) && status === 503;
+        if (expectRefusal && status === 503) courseRefusals++;
+        return bulkCases.includes(name) && status === 503;
       }
       return /^\/api\/web\/v1\/semesters\/[0-9a-f-]{36}\/delete$/.test(url.pathname) &&
         ['archiveRace', 'postPreviewBulk', 'postPreviewSingle'].includes(name) && [409, 422].includes(status);
@@ -132,11 +143,22 @@ await acceptance('K7', async () => {
       const meta = await page.goto(origin + '/api/web/v1/meta');
       check(meta.status() === 200, 'meta');
       page.expected = allowedFailure;
+      if (expectRefusal) page.on('request', countDelete);
       if (name === 'forbidden') await page.route(target, refuseOrigin);
       phase = 'bundle-load';
       await page.evaluate(source + '\n;globalThis.k7Verify = K7.verify;void 0;');
       phase = 'browser-execution';
       details[name] = await page.evaluate(([kind, id]) => globalThis.k7Verify(kind, id), [name, lesson]);
+      if (expectRefusal) {
+        const { outcome, facts } = details[name];
+        const stopped = name === 'postPreviewBulk'
+          ? facts.bulk === true && facts.listed === true && facts.moved === false && facts.rejected === false
+          : facts.moves === 0 && facts.checked === false;
+        refusals[name] = { deleteRequests, courseRefusals, passed: outcome === 'blocked' &&
+          stopped && deleteRequests === 1 && courseRefusals === 1 &&
+          facts.http === 503 && facts.code === 'SERVICE_DISABLED' && facts.disabled === true &&
+          facts.parentUnchanged === true && facts.catalogUnchanged === true && facts.revoked === false };
+      }
       if (name === 'forbidden') {
         phase = 'forbidden-probe-count';
         details[name].facts.probes = forbiddenProbes;
@@ -148,11 +170,18 @@ await acceptance('K7', async () => {
       details[name] = { outcome: 'error', facts: { stage: phase, guardStatus } };
     } finally {
       if (name === 'forbidden') await page.unroute(target, refuseOrigin);
+      if (expectRefusal) page.off('request', countDelete);
       page.expected = undefined;
     }
   }
   step('results');
-  check(names.every(name => details[name]?.outcome === 'passed'), 'K7 has failed, blocked or incomplete cases');
+  if (r6) {
+    check(bulkCases.every(name => refusals[name]?.passed === true), 'R6 must refuse each first bulk move without mutations');
+    check(names.filter(name => !bulkCases.includes(name)).every(name => details[name]?.outcome === 'passed'),
+      'K7 has failed, blocked or incomplete supported cases');
+  } else {
+    check(names.every(name => details[name]?.outcome === 'passed'), 'K7 has failed, blocked or incomplete cases');
+  }
 });
 
 // The standard INT-3 evidence ZIP already includes acceptance.json. Keep the
@@ -160,5 +189,6 @@ await acceptance('K7', async () => {
 const reportPath = join(evidence, 'acceptance.json');
 const report = JSON.parse(await readFile(reportPath, 'utf8'));
 report.cases = details;
+if (r6) report.r6 = { policy: 'PR-04b R6', refusals, requiredBeforeEnablement: bulkCases };
 report.environment = environment;
 await writeFile(reportPath, JSON.stringify(report, null, 2) + '\n');
