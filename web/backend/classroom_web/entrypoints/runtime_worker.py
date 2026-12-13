@@ -20,6 +20,7 @@ from ..application.task_worker import MockProvider, TaskWorker
 from ..infrastructure.auth_mail import AuthMailCipher, AuthMailDispatcher, PgAuthMailRepository
 from ..infrastructure.billing_control import BillingMaintenance
 from ..infrastructure.cache_recovery_mail import CacheDigestCipher, CacheDigestDispatcher
+from ..infrastructure.deletion_repository import PgDeletionQueue
 from ..infrastructure.identity_repository import PgIdentityRepository
 from ..infrastructure.local_reconciler import PgLocalResultReconciler
 from ..infrastructure.qa_provider import FakeProvider
@@ -89,7 +90,14 @@ def build_groups(config, shared, stack):
         # A broken mailbox, mail cipher or expired delivery lease must not
         # keep an unrelated due key alive. The sweeper has its own thread and
         # transaction; no delivery or encryption occurs under its key locks.
-        groups.append(([('cache-retention', partial(admitted, shared.queue.sweep_cache_keys))], 30))
+        def retain_keys():
+            # The normal sweep also creates reminders. If admission closes,
+            # use the recording-only SQL path, which cannot send or enqueue mail.
+            if shared.deletion.ready:
+                return shared.queue.sweep_cache_keys()
+            return shared.queue.expire_recordings()
+
+        groups.append(([('cache-retention', retain_keys)], 30))
         digest_cipher = CacheDigestCipher(config.keys['mail'])
 
         def deliver_digests():
@@ -110,7 +118,7 @@ def build_groups(config, shared, stack):
         mail_jobs = [(name, partial(try_mail, name, job)) for name, job in mail_jobs]
     else:
         # Turning off key release must not prolong already-issued recording keys.
-        groups.append(([('recording-expiry', partial(admitted, shared.queue.expire_recordings))], 30))
+        groups.append(([('recording-expiry', shared.queue.expire_recordings)], 30))
     operator = create_engine(config.database['billing_operator'], hide_parameters=True,
                              pool_size=1, max_overflow=0, pool_pre_ping=True)
     stack.callback(operator.dispose)
@@ -142,8 +150,26 @@ def poll(jobs, stopping, *, startup=False):
     return worked
 
 
+def _expiry_only(config, stopping, once, stop_file):
+    """Stay unready during storage outages. Never claim content, open admission or send reminders."""
+    logging.getLogger(__name__).error('Deletion admission closed at startup. Running recording expiry only.')
+    queue = PgDeletionQueue(config.database['deletion'])
+    jobs = [('recording-expiry', queue.expire_recordings)]
+    try:
+        while not stopping.is_set() and not (stop_file and stop_file.exists()):
+            if poll(jobs, stopping, startup=once):
+                continue  # Drain bounded batches, including on a one-shot startup check.
+            if once:
+                break
+            for _ in range(120):
+                if stopping.wait(0.25) or (stop_file and stop_file.exists()):
+                    return
+    finally:
+        queue.dispose()
+
+
 def run(config, *, once=False, stop_file: Path | None = None, ready_file: Path | None = None):
-    from .runtime_services import build_shared
+    from .runtime_services import DeletionAdmissionError, build_shared
 
     stopping = Event()
     if ready_file is not None and ready_file.exists():
@@ -162,14 +188,21 @@ def run(config, *, once=False, stop_file: Path | None = None, ready_file: Path |
     with ExitStack() as stack:
         for sig in (signal.SIGINT, signal.SIGTERM):
             stack.callback(signal.signal, sig, signal.signal(sig, signal_stop))
-        shared = build_shared(config, stack)
-        if not shared.deletion.ready:
-            raise WorkerStartupError('worker deletion admission is closed')
-        groups = build_groups(config, shared, stack)
-        for jobs, _ in groups:
-            poll(jobs, stopping, startup=True)
-        if not shared.deletion.ready:
-            raise WorkerStartupError('worker deletion admission closed during startup')
+        services = stack.enter_context(ExitStack())
+        try:
+            shared = build_shared(config, services)
+            if not shared.deletion.ready:
+                raise DeletionAdmissionError('worker deletion admission is closed')
+            groups = build_groups(config, shared, services)
+            for jobs, _ in groups:
+                poll(jobs, stopping, startup=True)
+            if not shared.deletion.ready:
+                raise DeletionAdmissionError('worker deletion admission closed during startup')
+        except DeletionAdmissionError:
+            services.close()
+            _expiry_only(config, stopping, once, stop_file)
+            # A failed admission must still fail the startup check, including --once.
+            raise
         if once or stopping.is_set() or (stop_file is not None and stop_file.exists()):
             return
         if ready_file is not None:

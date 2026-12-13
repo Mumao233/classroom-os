@@ -13,6 +13,7 @@ import { createConnectivity } from './connectivity';
 import { stopCapture, useClassroomShell } from '../features/classroom';
 import { CaptureBar } from './CaptureBar';
 import { registerExitPage } from './exit-page';
+import { watchOfflineRevocations } from './offline-revocation';
 import { ExitWorkspace } from './ExitReview';
 import { OFFLINE_ENABLED, OfflineNotice, OfflinePanel } from './OfflinePanel';
 import { LeftoverNotice, RecoveryPanel } from './RecoveryPanel';
@@ -194,9 +195,10 @@ function Content(host: WorkspaceHost) {
     if (!OFFLINE_ENABLED) return;
     // Signed draft outbox budget (05-SECURITY-OFFLINE, TBD-03/06): 20,000,000 bytes and 2,000 operations. Recording stays off here.
     const runtime = client.createOfflineSync({ enabled: true, limits: { draftBytes: 20_000_000, draftOperations: 2_000, recordingBytes: 1_000_000_000 } });
+    const stop = watchOfflineRevocations(revocation, runtime, session.user.id);
     setOffline(runtime);
-    return () => { setOffline(current => current === runtime ? null : current); runtime.close(); };
-  }, [client]);
+    return () => { stop(); setOffline(current => current === runtime ? null : current); runtime.close(); };
+  }, [client, revocation, session.user.id]);
   // INT-7: the service coming back (seen by this workspace's own requests, with or without a browser 'online' event)
   // closes every offline window, as reconnecting does. A repeated notice is harmless.
   const wasReachable = useRef(online);

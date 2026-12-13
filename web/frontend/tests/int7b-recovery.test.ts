@@ -157,6 +157,34 @@ describe('INT-7b recovery of earlier sign-ins',()=>{
     expect((opened() as unknown as {state:{unlocked:boolean}}).state.unlocked).toBe(false);
   });
 
+  it('closes historical access on a workspace revocation and refuses a stale export',async()=>{
+    const source=key();port.keys=[source];port.local=[leftover(source)];
+    const offline=await panel();
+    const save=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>undefined);
+    try{
+      port.next={exportText:async()=>{
+        offline.dispatchEvent(new Event('authority-changed'));
+        return {items:[{id:'b',title:'个人稿',text:'正文'}],withheld:0};
+      }};
+      await screen.findByText(/本浏览器 2 条/);identify();fireEvent.click(button('打开'));
+      await screen.findByText('已打开，最多可查看 30 分钟。');
+      await act(async()=>{fireEvent.click(button('导出为文件'));});
+      await screen.findByRole('button',{name:'打开'});
+      expect(save).not.toHaveBeenCalled();
+      expect(opened().closed).toBe(true);
+      expect(port.removed).toEqual([]);
+    }finally{save.mockRestore();}
+  });
+
+  it('invalidates a historical unlock still pending on workspace revocation',async()=>{
+    const source=key();port.keys=[source];port.local=[leftover(source)];
+    port.next={unlock:()=>new Promise<void>(()=>undefined)};
+    const offline=await panel();await screen.findByText(/本浏览器 2 条/);identify();fireEvent.click(button('打开'));
+    const locked=vi.fn();(opened() as unknown as EventTarget).addEventListener('locked',locked);
+    act(()=>{offline.dispatchEvent(new Event('authority-changed'));});
+    expect(locked).toHaveBeenCalledTimes(1);
+  });
+
   it('locks a recovery whose unlock spans an outage',async()=>{
     const {RecoveryPanel}=await import('../src/app/RecoveryPanel');
     const source=key();port.keys=[source];port.local=[leftover(source)];

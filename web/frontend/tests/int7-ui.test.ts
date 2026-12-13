@@ -17,7 +17,7 @@ async function workbench(flags:Record<string,string>) {
   vi.resetModules();
   return (await import('../src/app/AuthWorkbench')).default;
 }
-beforeEach(()=>{vi.stubGlobal('crypto',webcrypto);});
+beforeEach(()=>{vi.stubGlobal('crypto',webcrypto);vi.stubGlobal('indexedDB',{databases:async()=>[]});});
 afterEach(()=>{cleanup();vi.unstubAllGlobals();vi.unstubAllEnvs();});
 
 describe('INT-7 account page',()=>{
@@ -155,6 +155,19 @@ describe('INT-7 offline windows',()=>{
     await screen.findByText(/草稿的离线使用即将到期/);
     runtime.dispatchEvent(new CustomEvent('expired',{detail:{scope:'learning'}}));
     expect((await screen.findByRole('alert')).textContent).toMatch(/学习缓存的离线使用已到期/);
+  });
+
+  it('does not describe a revoked window as a successful reconnection',async()=>{
+    const {OfflineNotice}=await import('../src/app/OfflinePanel');
+    const {MemoryRouter}=await import('react-router');
+    const runtime=new FakeRuntime();
+    render(createElement(MemoryRouter,null,createElement(OfflineNotice,{runtime:runtime as never,accountPath:'/account/security'})));
+    act(()=>{
+      runtime.dispatchEvent(new Event('locked'));
+      runtime.dispatchEvent(new CustomEvent('authority-changed',{detail:{hadAccess:true}}));
+    });
+    expect(screen.getByRole('alert').textContent).toContain('内容访问权限有变化');
+    expect(screen.getByRole('alert').textContent).not.toContain('已重新联网');
   });
 
   it('sends what was saved offline right after drafts are unlocked, and says so when reconnecting locked it',async()=>{

@@ -82,8 +82,8 @@ export type RevocationLedger = {
   recordSearchServed(hits: readonly SearchHitRef[], startedAt: number): void;
   /** A mark taken just before a search request is sent, for `recordSearchServed`. */
   searchStarted(): number;
-  /** Notified after every revocation sweep and reset. Returns the unsubscribe. */
-  subscribe(listener: () => void): () => void;
+  /** Only a change confined to one review document includes its ID. All broader changes omit it. */
+  subscribe(listener: (documentId?: string) => void): () => void;
   /** Changes whenever revocations change (for `useSyncExternalStore`). */
   version(): number;
   /**
@@ -357,9 +357,9 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
     return !!offer && offer.at > startedAt && !offer.offered.has(revisionId) && markMissing(docId, revisionId);
   };
   let searchResets = 0;
-  const listeners = new Set<() => void>();
+  const listeners = new Set<(documentId?: string) => void>();
   let changes = 0;
-  const changed = () => { changes++; for (const listener of [...listeners]) listener(); };
+  const changed = (documentId?: string) => { changes++; for (const listener of [...listeners]) listener(documentId); };
   /**
    * Non-zero while the ledger itself writes to the cache (a sweep, or judging one arrival). The cache events
    * those writes cause synchronously are its own intermediate results: learning from them could turn a
@@ -515,9 +515,9 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
    * Sweep every cached projection of this account against one membership snapshot, then tell the shell
    * which classrooms are revoked. The cache events the sweep itself causes are not learned from.
    */
-  const sweep = ({ strict, tentative = false }: { strict: Strict; tentative?: boolean }) => {
+  const sweep = ({ strict, tentative = false, documentId }: { strict: Strict; tentative?: boolean; documentId?: string }) => {
     const m = readMembership(client);
-    if (!tentative) learn(m);
+    const additionalRevocations = !tentative && learn(m);
     quietly(() => {
       for (const query of client.getQueryCache().getAll()) {
         const kind = query.queryKey[2];
@@ -535,7 +535,7 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
         apply(query, judge(query, m, strict), tentative);
       }
     });
-    changed();
+    changed(additionalRevocations ? undefined : documentId);
     if (tentative) return;
     for (const classId of classes) notifyClass(classId);
     // A bound capture whose classroom cannot be placed outside the newly deleted scope stops capturing
@@ -613,14 +613,14 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
       }
       // A resource the server served before (in a detail, a list, or content naming it) is now refused:
       // stop showing it, and revoke what it identifies.
-      if (kind === 'review-revisions' && typeof id === 'string' && id && !deniedRevisionDocs.has(id)) { deniedRevisionDocs.add(id); changed(); }
+      if (kind === 'review-revisions' && typeof id === 'string' && id && !deniedRevisionDocs.has(id)) { deniedRevisionDocs.add(id); changed(id); }
       const servedBefore = state.data !== undefined || (resourceKey !== null && served.has(resourceKey));
       if (state.data !== undefined) quietly(() => query.setState({ data: undefined, dataUpdatedAt: 0 }));
       revokedQueries.set(query, error);
       if (!servedBefore || typeof id !== 'string' || !id) return;
       if (kind === 'class-session') revokeClass(id);
       else if (kind === 'course' && !courses.has(id)) { courses.set(id, 'self'); sweep({ strict: null }); }
-      else if (kind === 'review-document' && !documents.has(id)) { documents.add(id); sweep({ strict: null }); }
+      else if (kind === 'review-document' && !documents.has(id)) { documents.add(id); sweep({ strict: null, documentId: id }); }
       return;
     }
     if (state.data === undefined) return;
@@ -634,7 +634,7 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
       // except the known ones it no longer offers.
       const offered = new Set((items(state.data) ?? []).flatMap(item => { const revisionId = str(record(item)?.id); return revisionId ? [revisionId] : []; }));
       const lifted = deniedRevisionDocs.delete(id);
-      if (offerRevisions(id, offered) || lifted) changed();
+      if (offerRevisions(id, offered) || lifted) changed(id);
     }
     if (success && manual && droppedQueries.has(query)) { quietly(() => reset(query)); return; }
     // A reply to a read in flight when a revocation was applied is judged strictly (once, by that read).

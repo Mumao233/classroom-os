@@ -10,7 +10,7 @@ export const OFFLINE_ENABLED = import.meta.env.VITE_OFFLINE === 'enabled';
 
 type Purpose = 'drafts' | 'learning';
 const LABEL: Record<Purpose, string> = { drafts: '草稿', learning: '学习缓存' };
-type Notice = { kind: 'expiring' | 'expired'; scope: Purpose } | { kind: 'reconnect' } | null;
+type Notice = { kind: 'expiring' | 'expired'; scope: Purpose } | { kind: 'reconnect' } | { kind: 'access' } | null;
 
 const failure = (error: unknown) => {
   const code = (error as { code?: string }).code;
@@ -74,6 +74,10 @@ export function OfflineNotice({ runtime, accountPath, className }: { runtime: Of
     let waiting = false;
     const change = () => { waiting = runtime.snapshot().pending.length > 0; };
     const locked = () => { if (waiting) setNotice({ kind: 'reconnect' }); waiting = false; };
+    const access = (event: Event) => {
+      if ((event as CustomEvent<{ hadAccess: boolean }>).detail.hadAccess) setNotice({ kind: 'access' });
+    };
+    runtime.addEventListener('authority-changed', access);
     runtime.addEventListener('expiring', expiring);
     runtime.addEventListener('expired', expired);
     runtime.addEventListener('change', change);
@@ -81,10 +85,12 @@ export function OfflineNotice({ runtime, accountPath, className }: { runtime: Of
     return () => {
       runtime.removeEventListener('expiring', expiring); runtime.removeEventListener('expired', expired);
       runtime.removeEventListener('change', change); runtime.removeEventListener('locked', locked);
+      runtime.removeEventListener('authority-changed', access);
     };
   }, [runtime]);
   if (!notice) return null;
-  const text = notice.kind === 'reconnect' ? '已重新联网。离线保存的修改仍加密保留在本设备，在账号与安全页解锁草稿后会提交。'
+  const text = notice.kind === 'access' ? '内容访问权限有变化，草稿和学习缓存已锁定。未提交的草稿仍加密保留，请联网后重新验证。'
+    : notice.kind === 'reconnect' ? '已重新联网。离线保存的修改仍加密保留在本设备，在账号与安全页解锁草稿后会提交。'
     : notice.kind === 'expiring'
     ? `${LABEL[notice.scope]}的离线使用即将到期。到期后内容仍保留在本设备上，联网重新验证即可继续。`
     : `${LABEL[notice.scope]}的离线使用已到期，已关闭。内容仍保留在本设备上，联网后在账号与安全页重新解锁。`;
@@ -102,6 +108,11 @@ export function OfflinePanel({ runtime, online }: { runtime: OfflineSyncRuntime;
   const [mfa, setMfa] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  useEffect(() => {
+    const clear = () => setMessage('');
+    runtime.addEventListener('authority-changed', clear);
+    return () => runtime.removeEventListener('authority-changed', clear);
+  }, [runtime]);
   const open = (scope: Purpose) => windows.find(window => window.scope === scope);
   const unlock = (scope: Purpose) => async (event?: FormEvent) => {
     event?.preventDefault();

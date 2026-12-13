@@ -63,6 +63,54 @@ def test_0027_upgrade_preserves_existing_envelopes_and_refuses_ambiguous_recordi
                                      'public.classroom_web_expire_recordings(integer)','EXECUTE')"""))
 
 
+def test_0028_reconsiders_unresolved_zero_without_changing_key_or_deadline(previous_schema):
+    db = previous_schema
+    upgrade(db, '0027_int7b_recording')
+    row = sa.text('SELECT * FROM cache_keys WHERE id=:id')
+    sweep = sa.text('SELECT public.classroom_web_sweep_cache_keys(10)')
+    with db.engine.begin() as c:
+        c.exec_driver_sql("""UPDATE identity_control.cache_policy SET enabled=true,history_enabled=true,
+            policy_revision='synthetic-upgrade',reauth_window_seconds=120""")
+        c.execute(sa.text("UPDATE users SET email_verified_at=now(),normalized_email=:email WHERE id=:owner"),
+                  dict(owner=db.owner_id, email=f'{db.owner_id}@example.test'))
+        _, device, token = legacy_login(c, db.owner_id)
+        key, _ = seed_key(c, db.owner_id, device)
+        c.execute(sa.text("UPDATE cache_keys SET reported_pending=0,reported_at=clock_timestamp() WHERE id=:id"),
+                  dict(id=key))
+        assert c.scalar(sa.text('SELECT identity_api.revoke_session(CAST(:p AS jsonb))'),
+                        dict(p=json.dumps(dict(token_hash=token, audit_id=str(uuid4()))))) == {}
+        c.execute(sa.text('SELECT public.classroom_web_mark_cache_device(:owner,:device,:key)'),
+                  dict(owner=db.owner_id, device=device, key=key))
+        assert c.scalar(sweep) == 0  # 0027 incorrectly treats the advisory count as final.
+        before = dict(c.execute(row, dict(id=key)).mappings().one())
+        assert before['destroy_at'] and before['wrapped_dek'] and before['last_reminder_day'] is None
+
+    cfg = migration_config(db.url.render_as_string(hide_password=False))
+    with pytest.raises(sa.exc.DBAPIError) as caught, db.engine.begin() as c:
+        c.exec_driver_sql('ALTER ROLE classroom_web_cache_mail_writer LOGIN')
+        cfg.attributes['connection'] = c
+        command.upgrade(cfg, '0028_draft_reminders')
+    assert 'isolated NOLOGIN role' in caught.value.orig.diag.message_primary
+    assert version(db) == '0027_int7b_recording'
+
+    upgrade(db, '0028_draft_reminders')
+    assert version(db) == '0028_draft_reminders'
+    with db.engine.begin() as c:
+        assert dict(c.execute(row, dict(id=key)).mappings().one()) == before
+        columns = c.scalars(sa.text("""SELECT attname FROM pg_attribute
+            WHERE attrelid='public.cache_keys'::regclass AND attnum>0 AND NOT attisdropped
+              AND has_column_privilege('classroom_web_cache_mail_writer',attrelid,attnum,'SELECT')"""))
+        assert set(columns) == {'owner_id', 'id', 'resolved_at', 'revoked_at', 'destroyed_at', 'destroy_at',
+                                'reported_pending', 'last_reminder_day', 'purpose'}
+        c.exec_driver_sql('SET LOCAL ROLE classroom_web_deletion_worker')
+        assert c.scalar(sweep) == 1
+        assert c.scalar(sweep) == 0
+    with db.engine.connect() as c:
+        assert dict(c.execute(row, dict(id=key)).mappings().one()) == dict(before, last_reminder_day=0)
+        assert c.execute(sa.text('SELECT message_code,dedupe_key FROM notifications WHERE object_id=:id'),
+                         dict(id=key)).one() == ('CACHE_KEY_RECOVERY_DUE', f'cache-key:{key}:0')
+
+
 def test_0025_upgrade_keeps_existing_key_and_policy_closed(previous_schema):
     database = previous_schema
     upgrade(database, PREVIOUS)

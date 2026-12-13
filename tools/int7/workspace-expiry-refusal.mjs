@@ -174,6 +174,35 @@ export async function refusal(run) {
     await shot('refusal-online-denied');
     await spa(account);
     await expect(learning).toContainText('已解锁');
+    // Only this page learns the classroom refusal. The other tab stays offline, with an
+    // independent draft window, so neither a poll nor a reconnect can explain its lock.
+    const peer = await context.newPage();
+    try {
+      await peer.goto(account);
+      const peerPanel = peer.locator('section').filter({ has: peer.getByRole('heading', { name: '离线使用', exact: true }) });
+      await peerPanel.getByLabel('当前密码', { exact: true }).fill(run.password);
+      await peerPanel.getByRole('button', { name: '解锁草稿', exact: true }).click();
+      const drafts = peerPanel.getByRole('listitem').filter({ hasText: /^草稿：/ });
+      await expect(drafts).toContainText('已解锁');
+      await context.setOffline(true);
+      const offline = () => peer.evaluate(async () => {
+        try { await fetch('/api/web/v1/meta', { cache: 'no-store' }); return false; }
+        catch { return true; }
+      });
+      assert.ok(await offline());
+      await expect(drafts).toContainText('已解锁');
+      const classPath = '/api/web/v1' + room;
+      await page.route(url => url.pathname === classPath, forward);
+      const [denied] = await Promise.all([
+        page.waitForResponse(result => new URL(result.url()).pathname === classPath && result.request().method() === 'GET'),
+        spa('/classrooms/' + doc.class_session_id + '/live'),
+      ]);
+      assert.ok([403, 404, 410].includes(denied.status()));
+      await expect(drafts).toContainText('未解锁');
+      await expect(peer.getByText(/内容访问权限有变化/)).toBeVisible();
+      assert.ok(await offline());
+      run.record({ peerDraftLockedWhileOffline: true, classDenial: denied.status() });
+    } finally { await peer.close(); }
     return { cachedBeforeDeletion: true, classSessionId: deletion.scope_id, deletionId: deletion.id,
       responseStatus: response.status(), errorCode: code, offlineCopyAfterRefusal: false,
       learningLockedByReconnect: true, onlineRefusalHidCopy: true, learningStillUnlocked: true };

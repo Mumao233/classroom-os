@@ -73,6 +73,69 @@ def test_recording_worker_is_independent_of_mail_and_release_policy(monkeypatch,
             assert worker.poll(mail, Event(), startup=True) is False
         jobs['cache-retention' if enabled else 'recording-expiry']()
         (queue.sweep_cache_keys if enabled else queue.expire_recordings).assert_called_once_with()
+        queue.reset_mock()
+        shared.deletion.ready = False
+        jobs['cache-retention' if enabled else 'recording-expiry']()
+        queue.expire_recordings.assert_called_once_with()
+        queue.sweep_cache_keys.assert_not_called()
+        for name in ('legacy', 'qa', 'review', 'portable/deletion'):
+            assert jobs[name]() is False
+        if enabled:
+            dispatcher = Mock()
+            monkeypatch.setattr(worker, 'CacheDigestDispatcher', dispatcher)
+            assert jobs['cache-digest']() is False
+            dispatcher.assert_not_called()
+
+
+@pytest.mark.parametrize('failure', ['ledger', 'before', 'during'])
+def test_closed_startup_expires_only_until_stopped(monkeypatch, tmp_path, failure):
+    from classroom_web.entrypoints import runtime_services, runtime_worker
+
+    ready, stop = tmp_path / 'ready', tmp_path / 'stop'
+    disposed = Event()
+    deletion = SimpleNamespace(ready=failure == 'during')
+
+    def start(config, stack):
+        stack.callback(disposed.set)
+        if failure == 'ledger':
+            raise runtime_services.DeletionAdmissionError('ledger')
+        return SimpleNamespace(deletion=deletion)
+
+    def close():
+        deletion.ready = False
+
+    monkeypatch.setattr(runtime_services, 'build_shared', start)
+    groups = Mock(return_value=[([('close', close)], 30)])
+    monkeypatch.setattr(runtime_worker, 'build_groups', groups)
+    queue = Mock()
+    monkeypatch.setattr(runtime_worker, 'PgDeletionQueue', Mock(return_value=queue))
+
+    def expire():
+        assert disposed.is_set() and not ready.exists()
+        if queue.expire_recordings.call_count == 2:
+            stop.touch()
+        return 100
+
+    queue.expire_recordings.side_effect = expire
+    config = SimpleNamespace(database={'deletion': 'restricted-worker'})
+    with pytest.raises(runtime_services.DeletionAdmissionError):
+        runtime_worker.run(config, stop_file=stop, ready_file=ready)
+    assert groups.call_count == int(failure == 'during')
+    assert not ready.exists() and queue.expire_recordings.call_count == 2
+    queue.sweep_cache_keys.assert_not_called()
+    queue.open_admission.assert_not_called()
+    queue.dispose.assert_called_once_with()
+
+
+def test_other_configuration_errors_do_not_start_expiry(monkeypatch):
+    from classroom_web.entrypoints import runtime_services, runtime_worker
+
+    monkeypatch.setattr(runtime_services, 'build_shared', Mock(side_effect=ConfigurationError('prices')))
+    queue = Mock()
+    monkeypatch.setattr(runtime_worker, 'PgDeletionQueue', queue)
+    with pytest.raises(ConfigurationError, match='prices'):
+        runtime_worker.run(object(), once=True)
+    queue.assert_not_called()
 
 
 def test_unconfigured_http_app_exposes_four_disabled_operations():

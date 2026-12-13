@@ -265,7 +265,7 @@ def test_catalog_and_classroom_routes_serve_the_deployed_configuration(runtime, 
     marker = 'INT3 ' + uuid4().hex
     with httpx.Client(base_url=runtime.origin, verify=tls, trust_env=False, timeout=15) as student:
         meta = student.get(PREFIX + '/meta').json()
-        assert meta['schema_revision'] == '0027_int7b_recording'
+        assert meta['schema_revision'] == '0028_draft_reminders'
         assert meta['minimum_client_build'] == runtime.minimum_client_build
         assert meta['features'] == dict(registration=True, asr=True, ai=True,
                                         persistent_recovery=history and runtime.features.capture,

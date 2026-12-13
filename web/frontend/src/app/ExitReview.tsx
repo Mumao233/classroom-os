@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState
 import { AuthError, type AuthClient } from '../api/auth-client';
 import { sha256 } from '../capture/ports';
 import { readExitInventory, type ExitInventory } from '../cache/exit-inventory';
+import { DATABASE_NAME, DATABASE_VERSION } from '../cache/indexed-db';
 import type { components } from '../generated/openapi';
 import { exportDraftText } from '../sync/historical-recovery';
 import type { OfflineSyncRuntime } from '../sync/runtime';
@@ -26,12 +27,22 @@ const same = (a: Check, b: Check) => a.drafts?.fingerprint === b.drafts?.fingerp
 const clear = ({ drafts, page, unsaved }: Check) => !!drafts && !drafts.current && !drafts.historical && !drafts.recordings
   && !!page && !page.edits && !page.audio.unsafe && page.elsewhere === false && !unsaved;
 
+async function inspectStorage(session: Session, enabled: boolean): Promise<ExitInventory | null> {
+  if (enabled) return readExitInventory(session.user.id, session.device_id);
+  // Disabling offline writes does not remove ciphertext from earlier builds.
+  const databases = await indexedDB.databases();
+  const cache = databases.find(db => db.name === DATABASE_NAME);
+  if (!cache) return empty;
+  if (cache.version !== DATABASE_VERSION) return null;
+  return readExitInventory(session.user.id, session.device_id, DATABASE_NAME, 'existing');
+}
+
 async function inspect(session: Session, runtime: OfflineSyncRuntime | null, enabled: boolean): Promise<Check> {
   let unsaved = false;
   if (enabled && runtime) {
     try { await runtime.awaitEditorDraftSaves(); } catch { unsaved = true; }
   }
-  const drafts = enabled ? await readExitInventory(session.user.id, session.device_id).catch(() => null) : empty;
+  const drafts = await inspectStorage(session, enabled).catch(() => null);
   const page = await readExitPage(session.session_id).catch(() => null);
   if (enabled && runtime?.hasUnsavedEditorDrafts()) unsaved = true;
   return { drafts, page, unsaved };
@@ -112,7 +123,7 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
   const audio = page?.audio;
   const unknown = !drafts || !page || page.elsewhere === null;
   const deleting = action === 'deleteAccount';
-  const unlocked = runtime?.snapshot().unlocked;
+  const unlocked = enabled && runtime?.snapshot().unlocked;
   const local = !!drafts?.current;
   const blocked = !!audio?.active || !!page?.elsewhere || unsaved;
   const memoryOnly = !!page?.edits || !!audio?.unsafe;
@@ -143,13 +154,14 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
       return;
     }
     const revocations = JSON.stringify(runtime.snapshot().revocations);
+    const window = runtime.authorizationWindow;
     const { items, withheld } = await exportDraftText(runtime);
     const after = await read();
     if (!current()) return;
     if (!same(check, after)) { show(after, '导出期间内容已变化，请重新检查。'); return; }
     const state = runtime.snapshot();
     const ids = new Set(items.map(item => item.id));
-    if (!state.unlocked || JSON.stringify(state.revocations) !== revocations || withheld || !items.length
+    if (!state.unlocked || runtime.authorizationWindow !== window || JSON.stringify(state.revocations) !== revocations || withheld || !items.length
       || ids.size !== drafts.currentDraftIds.length || drafts.currentDraftIds.some(id => !ids.has(id))) {
       setMessage('部分草稿已锁定、来源不可访问或尚未载入，无法完整导出。请重新解锁并核对。'); return;
     }
@@ -160,11 +172,11 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
   return <Dialog open onOpenChange={open => { if (!open && !busy) cancel(); }} title="离开前检查"
     description={`即将${labels[action]}。这里只检查本账号在这个浏览器中的内容，其他设备未检查。`}>
     {deleting && <p role="alert">注销将立即销毁本账号所有恢复密钥。即使已同步，注销后也无法再访问。需要留存的内容请先导出。</p>}
-    {unknown && <p role="alert">无法确认{!drafts ? '本地草稿' : ''}{!drafts && (!page || page.elsewhere === null) ? '和' : ''}{!page ? '页面编辑与录音状态' : page.elsewhere === null ? '其他标签页的状态' : ''}。请关闭占用存储的旧标签页后重试。继续可能丢失未保存的内容。</p>}
+    {unknown && <p role="alert">无法确认{!drafts ? '本地草稿与加密录音' : ''}{!drafts && (!page || page.elsewhere === null) ? '和' : ''}{!page ? '页面编辑与录音状态' : page.elsewhere === null ? '其他标签页的状态' : ''}。请关闭占用存储的旧标签页后重试。继续可能丢失未保存的内容。</p>}
     {unsaved && <p role="alert">合并稿尚未写入本地，退出可能丢失。请重新检查以重试保存。</p>}
     {drafts && local && <p>本次登录有 {drafts.current} 条未同步草稿。{unlocked ? '已解锁。' : '草稿已锁定。'}</p>}
-    {!!drafts?.historical && <p>上次登录还留下 {drafts.historical} 条草稿。要同步、导出或放弃这些内容，请取消操作，在“上次登录留下的内容”中单独验证。</p>}
-    {!!drafts?.recordings && <p>本浏览器还有 {drafts.recordings} 个加密录音片段未确认上传。请取消操作，在“待上传录音”里补传、导出或放弃。
+    {!!drafts?.historical && <p>上次登录还留下 {drafts.historical} 条草稿。{enabled && '要同步、导出或放弃这些内容，请取消操作，在“上次登录留下的内容”中单独验证。'}</p>}
+    {!!drafts?.recordings && <p>本浏览器还有 {drafts.recordings} 个加密录音片段未确认上传。{enabled && '请取消操作，在“待上传录音”里补传、导出或放弃。'}
       {deleting ? '注销后将永久无法解密。' : '退出会锁定录音。请在停止采集或租约失效后 7 天内登录此浏览器处理。'}</p>}
     {page?.elsewhere && <p role="alert">另一个标签页还有未保存的编辑或录音任务，请先回到该页处理。</p>}
     {!!page?.edits && <p role="alert">本页有 {page.edits} 份未保存的编辑。请取消操作，回到个人稿或提问框保存或复制内容。这些编辑只在本页内存中，不会随加密草稿同步、导出或恢复。</p>}
@@ -173,8 +185,9 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
     {clear(check) && <p>本次检查没有发现待处理内容。</p>}
     {message && <p role="status">{message}</p>}
     {!confirm && <>
-      {local && !runtime && <p>要解锁、同步或导出，请取消操作并前往工作区的“账号与安全”。</p>}
-      {local && runtime && <>
+      {!enabled && (!drafts || local || !!drafts.historical || !!drafts.recordings) && <p>本版本未开放离线恢复。如需保留内容，请先取消操作，在支持恢复的版本中处理。</p>}
+      {local && enabled && !runtime && <p>要解锁、同步或导出，请取消操作并前往工作区的“账号与安全”。</p>}
+      {local && enabled && runtime && <>
         {!unlocked && <div className={styles.form}>
           <Input label="解锁草稿用的当前密码" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} />
           {session.user.mfa_enabled && <Input label="解锁草稿用的验证码" autoComplete="one-time-code" value={code} onChange={e => setCode(e.target.value)} />}
@@ -205,8 +218,10 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
       </div>
     </>}
     {confirm && <>
-      <p role="alert">{confirm === 'unknown' ? '仍未查明是否有待处理内容。继续不会主动清除草稿。' :
+      <p role="alert">{confirm === 'unknown' && deleting ? '仍未查明是否有待处理内容。注销将销毁全部恢复密钥，未同步的加密草稿和录音将永久无法恢复。' :
+        confirm === 'unknown' ? '仍未查明是否有待处理内容。继续不会主动清除草稿。' :
         confirm === 'page' ? '加密草稿将保留在本浏览器中。' :
+        deleting && !!drafts?.recordings ? '注销将销毁全部恢复密钥，本账号的未同步草稿和录音将永久无法恢复。' :
         deleting && (local || !!drafts?.historical) ? '注销后会清除本账号在此浏览器中本次和过去登录的未同步草稿，无法找回。' :
         local && '继续后会清除本次登录的未同步草稿，无法找回。上次登录留下的草稿仍保留。'}
         {!!page?.edits && '本页未保存的编辑将丢失。'}{!!audio?.pending && '仅在内存中的未上传录音将丢失。'}

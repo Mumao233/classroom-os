@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 const prefix = '/api/web/v1';
 const submittedMessage = '草稿已解锁。离线保存的修改：1 条已提交。';
 
-async function readVersions(run) {
+export async function readVersions(run) {
   const path = `/review-documents/${run.doc.id}`;
   const [document, list] = await Promise.all([run.api(path), run.api(`${path}/revisions`)]);
   assert.equal(document.id, run.doc.id);
@@ -12,7 +12,7 @@ async function readVersions(run) {
   return { document, items: list.items };
 }
 
-function verifySingleWrite(before, after, body) {
+export function verifySingleWrite(before, after, body) {
   const oldIds = new Set(before.items.map(revision => revision.id));
   const newRows = after.items.filter(revision => !oldIds.has(revision.id));
   assert.equal(after.document.revision, before.document.revision + 1);

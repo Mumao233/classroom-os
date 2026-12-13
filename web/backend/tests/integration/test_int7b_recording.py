@@ -4,6 +4,7 @@ from datetime import timedelta
 import json
 from secrets import compare_digest, token_bytes
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -14,6 +15,7 @@ import sqlalchemy as sa
 from classroom_web.application.cache_keys import CacheKeyService
 from classroom_web.application.capture import CaptureRecordingAuthorizer
 from classroom_web.domain.auth import AuthRejected, BrowserContext
+from classroom_web.entrypoints import runtime_services, runtime_worker
 from classroom_web.entrypoints.http import create_app
 from classroom_web.infrastructure.cache_key_crypto import CacheKeyCrypto
 from classroom_web.infrastructure.cache_key_repository import PgCacheKeyRepository
@@ -270,6 +272,22 @@ def test_expired_lease_bounds_unlock_grants_and_notices_even_without_logout(reco
     assert history(m)['items'] == []
 
 
+@pytest.mark.parametrize('hours', [167, 168])
+def test_reported_empty_recording_still_suppresses_notices_without_delaying_expiry(recording, hours):
+    m = recording
+    lease = acquire(m, persistent_recovery=True)
+    key = issue(m, lease)
+    report = dict(device_id=m.session['device_id'], key_id=key['key_id'], pending_items=0)
+    assert post(m.a, '/me/cache-pending', report, m.session['csrf_token']).status_code == 200
+    ended = expire_lease(m, lease, timedelta(hours=hours))
+    drain(m)
+    row = one(m, 'SELECT * FROM cache_keys WHERE id=:id', id=key['key_id'])
+    assert row['destroy_at'] == ended + timedelta(hours=168)
+    assert (row['wrapped_dek'] is None) == (row['destroyed_at'] is not None) == (hours == 168)
+    assert row['reported_pending'] == 0 and row['last_reminder_day'] is None
+    assert one(m, 'SELECT count(*) AS n FROM notifications WHERE object_id=:id', id=key['key_id'])['n'] == 0
+
+
 def test_cloud_cutoff_preserves_local_export_but_never_upload_or_deleted_audio(recording):
     m = recording
     with m.pg.admin.begin() as c:
@@ -322,6 +340,47 @@ def test_seven_days_blocks_unwrap_and_upload_before_worker_erases_envelope(recor
     row = one(m, 'SELECT * FROM cache_keys WHERE id=:id', id=key['key_id'])
     assert row['wrapped_dek'] is None and row['destroyed_at'] is not None
     assert row['superseded_at'] is None and row['destroy_at'] == ended + timedelta(hours=168)
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_closed_worker_start_expires_only_due_recordings(recording, enabled, monkeypatch, tmp_path):
+    m = recording
+    recent = acquire(m, persistent_recovery=True)
+    live_id = issue(m, recent)['key_id']
+    live_deadline = stop(m, recent) + timedelta(hours=168)
+    lease = acquire(m, persistent_recovery=True)
+    due_id = issue(m, lease)['key_id']
+    ended = expire_lease(m, lease, timedelta(hours=168))
+    with m.pg.admin.begin() as c:
+        c.execute(sa.text("UPDATE identity_control.cache_policy SET history_enabled=:enabled"), dict(enabled=enabled))
+
+    # Only the ledger startup error is injected. Admission and the restricted
+    # worker login, expiry query and committed envelopes are real PostgreSQL.
+    def unavailable(config, stack):
+        raise runtime_services.DeletionAdmissionError('ledger verification failed')
+
+    monkeypatch.setattr(runtime_services, 'build_shared', unavailable)
+    config = SimpleNamespace(database={'deletion': m.deploy.worker_url},
+                             features=SimpleNamespace(cache_recovery=enabled))
+    ready = tmp_path / 'worker-ready'
+    m.deploy.queue.close_admission()
+    try:
+        assert not m.deletion.ready
+        with pytest.raises(runtime_services.DeletionAdmissionError, match='ledger verification failed'):
+            runtime_worker.run(config, once=True, ready_file=ready)
+        assert not ready.exists() and m.deploy.queue.admission() is None
+        query = 'SELECT wrapped_dek IS NULL AS erased, destroyed_at, destroy_at FROM cache_keys WHERE id=:id'
+        due = one(m, query, id=due_id)
+        assert due['erased'] and due['destroyed_at'] is not None
+        assert due['destroy_at'] == ended + timedelta(hours=168)
+        assert one(m, query, id=live_id) == dict(erased=False, destroyed_at=None, destroy_at=live_deadline)
+        assert one(m, 'SELECT count(*) AS n FROM notifications WHERE object_id IN (:due,:live)',
+                   due=due_id, live=live_id)['n'] == 0
+        assert one(m, 'SELECT count(*) AS n FROM identity_control.cache_recovery_mail WHERE owner_id=:owner',
+                   owner=m.uid)['n'] == 0
+    finally:
+        m.deletion.reconcile()
+        assert m.deletion.ready
 
 
 @pytest.mark.parametrize('scope', ['audio', 'class_session'])

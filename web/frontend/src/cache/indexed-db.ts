@@ -23,11 +23,13 @@ export function deleteCacheRecord(tx: IDBTransaction, id: IDBValidKey) {
 }
 
 /** v4 fences older readers that ignore pending deletions, v5 those that ignore moved classrooms. Only the v3 metadata backfill writes records. */
-export function openCacheDatabase(name = DATABASE_NAME): Promise<IDBDatabase> {
+export function openCacheDatabase(name = DATABASE_NAME, schema: 'upgrade' | 'existing' = 'upgrade'): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(name, DATABASE_VERSION);
     let abandoned = false;
     request.onupgradeneeded = event => {
+      // A database can disappear or be replaced between databases() and open().
+      if (schema === 'existing') { request.transaction!.abort(); return; }
       const db = request.result;
       for (const store of STORES) {
         if (!db.objectStoreNames.contains(store)) db.createObjectStore(store, { keyPath: 'id' });
@@ -110,8 +112,9 @@ export async function cacheTransaction<T>(
   name: string, mode: IDBTransactionMode,
   run: (tx: IDBTransaction, result: (value: T) => void, fail: (error: CacheError) => void) => void,
   track?: (tx: IDBTransaction) => (() => void),
+  schema: 'upgrade' | 'existing' = 'upgrade',
 ): Promise<T> {
-  const db = await openCacheDatabase(name);
+  const db = await openCacheDatabase(name, schema);
   try {
     return await new Promise<T>((resolve, reject) => {
       const tx = db.transaction([...STORES], mode);
