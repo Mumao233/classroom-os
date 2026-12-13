@@ -48,7 +48,7 @@ def recipient(der):
 
 
 def exclusive(path):
-    return path.open('xb', opener=lambda name, flags: os.open(name, flags, 0o600))
+    return open(path, 'xb', opener=lambda name, flags: os.open(name, flags, 0o600))
 
 
 def sync_directory(path):
