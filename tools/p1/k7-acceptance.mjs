@@ -1,0 +1,144 @@
+// Guest-only INT-3 acceptance script. Needs the standard synthetic, freshly
+// provisioned instance. No live service, user data or microphone is used.
+import { createHash } from 'node:crypto';
+import { readFile, writeFile, cp, mkdtemp, copyFile, realpath } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, '../..');
+const work = join(root, 'work/int3');
+const modules = process.env.INT3_NODE_MODULES, evidence = process.env.INT3_EVIDENCE_DIR;
+const job = process.env.INT3_JOB_ID;
+const sameLocation = async (p, expected) =>
+  !!p && (await realpath(p)).toLowerCase() === (await realpath(expected)).toLowerCase();
+if (process.platform !== 'win32' || process.env.VITE_CAPTURE_SOURCE !== 'synthetic' ||
+    !/^int3-\d{8}T\d{6}Z-[a-f0-9]{8}$/.test(job) ||
+    !/^https:\/\/127\.0\.0\.1:\d+$/.test(process.env.INT3_ORIGIN) ||
+    !await sameLocation(modules, join(work, 'node_modules')) ||
+    !await sameLocation(evidence, join(root, 'outputs/int3', job)) ||
+    !await sameLocation(process.env.INT3_ACCOUNTS_FILE, join(work, 'guest/accounts.json'))) {
+  throw new Error('INT-3 synthetic guest required');
+}
+const { acceptance, accounts, check, login, origin, person, step, visit } = await import('../int4/stack.mjs');
+
+async function buildCases() {
+  const { build } = await import(pathToFileURL(join(modules, 'vite/dist/node/index.js')).href);
+  const dir = await mkdtemp(join(work, 'k7-'));
+  // Build in an owned subdirectory so resolution uses INT-3's existing dependency copy.
+  await cp(join(root, 'web/frontend/src'), join(dir, 'src'), { recursive: true });
+  await copyFile(join(root, 'web/frontend/tsconfig.json'), join(dir, 'tsconfig.json'));
+  await copyFile(join(here, 'k7-ledger.mjs'), join(dir, 'entry.mjs'));
+  const builds = await build({ configFile: false, root: dir, mode: 'production', envFile: false,
+    logLevel: 'error', publicDir: false, cacheDir: join(dir, '.vite'),
+    define: { 'process.env.NODE_ENV': JSON.stringify('production') },
+    build: { write: false, minify: false,
+      lib: { entry: join(dir, 'entry.mjs'), formats: ['iife'], name: 'K7', fileName: 'k7' } },
+  });
+  const modulesOut = [builds].flat().flatMap(b => b.output).filter(o => o.type === 'chunk');
+  check(modulesOut.length === 1, 'one isolated case bundle required');
+  return modulesOut[0].code;
+}
+
+async function formalTranscript(page) {
+  // INT-6's simulated provider finalizes a sentence on pause. This uses only the
+  // speech component; neither a question nor a summary request is submitted.
+  const timeout = { timeout: 60000 };
+  await visit(page, '/classrooms?course=' + accounts.course_id, '课堂');
+  await page.getByLabel('课堂标题', { exact: true }).fill('K7 合成课堂 ' + Date.now().toString(36));
+  await page.getByRole('button', { name: '创建并进入准备', exact: true }).click();
+  await page.waitForURL(/\/classrooms\/[0-9a-f-]{36}\/live/);
+  const id = new URL(page.url()).pathname.split('/')[2];
+  await page.getByTestId('capture-consents').waitFor();
+  await page.getByLabel(/我已了解以上用途/).check();
+  await page.getByRole('button', { name: '开始采集', exact: true }).click();
+  const timeline = page.getByTestId('transcript-timeline');
+  await timeline.locator('li[data-status="partial"]').first().waitFor(timeout);
+  await page.waitForTimeout(5000); // Same input duration as INT-6.
+  await page.getByRole('button', { name: '暂停', exact: true }).click();
+  await timeline.locator('li[data-status="final"]').filter({ hasText: '合成课堂字幕。' }).first().waitFor(timeout);
+  await page.getByRole('button', { name: '结束课堂', exact: true }).click();
+  await page.waitForURL(/\/processing$/);
+  await page.getByTestId('leave-safe').waitFor(timeout);
+  await page.waitForFunction(async room => {
+    const response = await fetch('/api/web/v1/class-sessions/' + room, { cache: 'no-store' });
+    return response.ok && (await response.json()).flows.asr === 'succeeded';
+  }, id, { ...timeout, polling: 1000 });
+  return id;
+}
+
+const details = {};
+const environment = { capture: 'synthetic' };
+const names = ['archiveRace', 'postPreviewBulk', 'postPreviewSingle', 'moveChain',
+  'cancelledRead', 'forbidden', 'transcriptEvidence'];
+await acceptance('K7', async () => {
+  step('bundle');
+  const source = await buildCases();
+  environment.bundleSha256 = createHash('sha256').update(source).digest('hex');
+  step('student');
+  const page = await person('k7');
+  environment.chromium = page.context().browser().version();
+  await login(page, accounts.student);
+  for (const name of names) {
+    step(name);
+    let forbiddenProbes = 0;
+    let phase = 'transcript-fixture';
+    const detail = /^\/api\/web\/v1\/class-sessions\/[0-9a-f-]{36}$/;
+    const allowedFailure = (url, status) => {
+      if (url.origin !== origin) return false;
+      if (detail.test(url.pathname)) {
+        return (name === 'forbidden' && status === 403) ||
+          (['archiveRace', 'cancelledRead', 'moveChain', 'transcriptEvidence'].includes(name) && [404, 410].includes(status));
+      }
+      if (/^\/api\/web\/v1\/courses\/[0-9a-f-]{36}\/delete$/.test(url.pathname)) {
+        return ['postPreviewBulk', 'moveChain'].includes(name) && status === 503;
+      }
+      return /^\/api\/web\/v1\/semesters\/[0-9a-f-]{36}\/delete$/.test(url.pathname) &&
+        ['archiveRace', 'postPreviewBulk', 'postPreviewSingle'].includes(name) && [409, 422].includes(status);
+    };
+    const target = url => url.origin === origin && detail.test(url.pathname);
+    const refuseOrigin = async route => {
+      // Only the loopback class-detail read has its Origin changed. Do not
+      // redirect, fulfill or alter the response. An actual 403 is mandatory.
+      const req = route.request();
+      if (req.method() !== 'GET') return route.fallback();
+      forbiddenProbes++;
+      return route.continue({ headers: { ...req.headers(), origin: 'https://127.0.0.1:1' } });
+    };
+    try {
+      let lesson;
+      if (name === 'transcriptEvidence') lesson = await formalTranscript(page);
+      // Isolate the ledger from application polling, event invalidations and old
+      // UI queries while retaining the browser's actual same-origin login.
+      phase = 'isolate';
+      const meta = await page.goto(origin + '/api/web/v1/meta');
+      check(meta.status() === 200, 'meta');
+      page.expected = allowedFailure;
+      if (name === 'forbidden') await page.route(target, refuseOrigin);
+      phase = 'bundle-load';
+      await page.evaluate(source + '\n;globalThis.k7Verify = K7.verify;void 0;');
+      phase = 'browser-execution';
+      details[name] = await page.evaluate(([kind, id]) => globalThis.k7Verify(kind, id), [name, lesson]);
+      if (name === 'forbidden') {
+        phase = 'forbidden-probe-count';
+        details[name].facts.probes = forbiddenProbes;
+        check(forbiddenProbes === 1, 'only one classroom origin probe expected');
+      }
+    } catch {
+      details[name] = { outcome: 'error', facts: { stage: phase } };
+    } finally {
+      if (name === 'forbidden') await page.unroute(target, refuseOrigin);
+      page.expected = undefined;
+    }
+  }
+  step('results');
+  check(names.every(name => details[name]?.outcome === 'passed'), 'K7 has failed, blocked or incomplete cases');
+});
+
+// The standard INT-3 evidence ZIP already includes acceptance.json. Keep the
+// original status/errors and add per-case facts without exception text or bodies.
+const reportPath = join(evidence, 'acceptance.json');
+const report = JSON.parse(await readFile(reportPath, 'utf8'));
+report.cases = details;
+report.environment = environment;
+await writeFile(reportPath, JSON.stringify(report, null, 2) + '\n');
