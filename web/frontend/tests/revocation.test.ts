@@ -644,7 +644,7 @@ describe('round-2 review regressions', () => {
 });
 
 describe('merged-review regressions (round 3)', () => {
-  const receipt = (scope: 'course' | 'semester', id: string) => ({ id: 'del-1', revision: 1, created_at: '2026-11-20T00:00:00Z', updated_at: '2026-11-20T00:00:00Z', scope_type: scope, scope_id: id, state: 'access_revoked', access_revoked_at: '2026-11-20T00:00:00Z', physical_completed_at: null, failure_code: null, moved_class_session_ids: [] });
+  const receipt = (scope: 'course' | 'semester', id: string, moved: string[] = []) => ({ id: 'del-1', revision: 1, created_at: '2026-11-20T00:00:00Z', updated_at: '2026-11-20T00:00:00Z', scope_type: scope, scope_id: id, state: 'access_revoked', access_revoked_at: '2026-11-20T00:00:00Z', physical_completed_at: null, failure_code: null, moved_class_session_ids: moved });
   function listed(lists: { classes?: Record<string, Array<{ id: string; course_id: string }>>; courses?: Record<string, Array<{ id: string; semester_id: string }>>; fail?: boolean | ApiClientError; details?: Record<string, unknown> }, bound: string | null = null) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     const revoked: string[] = [];
@@ -746,7 +746,7 @@ describe('merged-review regressions (round 3)', () => {
   it.each([[{}], [{ fail: true }]] as const)('INT-2 B · a confirmed cascade revokes the moved-out classrooms its receipt names (%j)', async lists => {
     const { client, ledger, revoked, api } = listed({ ...lists }, C7);
     // INT fix A2: the receipt's accepted list decides, not the preview's.
-    api.deleteCourse.mockImplementation((id: string) => Promise.resolve({ ...receipt('course', id), moved_class_session_ids: [C7] }));
+    api.deleteCourse.mockImplementation((id: string) => Promise.resolve(receipt('course', id, [C7])));
     moveOut(client);
     await submitScopeDeletion(api as never, ledger, { kind: 'course', id: 'kA', mode: 'cascade', destination: '', revision: 1, token: 't', moved: [C7] });
     expect(ledger.isClassRevoked(C7)).toBe(true);
@@ -924,5 +924,109 @@ describe('merged-review regressions (round 3)', () => {
     await remove('course', 'kA');
     expect((client.getQueryData(key('class-sessions', null)) as { items: Array<{ id: string; course_id: string }> }).items).toEqual([expect.objectContaining({ id: 'c1', course_id: 'kB' }), expect.objectContaining({ id: 'c2', course_id: 'kC' })]);
     expect(ids(client, 'class-sessions', 'kA')).toEqual([]);
+  });
+
+  it('K7 · a semester listing missed an archived course known only through classroom details', async () => {
+    const { client, ledger, api, remove } = listed({ details: {
+      k1: { id: 'k1', semester_id: 's1' },
+      c1: { id: 'c1', course_id: 'k1' }, c2: { id: 'c2', course_id: 'k1' },
+    } });
+    const course = vi.spyOn(api, 'course');
+    for (const id of ['c1', 'c2']) client.setQueryData(key('class-session', id), { id, course_id: 'k1' });
+    await remove('semester', 's1');
+    expect(course).toHaveBeenCalledTimes(1);
+    // The listing and fresh parent disagree. Hide both but do not fabricate deletion receipts.
+    for (const id of ['c1', 'c2']) {
+      expect(client.getQueryData(key('class-session', id))).toBeUndefined();
+      expect(ledger.isClassRevoked(id)).toBe(false);
+    }
+  });
+  it('K7 · a verified outside parent preserves the missing classroom while a missing parent fails closed', async () => {
+    const { client, revoked, suspended, remove } = listed({ details: {
+      k1: { id: 'k1', semester_id: 's2' }, c1: { id: 'c1', course_id: 'k1' },
+      k2: { id: 'other', semester_id: 's2' }, c2: { id: 'c2', course_id: 'k2' },
+    } }, 'c2');
+    client.setQueryData(key('class-session', 'c1'), { id: 'c1', course_id: 'k1' });
+    client.setQueryData(key('class-session', 'c2'), { id: 'c2', course_id: 'k2' });
+    await remove('semester', 's1');
+    expect(client.getQueryData(key('class-session', 'c1'))).toMatchObject({ course_id: 'k1' });
+    expect(client.getQueryData(key('class-session', 'c2'))).toBeUndefined();
+    expect(client.getQueryData(key('course', 'k2'))).toBeUndefined();
+    expect(suspended).toEqual(['c2']);
+    expect(revoked).toEqual([]);
+  });
+  it.each(['course', 'semester'] as const)('K7 · follow both confirmed %s moves to recheck a missing child', async kind => {
+    const { client, ledger, remove, revoked, api } = listed({ details: { c1: httpError(404, 'NOT_FOUND') } });
+    const read = vi.spyOn(api, 'classSession');
+    const course = kind === 'course' ? 'old' : 'k1';
+    if (kind === 'semester') client.setQueryData(key('course', course), { id: course, semester_id: 'old' });
+    client.setQueryData(key('class-session', 'c1'), { id: 'c1', course_id: course });
+    ledger.applyScopeReceipt({ kind, id: 'old', mode: 'move_children', destination: 'middle' });
+    ledger.applyScopeReceipt({ kind, id: 'middle', mode: 'move_children', destination: 'last' });
+    expect(ledger.isClassRevoked('c1')).toBe(false);
+    await remove(kind, 'last');
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(client.getQueryData(key('class-session', 'c1'))).toBeUndefined();
+    expect(revoked).toEqual(['c1']);
+  });
+  it.each([true, false])('K7 · cancelling a competing precheck must not verify the reverted cache (listing failed: %s)', async fail => {
+    const { client, ledger, suspended, revoked, api } = listed({ fail }, 'c1');
+    const first = deferred<void>(), next = deferred<void>();
+    const pending = deferred<{ id: string; course_id: string }>();
+    vi.spyOn(api, 'classSession')
+      .mockImplementationOnce(() => { first.resolve(); return pending.promise; })
+      .mockImplementationOnce(() => { next.resolve(); return pending.promise; });
+    client.setQueryData(key('class-session', 'c1'), { id: 'c1', course_id: 'old' });
+    const scope = { kind: 'course', id: 'k1', mode: 'cascade' } as const;
+    const preparing = ledger.prepareScopeDeletion(scope);
+    await first.promise;
+    const other = ledger.prepareScopeDeletion({ ...scope, id: 'k2' });
+    await next.promise;
+    const prepared = await preparing;
+    expect(prepared.verified ?? []).not.toContain('c1');
+    ledger.applyScopeReceipt(scope, prepared);
+    expect(suspended).toEqual(['c1']);
+    expect(revoked).toEqual([]);
+    expect(client.getQueryData(key('class-session', 'c1'))).toBeUndefined();
+    pending.resolve({ id: 'c1', course_id: 'k1' });
+    await other;
+    expect(client.getQueryData(key('class-session', 'c1'))).toBeUndefined();
+  });
+  it.each([true, false])('K7 · an unseen bound classroom refused with 403 is suspended, not tombstoned (listing failed: %s)', async fail => {
+    const { revoked, suspended, remove } = listed({ fail, details: { c1: httpError(403, 'FORBIDDEN') } }, 'c1');
+    await remove('course', 'k1');
+    expect(suspended).toEqual(['c1']);
+    expect(revoked).toEqual([]);
+    const demo = listed({ fail, details: { c1: httpError(404, 'NOT_FOUND') } }, 'c1');
+    await demo.remove('course', 'k1');
+    expect(demo.suspended).toEqual([]);
+    expect(demo.revoked).toEqual([]);
+  });
+  it.each([{ id: 'other', course_id: 'k2' }, { id: 'c1' }])('K7 · an invalid detail cannot place a classroom outside the cascade (%j)', async detail => {
+    const { client, revoked, suspended, remove } = listed({ details: { c1: detail } }, 'c1');
+    client.setQueryData(key('class-session', 'c1'), { id: 'c1', course_id: 'k1' });
+    await remove('course', 'k1');
+    expect(client.getQueryData(key('class-session', 'c1'))).toBeUndefined();
+    expect(suspended).toEqual(['c1']);
+    expect(revoked).toEqual([]);
+  });
+  it.each([
+    ['transcript', { versions: [{ class_session_id: 'c1' }], segments: [] }],
+    ['transcript', { versions: [], segments: [{ class_session_id: 'c1' }] }],
+    ['class-segments', [{ class_session_id: 'c1' }]],
+  ] as const)('K7 · a first denial after serving only %s (%j) revokes that projection', async (kind, data) => {
+    const { client, ledger, revoked } = setup();
+    await fetchInto(client, [kind, 'c1'], () => Promise.resolve(data));
+    await fetchInto(client, ['class-session', 'c1'], () => Promise.reject(httpError(410, 'GONE')));
+    expect(ledger.isClassRevoked('c1')).toBe(true);
+    expect(revoked).toEqual(['c1']);
+    expect(client.getQueryData(key(kind, 'c1'))).toBeUndefined();
+  });
+  it('K7 · an empty transcript contains no proof that a demo classroom is registered', async () => {
+    const { client, revoked } = setup();
+    await fetchInto(client, ['transcript', 'demo'], () => Promise.resolve({ versions: [], segments: [] }));
+    await fetchInto(client, ['class-segments', 'demo'], () => Promise.resolve([]));
+    await fetchInto(client, ['class-session', 'demo'], () => Promise.reject(httpError(404, 'NOT_FOUND')));
+    expect(revoked).toEqual([]);
   });
 });

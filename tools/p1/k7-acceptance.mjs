@@ -82,6 +82,7 @@ await acceptance('K7', async () => {
   for (const name of names) {
     step(name);
     let forbiddenProbes = 0;
+    let guardStatus;
     let phase = 'transcript-fixture';
     const detail = /^\/api\/web\/v1\/class-sessions\/[0-9a-f-]{36}$/;
     const allowedFailure = (url, status) => {
@@ -98,12 +99,17 @@ await acceptance('K7', async () => {
     };
     const target = url => url.origin === origin && detail.test(url.pathname);
     const refuseOrigin = async route => {
-      // Only the loopback class-detail read has its Origin changed. Do not
-      // redirect, fulfill or alter the response. An actual 403 is mandatory.
+      // Chromium can discard overrides of its own Origin header. Fetch this
+      // one GET via Playwright's request context and relay the real guard
+      // response untouched. Never follow a redirect or supply a synthetic 403.
       const req = route.request();
       if (req.method() !== 'GET') return route.fallback();
       forbiddenProbes++;
-      return route.continue({ headers: { ...req.headers(), origin: 'https://127.0.0.1:1' } });
+      const response = await route.fetch({
+        headers: { ...req.headers(), origin: 'https://127.0.0.1:1' }, maxRedirects: 0,
+      });
+      guardStatus = response.status();
+      return route.fulfill({ response });
     };
     try {
       let lesson;
@@ -122,10 +128,12 @@ await acceptance('K7', async () => {
       if (name === 'forbidden') {
         phase = 'forbidden-probe-count';
         details[name].facts.probes = forbiddenProbes;
+        details[name].facts.guardStatus = guardStatus;
         check(forbiddenProbes === 1, 'only one classroom origin probe expected');
+        check(guardStatus === 403, 'classroom origin guard did not refuse the request');
       }
     } catch {
-      details[name] = { outcome: 'error', facts: { stage: phase } };
+      details[name] = { outcome: 'error', facts: { stage: phase, guardStatus } };
     } finally {
       if (name === 'forbidden') await page.unroute(target, refuseOrigin);
       page.expected = undefined;
