@@ -188,14 +188,23 @@ async function ownerLogin(state: ReturnType<typeof server>, one: Session, expect
     state.current = wrongDevice ? { ...next, device_id: crypto.randomUUID() } : next;
     return authenticated(next);
   };
+  // The heading can appear before the preceding command has finished clearing
+  // the old form. Only enter credentials once its submit control is ready.
+  const logins = () => state.calls.filter(c => c.method === 'POST' && c.path === '/auth/login').length;
+  const before = logins();
+  const submit = await screen.findByRole('button', { name: '继续', exact: true });
   type('邮箱', one.user.email); type('密码', 'synthetic-password');
-  fireEvent.click(screen.getByRole('button', { name: '继续' }));
+  expect((screen.getByLabelText('密码', { exact: true }) as HTMLInputElement).value.length).toBe('synthetic-password'.length);
+  await act(async () => { fireEvent.click(submit); });
+  expect(logins()).toBe(before + 1);
   await screen.findByRole('heading', { name: '验证登录' });
   expect(document.body.textContent).not.toContain(expected);
   expect(screen.getByRole('heading', { name: '恢复码已暂时隐藏' })).toBeDefined();
+  const verify = await screen.findByRole('button', { name: '验证', exact: true });
   type('验证器验证码', '234567');
-  fireEvent.click(screen.getByRole('button', { name: '验证' }));
+  await act(async () => { fireEvent.click(verify); });
   await screen.findByRole('heading', { name: one.user.nickname });
+  expect(logins()).toBe(before + 1);
   if (!wrongDevice) await screen.findByText(expected);
   else {
     expect(document.body.textContent).not.toContain(expected);
