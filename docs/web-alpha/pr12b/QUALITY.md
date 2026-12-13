@@ -65,6 +65,12 @@ python -I -B -X utf8 tools/pr12b/quality.py review $campaign --candidate $candid
 
 ### 真机、故障与人工复核
 
+林珈诚决定自行组织小组后续实测跨设备兼容性。保留下列平台和能力清单，逐项附上已有的结果和证据。未测覆盖统一标为「待小组实测」，不计为通过，不再作为 PR-12b、PR-12c 合并或上线的前置条件。实际失败保留原件，涉及安全、保存丢失、隐私和费用的发现仍按原规则阻断。未经验证的能力不列入支持承诺。
+
+目标版本 `stable_majors` 用于列清单，`browser_version_review` 核对实际运行版本及目标依据，不要求每种设备都已有结果。无实测的组合不伪造设备行。原件、设备标识、时间和证据摘要照常校验。三轮长时采集仍须逐轮关联已获准的实体设备、麦克风、HTTPS、权限、格式、上传与回放记录，并验证恢复、采样和持久化完整性。允许在同一设备分时采集。布局、无障碍、故障复核、质量、费用和签署要求不变。
+
+`report.json` 和 `threshold-review.json` 将覆盖缺项保存在 `compatibility.pending`，列出平台、版本及缺少的能力。`physical_test` 表示尚无该目标的真机记录。此清单独立于阻塞项 `issues` 和质量阈值，`report.md` 单列跟进项。保留已封存报告及原始摘要，旧候选用原版本核对，不修改历史成绩。后补的实测证据另行关联原候选、版本和日期，不能覆盖原始观测。
+
 - `accounts` 记录 2 至 3 个获准内部账号的数量。`devices` 按硬件与浏览器版本逐项填写 `id`、`hardware`、`os_build`、`platform`、`version`、`physical`、`checked_at`、`proof`、`checked`、`capabilities`。版本需要带点的实际版本号。分别检查安全连接、权限、格式、上传回放、IndexedDB、主题和无障碍。记录已验证范围与限制，发现失败的能力不能列为支持。
 - 一级验证 Windows Chrome、Windows Edge 和 macOS Chrome 的课堂、同步和复习。macOS Safari 验证权限与录音格式，桌面 Firefox 验证课程与笔记。iPadOS Safari、iOS Safari、Android Chrome 分列阅读、管理、复习和前台录音能力。不能用浏览器模拟代替真机，不据此承诺后台或锁屏连续录音、内置浏览器正式支持。
 - `layouts`、`faults`、`reviews` 为逐项原件摘要映射。键名见 [校验脚本](../../../tools/pr12b/quality.py) 中的 `LAYOUT`、`FAULTS` 和 `report`。缺项留空映射或省去对应键。只把审查确认的项目列入，失败记录单独留存，不凭摘要补签。
