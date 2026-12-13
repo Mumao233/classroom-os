@@ -9,11 +9,12 @@ const { chromium } = await import(pathToFileURL(path.join(process.env.INT3_NODE_
 const cert = new X509Certificate(await readFile(process.argv[2]));
 const pin = createHash('sha256').update(cert.publicKey.export({ format: 'der', type: 'spki' })).digest('base64');
 const { student } = JSON.parse(await readFile(process.env.INT3_ACCOUNTS_FILE, 'utf8'));
-let browser, stage = 'launch', passed = false;
+let browser, version, stage = 'launch', passed = false;
 try {
   browser = await chromium.launch({ headless: true, args: [
     '--disable-background-networking', '--disable-sync', '--no-first-run', '--ignore-certificate-errors-spki-list=' + pin,
   ] });
+  version = browser.version();
   const context = await browser.newContext({ serviceWorkers: 'block', acceptDownloads: false });
   await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   const page = await context.newPage();
@@ -44,5 +45,5 @@ try {
   process.exitCode = 1;
 } finally {
   await browser?.close();
-  await writeFile(path.join(process.env.INT3_EVIDENCE_DIR, 'browser.json'), JSON.stringify({ passed, stage }) + '\n');
+  await writeFile(path.join(process.env.INT3_EVIDENCE_DIR, 'browser.json'), JSON.stringify({ passed, stage, chromium: version, node: process.versions.node }) + '\n');
 }

@@ -362,7 +362,13 @@ def run_guest(action, acceptance):
             if acceptance:
                 tools = {'.mjs':[os.environ['INT3_NODE']],'.js':[os.environ['INT3_NODE']],
                          '.py':[sys.executable,'-B'],'.ps1':['powershell.exe','-NoProfile','-File']}
+                drill = acceptance.resolve() == ROOT/'tools/pr12c/drill.py'
+                if drill:
+                    call('pr12c-policy', [sys.executable,'-B',ROOT/'tools/pr12c/test_packet.py'])
                 call('provided-acceptance', [*tools[acceptance.suffix.lower()],acceptance], timeout=2400)
+                if drill:
+                    restart()
+                    call('pr12c-after-restart', [sys.executable,'-B',acceptance,'--after-restart'])
             alive()
         else:
             while not STOP.exists():
