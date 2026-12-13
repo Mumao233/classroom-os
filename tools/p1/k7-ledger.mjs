@@ -1,9 +1,9 @@
 // Loaded only inside an isolated INT-3 browser page. The runner builds this beside an
 // exact source copy in guest scratch. Production code contains no test hooks or test data.
 import { QueryClient } from '@tanstack/react-query';
-import { ApiClientError, createApiClient } from './src/api/client';
-import { readTranscript } from './src/features/classroom';
-import { createRevocationLedger, submitScopeDeletion } from './src/features/revocation';
+import { ApiClientError, createApiClient } from '../api/client';
+import { readTranscript } from './classroom';
+import { createRevocationLedger, isAuthoritativeDenial, submitScopeDeletion } from './revocation';
 
 const root = '/api/web/v1';
 const must = (condition, stage) => {
@@ -332,7 +332,11 @@ async function transcriptEvidence({ api, shell, deleteRoom }, id) {
   await deleteRoom(id);
   const facts = { aggregateSegments: a.segments.length, arraySegments: b.length };
   for (const [name, key, s] of [['aggregate', 'transcript', aggregate], ['array', 'class-segments', segments]]) {
-    must(await gone(() => s.detail(id)), 'denied-after-removal');
+    let denied;
+    try { await s.detail(id); } catch (err) { denied = err; }
+    must(refused(denied), 'denied-after-removal');
+    must(isAuthoritativeDenial(denied), 'shared-denial-class');
+    facts[name + 'Status'] = denied.status;
     facts[name + 'Revoked'] = s.ledger.isClassRevoked(id);
     facts[name + 'Retained'] = s.cached(key, id);
   }

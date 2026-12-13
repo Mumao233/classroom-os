@@ -57,6 +57,7 @@ async function install(target = page) {
       get allowsSyncRecords() { return true; }
     }
     window.NativeTrustedCache = NativeTrustedCache;
+    window.NativeSyncCache = NativeCache;
     class Transport {
       constructor(options = {}) {
         this.receipts = new Map(options.receipts ?? []); this.conflicts = new Map(options.conflicts ?? []); this.conflictByOp = new Map(); this.pushes = []; this.resolutions = []; this.mode = 'apply'; this.pages = [];
@@ -1532,7 +1533,9 @@ try {
           await cache.put({ ...learningReference(), generation: i + 1, verifiedAt: Date.now() },
             new TextEncoder().encode('REPLACEABLE ' + i));
         }
-        const other = new NativeTrustedCache({ enabled: true, databaseName: name + '-seed' });
+        // A learning reference includes its sync document type and revision.
+        // The other device writes it through the same sync-capable adapter.
+        const other = new NativeSyncCache({ enabled: true, databaseName: name + '-seed' });
         other.bind({ ...identity, deviceId: crypto.randomUUID() });
         await other.unlockScope('learning');
         await other.put({ ...learningReference(), verifiedAt: Date.now() }, new TextEncoder().encode('OTHER DEVICE'));

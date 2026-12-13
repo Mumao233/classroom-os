@@ -23,20 +23,32 @@ if (process.platform !== 'win32' || process.env.VITE_CAPTURE_SOURCE !== 'synthet
 const { acceptance, accounts, check, login, origin, person, step, visit } = await import('../int4/stack.mjs');
 
 async function buildCases() {
-  const { build } = await import(pathToFileURL(join(modules, 'vite/dist/node/index.js')).href);
-  const dir = await mkdtemp(join(work, 'k7-'));
+  const { build, normalizePath } = await import(pathToFileURL(join(modules, 'vite/dist/node/index.js')).href);
+  // The guest can see one directory through both a substituted drive and
+  // its physical path. The driver and the ledger must share ApiClientError.
+  const dir = await realpath(await mkdtemp(join(work, 'k7-')));
+  const entry = join(dir, 'src/features/k7-entry.mjs');
+  const client = normalizePath(join(dir, 'src/api/client.ts'));
   // Build in an owned subdirectory so resolution uses INT-3's existing dependency copy.
   await cp(join(root, 'web/frontend/src'), join(dir, 'src'), { recursive: true });
   await copyFile(join(root, 'web/frontend/tsconfig.json'), join(dir, 'tsconfig.json'));
-  await copyFile(join(here, 'k7-ledger.mjs'), join(dir, 'entry.mjs'));
+  await copyFile(join(here, 'k7-ledger.mjs'), entry);
   const builds = await build({ configFile: false, root: dir, mode: 'production', envFile: false,
+    plugins: [{ name: 'k7-shared-client', enforce: 'pre', resolveId(id, importer) {
+      if (id !== '../api/client' || !importer) return null;
+      const resolved = normalizePath(resolve(dirname(importer), id + '.ts'));
+      return resolved.toLowerCase() === client.toLowerCase() ? client : null;
+    } }],
     logLevel: 'error', publicDir: false, cacheDir: join(dir, '.vite'),
     define: { 'process.env.NODE_ENV': JSON.stringify('production') },
     build: { write: false, minify: false,
-      lib: { entry: join(dir, 'entry.mjs'), formats: ['iife'], name: 'K7', fileName: 'k7' } },
+      lib: { entry, formats: ['iife'], name: 'K7', fileName: 'k7' } },
   });
   const modulesOut = [builds].flat().flatMap(b => b.output).filter(o => o.type === 'chunk');
   check(modulesOut.length === 1, 'one isolated case bundle required');
+  const included = Object.keys(modulesOut[0].modules).map(id => normalizePath(id).split('?')[0].toLowerCase());
+  environment.clientModules = included.filter(id => id.endsWith('/src/api/client.ts')).length;
+  check(environment.clientModules === 1, 'expected one shared API client module');
   return modulesOut[0].code;
 }
 
