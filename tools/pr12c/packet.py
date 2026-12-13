@@ -131,6 +131,7 @@ def check_stages(rows):
 # The INT-3 reporter omits parameters. Require the existing cases by name
 # and minimum multiplicity, allowing additional coverage.
 COMPOSITION = Counter({
+    "test_guest_rejections_retain_the_original_error_without_private_detail": 1,
     "test_meta_offers_only_what_the_operator_allows_now": 6,
     "test_a_configured_consent_text_must_be_the_one_the_database_shows": 1,
     "test_frontend_rejects_source_tree_and_incomplete_build": 2,

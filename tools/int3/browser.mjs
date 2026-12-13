@@ -65,6 +65,7 @@ try {
   });
   const cookie = (await context.cookies()).find(item => item.name === '__Host-classroom_session');
   if (owner !== student.id || !cookie?.httpOnly || !cookie?.secure || pageError) throw new Error();
+  const exit = page.getByRole('button', { name: '退出当前会话', exact: true });
   if (slots) {
     stage = 'event-connection';
     logout.active = await waitFor(async () => events && !events.isClosed() && !(await idle()));
@@ -76,14 +77,37 @@ try {
       logout.drained = await waitFor(() => events.isClosed() && idle());
       await route.continue();
     }, { times: 1 });
-    page.on('response', response => {
-      if (response.url() === target && response.request().method() === 'POST') logout.status = response.status();
-      if (logout.status === 200 && response.url() === origin + '/api/web/v1/auth/session'
-          && response.request().method() === 'GET') logout.session = response.status();
-    });
+    // The login heading can render while session discovery is still in progress.
+    // Bind the first new main-frame session request after the successful POST.
+    let probe;
+    const mark = response => {
+      const request = response.request();
+      if (logout.status === null && response.url() === target && request.method() === 'POST'
+          && request.frame() === page.mainFrame()) logout.status = response.status();
+    };
+    const bind = request => {
+      if (logout.status === 200 && !probe && request.url() === origin + '/api/web/v1/auth/session'
+          && request.method() === 'GET' && request.frame() === page.mainFrame()) probe = request;
+    };
+    stage = 'logout';
+    page.on('response', mark);
+    page.on('request', bind);
+    try {
+      const [session] = await Promise.all([
+        page.waitForResponse(response => response.request() === probe), exit.click(),
+      ]);
+      logout.session = session.status();
+      if (logout.session !== 401 || (await session.json()).error?.code !== 'UNAUTHENTICATED') throw new Error();
+      await page.getByLabel('邮箱', { exact: true }).waitFor();
+      await page.getByRole('button', { name: '继续', exact: true }).waitFor();
+    } finally {
+      page.off('request', bind);
+      page.off('response', mark);
+    }
+  } else {
+    stage = 'logout';
+    await exit.click();
   }
-  stage = 'logout';
-  await page.getByRole('button', { name: '退出当前会话', exact: true }).click();
   await page.getByRole('heading', { name: '登录课间', exact: true }).waitFor();
   if (pageError || (slots && (!logout.drained || logout.status !== 200 || logout.session !== 401))) throw new Error();
   passed = true;

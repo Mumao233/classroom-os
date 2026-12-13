@@ -124,6 +124,12 @@ if ($collectEvidence) {
     if ($record.BrokerError -or !$record.Result.TransportSucceeded) { throw "Transport failed for $tag" }
     Copy-Item -LiteralPath $record.Result.StdOutPath -Destination "$output\guest.stdout.log"
     Copy-Item -LiteralPath $record.Result.StdErrPath -Destination "$output\guest.stderr.log"
+    if ($isDrill) {
+        Copy-Item -LiteralPath "$transfer\source.zip" -Destination "$output\source.zip"
+        if ((Get-FileHash -LiteralPath "$output\source.zip").Hash -ne $payload.Sha256) {
+            throw "Source archive digest mismatch for $tag"
+        }
+    }
 }
 $lines = @(Get-Content -LiteralPath $record.Result.StdOutPath | Where-Object { $_ -cmatch '^INT3-EVIDENCE=' })
 if ($lines.Count -ne 1) { throw "No completed evidence archive for $tag; see broker output" }

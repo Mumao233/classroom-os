@@ -79,12 +79,14 @@ class Checks(unittest.TestCase):
 
     def test_composition_requires_the_baseline_even_with_extra_tests(self):
         items = [dict(name=key, outcome="passed", phase="call") for key in COMPOSITION.elements()]
-        self.assertEqual(len(items), 21)
-        row = dict(exit_code=0, collected=22, counts={"passed": 22}, tests=[*items, items[0]])
-        self.assertEqual(check_composition(row), 22)
-        row["tests"][-2] = items[0]
-        with self.assertRaises(ValueError):
-            check_composition(row)
+        self.assertEqual(len(items), 22)
+        self.assertIn("test_guest_rejections_retain_the_original_error_without_private_detail", COMPOSITION)
+        extra = dict(name="test_additional_case", outcome="passed", phase="call")
+        row = dict(exit_code=0, collected=23, counts={"passed": 23}, tests=[*items, extra])
+        self.assertEqual(check_composition(row), 23)
+        for index, case in enumerate(items):
+            with self.subTest(missing=case["name"]), self.assertRaises(ValueError):
+                check_composition({**row, "tests": [*items[:index], extra, *items[index + 1:], extra]})
 
     def test_windows_receipts_preserve_the_last_tick(self):
         self.assertEqual(instant("2026-01-01T03:04:00.123Z"), instant("2026-01-01T04:04:00.1230000+01:00"))
