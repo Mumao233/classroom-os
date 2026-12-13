@@ -306,6 +306,44 @@ async function isolation(role, data, known, file, secrets) {
   return other;
 }
 
+async function confirmErasure(page, submit, owner, secrets) {
+  // Clearing the local session can render the heading before settle() checks the cookie.
+  // Only the first session GET issued by this page after the deletion receipt may return 401.
+  let accepted = false, probe;
+  const mark = response => {
+    if (response.url() === origin + prefix + '/me/delete' && response.request().method() === 'POST' &&
+        response.status() === 202) accepted = true;
+  };
+  const bind = request => {
+    if (accepted && !probe && request.method() === 'GET' && request.url() === origin + prefix + '/auth/session' &&
+        request.frame() === page.mainFrame()) probe = request;
+  };
+  page.on('response', mark);
+  page.on('request', bind);
+  page.expected = (_url, status, request) => status === 401 && !!probe && request === probe;
+  try {
+    const [proof, deletion, checkSession] = await Promise.all([
+      observe(page, '/auth/reauth', 200), observe(page, '/me/delete', 202),
+      page.waitForResponse(response => response.request() === probe, server), submit.click(),
+    ]);
+    const operation = proof.request().postDataJSON().operation;
+    const receipt = await deletion.json();
+    check(operation.purpose === 'deleteAccount' && operation.target.kind === 'account' && operation.target.id === owner &&
+      receipt.scope_type === 'account' && receipt.scope_id === owner, 'wrong account deletion binding');
+    const detail = await checkSession.json();
+    check(checkSession.status() === 401 && detail.error?.code === 'UNAUTHENTICATED' &&
+      !secrets.some(secret => JSON.stringify(detail).includes(secret)), 'wrong browser session after deletion');
+    await page.getByRole('heading', { name: '登录课间', exact: true }).waitFor();
+    await page.getByLabel('邮箱', { exact: true }).waitFor();
+    await button(page, '继续').waitFor();
+    return { reauth: proof.status(), accepted: deletion.status(), browserSession: checkSession.status() };
+  } finally {
+    page.expected = undefined;
+    page.off('request', bind);
+    page.off('response', mark);
+  }
+}
+
 async function erase(page, second, firstSession, secondSession, data, file, secrets) {
   step('preview-and-confirm');
   await second.goto('about:blank');
@@ -342,16 +380,7 @@ async function erase(page, second, firstSession, secondSession, data, file, secr
   check(bytes.length === 1 && bytes[0] === file.firstByte, 'second session did not read the same archive');
 
   step('account-erasure');
-  page.expected = (url, status) => status === 401 && url.pathname === prefix + '/auth/session';
-  const [proof, accepted] = await Promise.all([
-    observe(page, '/auth/reauth', 200), observe(page, '/me/delete', 202), submit.click(),
-  ]);
-  const operation = proof.request().postDataJSON().operation;
-  const receipt = await accepted.json();
-  check(operation.purpose === 'deleteAccount' && operation.target.kind === 'account' && operation.target.id === current.user.id &&
-    receipt.scope_type === 'account' && receipt.scope_id === current.user.id, 'wrong account deletion binding');
-  await page.getByRole('heading', { name: '登录课间', exact: true }).waitFor();
-  page.expected = undefined;
+  const confirmation = await confirmErasure(page, submit, current.user.id, secrets);
   step('revocation-of-both-sessions-and-live-ticket');
   await denied('deleted-first-session', held, '/auth/session', 401, secrets);
   for (const [kind, url] of Object.entries({ ticket: path, session: '/auth/session', classroom: data.path, task: '/tasks/' + file.task })) {
@@ -360,7 +389,7 @@ async function erase(page, second, firstSession, secondSession, data, file, secr
     if (kind === 'ticket') check(Date.parse(issued.expires_at) > Date.now(), 'ticket expired before the revocation check');
   }
   report.deletion = { classes: preview.class_session_count, mediaBytes: preview.media_bytes,
-    reauth: proof.status(), accepted: accepted.status(), oldSessions: 2, priorRange: 206, liveTicketDenied: true };
+    ...confirmation, oldSessions: 2, priorRange: 206, liveTicketDenied: true };
 }
 
 await acceptance(report, async () => {
