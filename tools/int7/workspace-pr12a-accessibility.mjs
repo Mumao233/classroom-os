@@ -231,7 +231,7 @@ async function reflow({ page, doc, seedBody, shot, details }, theme) {
   }
 }
 
-async function forcedColors({ page, context, details, shot }) {
+async function forcedColors({ page, context, details, shot, origin }) {
   details.stage = 'forced-colors';
   await page.emulateMedia({ forcedColors: 'active', reducedMotion: 'reduce' });
   await dashboard(page);
@@ -248,10 +248,24 @@ async function forcedColors({ page, context, details, shot }) {
   details.stage = 'offline-notice';
   await context.setOffline(true);
   try {
+    // Workspace reports service reachability from its own transport. A browser
+    // going offline while an already-loaded list is idle produces no request.
+    const query = 'offline-probe';
+    const [failed] = await Promise.all([
+      page.waitForEvent('requestfailed', { predicate: req => {
+        const url = new URL(req.url());
+        return req.method() === 'GET' && url.origin === origin && url.pathname === '/api/web/v1/courses'
+          && url.searchParams.get('q') === query;
+      } }),
+      page.getByRole('searchbox', { name: '搜索课程' }).fill(query),
+    ]);
+    details.offlineRead = failed.failure()?.errorText;
+    assert.match(details.offlineRead, /INTERNET_DISCONNECTED/);
     const warning = page.getByTestId('offline-banner');
     await expect(warning).toHaveRole('status');
     await expect(warning).toContainText('当前离线');
     details.legacyOfflineText = (await warning.innerText()).includes('学习缓存与离线同步尚未启用');
+    assert.equal(details.legacyOfflineText, false);
     await shot('offline');
   } finally {
     await context.setOffline(false);

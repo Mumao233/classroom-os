@@ -4,6 +4,8 @@
 import { randomBytes } from 'node:crypto';
 import { acceptance, accounts, check, login, origin, person, refused, register, step, visit } from './stack.mjs';
 
+// The preceding composition suite signed in this same administrator.
+const nextCounter = (Math.floor(Date.now() / 30_000) + 1) * 30_000;
 const stamp = Date.now().toString(36);
 const learner = { email: `learner-${stamp}@int4.example.test`, password: randomBytes(18).toString('base64url') };
 const names = { semester: `合成学期 ${stamp}`, course: `合成课程 ${stamp}`, classroom: `合成课堂 ${stamp}`, nickname: `合成昵称 ${stamp}` };
@@ -91,8 +93,27 @@ await acceptance(1, async () => {
 
   step('logout');
   await second.goto(origin + '/account/security');
-  await second.getByRole('button', { name: '退出当前会话', exact: true }).click();
-  await second.getByRole('heading', { name: '登录课间', exact: true }).waitFor();
+  // The session cookie is not overwritten on logout. After a successful POST,
+  // the UI must verify that the same jar no longer holds a signed-in session.
+  const sessionUrl = origin + '/api/web/v1/auth/session';
+  let ended = false;
+  const watchLogout = response => {
+    if (response.url() === origin + '/api/web/v1/auth/logout'
+        && response.request().method() === 'POST' && response.status() === 200) ended = true;
+  };
+  second.on('response', watchLogout);
+  second.expected = (url, status) => ended && url.href === sessionUrl && status === 401;
+  try {
+    const [probe] = await Promise.all([
+      second.waitForResponse(r => ended && r.url() === sessionUrl && r.request().method() === 'GET'),
+      second.getByRole('button', { name: '退出当前会话', exact: true }).click(),
+    ]);
+    check(probe.status() === 401, 'the ended session is still readable');
+    await second.getByRole('heading', { name: '登录课间', exact: true }).waitFor();
+  } finally {
+    second.expected = undefined;
+    second.off('response', watchLogout);
+  }
   // Only the second browser signed out.
   await visit(page, '/dashboard', `你好，${names.nickname}`);
 
@@ -106,6 +127,7 @@ await acceptance(1, async () => {
 
   step('administrator');
   const admin = await person('admin');
+  if (Date.now() < nextCounter) await admin.waitForTimeout(nextCounter - Date.now() + 100);
   await login(admin, accounts.admin);
   for (const [address, title] of [['/admin/users', '用户'], ['/admin/invites', '邀请'], ['/admin/usage', '用量'], ['/admin/runtime', '运行状态']])
     await visit(admin, address, title);

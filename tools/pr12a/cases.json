@@ -1,0 +1,362 @@
+[
+  {
+    "id": "E2E-01",
+    "suite": "int4",
+    "selector": "browser.json",
+    "requirement": "AUTH-03",
+    "scenario": "完整栈登录后刷新受保护页面，再退出",
+    "expected": "生产页面可恢复同一会话，Cookie 仅限 HTTPS 且 HttpOnly，注销后回到登录页",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-02",
+    "suite": "int4",
+    "selector": "acceptance.json",
+    "requirement": "PRODUCT-01 AUTH-05",
+    "scenario": "邀请邮件注册并建立学期、课程、资料与课堂，换浏览器查找",
+    "expected": "本人可跨端重读并搜索，另一学生和管理员不获得正文",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-03",
+    "suite": "int6",
+    "selector": "acceptance.json",
+    "requirement": "PRODUCT-02 AUTH-08",
+    "scenario": "合成课堂采集、暂停、恢复、标记、图片、问答、结束、总结采用与导出",
+    "expected": "部分和最终字幕有区别，解释与采用记录可在第二设备读取，管理员无正文。供应商为合成替身",
+    "critical": "security cost loss"
+  },
+  {
+    "id": "E2E-04",
+    "suite": "recovery",
+    "selector": "offline_save",
+    "requirement": "SYNC-01 UI-REVIEW-11",
+    "scenario": "以加密副本离线编辑，重新联网后解锁同步",
+    "expected": "正确标示本机状态，收到应用回执且仅增加一份个人稿",
+    "critical": "loss"
+  },
+  {
+    "id": "E2E-05",
+    "suite": "recovery",
+    "selector": "lost_response",
+    "requirement": "SYNC-01",
+    "scenario": "服务端已提交，故意丢弃在线响应后恢复",
+    "expected": "在线操作与回放指向同一已提交版本，没有重复写入",
+    "critical": "loss"
+  },
+  {
+    "id": "E2E-06",
+    "suite": "recovery",
+    "selector": "draft_expiry",
+    "requirement": "DATA-06",
+    "scenario": "离线编辑时让真实草稿授权窗口到期，再联网",
+    "expected": "到期前提示并自动加密排队，编辑暂停，恢复后仅应用一次",
+    "critical": "security loss"
+  },
+  {
+    "id": "E2E-07",
+    "suite": "recovery",
+    "selector": "refusal",
+    "requirement": "AUTH-05 DATA-06",
+    "scenario": "预热缓存后删除课堂，分别在断网恢复和在线状态读取",
+    "expected": "收到权威拒绝后旧副本不闪现，即使学习缓存仍已解锁",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-08",
+    "suite": "recovery",
+    "selector": "recovery_submit",
+    "requirement": "SYNC-01 DATA-06",
+    "scenario": "退出时保留锁定草稿，再以同账号登录并选择提交",
+    "expected": "沿用原操作标识，新增且只新增一版，完成后清理",
+    "critical": "security loss"
+  },
+  {
+    "id": "E2E-09",
+    "suite": "recovery",
+    "selector": "recovery_export",
+    "requirement": "DATA-06",
+    "scenario": "撤销本设备后重新登录，导出旧草稿并确认清除",
+    "expected": "文件包含原文，确认前不能清除，未发生云端提交",
+    "critical": "security loss"
+  },
+  {
+    "id": "E2E-10",
+    "suite": "recovery",
+    "selector": "shared_exit",
+    "requirement": "DATA-06",
+    "scenario": "两账号共用浏览器，双标签退出、取消和放弃",
+    "expected": "取消恢复未保存编辑，仅删除第二账号所选内容，第一账号仍能恢复",
+    "critical": "security loss"
+  },
+  {
+    "id": "E2E-11",
+    "suite": "recovery",
+    "selector": "recording_memory",
+    "requirement": "DATA-05",
+    "scenario": "不授权本机持久化，首次上传中断后关闭重开",
+    "expected": "无本地音频、恢复入口或虚假云端持久化区段",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-12",
+    "suite": "recovery",
+    "selector": "recording_refresh",
+    "requirement": "DATA-05 SYNC-01",
+    "scenario": "持久化回执丢失后刷新，先导出 WAV 再补传",
+    "expected": "音频头和首片哈希正确，导出保留队列，复用云回执，确认后才清理",
+    "critical": "loss"
+  },
+  {
+    "id": "E2E-13",
+    "suite": "recovery",
+    "selector": "recording_relogin",
+    "requirement": "DATA-05 DATA-06",
+    "scenario": "在退出盘点中保留录音，重登后补传",
+    "expected": "设备变更后仍能经单独授权恢复，确认区段后清空本地记录",
+    "critical": "security loss"
+  },
+  {
+    "id": "E2E-14",
+    "suite": "recovery",
+    "selector": "recording_deleted",
+    "requirement": "AUTH-05 DATA-05",
+    "scenario": "选中补传项后在另端删除课堂",
+    "expected": "重新解锁失败，未尝试授权补传或上传片段，保留本地密文",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-15",
+    "suite": "recovery",
+    "selector": "recording_cancel",
+    "requirement": "DATA-05",
+    "scenario": "申请采集后取消本次录音恢复授权",
+    "expected": "不采样，不生成该次录音密钥",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-16",
+    "suite": "recovery",
+    "selector": "recording_export_deleted",
+    "requirement": "AUTH-05 DATA-05",
+    "scenario": "导出最终授权前仅删音频而保留课堂",
+    "expected": "课堂可读，最终检查返回 410，下载次数为零，本地记录未动",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-17",
+    "suite": "recovery",
+    "selector": "recording_peer",
+    "requirement": "DATA-05",
+    "scenario": "录音已停止而原页仍在重试，另一标签尝试放弃待传片段",
+    "expected": "另一标签不能丢弃正在处理的片段，发起端显式确认后本地队列和待传计数归零",
+    "critical": "security loss"
+  },
+  {
+    "id": "E2E-18",
+    "suite": "recovery",
+    "selector": "account_deletion",
+    "requirement": "AUTH-06 AUTH-08",
+    "scenario": "预览注销范围并确认，再认证后提交注销",
+    "expected": "课堂和媒体范围准确，202 接收并立即使未接收退出响应的旧会话失效",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-19",
+    "suite": "stable",
+    "selector": "password_reset",
+    "requirement": "AUTH-01 DATA-06",
+    "scenario": "有锁定草稿时重置密码，再用新密码登录并恢复",
+    "expected": "旧会话失效，按确认流程恢复历史草稿，原操作仅应用一次",
+    "critical": "security loss"
+  },
+  {
+    "id": "E2E-20",
+    "suite": "stable",
+    "selector": "draft_restart",
+    "requirement": "DATA-06",
+    "scenario": "保留会话，完全关闭稳定版浏览器再打开",
+    "expected": "相同会话和设备上草稿仍锁定，联网解锁后仅一次提交",
+    "critical": "security loss"
+  },
+  {
+    "id": "E2E-21",
+    "suite": "stable",
+    "selector": "draft_quota",
+    "requirement": "DATA-04 SYNC-01",
+    "scenario": "设备存储配额耗尽时写第二份草稿",
+    "expected": "新输入仍在编辑框，原草稿保留并仅提交一次，失败写入未提交",
+    "critical": "loss"
+  },
+  {
+    "id": "E2E-22",
+    "suite": "stable",
+    "selector": "recording_quota",
+    "requirement": "DATA-05",
+    "scenario": "录音中触发站点配额不足，再取出已有片段",
+    "expected": "明确停止，已存片段可导出并核验原始字节",
+    "critical": "loss"
+  },
+  {
+    "id": "E2E-23",
+    "suite": "stable",
+    "selector": "clear_site",
+    "requirement": "DATA-06",
+    "scenario": "用户主动清除站点数据后重启浏览器",
+    "expected": "强制重登，本机未同步记录已清除，云端版本保持不变",
+    "critical": "security loss"
+  },
+  {
+    "id": "E2E-24",
+    "suite": "identity_media",
+    "selector": "test_auth_browser::test_real_Chromium_login_and_WSS_revocation",
+    "requirement": "AUTH-03",
+    "scenario": "错误密码拒绝后正常登录，打开 WSS 并在另一标签退出",
+    "expected": "旧连接和会话被撤销，不能继续使用",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-25",
+    "suite": "identity_media",
+    "selector": "test_auth_cookie_order_browser::test_late_session_ending_answers_keep_the_newer_session_of_another_tab",
+    "requirement": "AUTH-03",
+    "scenario": "旧退出或确认双重验证的响应在另一标签新登录后到达",
+    "expected": "正常实现中迟到响应不破坏新会话，故意设置旧失效 Cookie 的阳性对照能重现失效",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-26",
+    "suite": "identity_media",
+    "selector": "test_trusted_cache_browser::test_formal_authclient_encrypted_cache_and_revocation",
+    "requirement": "DATA-03 DATA-06",
+    "scenario": "真实 AuthClient 在浏览器中信任、解锁和撤销设备",
+    "expected": "PostgreSQL 授权、WebCrypto 和 IndexedDB 生效，撤销后不能按旧授权使用",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-27",
+    "suite": "identity_media",
+    "selector": "test_capture_recovery::test_native_chromium_pcm_and_real_wss_capture",
+    "requirement": "AUTH-03 UI-CLASS-06",
+    "scenario": "原生浏览器从合成源经 Worklet 和 WSS 采集，再接管",
+    "expected": "验证 PCM、缓冲限制和旧采集凭据拒绝，未访问麦克风或收费 API",
+    "critical": "security loss cost"
+  },
+  {
+    "id": "E2E-28",
+    "suite": "identity_media",
+    "selector": "test_private_media::test_real_browser_media_over_https",
+    "requirement": "AUTH-05",
+    "scenario": "通过 HTTPS 读取私有媒体，退出后重试",
+    "expected": "授权范围读取成功，注销会话后原访问短链失效",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-29",
+    "suite": "learning",
+    "selector": "test_pr08b_browser::test_actual_browser_offline_recovery_conflict_and_deletion",
+    "requirement": "SYNC-02 DATA-06",
+    "scenario": "双设备离线冲突恢复、手动合并及部分来源撤销",
+    "expected": "原请求和双方内容保留，未确认合并不自动提交，撤销或删除后重新打开也不能越权",
+    "critical": "security loss"
+  },
+  {
+    "id": "E2E-30",
+    "suite": "extra",
+    "selector": "revoke_peer",
+    "requirement": "AUTH-03 AUTH-08",
+    "scenario": "在双设备中再认证并撤销另一登录会话",
+    "expected": "目标端被要求重登，当前端会话标识相同且能读原笔记",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-31",
+    "suite": "extra",
+    "selector": "logout_all",
+    "requirement": "AUTH-03 AUTH-08",
+    "scenario": "同一学生两处登录后再认证并退出全部会话",
+    "expected": "两个浏览器均收到 401，旧链接不暴露笔记正文",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-32",
+    "suite": "extra",
+    "selector": "change_password",
+    "requirement": "AUTH-01 AUTH-08",
+    "scenario": "在账号安全页再认证修改密码，用新密码重新登录",
+    "expected": "旧会话无效，新会话仍是同一用户并可读取笔记",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-33",
+    "suite": "extra",
+    "selector": "csrf_logout",
+    "requirement": "AUTH-03 AUTH-08",
+    "scenario": "同源缺少 CSRF 令牌的退出请求与正常退出对照",
+    "expected": "无令牌返回 403 并保留原会话，正常退出后旧会话返回 401",
+    "critical": "security"
+  },
+  {
+    "id": "E2E-34",
+    "suite": "extra",
+    "selector": "archive_roundtrip",
+    "requirement": "UI-COURSE-11",
+    "scenario": "归档课程，刷新后取消归档，再次刷新",
+    "expected": "版本号递增，课堂数量与笔记指针保持，原文仍可读",
+    "critical": "loss"
+  },
+  {
+    "id": "E2E-35",
+    "suite": "extra",
+    "selector": "course_cascade",
+    "requirement": "UI-DASH-09 AUTH-06",
+    "scenario": "首页离线查看再联网，从课程删除预览取消后明确级联删除",
+    "expected": "离线范围明示，取消无损，明确级联确认后首页无旧入口，课程、课堂及笔记均拒绝读取",
+    "critical": "security loss"
+  },
+  {
+    "id": "E2E-36",
+    "suite": "extra",
+    "selector": "compare_versions",
+    "requirement": "UI-REVIEW-09",
+    "scenario": "编辑保存并刷新，选取旧稿与新稿逐行比较，再改为同版",
+    "expected": "差异来自所选正文，切换后旧文消失，比较未改采用状态",
+    "critical": ""
+  },
+  {
+    "id": "E2E-37",
+    "suite": "extra",
+    "selector": "understood_peer",
+    "requirement": "UI-REVIEW-06",
+    "scenario": "本人标记理解后在第二设备撤销该状态",
+    "expected": "第一端刷新一致，资料版本递增两次且个人稿指针不变",
+    "critical": ""
+  },
+  {
+    "id": "E2E-38",
+    "suite": "extra",
+    "selector": "keep_adopted",
+    "requirement": "UI-REVIEW-08",
+    "scenario": "明确采用原稿后保存个人分支并重载",
+    "expected": "默认仍读已采用版本，用户选择后另可读新个人稿",
+    "critical": "loss"
+  },
+  {
+    "id": "E2E-39",
+    "suite": "extra",
+    "selector": "stale_personal",
+    "requirement": "UI-REVIEW-09 SYNC-02",
+    "scenario": "在线编辑期间另端更新，冲突后用户以最新版本为基准再保存",
+    "expected": "首次 409 不覆盖云稿，编辑框仍保留，显式重选基准后历史含双方正文",
+    "critical": "loss"
+  },
+  {
+    "id": "E2E-40",
+    "suite": "extra",
+    "selector": "draft_isolation",
+    "requirement": "UI-CLASS-12 UX-06",
+    "scenario": "两课堂分别编辑并收起，切换系统与手动主题和低特效后分别保存",
+    "expected": "页面主题变化生效，两个草稿未串课，分别仅新增对应版本",
+    "critical": "loss"
+  }
+]

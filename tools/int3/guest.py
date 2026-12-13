@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -142,6 +143,8 @@ def run_guest(action, acceptance):
     # Present only when submit.ps1 delivered this tree. A hand-copied one is reported as unidentified.
     delivered = ROOT/'INT3-SOURCE.json'
     source = json.loads(delivered.read_text(encoding='utf8')) if delivered.is_file() else None
+    identity = acceptance is not None and acceptance.resolve() == ROOT/'tools/pr12a/identity.mjs'
+    active_boot = BOOT
     job = _WindowsJob()
     processes = {}
     readers = []
@@ -270,7 +273,7 @@ def run_guest(action, acceptance):
         app_stop.unlink(missing_ok=True)
         ready = STATE/'worker.ready'
         ready.unlink(missing_ok=True)
-        spawn('http',[sys.executable,'-B','-m','classroom_web.entrypoints.runtime_http','--config',BOOT,
+        spawn('http',[sys.executable,'-B','-m','classroom_web.entrypoints.runtime_http','--config',active_boot,
             '--certfile',STATE/'localhost.pem','--keyfile',STATE/'localhost-key.pem','--stop-file',app_stop])
         tls = ssl.create_default_context(cafile=str(STATE/'test-ca.pem'))
         with httpx.Client(verify=tls,trust_env=False,timeout=3) as client:
@@ -280,7 +283,7 @@ def run_guest(action, acceptance):
                 except httpx.TransportError:
                     return False
             until('https-ready',ready_http)
-            spawn('worker',[sys.executable,'-B','-m','classroom_web.entrypoints.worker','--config',BOOT,
+            spawn('worker',[sys.executable,'-B','-m','classroom_web.entrypoints.worker','--config',active_boot,
                 '--stop-file',app_stop,'--ready-file',ready])
             until('worker-ready',ready.is_file)
             until('stack-ready',ready_http)
@@ -300,10 +303,24 @@ def run_guest(action, acceptance):
         start_apps()
 
     try:
+        # The PR-12a account lifecycle is confined to a new, single-use synthetic delivery.
+        if identity:
+            if (action != 'once' or not source or ROOT.name != run_id or (STATE/'inventory.json').exists()
+                    or BOOT.exists() or (STATE/'pg').exists() or os.environ.get('VITE_CAPTURE_SOURCE') != 'synthetic'):
+                raise StageError('fresh synthetic delivery required for PR-12a')
+            os.environ['VITE_ACCOUNT_DELETION'] = 'enabled'
+            os.environ.pop('VITE_OFFLINE', None)
         build_frontend(call)
         phase = 'synthetic-inventory'
         info = generated(STATE)
         config = json.loads(BOOT.read_text(encoding='utf8'))
+        if identity:
+            if config['environment'] != 'synthetic' or config['features']['account_deletion']:
+                raise StageError('expected the default synthetic configuration')
+            config['features']['account_deletion'] = True
+            active_boot = STATE/'pr12a-identity.json'
+            save(active_boot, config)
+            report('pr12a-identity', account_deletion=True, source='synthetic')
         data = STATE/'pg'
         # Written once the database is migrated and seeded. From then on a missing cluster means lost data.
         established = STATE/'database.established'
@@ -332,7 +349,7 @@ def run_guest(action, acceptance):
         if action=='once':
             phase = 'tls-smoke'
             smoke(STATE, config['origin'], restart, report)
-            os.environ.update(INT3_RUNTIME_CONFIG=str(BOOT), INT3_ORIGIN=config['origin'], INT3_ACCOUNTS_FILE=str(STATE/'accounts.json'),
+            os.environ.update(INT3_RUNTIME_CONFIG=str(active_boot), INT3_ORIGIN=config['origin'], INT3_ACCOUNTS_FILE=str(STATE/'accounts.json'),
                 INT3_MAILBOX=str(STATE/'runtime/mailbox'), INT3_TEST_CA=str(STATE/'test-ca.pem'),
                 INT3_EVIDENCE_DIR=str(evidence), INT3_NODE_MODULES=str(WORK/'node_modules'),
                 NODE_EXTRA_CA_CERTS=str(STATE/'test-ca.pem'), PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
@@ -378,6 +395,9 @@ def run_guest(action, acceptance):
                     archive.write(evidence/name, name)
             for picture in sorted(evidence.glob('acceptance-*.png')):
                 archive.write(picture, picture.name)
+        if identity:
+            digest = hashlib.sha256((evidence/'evidence.zip').read_bytes()).hexdigest()
+            print('PR12A-IDENTITY-SHA256=' + digest, flush=True)
     if failure:
         print(f"INT-3 failed {failure['stage']} ({failure['error']}); evidence: {evidence}",file=sys.stderr)
     return int(failure is not None)
