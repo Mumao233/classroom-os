@@ -33,8 +33,17 @@ afterEach(() => { cleanup(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 async function start() {
   const writes: string[] = [];
   const server = { proof: () => {}, fail: false, ended: false };
+  const fresh = { ...session, session_id: crypto.randomUUID(), device_id: crypto.randomUUID(), csrf_token: 'f'.repeat(43) };
+  let verified = false;
   vi.stubGlobal('fetch', async (url: string) => {
     const path = url.replace('/api/web/v1', '');
+    if (path === '/auth/login') return Response.json({ state: 'mfa_required', challenge_id: crypto.randomUUID(),
+      user: null, device_id: null, csrf_token: null, receiver_challenge: 'v'.repeat(43) });
+    if (path === '/auth/login/mfa') {
+      verified = true;
+      return Response.json({ state: 'authenticated', challenge_id: null, user, device_id: fresh.device_id, csrf_token: fresh.csrf_token });
+    }
+    if (path === '/auth/session' && verified) return Response.json(fresh);
     if (path === '/auth/session') return server.ended
       ? Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 }) : Response.json(session);
     if (path === '/auth/csrf') return Response.json({ csrf_token: 'b'.repeat(43) });
@@ -88,7 +97,16 @@ describe('INT-7b-2 authenticated commands', () => {
     expect(writes).toEqual(path === '/auth/logout' ? [path] : ['/auth/reauth', path]);
     if (label === '注销账户') expect(discardExitInventory).toHaveBeenCalledWith(user.id, session.device_id, inventory, true);
     else expect(discardExitInventory).not.toHaveBeenCalled();
-    if (label === '确认新验证器') await screen.findByText('synthetic-once');
+    if (label === '确认新验证器') {
+      expect(screen.queryByText('synthetic-once')).toBeNull();
+      await screen.findByRole('heading', { name: '恢复码已暂时隐藏' });
+      enter('邮箱', user.email); enter('密码', 'synthetic-password'); await press('继续');
+      await screen.findByRole('heading', { name: '验证登录' });
+      expect(screen.queryByText('synthetic-once')).toBeNull();
+      enter('验证器验证码', '234567'); await press('验证');
+      await screen.findByText('synthetic-once');
+      expect(writes).toEqual(['/auth/reauth', path]);
+    }
   });
 
   it('does not intercept revocation of another device', async () => {

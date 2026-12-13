@@ -155,7 +155,17 @@ function Content(host: WorkspaceHost) {
       else if (!revocation.isClassRevoked(event.data.class_session_id)) classroom.applyTranscript(event);
     },
   }));
-  useEffect(() => online ? events.start() : undefined, [events, online]);
+  useEffect(() => {
+    if (!online) return;
+    // A local sign-out withdraws the session before sending its HTTP request.
+    // Stop delivery now, including any pending ticket, without waiting for a render.
+    let stop: (() => void) | undefined;
+    const unsubscribe = client.subscribeSession(current => {
+      if (current?.session_id === session.session_id) stop ??= events.start();
+      else { stop?.(); stop = undefined; }
+    });
+    return () => { unsubscribe(); stop?.(); };
+  }, [client, session.session_id, events, online]);
   // The event stream only announces transcription tasks. Others are read again while a page shows one that is unfinished.
   useEffect(() => {
     if (!online) return;

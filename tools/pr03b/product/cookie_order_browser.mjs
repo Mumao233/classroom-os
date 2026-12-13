@@ -77,10 +77,47 @@ async function finalState(page,email) {
   try{await openSecurity(page,email,10000);return 'newer_account';}
   catch{return await page.getByRole('heading',{name:'登录课间',exact:true}).isVisible()?'sign_in_form':'other';}
 }
+// Keep the observation in the browser. Neither code values nor a screenshot leave this page.
+async function watchCodes(page) {
+  await page.evaluate(()=>{
+    window.__codesSeen=false;window.__heldSeen=false;
+    const watch=node=>{
+      if(node.nodeType!==Node.ELEMENT_NODE)return;
+      for(const h of [node,...node.querySelectorAll('h2')]){
+        if(h.tagName!=='H2')continue;
+        if(h.textContent==='恢复码只展示这一次')window.__codesSeen=true;
+        if(h.textContent==='恢复码已暂时隐藏')window.__heldSeen=true;
+      }
+    };
+    watch(document.body);
+    new MutationObserver(records=>{
+      for(const r of records)for(const node of r.addedNodes)watch(node);
+      watch(document.body);
+    }).observe(document.body,{childList:true,subtree:true,characterData:true});
+  });
+}
+
+async function enrollAndReturn(page,email) {
+  await uiSignIn(page,email);
+  await page.getByLabel('当前密码',{exact:true}).fill(cfg.password);
+  await page.getByRole('button',{name:'启用验证器',exact:true}).click();
+  const uri=(await page.locator('code').filter({hasText:'otpauth://'}).first().textContent())?.trim();
+  if(!uri?.startsWith('otpauth://'))throw new Error('enrollment_uri');
+  await watchCodes(page);
+  const code=totp(uri),step=Math.floor(Date.now()/30000);
+  await page.getByLabel('新验证器验证码',{exact:true}).fill(code);
+  await page.getByLabel('当前密码',{exact:true}).fill(cfg.password);
+  await page.getByRole('button',{name:'确认新验证器',exact:true}).click();
+  await page.getByRole('heading',{name:'登录课间',exact:true}).waitFor();
+  await page.getByRole('heading',{name:'恢复码已暂时隐藏',exact:true}).waitFor();
+  if(await page.evaluate(()=>window.__codesSeen))throw new Error('codes_before_login');
+  return {uri,step};
+}
+
 async function scenario(name,body) {
   const result=scenarios[name]={passed:false};
   try{await body(result);}
-  catch(error){result.error_kind=error.name;result.error_message=String(error.message).split('\n')[0].slice(0,300);result.hold=await holdState().catch(()=>null);}
+  catch(error){result.error_kind=error.name;result.error_frame=String(error.stack).match(/cookie_order_browser\.mjs:\d+:\d+/)?.[0];result.hold=await holdState().catch(()=>null);}
   // Leave no application tab behind: it could announce or verify during the next scenario.
   for(const page of context.pages())if(page!==control)await page.close().catch(()=>{});
   await quietSignOut(control).catch(()=>{});
@@ -141,12 +178,7 @@ try {
     const seen=probes.length;
     // Watch the page from before the release, so codes shown even for a moment are caught; only
     // booleans leave the page, never the codes.
-    await first.evaluate(()=>{
-      window.__codesSeen=false;window.__heldSeen=false;
-      const look=()=>{for(const h of document.querySelectorAll('h2')){
-        if(h.textContent==='恢复码只展示这一次')window.__codesSeen=true;if(h.textContent==='恢复码已暂时隐藏')window.__heldSeen=true;}};
-      look();new MutationObserver(look).observe(document.body,{childList:true,subtree:true,characterData:true});
-    });
+    await watchCodes(first);
     await releaseAfterReading(cfg.second,result);
     result.confirm_status=(await answered).status();await delivered();result.hold=await holdState();
     // Tab 1 reads who owns the cookie after the answer (GET /auth/session) before it decides about the codes.
@@ -154,11 +186,11 @@ try {
     result.session_read_status=probes[seen];
     // The codes are hidden from the moment they arrive; wait until the page has decided.
     await until(async()=>await first.getByRole('heading',{name:'恢复码已暂时隐藏',exact:true}).count()===0,'codes_still_held',15000).catch(()=>{});
+    result.first_tab=await finalState(first,cfg.second);
     result.codes_held=await first.getByRole('heading',{name:'恢复码已暂时隐藏',exact:true}).count()>0;
     result.codes_shown=await first.getByRole('heading',{name:'恢复码只展示这一次',exact:true}).count()>0;
     result.codes_ever_shown=await first.evaluate(()=>window.__codesSeen);result.codes_held_seen=await first.evaluate(()=>window.__heldSeen);
     result.jar=await whoAmI(control);result.cookie_present=await sessionCookie();
-    result.first_tab=await finalState(first,cfg.second);
     result.passed=!result.codes_ever_shown&&!result.codes_shown&&!result.codes_held&&result.session_read_status===200&&result.jar.status===200
       &&result.jar.email===cfg.second&&result.cookie_present&&result.first_tab==='newer_account';
   });
@@ -178,11 +210,58 @@ try {
     result.passed=result.expire_status===204&&result.jar.status===401&&!result.cookie_present;
   });
 
+  // 4. The server has already answered a foreground ownership check with 401.
+  // Sign in B without broadcasting before that answer reaches A.
+  await scenario('late_code_probe',async result=>{
+    const first=await newTab();await enrollAndReturn(first,cfg.third);
+    await first.bringToFront();
+    await arm(API+'/auth/session');
+    const answered=first.waitForResponse(r=>new URL(r.url()).pathname===API+'/auth/session'&&r.status()===401,{timeout:60000});
+    await first.evaluate(()=>{window.dispatchEvent(new Event('focus'));});
+    await holding();mark('anonymous_probe_held');
+    const signIn=await quietSignIn(control,cfg.second,cfg.password);
+    if(signIn.status!==200||signIn.state!=='authenticated')throw new Error('quiet_sign_in');
+    const newer=await releaseAfterReading(cfg.second,result);
+    const reply=await answered;await reply.finished();await delivered();result.hold=await holdState();
+    await first.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));
+    const current=await whoAmI(control);
+    result.same_newer_session=newer.session_id===current.session_id&&current.email===cfg.second;
+    result.codes_ever_shown=await first.evaluate(()=>window.__codesSeen);
+    result.passed=result.hold.status===401&&result.same_newer_session&&!result.codes_ever_shown;
+  });
+
+  // 5. A full, local password + TOTP sign-in by the issuer must still unlock the
+  // original codes. The server never serves them twice or rotates automatically.
+  await scenario('owner_relogin',async result=>{
+    const first=await newTab();
+    let issued=0,rotated=0;
+    first.on('request',r=>{
+      const path=new URL(r.url()).pathname;
+      if(path===API+'/auth/mfa/confirm')issued++;
+      if(path===API+'/auth/mfa/recovery-codes')rotated++;
+    });
+    const {uri,step}=await enrollAndReturn(first,cfg.fourth);
+    await first.getByLabel('邮箱',{exact:true}).fill(cfg.fourth);
+    await first.getByLabel('密码',{exact:true}).fill(cfg.password);
+    await first.getByRole('button',{name:'继续',exact:true}).click();
+    await first.getByRole('heading',{name:'验证登录',exact:true}).waitFor();
+    await until(()=>Math.floor(Date.now()/30000)>step,'next_code',35000);
+    result.shown_before_mfa=await first.evaluate(()=>window.__codesSeen);
+    await first.getByLabel('验证器验证码',{exact:true}).fill(totp(uri));
+    await first.getByRole('button',{name:'验证',exact:true}).click();
+    await first.getByRole('heading',{name:'恢复码只展示这一次',exact:true}).waitFor();
+    result.count=await first.locator('aside code').count();
+    result.signed_in=(await whoAmI(control)).email===cfg.fourth;
+    await first.getByRole('button',{name:'我已妥善保存',exact:true}).click();
+    await first.getByRole('heading',{name:'恢复码只展示这一次',exact:true}).waitFor({state:'detached'});
+    result.passed=!result.shown_before_mfa&&result.count===10&&result.signed_in&&issued===1&&rotated===0;
+  });
+
   const passed=Object.values(scenarios).every(s=>s.passed);
   await context.close();
   console.log(JSON.stringify({passed,steps,scenarios,pageErrors,secret_values_exported:false,external_web_requests_allowed:false}));
   if(!passed)process.exitCode=1;
 }catch(error){
-  console.log(JSON.stringify({passed:false,stage,steps,scenarios,error_kind:error.name,error_message:String(error.message).split('\n')[0].slice(0,300),pageErrors,secret_values_exported:false,external_web_requests_allowed:false}));
+  console.log(JSON.stringify({passed:false,stage,steps,scenarios,error_kind:error.name,error_frame:String(error.stack).match(/cookie_order_browser\.mjs:\d+:\d+/)?.[0],pageErrors,secret_values_exported:false,external_web_requests_allowed:false}));
   process.exitCode=1;
 }finally{if(browser)await browser.close();}
