@@ -329,7 +329,11 @@ def captures(rows, devices_by_id, bounds, plan, bills, issues):
         n = integer(row["samples"], 1)
         durable = integer(row["durable_samples"], 0, n)
         require(integer(row["recovered"]) <= integer(row["disconnects"]))
-        gaps = integer(row["gaps"], 0, n)
+        gaps = row["gaps"]
+        if gaps is None:
+            issues.add("unknown_gap_samples")
+        else:
+            integer(gaps, 0, n)
         peak = integer(row["peak_memory_bytes"], 1)
         buffer = integer(row["peak_buffer_bytes"])
         interval, sent = observe(row, plan, "stream", bounds, bills, issues)
@@ -452,9 +456,10 @@ def summary(r):
               "| 长时轮次 | 录音秒数 | 实际经过秒数 | 平台 | 网络 | 连接数 | 恢复 / 断流 | 未覆盖采样 | 未持久采样 | 采集缺口 | 完整 |",
               "|---|---:|---:|---|---|---:|---:|---:|---:|---:|---|"]
     for i, item in enumerate(r["captures"], 1):
+        gaps = "未知，待核" if item["gap_samples"] is None else item["gap_samples"]
         lines.append(f'| {i} | {item["seconds"]:.3f} | {item["elapsed"]:.3f} | {item["platform"]} | '
                      f'{item["network"]} | {item["connections"]} | {item["recoveries"]} / {item["disconnects"]} | '
-                     f'{item["uncovered"]} | {item["pending_durable"]} | {item["gap_samples"]} | {item["complete"]} |')
+                     f'{item["uncovered"]} | {item["pending_durable"]} | {gaps} | {item["complete"]} |')
     billing = r["billing"]
     net = billing["reconciled_net_micro"]
     lines += ["", f'请求 {billing["requests"]} 次，已知原价 {billing["known_gross_micro"]} 微元，'

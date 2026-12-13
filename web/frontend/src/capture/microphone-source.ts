@@ -19,6 +19,8 @@ export function createMicrophoneSource(prompt: Prompt): CaptureSource {
     const canOpen = () => !signal.aborted && !scope.signal.aborted && scope.canOpen() && visible();
     if (!canOpen() || !navigator.mediaDevices?.getUserMedia || typeof AudioContext !== 'function'
       || !('audioWorklet' in AudioContext.prototype)) throw unavailable();
+    scope.waiting?.('permission');
+    if (!canOpen()) throw unavailable();
 
     let stream: MediaStream | undefined;
     let context: AudioContext | undefined;
@@ -30,13 +32,20 @@ export function createMicrophoneSource(prompt: Prompt): CaptureSource {
       lifetime.abort();
       if (stream) stopTracks(stream);
     };
-    const interrupt = () => { failed = true; closeInput(); };
+    let activated = false;
+    const interrupt = (reason: 'page' | 'track' | 'context') => {
+      if (signal.aborted) return;
+      failed = true;
+      closeInput();
+      if (activated) scope.interrupted?.(reason);
+    };
+    const trackLost = () => interrupt('track');
     const interrupted = new Promise<never>((_, reject) => {
       signal.addEventListener('abort', () => reject(unavailable()), { once: true });
     });
     scope.signal.addEventListener('abort', closeInput, { signal });
-    window.addEventListener('pagehide', interrupt, { signal });
-    document.addEventListener('visibilitychange', () => { if (!visible()) interrupt(); }, { signal });
+    window.addEventListener('pagehide', () => interrupt('page'), { signal });
+    document.addEventListener('visibilitychange', () => { if (!visible()) interrupt('page'); }, { signal });
 
     try {
       // Native permission requests may remain unanswered indefinitely. Release the
@@ -59,24 +68,24 @@ export function createMicrophoneSource(prompt: Prompt): CaptureSource {
         }, () => { if (!decided) { decided = true; reject(unavailable()); } });
       });
       const granted = await Promise.race([permission, interrupted]).finally(() => dismiss?.());
+      scope.waiting?.('starting');
       const tracks = granted.getTracks();
       const track = tracks[0];
       if (!canOpen() || tracks.length !== 1 || track.kind !== 'audio' || track.readyState !== 'live'
         || track.muted || !track.enabled) throw unavailable();
-      track.addEventListener('mute', interrupt, { signal });
-      track.addEventListener('ended', interrupt, { signal });
-      granted.addEventListener('addtrack', interrupt, { signal });
-      granted.addEventListener('removetrack', interrupt, { signal });
+      track.addEventListener('mute', trackLost, { signal });
+      track.addEventListener('ended', trackLost, { signal });
+      granted.addEventListener('addtrack', trackLost, { signal });
+      granted.addEventListener('removetrack', trackLost, { signal });
 
       // A browser can leave resume() pending. Never leave live tracks waiting on setup.
-      setupTimer = setTimeout(interrupt, 10_000);
+      setupTimer = setTimeout(() => interrupt('context'), 10_000);
       context = new AudioContext();
       const audio = context;
       await Promise.race([audio.resume(), interrupted]);
       if (!canOpen() || audio.state !== 'running') throw unavailable();
-      audio.addEventListener('statechange', () => { if (audio.state !== 'running') interrupt(); }, { signal });
+      audio.addEventListener('statechange', () => { if (audio.state !== 'running') interrupt('context'); }, { signal });
       const node = audio.createMediaStreamSource(granted);
-      let activated = false;
       const worklet = await Promise.race([attachPcmWorklet(audio, node,
         async bytes => { if (activated) await append(bytes); }), interrupted]);
       if (!canOpen() || track.readyState !== 'live' || track.muted || !track.enabled || audio.state !== 'running') {

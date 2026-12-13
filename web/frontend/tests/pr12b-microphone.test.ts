@@ -4,6 +4,7 @@ import { createCaptureSession, type InputScope } from '../src/capture/session';
 import type { TranscriptionPort } from '../src/capture/transcription';
 import { createMicrophoneSource } from '../src/capture/microphone-source';
 import { attachPcmWorklet } from '../src/capture/worklet';
+import { flowItems } from '../src/domain/flows';
 
 vi.mock('../src/capture/worklet', () => ({ attachPcmWorklet: vi.fn() }));
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.resetAllMocks(); });
@@ -51,7 +52,72 @@ function fixture() {
     click: () => allow(event), decline: () => decline() };
 }
 
+function sessionFixture(f: ReturnType<typeof fixture>) {
+  const session = createCaptureSession({
+    openSource: f.open, transport: {} as CaptureTransport, transcription: {} as TranscriptionPort,
+    stepMs: 60_000, // No renewal tick can mask a lost input notification.
+  });
+  const lease: Lease = { id: 'lease', class_session_id: 'room', capture_epoch_id: 'epoch', fence_token: 12,
+    expires_at: new Date(Date.now() + 30_000).toISOString(), renew_after_seconds: 15, timeline_offset_ms: 0,
+    sample_rate: 16000, channel_count: 1, encoding: 'pcm_s16le' };
+  expect(session.start('room', lease, 'synthetic')).toBe(true);
+  return { session, lease };
+}
+
 describe('PR-12b isolated microphone adapter with synthetic devices', () => {
+  it.each(['verification', 'permission', 'starting'] as const)('does not show active recording during %s', capture => {
+    const items = flowItems({ capture, upload: 'pending', asr: 'idle', ai: 'idle', sync: 'synced' });
+    expect(items).toHaveLength(5);
+    expect(items[0]).toMatchObject({ key: 'capture', tone: 'info' });
+    expect(items[0].label).not.toContain('采集中');
+  });
+
+  it.each(['stop', 'resume'])('retains one unknown gap for the interrupted epoch through immediate %s', async action => {
+    const f = fixture();
+    const { session, lease } = sessionFixture(f);
+    try {
+      await vi.waitFor(() => expect(f.prompt).toHaveBeenCalledOnce());
+      expect(session.snapshot()).toMatchObject({ active: true, inputWait: 'permission', interruptions: [] });
+      f.click();
+      await vi.waitFor(() => expect(session.snapshot()?.inputWait).toBeNull());
+      expect(session.snapshot()?.capture).toBe('recording');
+      f.track.dispatchEvent(new Event('ended'));
+      f.host.dispatchEvent(new Event('pagehide'));
+      expect(session.snapshot()).toMatchObject({ capture: 'failed', interruptions: [
+        { captureEpochId: 'epoch', reason: 'track', lastSample: null, gapSamples: null },
+      ] });
+      if (action === 'stop') session.stop();
+      else expect(session.pause()).toBe(true);
+      await session.settled(0);
+      const loss = [{ captureEpochId: 'epoch', reason: 'track', lastSample: 1, gapSamples: null }];
+      expect(session.snapshot()?.interruptions).toEqual(loss);
+      expect(session.interruptedEpochs('room')).toBe(1);
+      expect(session.interruptedEpochs('other')).toBe(0);
+      expect(f.stop).toHaveBeenCalledOnce();
+      if (action === 'resume') {
+        expect(session.resume({ ...lease, id: 'second', capture_epoch_id: 'new', fence_token: 13 })).toBe(true);
+        await vi.waitFor(() => expect(f.prompt).toHaveBeenCalledTimes(2));
+        expect(session.snapshot()).toMatchObject({ captureEpochId: 'new', inputWait: 'permission', lastSample: 0, interruptions: loss });
+        session.revoke('room');
+        expect(session.interruptedEpochs('room')).toBe(0);
+        expect(session.snapshot()?.interruptions).toEqual([]);
+      }
+    } finally { session.close(); }
+  });
+
+  it('detects a failed final flush without reporting a known duration', async () => {
+    const f = fixture();
+    f.stop.mockRejectedValueOnce(new Error('synthetic timeout'));
+    const { session } = sessionFixture(f);
+    try {
+      await vi.waitFor(() => expect(f.prompt).toHaveBeenCalledOnce());
+      f.click();
+      await vi.waitFor(() => expect(session.snapshot()?.inputWait).toBeNull());
+      session.stop();
+      await session.settled(0);
+      expect(session.snapshot()?.interruptions).toEqual([{ captureEpochId: 'epoch', reason: 'flush', lastSample: 0, gapSamples: null }]);
+    } finally { session.close(); }
+  });
   it('requires a fresh click per epoch, stops tracks immediately, drains just once', async () => {
     const f = fixture();
     const input = f.open(f.append, f.scope);
@@ -121,7 +187,7 @@ describe('PR-12b isolated microphone adapter with synthetic devices', () => {
       grant(f.stream);
       await vi.waitFor(() => expect(f.track.stop).toHaveBeenCalledOnce());
       expect(attachPcmWorklet).not.toHaveBeenCalled();
-      expect(session.snapshot()).toMatchObject({ lastSample: 0, active: false });
+      expect(session.snapshot()).toMatchObject({ lastSample: 0, active: false, inputWait: null, interruptions: [] });
     } finally { session.close(); }
   });
 

@@ -6,9 +6,16 @@ import { CaptureRuntime } from './runtime';
 import { createTranscription, type Transcription, type TranscriptionPort } from './transcription';
 
 type S = components['schemas'];
+export type InputWait = 'verification' | 'permission' | 'starting';
+type InputLoss = 'track' | 'page' | 'context' | 'source' | 'flush';
+export type InputInterruption = {
+  captureEpochId: string; reason: InputLoss; lastSample: number | null; gapSamples: null;
+};
 /** One source opening, after acquisition. Stopping or revoking this epoch cancels pending input requests. */
 export type InputScope = {
   classId: string; captureEpochId: string; fenceToken: number; signal: AbortSignal; canOpen(): boolean;
+  waiting?(stage: 'permission' | 'starting'): void;
+  interrupted?(reason: InputLoss): void;
 };
 /** Opens an input and delivers 16 kHz mono PCM16 until stopped; stopping flushes the last partial second. */
 export type CaptureSource = (append: (bytes: Uint8Array<ArrayBuffer>) => Promise<void>, scope: InputScope) => Promise<{ stop(): Promise<void>; failed(): boolean }>;
@@ -18,6 +25,8 @@ export type CaptureSnapshot = {
   capture: S['FlowStates']['capture']; upload: S['FlowStates']['upload']; asr: S['FlowStates']['asr'];
   leaseLost: boolean; classroomRevoked: boolean; consentWithdrawn: boolean; lastSeq: number; lastSample: number; transcriptionStopped: string | null;
   localRecording: LocalRecording;
+  inputWait: InputWait | null;
+  interruptions: InputInterruption[];
 };
 export type CaptureSessionOptions = {
   transport: CaptureTransport;
@@ -43,6 +52,7 @@ export type CaptureSessionOptions = {
 type Epoch = {
   classId: string; consent: string; binding: Binding; runtime: CaptureRuntime | null; transcription: Transcription; source: Awaited<ReturnType<CaptureSource>> | null;
   authorization: AbortController; requested: boolean; localRecording: LocalRecording; recording: RecordingLease | null;
+  waiting: 'permission' | 'starting'; interruption: InputLoss | null; finalInputSample: number | null;
   manual: boolean; uploading: Promise<void>; writingEnded: boolean; reported: boolean;
   lease: Lease; grantedAt: number; broken: boolean; retryAt: number; failures: number; phase: 'recording' | 'paused' | 'closed'; durable: number[]; abandoned: boolean; settling: number; settled: Promise<void>;
 };
@@ -116,6 +126,7 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     const authorization = new AbortController();
     const epoch: Epoch = { classId: classroom, consent, grantedAt: now(), broken: false, retryAt: 0, failures: 0, binding: { captureEpochId: lease.capture_epoch_id, fenceToken: lease.fence_token, timelineOffsetMs: lease.timeline_offset_ms }, runtime: null, lease, source: null,
       authorization, requested, localRecording: requested ? 'authorizing' : 'memory', recording: null,
+      waiting: 'starting', interruption: null, finalInputSample: null,
       manual: false, uploading: Promise.resolve(), writingEnded: false, reported: false,
       phase: 'recording', durable, abandoned: false, settling: 0, settled: Promise.resolve(), transcription };
     epoch.settled = (async () => {
@@ -164,6 +175,18 @@ export function createCaptureSession(options: CaptureSessionOptions) {
         }, {
           classId: classroom, captureEpochId: epoch.binding.captureEpochId, fenceToken: epoch.binding.fenceToken,
           signal: authorization.signal,
+          waiting(stage) {
+            if (current() !== epoch || authorization.signal.aborted || epoch.source) return;
+            epoch.waiting = stage;
+            changed();
+          },
+          interrupted(reason) {
+            if (current() !== epoch || epoch.phase !== 'recording' || authorization.signal.aborted) return;
+            epoch.interruption ??= reason;
+            inputFailed = true;
+            pauseInput(epoch, 'paused');
+            changed();
+          },
           canOpen: () => current() === epoch && !epoch.abandoned && !leaseLost && epoch.phase === 'recording'
             && epoch.lease.class_session_id === classroom && now() < epoch.grantedAt + epoch.lease.renew_after_seconds * 2000,
         });
@@ -185,8 +208,17 @@ export function createCaptureSession(options: CaptureSessionOptions) {
   async function halt(epoch: Epoch) {
     const source = epoch.source;
     epoch.source = null;
-    if (source) await source.stop().catch(() => { if (epoch === current()) inputFailed = true; });
+    if (source) {
+      // A user stop may outrun the renewal loop. Keep the first cause and wait for the tail.
+      const reported = epoch.interruption !== null;
+      try {
+        await source.stop();
+        if (source.failed()) epoch.interruption ??= 'source';
+      } catch { epoch.interruption ??= 'flush'; }
+      if (!reported && epoch.interruption && epoch === current() && !epoch.abandoned) inputFailed = true;
+    }
     await epoch.runtime?.suspend('paused').catch(() => undefined);
+    if (epoch.interruption && !epoch.abandoned) epoch.finalInputSample = epoch.runtime?.snapshot()?.nextSample ?? null;
     endWriting(epoch);
     epoch.writingEnded = true;
     reportIfDrained(epoch);
@@ -327,7 +359,10 @@ export function createCaptureSession(options: CaptureSessionOptions) {
       && !epoch.recording.recordingWritable(epoch.classId, epoch.binding.captureEpochId)) {
       lose(false); return;
     }
-    if (epoch.phase === 'recording' && (epoch.broken || epoch.source?.failed())) { inputFailed = true; pauseInput(epoch, 'paused'); changed(); }
+    if (epoch.phase === 'recording' && (epoch.broken || epoch.source?.failed())) {
+      if (!epoch.broken) epoch.interruption ??= 'source';
+      inputFailed = true; pauseInput(epoch, 'paused'); changed();
+    }
     await renew(epoch);
   }
   async function uploadAll() {
@@ -424,6 +459,13 @@ export function createCaptureSession(options: CaptureSessionOptions) {
       const left = own.reduce((sum, item) => sum + pending(item), 0);
       const asr = epoch.transcription.state();
       return { classId, captureEpochId: epoch.binding.captureEpochId, fenceToken: epoch.binding.fenceToken, active: active(), localRecording: epoch.localRecording,
+        inputWait: epoch.phase !== 'recording' || epoch.source || leaseLost || inputFailed ? null
+          : epoch.localRecording === 'authorizing' ? 'verification' : epoch.waiting,
+        // Local observations only. No inferred time ranges or artificial samples in CaptureStop.
+        interruptions: own.flatMap(item => item.interruption && !item.abandoned ? [{
+          captureEpochId: item.binding.captureEpochId, reason: item.interruption,
+          lastSample: item.finalInputSample, gapSamples: null,
+        }] : []),
         capture: inputFailed ? 'failed' : leaseLost ? 'failed' : epoch.phase === 'recording' ? 'recording' : epoch.phase === 'paused' ? 'paused' : 'ended',
         upload: left > 0 ? 'uploading' : own.some(item => item.durable.length) ? 'durable' : 'pending',
         asr: asr.asr, transcriptionStopped: asr.stopped, leaseLost, classroomRevoked: revoked, consentWithdrawn: withdrawn === classId,
@@ -435,6 +477,7 @@ export function createCaptureSession(options: CaptureSessionOptions) {
     /** Audio of one class, or of all, that only this page holds. */
     pendingChunks: (classroom?: string) => epochs.reduce((sum, item) => sum + (classroom === undefined || item.classId === classroom ? pending(item) : 0), 0),
     memoryPendingChunks: () => epochs.reduce((sum, item) => sum + (item.recording ? 0 : pending(item)), 0),
+    interruptedEpochs: (classroom: string) => epochs.filter(item => item.classId === classroom && item.interruption && !item.abandoned).length,
     /** Confirmed audio of one class, or of all, whose transcription this page still has to ask for. */
     transcriptionWaiting: (classroom?: string) => epochs.some(item => !item.abandoned && (classroom === undefined || item.classId === classroom) && item.transcription.waiting()),
     /** Why confirmed audio of this class is not transcribed and will not be until the user decides, or null. */

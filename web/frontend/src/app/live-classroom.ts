@@ -99,7 +99,8 @@ export function createLiveClassroom(options: {
         return state && { classId: state.classId, captureEpochId: state.captureEpochId, fenceToken: state.fenceToken, active: state.active,
           flows: { capture: state.capture, upload: state.upload, asr: state.asr, ai: 'idle', sync: 'synced' },
           leaseLost: state.leaseLost, classroomRevoked: state.classroomRevoked, consentWithdrawn: state.consentWithdrawn,
-          localRecording: state.localRecording, lastSeq: state.lastSeq, lastSample: state.lastSample };
+          localRecording: state.localRecording, inputWait: state.inputWait, interruptions: state.interruptions,
+          lastSeq: state.lastSeq, lastSample: state.lastSample };
       },
       start: (classId, lease, consent) => session.start(classId, lease, consent.asr, consent.localRecording),
       pause: () => session.pause(),
@@ -109,6 +110,7 @@ export function createLiveClassroom(options: {
       stopLocal: () => session.stop(),
       durableSeqs: (_classId, epochId) => session.durableSeqs(epochId),
       pendingChunks: classId => session.pendingChunks(classId),
+      interruptedEpochs: session.interruptedEpochs,
       takeRecording: session.takeRecording,
       liveSegments: transcript.of,
       transcription: { waiting: classId => session.transcriptionWaiting(classId), recovered: classId => session.recoveredChunks(classId), submitRecovered: classId => session.submitRecovered(classId),
