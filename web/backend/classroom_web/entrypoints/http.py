@@ -16,6 +16,7 @@ from uuid import UUID,uuid4
 from fastapi import FastAPI,Request,WebSocket
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 from starlette.websockets import WebSocketDisconnect
 from jsonschema import Draft202012Validator,FormatChecker
 
@@ -33,6 +34,9 @@ ADMIN_INTEGER_FIELDS = {
     'adminUpdateSwitches': 'base_revision',
     'adminAdjustQuota': 'additional_units',
 }
+_DRAFT_UPLOADS = frozenset(('createPersonalNote', 'writePersonalRevision', 'syncOperations', 'resolveConflict'))
+_DRAFT_UPLOAD_SECONDS = 24
+_UPLOAD_IDLE_SECONDS = 5
 
 
 def normalize_admin_write_integer(operation_id, body):
@@ -104,7 +108,7 @@ def failure(error,request_id):
         headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
 
 
-def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admission=None,cache=None,media=None,media_spool_directory=None,billing=None,billing_admin=None,qa=None,review=None,deletion=None,capture=None,sync=None,portable=None,portable_transfers=None,portable_jobs=None,asr=None,asr_worker=None,filetrans=None,filetrans_worker=None,operations=None,classroom=False,catalog=None,trust_device=False,account_deletion=False):
+def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admission=None,cache=None,media=None,media_spool_directory=None,billing=None,billing_admin=None,qa=None,review=None,deletion=None,capture=None,sync=None,portable=None,portable_transfers=None,portable_jobs=None,asr=None,asr_worker=None,filetrans=None,filetrans_worker=None,operations=None,classroom=False,catalog=None,trust_device=False,account_deletion=False,stream_drafts=False):
     if account_deletion and (deletion is None or deletion.auth is not auth):
         raise ValueError('account deletion requires the shared authenticated deletion service')
     parsed=urlsplit(origin)
@@ -169,6 +173,9 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
     workers=ThreadPoolExecutor(max_workers=64,thread_name_prefix='auth-ingress');slots=threading.BoundedSemaphore(64)
     # A course material body may reach 32 MB: bound how many are held at once.
     material_slots=threading.BoundedSemaphore(4)
+    # Notes and sync share a separate budget of at most two 8 MB bodies.
+    # Keep the slot through parsing and dispatch, even if the caller leaves.
+    draft_slots=threading.BoundedSemaphore(2)
     async def offload(work,deadline,finished=lambda:None):
         """Run blocking work in a bounded slot; finished() runs once the work has really ended."""
         if not slots.acquire(False):
@@ -238,9 +245,9 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
             raise AuthRejected('CAPACITY_EXCEEDED' if capacity_limited else 'VALIDATION_FAILED',413 if capacity_limited else 422)
         data=bytearray()
         async for chunk in received(request,idle):
-            data.extend(chunk)
-            if len(data)>limit:
+            if len(data)+len(chunk)>limit:
                 raise AuthRejected('CAPACITY_EXCEEDED' if capacity_limited else 'VALIDATION_FAILED',413 if capacity_limited else 422)
+            data.extend(chunk)
         return bytes(data)
 
     def parse_body(raw,schema,*,operation_id=None):
@@ -510,19 +517,32 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                     except (ValueError,TypeError,AttributeError):raise AuthRejected('VALIDATION_FAILED',422) from None
                     if key_validator is not None and not key_validator.is_valid(key):
                         raise AuthRejected('VALIDATION_FAILED', 422)
-                    if operation['operationId'] == 'writeCourseMaterial':
-                        # Admit the caller before accepting 32 MB, and parse it off the event loop.
-                        def admit():auth.context(ctx);auth.require_csrf(ctx,'session')
+                    operation_id = operation['operationId']
+                    if operation_id == 'writeCourseMaterial' or (stream_drafts and operation_id in _DRAFT_UPLOADS):
+                        # Do not grant upload time or a buffer slot to an unauthenticated caller.
+                        def admit():
+                            if stream_drafts:
+                                auth.admit_upload(ctx)
+                            else:
+                                auth.context(ctx)
+                                auth.require_csrf(ctx,'session')
                         await offload(admit,deadline)
-                        if not material_slots.acquire(False):raise AuthRejected('RATE_LIMITED',429)
+                        material = operation_id == 'writeCourseMaterial'
+                        buffers = material_slots if material else draft_slots
+                        if not buffers.acquire(False):raise AuthRejected('RATE_LIMITED',429)
                         try:
-                            # A full glossary needs seconds on an ordinary uplink: only a stalled one is cut early.
-                            async with asyncio.timeout(30):
-                                raw=await read_body(request,operation_id='writeCourseMaterial',idle=5)
+                            # No connection or worker is held while the browser streams the JSON.
+                            # Continuous small chunks cannot extend the overall upload deadline.
+                            async with asyncio.timeout(30 if material else _DRAFT_UPLOAD_SECONDS):
+                                raw=await read_body(request,operation_id=operation_id,idle=_UPLOAD_IDLE_SECONDS)
                             deadline=time.monotonic()+5;DEADLINE.set(deadline)
-                        except BaseException:material_slots.release();raise
-                        finished=material_slots.release
-                        parse=lambda:parse_body(raw,schema,operation_id='writeCourseMaterial')
+                        except BaseException as error:
+                            buffers.release()
+                            if isinstance(error, ClientDisconnect):
+                                raise AuthRejected('VALIDATION_FAILED', 422) from None
+                            raise
+                        finished=buffers.release
+                        parse=lambda:parse_body(raw,schema,operation_id=operation_id)
                     elif schema is not None or path not in operation_routes.paths:
                         async with asyncio.timeout(max(0,entered+1-time.monotonic())):
                             body=await body_for(request,schema,operation_id=operation['operationId'])
@@ -539,8 +559,8 @@ def create_app(*,auth,contract,origin,identity=None,business=None,websocket_admi
                 # DB calls recheck the same absolute budget before COMMIT.
                 def work():
                     remaining()
-                    # The gate admitted this request before its body arrived; a material
-                    # upload may take 30 seconds. Recheck after receiving and before any transaction.
+                    # Recheck admission after streaming. Dispatch checks the current session
+                    # and CSRF again, before any business write.
                     if deletion is not None and not deletion.ready:raise AuthRejected('SERVICE_DISABLED',503)
                     content=body if parse is None else parse()
                     if service is not None:

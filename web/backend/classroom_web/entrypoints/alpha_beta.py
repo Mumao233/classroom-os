@@ -72,6 +72,11 @@ class AlphaAuth(TextAuth):
         self._activated(self.principal(ctx))
         return super().list_contexts(ctx, kind, cursor, limit)
 
+    def admit_upload(self, ctx):
+        # TextAuth.principal verifies both the live session and its tab CSRF.
+        # Initial-password sessions cannot reserve the shared upload buffers.
+        self._activated(self.principal(ctx))
+
     def reauthenticate(self, ctx, body, **options):
         if body['operation']['purpose'] in _REVOKE:
             self._activated(self.principal(ctx))
@@ -139,7 +144,7 @@ def workspace(config, state, stack):
         qa=qa, review=ReviewBrowser(auth=auth, database=db, config={'enabled': True}, qa=qa),
         billing=BillingBrowser(auth, db, None), billing_admin=_AdminReads(auth, db, gateway),
         operations=OperationsService(auth=auth, database=db), classroom=True,
-        sync=SyncBrowser(auth=auth, database=db, enabled=True))
+        sync=SyncBrowser(auth=auth, database=db, enabled=True), stream_drafts=True)
     _select_routes(app, _ROUTES)
     app.mount('/', FrontendFiles(config.frontend, config.build))
     app.add_middleware(SameOriginHeaders, origin=config.origin, microphone=True)
