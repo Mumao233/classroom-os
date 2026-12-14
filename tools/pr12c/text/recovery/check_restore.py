@@ -74,7 +74,8 @@ def main():
                 AND NOT EXISTS (SELECT FROM pg_authid WHERE rolpassword IS NOT NULL)
                 AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname='classroom_beta_bootstrap' AND rolcanlogin)
                 AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname IN
-                   ('classroom_text_session','classroom_text_verifier','classroom_text_runtime')
+                   ('classroom_text_session','classroom_text_verifier','classroom_text_runtime',
+                    'classroom_text_gateway')
                    AND (rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication))"""),
                 dict(data=RESTORE_DATA, socket=RESTORE_SOCKET)) is True)
             seal_restored(db)

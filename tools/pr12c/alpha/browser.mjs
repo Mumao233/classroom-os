@@ -85,10 +85,33 @@ export async function exercise({ browser, origin, accounts, output }) {
         return route.continue();
       });
       const tab = await context.newPage();
+      await tab.addInitScript(() => {
+        const stats = window.captureStats = [];
+        if (!navigator.mediaDevices) return;
+        const capture = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+        navigator.mediaDevices.getUserMedia = async options => {
+          stats.push('request');
+          try {
+            const stream = await capture(options);
+            const track = stream.getAudioTracks()[0];
+            stats.push([track.readyState, track.enabled, track.muted]);
+            for (const event of ['mute', 'unmute', 'ended']) {
+              track.addEventListener(event, () => stats.push(event));
+            }
+            return stream;
+          } catch (err) {
+            stats.push(err.name);
+            throw err;
+          }
+        };
+      });
       tab.setDefaultTimeout(12_000);
       tab.on('pageerror', () => report.errors.push('page error'));
       tab.on('response', response => {
         const url = new URL(response.url());
+        if (url.pathname.startsWith('/assets/pcm-worklet-')) {
+          report.worklet = [response.status(), response.headers()['content-type']];
+        }
         if (!url.pathname.startsWith(api + '/')) return;
         const path = url.pathname.slice(api.length).replace(/[\da-f-]{36}/g, ':id');
         const status = response.status();
@@ -185,32 +208,46 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(button('开始录音'));
     await snap('classroom');
     done();
-    step('synthetic-recorder');
-    await button('开始录音').click();
-    await button('取消').click();
-    await visible(button('开始录音'));
-    await context.grantPermissions(['microphone'], { origin });
-    await button('开始录音').click();
-    await button('允许本次使用麦克风').click();
-    await visible(button('暂停'));
-    await delay(1600);
-    await button('停止录音').click();
-    const download = page.getByRole('link', { name: '下载 WAV' });
-    await visible(download);
-    check((await download.getAttribute('href')).startsWith('blob:'));
-    const [wav] = await Promise.all([page.waitForEvent('download'), download.click()]);
+    step('recorder-cancel');
     try {
-      const data = await readFile(await wav.path());
-      check(data.length > 44 && data.readUInt32BE(0) === 0x52494646 && data.readUInt32BE(8) === 0x57415645
-        && data.readUInt32LE(40) + 44 === data.length);
+      await button('开始录音').click();
+      await button('取消').click();
+      await visible(button('开始录音'));
+      check(await page.evaluate(() => window.captureStats.length === 0));
+      step('recorder-permission');
+      await context.grantPermissions(['microphone'], { origin });
+      await button('开始录音').click();
+      await button('允许本次使用麦克风').click();
+      step('recorder-running');
+      await visible(button('暂停'));
+      await page.waitForFunction(() => document.querySelector('[aria-label="已录时长"]')?.textContent !== '00:00');
+      step('recorder-stop');
+      await button('停止录音').click();
+      const download = page.getByRole('link', { name: '下载 WAV' });
+      await visible(download);
+      step('recorder-download');
+      check((await download.getAttribute('href')).startsWith('blob:'));
+      const [wav] = await Promise.all([page.waitForEvent('download'), download.click()]);
+      try {
+        const data = await readFile(await wav.path());
+        check(data.length > 44 && data.readUInt32BE(0) === 0x52494646 && data.readUInt32BE(8) === 0x57415645
+          && data.readUInt32LE(40) + 44 === data.length);
+      } finally {
+        await wav.delete();
+      }
+      step('recorder-clear');
+      await button('清除暂存').click();
+      await button('确认清除').click();
+      await visible(button('开始录音'));
+      check(!await download.count());
+      done();
+    } catch (error) {
+      report.errors.push(report.stage + ' ' + error.name);
+      report.recordingState = await page.getByRole('region', { name: '本机录音' }).innerText({ timeout: 1000 }).catch(() => null);
+      page.on('dialog', dialog => dialog.accept());
     } finally {
-      await wav.delete();
+      report.audio = await page.evaluate(() => window.captureStats);
     }
-    await button('清除暂存').click();
-    await button('确认清除').click();
-    await visible(button('开始录音'));
-    check(!await download.count());
-    done();
 
     step('note');
     await page.getByRole('link', { name: '课堂笔记', exact: true }).click();
@@ -289,8 +326,8 @@ export async function exercise({ browser, origin, accounts, output }) {
     report.stage = 'complete';
     report.passed = true;
   } catch (error) {
-    const point = String(error.stack ?? '').match(/browser\.mjs:\d+:\d+/)?.[0];
-    report.errors.push(point || 'unexpected failure');
+    const points = String(error.stack ?? '').match(/browser\.mjs:\d+:\d+/g);
+    report.errors.push(error.name, ...(points || ['unexpected failure']));
     throw new Error('Synthetic alpha browser exercise failed at ' + report.stage);
   } finally {
     await context?.close();

@@ -214,3 +214,7 @@
   .navActive,.mobileActive { outline: 2px solid Highlight; outline-offset: -3px; color: Highlight; }
   .mobileIndicator { display: none; }
 }
+:global(body):has(> .text-filing) .app { padding-bottom: 3rem; }
+@media (max-width: 767px) {
+  :global(body):has(.app) > :global(.text-filing) { padding-bottom: calc(76px + env(safe-area-inset-bottom)); }
+}

@@ -39,7 +39,7 @@ export function ClassReview() {
   return <ReadOnlyWhile stale={session.isError}><main id="main-content" className={styles.page}>
     <div className={pages.heading}>
       <div className={pages.wrap}><p>{course.data?.name ?? '课程'} · 课堂复习</p><h1 ref={heading} tabIndex={-1}>{data.title || '未命名课堂'}</h1></div>
-      <div className={pages.row}><Link className={pages.buttonSecondary} to={`/classrooms/${classId}/record`}>课堂记录</Link><Link className={pages.buttonGhost} to="/review">全部复习</Link></div>
+      <div className={pages.row}>{ALPHA_BETA && <Link className={pages.buttonSecondary} to={`/classrooms/${classId}/live`}>返回课堂</Link>}<Link className={pages.buttonSecondary} to={`/classrooms/${classId}/record`}>课堂记录</Link><Link className={pages.buttonGhost} to="/review">全部复习</Link></div>
     </div>
     <DataSourceNote />
     {session.isError && <div className={`${pages.banner} ${pages.bannerWarning}`} role="status" data-testid="class-refresh-error">{describeError(session.error)} 以下为上次读取的内容，暂不能提交。</div>}
@@ -88,6 +88,7 @@ export function NewNote({ classId }: { classId: string }) {
   };
   return <form className={pages.form} style={{ maxWidth: 'none', marginTop: 14 }} onSubmit={event => { event.preventDefault(); create.mutate(); }} aria-labelledby="new-note-heading">
     <h3 id="new-note-heading">新建个人笔记</h3>
+    {(title || body) && <p className={pages.small} role="status">尚未保存。切换页面时会保留这份草稿，刷新或退出后无法恢复。</p>}
     <fieldset disabled={create.isPending} className={pages.stack} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
     <div className={pages.field}><label htmlFor="note-title">标题</label><input id="note-title" value={title} maxLength={200} onChange={event => edit(setTitle, event.target.value)} /></div>
     <div className={pages.field}><label htmlFor="note-body">内容</label><textarea id="note-body" value={body} maxLength={120000} onChange={event => edit(setBody, event.target.value)} /></div>

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ALPHA_BETA } from '../../app/access';
 import type { QueryClient } from '@tanstack/react-query';
 import { ApiClientError } from '../../api/client';
 import type { components } from '../../generated/openapi';
@@ -167,4 +168,3 @@ function TokenPanel({ issued, label, onDismiss }: { issued: Issued; label: strin
     </div>
   </section>;
 }
-import { ALPHA_BETA } from '../../app/access';

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { ALPHA_BETA } from '../../app/access';
 import { ApiClientError } from '../../api/client';
 import type { components } from '../../generated/openapi';
 import { healthLabel, healthWarnings, heartbeatAge, invitationRefs, operationLabel, reasonError, targetTypeLabel } from '../../domain/admin';
@@ -175,4 +176,3 @@ function Audit() {
       </>}
   </section>;
 }
-import { ALPHA_BETA } from '../../app/access';

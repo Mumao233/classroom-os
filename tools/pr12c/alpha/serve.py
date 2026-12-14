@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'web/backend'))
 
 from classroom_web.entrypoints.alpha_beta import build_alpha_beta
-from tools.pr12c.text.site_ops import CONF, PASSWORDS, SOCKET, credentials, require
+from tools.pr12c.text.site_ops import PASSWORDS, SOCKET, credentials, require
 
 
 def main():
@@ -23,7 +23,7 @@ def main():
         # Resolve the version before startup, so a subsequent release switch
         # cannot change the static tree of a draining worker.
         release = Path(__file__).resolve(strict=True).parents[3]
-        require(release == ROOT.resolve(strict=True) and PASSWORDS.parent == CONF)
+        require(release == ROOT.resolve(strict=True))
         app = build_alpha_beta(credentials=credentials('text'), state=Path('/var/lib/classroom-text'),
                                frontend=release / 'site', passwords=PASSWORDS,
                                contract=release / 'openapi.json', build='web-alpha-0.1.0-pr09a')
