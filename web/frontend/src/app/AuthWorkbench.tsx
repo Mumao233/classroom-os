@@ -4,6 +4,7 @@ import { IconArrowRight } from '@tabler/icons-react';
 import type { components } from '../generated/openapi';
 import { AuthClient, AuthError, sessionContext } from '../api/auth-client';
 import { Button, Input, Panel } from '../ui';
+import { Wordmark } from '../ui/Wordmark';
 import type { WorkspaceHost } from './Workspace';
 import { discardExitInventory } from '../cache/exit-inventory';
 import { ExitReview, type ExitAction, type ExitApproval } from './ExitReview';
@@ -439,7 +440,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     historicalRecovery={HISTORICAL_RECOVERY_ENABLED}
     cancel={()=>setExit(null)} verify={()=>void verify()} approve={approval=>endSession(exit.action,approval)}/>;
   const logout=<Button disabled={busy} variant="secondary" onClick={()=>review('logout')}>退出当前会话</Button>;
-  const view=OWNER_ONLY&&screen==='account'&&session?<>{inventory}{logout}{message&&<p role="status">{message}</p>}</>:<main className={styles.main} id="main-content"><header className={styles.brand}><span aria-hidden="true">课间</span><p>Classroom OS · Web Alpha</p></header>
+  const view=OWNER_ONLY&&screen==='account'&&session?<>{inventory}{logout}{message&&<p role="status">{message}</p>}</>:<main className={styles.main} id="main-content"><header className={styles.brand}><Wordmark/><p>Classroom OS · Web Alpha</p></header>
     <Panel className={styles.card}>
       {screen==='loading'?<><h1>正在检查会话…</h1><p role="status">请稍候。</p></>:screen==='unavailable'?<><h1>服务暂不可用</h1><p>无法连接认证服务。请连接可用的服务后重试。</p><Button onClick={()=>{setScreen('loading');setReload(x=>x+1);}}>重新连接</Button></>:
       authorized&&session?<h1>{codesHeld?'核对恢复码':session.user.nickname||session.user.email}</h1>:
@@ -554,7 +555,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     };
     return <div className={signIn.welcome}>
       <div className={signIn.intro}>
-        <div className={signIn.brand}>课间<span>Classroom OS</span></div>
+        <div className={signIn.brand}><Wordmark/><span>Classroom OS</span></div>
         <div><h1>课堂与复习</h1><p>整理课程，随时回看笔记和修订记录。</p></div>
         <div className={signIn.paper} aria-hidden><i/><i/><i/><i/></div>
       </div>

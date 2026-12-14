@@ -1,0 +1,11 @@
+.wordmark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--color-text);
+  font-weight: 750;
+  line-height: 1;
+  letter-spacing: normal;
+  white-space: nowrap;
+}
+.wordmark svg { flex: none; }

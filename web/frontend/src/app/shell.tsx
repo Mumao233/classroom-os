@@ -24,6 +24,7 @@ import { SearchRoute } from '../pages/search/SearchRoute';
 import { NotificationsRoute } from '../pages/notifications/NotificationsRoute';
 import { FeedbackPage } from '../pages/feedback/FeedbackPage';
 import { ALPHA_BETA } from './access';
+import { Wordmark } from '../ui/Wordmark';
 import styles from './Shell.module.css';
 
 /**
@@ -78,7 +79,10 @@ export function useSearchPalette(signedIn: boolean) {
 export const SkipLink = () => <a className={styles.skipLink} href="#main-content">跳至主要内容</a>;
 
 export function ShellHeader({ nav, liveTarget, account }: { nav: NavItem[]; liveTarget: string; account: { to: string; label: string; initial: string } }) {
-  return <header className={styles.header}><NavLink to="/dashboard" className={styles.brand} data-testid="brand" aria-label="Classroom OS 首页"><span className={styles.brandMark}/>{ALPHA_BETA && <span className={styles.brandName}>课间</span>}</NavLink>
+  return <header className={styles.header}><NavLink to="/dashboard" className={styles.brand} data-testid="brand" aria-label="Classroom OS 首页">
+    {ALPHA_BETA && <Wordmark/>}
+    <span className={styles.brandMark} aria-hidden="true"/>
+  </NavLink>
     <nav className={styles.desktopNav} data-testid="desktop-nav" aria-label="主导航">{nav.map(({to,text,DesktopIcon}) => <NavLink key={to} to={to === '/classrooms' ? liveTarget : to} aria-label={text} title={text} className={({isActive}: {isActive: boolean}) => `${styles.navItem} ${isActive ? styles.navActive : ''}`}><DesktopIcon size={18}/>{ALPHA_BETA && <span className={styles.navLabel}>{text}</span>}</NavLink>)}</nav>
     <div className={styles.headerActions} data-testid="header-actions"><LinkWithIcon to="/search" label="搜索"><IconSearch size={20}/></LinkWithIcon><LinkWithIcon to="/notifications" label="通知"><IconBell size={20}/></LinkWithIcon><LinkWithIcon to="/feedback" label="问题反馈"><IconMessageReport size={20}/></LinkWithIcon><NavLink className={styles.avatar} aria-label={account.label} to={account.to}>{account.initial}</NavLink></div>
   </header>;
