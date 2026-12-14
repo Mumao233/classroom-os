@@ -71,9 +71,13 @@ function panel(account?: { role: 'student' | 'admin'; mfa_enabled: boolean }) {
   vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
   const inputs: Parameters<CaptureSource>[0][] = [];
   vi.mocked(createMicrophoneSource).mockImplementation(prompt => async (append, scope) => {
-    inputs.push(append);
+    let level = 0;
+    inputs.push(bytes => {
+      level = Math.abs(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt16(0, true)) / 32768;
+      return append(bytes);
+    });
     prompt(scope, () => {}, () => {});
-    return { failed: () => false, async stop() { await append(new Uint8Array([1, 2])); } };
+    return { readLevel: () => level, failed: () => false, async stop() { await append(new Uint8Array([1, 2])); } };
   });
   const room = createLocalRecordingRoom(createViewerClassroomShell('device'));
   type Host = Parameters<typeof LocalRecordingHost>[0];
@@ -206,11 +210,12 @@ describe('Alpha cloud calls require a fresh user decision', () => {
     await act(async () => env.inputs[0](new Uint8Array(32000).fill(12)));
     await screen.findByText('已确认的第一句');
     expect(recorder.snapshot().captionTimes).toEqual([1, 1]);
-    expect(recorder.snapshot().waveform.some(value => value > 0)).toBe(true);
+    expect(recorder.readLevel()).toBeGreaterThan(0);
     if (mode === 'paused') await click('暂停');
     const closed = vi.fn();
     let leaving!: Promise<void>;
     await act(async () => { leaving = recorder.finishClass(classId).then(closed); });
+    expect(recorder.readLevel()).toBe(0);
     await waitFor(() => expect(env.calls.at(-1)?.url).toBe(streamPath + '/finish'));
     expect(closed).not.toHaveBeenCalled();
     await act(async () => {

@@ -72,6 +72,46 @@ async function checkFiling(page) {
   }));
 }
 
+// Keep Chromium's fake track, permission path, real AudioContext and worklet.
+// Its periodic beep is not deterministic. Mix a controlled tone into the same
+// graph and silence both sources on demand, without requesting a second track.
+function installWaveProbe() {
+  const probe = { changes: 0, firstClock: null, quiet: 0 };
+  const create = AudioContext.prototype.createMediaStreamSource;
+  AudioContext.prototype.createMediaStreamSource = function (stream) {
+    AudioContext.prototype.createMediaStreamSource = create;
+    const track = stream.getAudioTracks()[0];
+    if (!/fake/i.test(track.label)) throw new Error('Expected virtual input');
+    const source = create.call(this, stream);
+    const mix = this.createGain(), tone = this.createOscillator(), level = this.createGain();
+    level.gain.setValueAtTime(.06, this.currentTime);
+    level.gain.linearRampToValueAtTime(.18, this.currentTime + 1);
+    tone.connect(level).connect(mix);
+    source.connect(mix);
+    tone.start();
+    probe.mute = () => { mix.gain.value = 0; };
+    probe.closed = () => track.readyState === 'ended' && this.state === 'closed';
+    return mix;
+  };
+  probe.read = () => {
+    const bars = document.querySelectorAll('[data-testid="live-waveform"] i');
+    if (bars.length !== 24) return false;
+    const heights = Array.from(bars, bar => bar.getBoundingClientRect().height);
+    const peak = Math.max(...heights);
+    if (peak > 4) {
+      if (probe.firstClock === null) {
+        probe.firstClock = document.querySelector('[aria-label="已录时长"]').textContent;
+      }
+      const signature = heights.map(height => height.toFixed(1)).join(',');
+      if (signature !== probe.last) probe.changes++;
+      probe.last = signature;
+    }
+    probe.quiet = peak <= 3.2 ? probe.quiet + 1 : 0;
+    return true;
+  };
+  return probe;
+}
+
 export async function exercise({ browser, origin, accounts, output }) {
   check(typeof origin === 'string' && /^https:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(origin) && new URL(origin).origin === origin);
   check(Array.isArray(accounts));
@@ -169,6 +209,9 @@ export async function exercise({ browser, origin, accounts, output }) {
     };
     const snap = async name => {
       await page.evaluate(() => document.fonts.ready.then(() => true));
+      // Never capture populated credential fields, even on a synthetic account.
+      check(await page.locator('input[type="password"], input[autocomplete="one-time-code"], #cloud-secret')
+        .evaluateAll(inputs => inputs.every(input => input.value === '')));
       check(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
       await page.screenshot({ path: join(output, 'alpha-' + name + '.png'), fullPage: true, animations: 'disabled',
         mask: [page.getByText(first.login, { exact: true })] });
@@ -213,6 +256,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     for (const width of [320, 390, 960, 1440]) {
       await page.setViewportSize({ width, height: 940 });
       await checkFiling(page);
+      if (width === 390) await snap('login-mobile');
     }
     done();
 
@@ -261,6 +305,12 @@ export async function exercise({ browser, origin, accounts, output }) {
     const pane = name => workspace.getByRole('heading', { name, exact: true });
     for (const name of ['课堂原文', '意群笔记', '随堂问答']) await visible(pane(name));
     await snap('classroom');
+    const initialTheme = await page.locator('html').getAttribute('data-theme');
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'night');
+    await snap('classroom-night');
+    await page.emulateMedia({ colorScheme: initialTheme === 'night' ? 'dark' : 'light' });
+    await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, initialTheme);
     await button('本节术语').click();
     await visible(page.getByRole('link', { name: '编辑术语词表' }));
     await page.keyboard.press('Escape');
@@ -314,11 +364,21 @@ export async function exercise({ browser, origin, accounts, output }) {
       check(await page.evaluate(() => window.captureStats.length === 0));
       step('recorder-permission');
       await context.grantPermissions(['microphone'], { origin });
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      const meter = await page.evaluateHandle(installWaveProbe);
       await button('开始录音').click();
       await button('允许本次使用麦克风').click();
       step('recorder-running');
       await visible(button('暂停'));
+      // Playwright polls on animation frames. Require visible motion while the
+      // WAV counter is still zero; do not assume a particular display rate.
+      await page.waitForFunction(p => p.read() && p.changes >= 4, meter);
+      report.waveform = await meter.evaluate(p => ({ firstClock: p.firstClock, changes: p.changes }));
+      check(report.waveform.firstClock === '00:00');
       await page.waitForFunction(() => document.querySelector('[aria-label="已录时长"]')?.textContent !== '00:00');
+      await meter.evaluate(p => p.mute());
+      await page.waitForFunction(p => p.read() && p.quiet >= 3, meter);
+      report.waveform.quiet = true;
       await page.setViewportSize({ width: 390, height: 844 });
       await button('问答').click();
       await visible(button('暂停'));
@@ -329,6 +389,11 @@ export async function exercise({ browser, origin, accounts, output }) {
       await button('停止录音').click();
       const download = page.getByRole('link', { name: '下载 WAV' });
       await visible(download);
+      await page.waitForFunction(p => p.closed(), meter);
+      check(await page.getByTestId('live-waveform').count() === 0);
+      await meter.dispose();
+      await page.emulateMedia({ reducedMotion: null });
+      report.waveform.stopped = true;
       step('recorder-download');
       check((await download.getAttribute('href')).startsWith('blob:'));
       const [wav] = await Promise.all([page.waitForEvent('download'), download.click()]);
@@ -336,6 +401,9 @@ export async function exercise({ browser, origin, accounts, output }) {
         const data = await readFile(await wav.path());
         check(data.length > 44 && data.readUInt32BE(0) === 0x52494646 && data.readUInt32BE(8) === 0x57415645
           && data.readUInt32LE(40) + 44 === data.length);
+        check(data.readUInt16LE(22) === 1 && data.readUInt32LE(24) === 16000 && data.readUInt16LE(34) === 16);
+        check(data.length >= 32044 && data.subarray(44, 32044).some(byte => byte !== 0)
+          && data.subarray(-3200).every(byte => byte === 0));
       } finally {
         await wav.delete();
       }
@@ -363,6 +431,8 @@ export async function exercise({ browser, origin, accounts, output }) {
     await page.locator('#note-body').fill(body);
     await button('保存笔记').click();
     await visible(page.getByText('笔记已保存。'));
+    await visible(page.getByTestId('class-review-list'));
+    await snap('class-review');
     await page.getByTestId('class-review-list').getByRole('link', { name: '打开' }).click();
     await page.waitForURL('**/review/items/*');
     const note = new URL(page.url()).pathname;
@@ -384,6 +454,9 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(page.getByText('金融学基础', { exact: true }).first());
     await snap('home');
     check(!await page.getByText('处理中，尚未全部完成', { exact: false }).count());
+    await page.setViewportSize({ width: 390, height: 844 });
+    await snap('home-mobile');
+    await page.setViewportSize({ width: 1440, height: 940 });
     await go(note);
     await visible(page.getByText(updated).first());
     await snap('notes');
@@ -396,6 +469,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     await field('关键词').fill('金融学基础');
     await button('搜索').click();
     await visible(page.getByRole('list', { name: '搜索结果' }));
+    await snap('search');
     done();
     step('settings');
     await nav('设置').click();
@@ -718,6 +792,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(switches);
     check(await switches.getByRole('checkbox').count() > 0 && !await switches.locator('input:enabled').count());
     check(!await button('保存变更').count());
+    await snap('admin-runtime');
     await go('/admin/users');
     await visible(target);
     const targetId = (await target.getAttribute('data-testid')).slice('admin-user-'.length);

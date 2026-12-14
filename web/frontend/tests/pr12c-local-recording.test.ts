@@ -37,18 +37,19 @@ function setup() {
   const inputs: { append: Parameters<CaptureSource>[0]; scope: InputScope }[] = [];
   const allowed = vi.fn();
   const stop = vi.fn();
+  const readLevel = vi.fn(() => .45);
   let beforeOpen: Promise<void> | undefined;
   vi.mocked(createMicrophoneSource).mockImplementation(prompt => async (append, scope) => {
     inputs.push({ append, scope });
     expect(scope.canOpen()).toBe(true);
     prompt(scope, allowed, () => {});
     await beforeOpen;
-    return { failed: () => false, async stop() { stop(); await append(new Uint8Array([3, 4])); } };
+    return { readLevel, failed: () => false, async stop() { stop(); await append(new Uint8Array([3, 4])); } };
   });
   const page = (classId: string, disabled = false) => createElement(MemoryRouter, { initialEntries: ['/classrooms/a/live'] },
     createElement(LocalRecordingHost, { room, client, session: { ...origin },
       children: createElement(LocalRecordingPanel, { classId, disabled, title: '合成课堂' }) }));
-  return { room, inputs, stop, blobs, revoke, page, allowed, setPending(p: Promise<void>) { beforeOpen = p; },
+  return { room, inputs, stop, blobs, revoke, page, allowed, readLevel, setPending(p: Promise<void>) { beforeOpen = p; },
     changeAccount() { current = null; listeners.forEach(listener => listener(null)); } };
 }
 
@@ -58,6 +59,72 @@ const click = async (name: string) => {
 const allow = () => click('允许本次使用麦克风');
 
 describe('PR-12c signed-in local recording', () => {
+  it('animates levels without changing the WAV, exit fingerprint or recorder subscribers and stops on pause and revoke', async () => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let next = 0;
+    vi.stubGlobal('requestAnimationFrame', (tick: FrameRequestCallback) => { frames.set(++next, tick); return next; });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+    const advance = (ms: number) => {
+      const callbacks = [...frames.values()];
+      frames.clear();
+      callbacks.forEach(tick => tick(ms));
+    };
+    const f = setup();
+    const ui = render(f.page('a'));
+    await click('开始录音');
+    await allow();
+    const recorder = f.room.localRecorder;
+    const before = recorder.exit();
+    const notify = vi.fn();
+    const unsubscribe = recorder.subscribe(notify);
+    const bars = screen.getByTestId('live-waveform').querySelectorAll('i');
+    expect(bars.length).toBe(24);
+    const seen = new Set<string>();
+    for (let t = 16; t < 180; t += 16) {
+      advance(t);
+      seen.add(bars[23].style.transform);
+    }
+    expect(seen.size).toBeGreaterThan(4);
+    expect(bars[23].style.height).toBe('');
+    f.readLevel.mockReturnValue(0);
+    for (let t = 192; t < 1500; t += 16) advance(t);
+    expect(new Set(Array.from(bars, bar => bar.style.transform)).size).toBe(1);
+    expect(recorder.snapshot().bytes).toBe(0);
+    expect(recorder.exit()).toEqual(before);
+    expect(notify).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    unsubscribe();
+    await act(async () => { document.documentElement.dataset.effects = 'reduced'; });
+    expect(frames.size).toBe(0);
+    await act(async () => { delete document.documentElement.dataset.effects; });
+    expect(frames.size).toBe(1);
+    await click('暂停');
+    expect(frames.size).toBe(0);
+    expect(screen.queryByTestId('live-waveform')).toBeNull();
+    await click('继续录音');
+    await allow();
+    expect(frames.size).toBe(1);
+    act(() => f.changeAccount());
+    expect(frames.size).toBe(0);
+    expect(recorder.readLevel()).toBe(0);
+    ui.unmount();
+  });
+
+  it('respects reduced motion without polling or touching capture', async () => {
+    const request = vi.fn();
+    vi.stubGlobal('requestAnimationFrame', request);
+    vi.stubGlobal('matchMedia', () => Object.assign(new EventTarget(), { matches: true }));
+    const f = setup();
+    render(f.page('a'));
+    await click('开始录音');
+    await allow();
+    expect(f.readLevel).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    expect(f.inputs).toHaveLength(1);
+    await click('停止录音');
+    expect(f.blobs).toHaveLength(1);
+  });
+
   it('requires a fresh click on each start, drains the tail, downloads PCM and never treats downloading as saving', async () => {
     const f = setup();
     const ui = render(f.page('a'));

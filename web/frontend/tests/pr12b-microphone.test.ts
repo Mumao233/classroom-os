@@ -18,12 +18,15 @@ function fixture() {
   const getUserMedia = vi.fn(async () => stream);
   const activation = { isActive: true };
   const close = vi.fn(async () => undefined);
+  const source = { connect: vi.fn(), disconnect: vi.fn() };
+  const analyser = { fftSize: 0, getFloatTimeDomainData: vi.fn((samples: Float32Array) => { samples.fill(.05); }) };
   class Audio extends EventTarget {
     get audioWorklet() { return {}; }
     state = 'running';
     async resume() {}
     close = close;
-    createMediaStreamSource = vi.fn(() => ({}));
+    createMediaStreamSource = vi.fn(() => source);
+    createAnalyser = vi.fn(() => analyser);
   }
   vi.stubGlobal('window', host);
   vi.stubGlobal('document', page);
@@ -49,7 +52,7 @@ function fixture() {
   const open = createMicrophoneSource(prompt);
   const append = vi.fn<Parameters<typeof open>[0]>().mockResolvedValue(undefined);
   return { host, page, activation, track, stream, getUserMedia, close, stop, epoch, scope, event, open, prompt, dismiss, append,
-    click: () => allow(event), decline: () => decline() };
+    source, analyser, click: () => allow(event), decline: () => decline() };
 }
 
 function sessionFixture(f: ReturnType<typeof fixture>) {
@@ -117,6 +120,40 @@ describe('PR-12b isolated microphone adapter with synthetic devices', () => {
       await session.settled(0);
       expect(session.snapshot()?.interruptions).toEqual([{ captureEpochId: 'epoch', reason: 'flush', lastSample: 0, gapSamples: null }]);
     } finally { session.close(); }
+  });
+  it('meters only the authorised source, clears its sample buffer and detaches on input loss', async () => {
+    const f = fixture();
+    const input = f.open(f.append, f.scope);
+    f.click();
+    const handle = await input;
+    expect(f.source.connect).not.toHaveBeenCalled();
+    expect(handle.readLevel?.()).toBeGreaterThan(0);
+    expect(f.source.connect).toHaveBeenCalledWith(f.analyser);
+    expect(f.analyser.getFloatTimeDomainData.mock.calls[0][0].every(sample => sample === 0)).toBe(true);
+    f.analyser.getFloatTimeDomainData.mockImplementationOnce(data => { data.fill(0); });
+    expect(handle.readLevel?.()).toBe(0);
+    expect(f.source.connect).toHaveBeenCalledOnce();
+    expect(f.append).not.toHaveBeenCalled();
+    expect(f.getUserMedia).toHaveBeenCalledOnce();
+    f.track.dispatchEvent(new Event('ended'));
+    expect(f.source.disconnect).toHaveBeenCalledWith(f.analyser);
+    expect(handle.readLevel?.()).toBe(0);
+    expect(f.analyser.getFloatTimeDomainData).toHaveBeenCalledTimes(2);
+    await handle.stop();
+  });
+  it('continues writing the WAV if visual metering fails', async () => {
+    const f = fixture();
+    const input = f.open(f.append, f.scope);
+    f.click();
+    const handle = await input;
+    f.analyser.getFloatTimeDomainData.mockImplementationOnce(() => { throw new Error('unavailable'); });
+    expect(handle.readLevel?.()).toBe(0);
+    expect(handle.readLevel?.()).toBe(0);
+    expect(f.analyser.getFloatTimeDomainData).toHaveBeenCalledOnce();
+    expect(f.source.disconnect).toHaveBeenCalledWith(f.analyser);
+    expect(handle.failed()).toBe(false);
+    await handle.stop();
+    expect(f.append).toHaveBeenCalledWith(new Uint8Array([1, 2]));
   });
   it('requires a fresh click per epoch, stops tracks immediately, drains just once', async () => {
     const f = fixture();

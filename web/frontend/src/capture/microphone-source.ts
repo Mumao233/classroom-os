@@ -11,6 +11,45 @@ type Prompt = (scope: InputScope, allow: (event: Event) => void, decline: () => 
 const unavailable = () => new CaptureError('MICROPHONE_UNAVAILABLE');
 const stopTracks = (stream: MediaStream) => stream.getTracks().forEach(track => track.stop());
 
+/** Tap an already authorised source only while its visible meter is in use.
+ * No output connection, audio retention, or dependency on the PCM writer. */
+function levelReader(audio: AudioContext, source: AudioNode, signal: AbortSignal) {
+  let tap: AnalyserNode | undefined;
+  let samples: Float32Array<ArrayBuffer> | undefined;
+  let disabled = false;
+  const release = () => {
+    disabled = true;
+    samples?.fill(0);
+    samples = undefined;
+    if (tap) {
+      try { source.disconnect(tap); } catch { /* The context may already be closing. */ }
+      tap = undefined;
+    }
+  };
+  signal.addEventListener('abort', release, { once: true });
+  return () => {
+    if (disabled || signal.aborted || document.visibilityState !== 'visible' || audio.state !== 'running') return 0;
+    try {
+      if (!tap || !samples) {
+        tap = audio.createAnalyser();
+        tap.fftSize = 1024;
+        samples = new Float32Array(tap.fftSize);
+        source.connect(tap);
+      }
+      tap.getFloatTimeDomainData(samples);
+      let energy = 0;
+      for (const sample of samples) energy += sample * sample;
+      samples.fill(0);
+      const rms = Math.sqrt(energy / samples.length);
+      return Number.isFinite(rms) ? Math.min(1, Math.log1p(40 * rms) / Math.log(11)) : 0;
+    } catch {
+      // A failed display must never interrupt a recording.
+      release();
+      return 0;
+    }
+  };
+}
+
 export function createMicrophoneSource(prompt: Prompt): CaptureSource {
   return async (append, scope) => {
     const lifetime = new AbortController();
@@ -100,6 +139,7 @@ export function createMicrophoneSource(prompt: Prompt): CaptureSource {
       const finish = () => drain ??= worklet.stop().finally(() => { activated = false; return audio.close(); });
       signal.addEventListener('abort', () => { void finish().catch(() => { failed = true; }); }, { once: true });
       return {
+        readLevel: levelReader(audio, node, signal),
         failed: () => failed || worklet.status().failed,
         stop() { closeInput(); return finish(); },
       };
