@@ -1,10 +1,10 @@
 import { lazy, Suspense } from 'react';
 import { BrowserRouter } from 'react-router';
-import { OWNER_ONLY } from './access';
+import { ALPHA_BETA, OWNER_ONLY } from './access';
 import styles from './Shell.module.css';
 const AuthWorkbench = lazy(() => import('./AuthWorkbench'));
 const Workspace = lazy(() => import('./Workspace'));
-const RecoveryReceiver = OWNER_ONLY ? null : lazy(() => import('./RecoveryReceiver'));
+const RecoveryReceiver = OWNER_ONLY || ALPHA_BETA ? null : lazy(() => import('./RecoveryReceiver'));
 
 // Vite removes the entire import from production builds. A missing API must never
 // silently turn into a pretend authenticated session.

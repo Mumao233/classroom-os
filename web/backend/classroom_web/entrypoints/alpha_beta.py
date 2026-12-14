@@ -1,0 +1,152 @@
+"""PR-12c invitation-only Web Alpha on the existing isolated beta database.
+
+Business reads and edits use the same owners, sessions, receipts and admission
+as the previous release. The browser can record locally. There is no provider,
+microphone upload, deletion writer or billing mutation in this composition.
+"""
+from pathlib import Path
+
+from sqlalchemy import text
+
+from ..application.auth import AuthService
+from ..application.billing_browser import BillingAdmin, BillingBrowser
+from ..application.operations import OperationsService
+from ..application.qa_browser import QaBrowser
+from ..application.review_browser import ReviewBrowser
+from ..application.sync_browser import SyncBrowser
+from ..domain.auth import AuthRejected
+from ..domain.identity import AuthorizationDenied
+from ..infrastructure.billing_control import PgBillingAdminRepository
+from .http import PREFIX, create_app
+from .owner_http import guard_parameters
+from .runtime_config import ConfigurationError
+from .runtime_static import FrontendFiles, SameOriginHeaders
+from .text_beta import _ROUTES as TEXT_ROUTES, TextAuth, TextProxy, _build, _request, _select_routes, _services
+from .text_beta_config import ORIGIN, _DB, _check_bundle, _load_verified
+
+
+_REVOKE = frozenset(('revokeSession', 'revokeDevice'))
+_ROUTES = {
+    'GET': TEXT_ROUTES['GET'] | {
+        'getQuota', 'getPreferences', 'listSessions', 'listDevices', 'listCourseMaterials',
+        'listSlides', 'listMarks', 'getMark', 'listTasks', 'getTask', 'listQuestions', 'getQuestion',
+        'getSourceSnapshot', 'bootstrapSync', 'getChanges', 'getOperationReceipt', 'getConflict',
+        'search', 'listNotifications', 'adminListUsers', 'adminListInvitations', 'adminGetUserQuota',
+        'adminGetUsage', 'adminGetSwitches', 'adminGetHealth', 'adminListAudit',
+    },
+    'POST': TEXT_ROUTES['POST'] | _REVOKE | {
+        'writeCourseMaterial', 'createMark', 'syncOperations', 'resolveConflict',
+        'readNotification', 'submitFeedback',
+    },
+    'PATCH': TEXT_ROUTES['PATCH'] | {'updateProfile', 'updatePreferences', 'updateMark', 'updateQuestion'},
+}
+
+
+def _check_frontend(frontend, manifest):
+    _check_bundle(frontend, manifest, access='alpha-beta', forbidden=())
+
+
+def _load_config(credentials, state, frontend, contract, passwords, build, origin):
+    return _load_verified(credentials, state, frontend, contract, passwords, build, origin,
+                          roles=(*_DB, 'gateway'), check_frontend=_check_frontend)
+
+
+class AlphaAuth(TextAuth):
+    def _activated(self, principal):
+        # Session management and admin functions authenticate again in their
+        # dedicated SQL transactions. Check the one-way first-password gate
+        # here too, releasing the session lock before those functions run.
+        try:
+            with self.database.authorized_transaction(principal):
+                pass
+        except AuthorizationDenied:
+            raise AuthRejected() from None
+
+    def principal(self, ctx):
+        principal = super().principal(ctx)
+        if _request.get().read_path.startswith(PREFIX + '/admin/'):
+            self._activated(principal)
+        return principal
+
+    def list_contexts(self, ctx, kind, cursor=None, limit=None):
+        self._activated(self.principal(ctx))
+        return super().list_contexts(ctx, kind, cursor, limit)
+
+    def reauthenticate(self, ctx, body, **options):
+        if body['operation']['purpose'] in _REVOKE:
+            self._activated(self.principal(ctx))
+            return AuthService.reauthenticate(self, ctx, body, **options)
+        return super().reauthenticate(ctx, body, **options)
+
+    def change(self, ctx, body, key, purpose, *, target_id=None):
+        if purpose in _REVOKE:
+            self._activated(self.principal(ctx))
+        return super().change(ctx, body, key, purpose, target_id=target_id)
+
+
+class _ReadGateway(PgBillingAdminRepository):
+    OPERATIONS = frozenset(('read_admin',))
+
+    def require_current_schema(self, verify_runtime=None):
+        with self._connection() as db:
+            # Refuse an operator or a write-capable gateway even when those
+            # functions cannot be selected through the HTTP allowlist.
+            readonly = db.scalar(text("""
+                SELECT NOT rolreplication AND has_schema_privilege(current_user,'billing_api','USAGE')
+                  AND has_function_privilege(current_user,'billing_api.read_admin(jsonb)','EXECUTE')
+                  AND NOT EXISTS (
+                    SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                    WHERE n.nspname IN ('identity_api','billing_api')
+                      AND p.oid NOT IN ('billing_api.read_admin(jsonb)'::regprocedure,
+                                        'billing_api.installation_id()'::regprocedure)
+                      AND has_schema_privilege(current_user,n.oid,'USAGE')
+                      AND has_function_privilege(current_user,p.oid,'EXECUTE')
+                  ) AND NOT EXISTS (
+                    SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                    WHERE n.nspname IN ('public','identity_control','billing_control','billing_api')
+                      AND c.relkind IN ('r','p','v','m')
+                      AND (has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,REFERENCES')
+                           OR has_table_privilege(current_user,c.oid,'DELETE,TRUNCATE,TRIGGER'))
+                  )
+                FROM pg_roles WHERE rolname=current_user
+            """))
+            if readonly is not True:
+                raise ConfigurationError('incorrect alpha observer grants')
+        return super().require_current_schema(verify_runtime)
+
+
+class _AdminReads(BillingAdmin):
+    PURPOSES = frozenset()
+
+    def user_quota(self, ctx, user_id):
+        # The generic quota projection authenticates in SQL. Also bind the
+        # read to this browser tab and require first-password activation.
+        self._principal(ctx)
+        return super().user_quota(ctx, user_id)
+
+
+def workspace(config, state, stack):
+    auth, admission, catalog = _services(config, state, stack, AlphaAuth)
+    db = auth.database
+    gateway = _ReadGateway(config.database['gateway'])
+    stack.callback(gateway.dispose)
+    guard_parameters(gateway.engine)
+    # Enable existing *readers* for authorized questions and source revisions.
+    # No generation, retry, provider, worker, or administrator write is mounted.
+    qa = QaBrowser(auth=auth, database=db, config={'enabled': True}, deletion=admission)
+    app = create_app(
+        auth=auth, contract=config.contract, origin=config.origin, deletion=admission, catalog=catalog,
+        qa=qa, review=ReviewBrowser(auth=auth, database=db, config={'enabled': True}, qa=qa),
+        billing=BillingBrowser(auth, db, None), billing_admin=_AdminReads(auth, db, gateway),
+        operations=OperationsService(auth=auth, database=db), classroom=True,
+        sync=SyncBrowser(auth=auth, database=db, enabled=True))
+    _select_routes(app, _ROUTES)
+    app.mount('/', FrontendFiles(config.frontend, config.build))
+    app.add_middleware(SameOriginHeaders, origin=config.origin, microphone=True)
+    return TextProxy(app)
+
+
+def build_alpha_beta(*, credentials: Path, state: Path, frontend: Path, contract: Path,
+                     passwords: Path, build: str, origin: str = ORIGIN):
+    """Factory for the Unix socket service with proxy headers and access logs disabled."""
+    return _build('alpha beta', workspace, _load_config, credentials, state, frontend, contract, passwords, build, origin)

@@ -1,4 +1,5 @@
 import type { components } from '../generated/openapi';
+import { ALPHA_BETA } from '../app/access';
 import canonicalize from 'canonicalize';
 import { AuthenticatedCache } from '../cache/auth-cache';
 import type { CacheOptions } from '../cache/types';
@@ -63,6 +64,12 @@ export class SessionClient {
   private session: S['SessionContext'] | null = null;
   private lastSessionId: string | null = null;
   private sessionListeners = new Set<(session: S['SessionContext'] | null) => void>();
+  // Bind the response header to the exact body. A late /session read must
+  // never lift the initial-password restriction from another account.
+  private readonly passwordChanges = new WeakMap<S['SessionContext'], boolean>();
+  requiresPasswordChange(session: S['SessionContext']) {
+    return ALPHA_BETA && this.passwordChanges.get(session) !== false;
+  }
   constructor(private transport: typeof fetch = fetch) {}
   private publishSession(session: S['SessionContext'] | null) {
     this.session = session;
@@ -100,13 +107,15 @@ export class SessionClient {
   async request<T>(path: string, body?: unknown, options: { key?: string; reauth?: string; method?: 'POST' | 'PATCH' } = {}): Promise<T> {
     const generation = this.generation;
     const sentCsrf = this.csrf;
+    const privateRead = ALPHA_BETA && body === undefined && path !== '/auth/session' && path !== '/auth/csrf' && path !== '/meta';
+    if (privateRead && (!sentCsrf || !this.session || this.requiresPasswordChange(this.session))) throw new AuthError('STALE_ACCOUNT');
     let response: Response;
     // Taken before sending: the server stamped its Date after this, so date - sent never understates the offset, and a
     // deadline converted with it cannot be pushed later by the time the answer spent on its way back.
     const sent = Date.now();
     try {
       response = await this.transport.call(globalThis, '/api/web/v1' + path, { method: body === undefined ? 'GET' : options.method ?? 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-        headers: body === undefined ? {} : { 'Content-Type': 'application/json', 'X-CSRF-Token': sentCsrf, 'Idempotency-Key': options.key ?? crypto.randomUUID(), ...(options.reauth ? {'X-Reauth-Token': options.reauth} : {}) },
+        headers: body === undefined ? (privateRead ? { 'X-CSRF-Token': sentCsrf } : {}) : { 'Content-Type': 'application/json', 'X-CSRF-Token': sentCsrf, 'Idempotency-Key': options.key ?? crypto.randomUUID(), ...(options.reauth ? {'X-Reauth-Token': options.reauth} : {}) },
         body: body === undefined ? undefined : JSON.stringify(body) });
     } catch {
       // A write whose response never arrived may still have committed: recovery codes,
@@ -131,6 +140,14 @@ export class SessionClient {
           this.clear(); throw new AuthError('AUTH_CONTEXT_EXPIRED',401);
       }
       throw new AuthError(code, response.status);
+    }
+    if (ALPHA_BETA && path === '/auth/session') {
+      const session = sessionContext(value);
+      const flag = response.headers.get('X-Password-Change-Required');
+      if (!session || (flag !== '0' && flag !== '1') || (session.user.role === 'admin' && !session.user.mfa_enabled)) {
+        throw new AuthError('OUTPUT_INVALID');
+      }
+      this.passwordChanges.set(session, flag === '1');
     }
     return value as T;
   }

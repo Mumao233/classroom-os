@@ -16,7 +16,7 @@ type Issued = { token: string; invitation: S['Invitation']; reissued: boolean };
 
 /** AUTH-07 invitations page. A one-time token lives only in this page's memory until it is dismissed. */
 export function AdminInvites() {
-  return <AdminPage title="邀请" detail="创建、撤销或重新签发注册邀请。邀请只能注册学生账号。"><InvitesBody /></AdminPage>;
+  return <AdminPage title="邀请" detail={ALPHA_BETA ? '查看邀请记录。内测期间仅已获分配的账号可以登录。' : '创建、撤销或重新签发注册邀请。邀请只能注册学生账号。'}><InvitesBody /></AdminPage>;
 }
 
 function InvitesBody() {
@@ -56,18 +56,18 @@ function InvitesBody() {
   return <ReadOnlyWhile stale={invitations.isError}>
     {issued && tokenCurrent && <TokenPanel key={`${issued.invitation.id}:${issued.invitation.revision}`} issued={issued} label={refs.get(issued.invitation.id) ?? invitationRef(issued.invitation.id)} onDismiss={() => setIssued(null)} />}
     <section className={styles.panel} aria-labelledby="admin-invites-title">
-      <div className={styles.sectionHead}><h2 id="admin-invites-title">邀请</h2><button type="button" className={styles.button} disabled={!online} onClick={() => setCreating(true)}>创建邀请</button></div>
-      <AdminData query={invitations} label="正在读取邀请…">{page => page.items.length === 0 ? <Empty title="还没有邀请" description="创建邀请后，把一次性令牌通过可信渠道交给受邀人。" /> :
+      <div className={styles.sectionHead}><h2 id="admin-invites-title">邀请</h2>{!ALPHA_BETA && <button type="button" className={styles.button} disabled={!online} onClick={() => setCreating(true)}>创建邀请</button>}</div>
+      <AdminData query={invitations} label="正在读取邀请…">{page => page.items.length === 0 ? <Empty title="还没有邀请" description={ALPHA_BETA ? '已分配的内测账号可以直接登录。' : '创建邀请后，把一次性令牌通过可信渠道交给受邀人。'} /> :
         <div className={styles.tableWrap}><table className={styles.table} data-testid="admin-invitations">
-          <thead><tr><th>编号</th><th>类型</th><th>邮箱</th><th>状态</th><th>创建时间</th><th>有效至</th><th>操作</th></tr></thead>
+          <thead><tr><th>编号</th><th>类型</th><th>邮箱</th><th>状态</th><th>创建时间</th><th>有效至</th>{!ALPHA_BETA && <th>操作</th>}</tr></thead>
           <tbody>{page.items.map(item => <tr key={item.id} data-testid={`admin-invitation-${item.id}`}>
             <td>{refs.get(item.id)}</td><td>{invitationKindLabel[item.kind]}</td><td>{item.email_hint ?? '—'}</td>
             <td><Badge tone={stateTone[item.state]}>{invitationStateLabel[item.state]}</Badge></td>
             <td>{formatDateTime(item.created_at)}</td><td>{formatDateTime(item.expires_at)}</td>
-            <td><div className={styles.row}>
+            {!ALPHA_BETA && <td><div className={styles.row}>
               {(item.state === 'issued' || item.state === 'expired') && <button type="button" className={styles.buttonSecondary} disabled={!online} onClick={() => setAction({ kind: 'reissue', invitation: item })}>重新签发</button>}
               {item.state === 'issued' && <button type="button" className={styles.buttonDanger} disabled={!online} onClick={() => setAction({ kind: 'revoke', invitation: item })}>撤销</button>}
-            </div></td>
+            </div></td>}
           </tr>)}</tbody>
         </table></div>}
       </AdminData>
@@ -167,3 +167,4 @@ function TokenPanel({ issued, label, onDismiss }: { issued: Issued; label: strin
     </div>
   </section>;
 }
+import { ALPHA_BETA } from '../../app/access';

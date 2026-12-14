@@ -4,6 +4,7 @@ import App from './app/App'
 import './styles/global.css'
 
 async function start() {
+  if (import.meta.env.MODE === 'alpha' && document.querySelector('meta[name="classroom-access"]')?.getAttribute('content') !== 'alpha-beta') return
   const root = createRoot(document.getElementById('root')!)
   if (import.meta.env.MODE === 'mock') {
     try {

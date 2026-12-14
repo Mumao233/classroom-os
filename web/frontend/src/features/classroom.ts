@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import type { components } from '../generated/openapi';
 import { ApiClientError, type ApiClient } from '../api/client';
+import { ALPHA_BETA } from '../app/access';
 import type { DraftStore, LiveSegmentInput } from '../domain/classroom';
 import { manifestSha256, type LocalRecording, type RecordingQueue } from '../capture/ports';
 import type { InputInterruption, InputWait } from '../capture/session';
@@ -142,7 +143,7 @@ export async function readTranscript(api: ApiClient, id: string, signal: AbortSi
   const pages = await Promise.all(shown.map(version => api.transcriptSegments(version.id, signal)));
   return { versions: shown, segments: pages.flatMap(page => page.items) };
 }
-export const useTranscript = (id: string) => useAccountQuery(['transcript', id], (api, signal) => readTranscript(api, id, signal));
+export const useTranscript = (id: string) => useAccountQuery(['transcript', id], (api, signal) => readTranscript(api, id, signal), !ALPHA_BETA);
 
 // --------------------------------------------------------------------------- capture commands
 

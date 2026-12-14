@@ -60,7 +60,7 @@ export function ClassroomEntry() {
   const courseName = new Map((courses.data?.items ?? []).map(item => [item.id, item.name]));
 
   return <main id="main-content" className={styles.page}>
-    <header className={styles.header}><div><p className={styles.eyebrow}>CLASSROOM</p><h1 ref={heading} tabIndex={-1}>课堂</h1><p className={styles.muted}>新建课堂后进入课前准备；只有点击「开始采集」才会开始。</p></div></header>
+    <header className={styles.header}><div><p className={styles.eyebrow}>CLASSROOM</p><h1 ref={heading} tabIndex={-1}>课堂</h1><p className={styles.muted}>{import.meta.env.MODE === 'alpha' ? '新建课堂后可以直接写笔记。只有你主动确认并允许使用麦克风后，才会开始本机录音。' : '新建课堂后进入课前准备；只有点击「开始采集」才会开始。'}</p></div></header>
     <DataSourceNote />
     <div className={styles.processingGrid}>
       <section className={styles.panel} aria-labelledby="new-class">

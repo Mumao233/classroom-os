@@ -5,20 +5,20 @@ import react from '@vitejs/plugin-react'
 export default defineConfig(({ mode }) => ({
   // Private builds have fixed feature sets. Do not inherit .env files or
   // expose VITE_* variables from a previous integration build.
-  ...(['owner', 'text'].includes(mode) ? { envDir: false as const, envPrefix: [] } : {}),
+  ...(['owner', 'text', 'alpha'].includes(mode) ? { envDir: false as const, envPrefix: [] } : {}),
   plugins: [react(), mode === 'owner' && {
     name: 'classroom-owner',
     configResolved(config) {
       if (!config.isProduction) throw new Error('Private access requires a production build')
     },
     transformIndexHtml: () => [{ tag: 'meta', attrs: { name: 'classroom-access', content: 'owner-only' } }],
-  }, mode === 'text' && {
-    name: 'classroom-text',
+  }, (mode === 'text' || mode === 'alpha') && {
+    name: 'classroom-invited',
     configResolved(config) {
-      if (!config.isProduction) throw new Error('Text access requires a production build')
+      if (!config.isProduction) throw new Error('Invited access requires a production build')
     },
-    // A separate entry prevents capture, provider, offline and mock routes
-    // from reaching this deployment, even when integration flags are set.
+    // The text deployment keeps its isolated entry. Alpha mounts the complete
+    // application, including the local-only microphone adapter.
     transformIndexHtml: {
       order: 'pre',
       handler(html) {
@@ -26,9 +26,9 @@ export default defineConfig(({ mode }) => ({
         // Keep the filing links in the document even when the app cannot start.
         const footer = readFileSync(new URL('./src/text/filing.html', import.meta.url), 'utf8')
         return {
-          html: html.replace('src="/src/main.tsx"', 'src="/src/text/main.tsx"')
+          html: (mode === 'text' ? html.replace('src="/src/main.tsx"', 'src="/src/text/main.tsx"') : html)
             .replace('</body>', () => footer + '</body>'),
-          tags: [{ tag: 'meta', attrs: { name: 'classroom-access', content: 'text-only' } }],
+          tags: [{ tag: 'meta', attrs: { name: 'classroom-access', content: mode === 'text' ? 'text-only' : 'alpha-beta' } }],
         }
       },
     },

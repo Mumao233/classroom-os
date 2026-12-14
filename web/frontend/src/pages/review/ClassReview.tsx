@@ -6,7 +6,8 @@ import { ApiClientError } from '../../api/client';
 import { alignTranscripts, audioState, formatMs, kindLabel, retranscribeErrors } from '../../domain/review';
 import { formatYuan, TASK_STATE_LABEL } from '../../domain/classroom';
 import { describeError, isConflict, readableCache, ReadOnlyWhile, useAppData, useCourse, useInvalidateAccount } from '../../features/data';
-import { isDefinitiveRejection, useClassSession, useDraft, useTasks } from '../../features/classroom';
+import { isDefinitiveRejection, useClassroomShell, useClassSession, useDraft, useTasks } from '../../features/classroom';
+import { ALPHA_BETA } from '../../app/access';
 import { useReviewLibrary, useTranscriptSegments, useTranscriptVersions } from '../../features/review';
 import { DataSourceNote, Empty, Loading, OfflineBanner, QueryError } from '../common';
 import { docState } from './ReviewHub';
@@ -51,33 +52,45 @@ export function ClassReview() {
             <Link to={`/review/items/${doc.id}`} state={{ from }}>打开</Link></li>)}</ul>}
       <NewNote classId={classId} />
     </section>
-    <TranscriptVersions session={data} />
-    <Retranscribe session={data} />
+    {!ALPHA_BETA && <><TranscriptVersions session={data} />
+    <Retranscribe session={data} /></>}
   </main></ReadOnlyWhile>;
 }
 
-function NewNote({ classId }: { classId: string }) {
+export function NewNote({ classId }: { classId: string }) {
   const app = useAppData();
   const invalidate = useInvalidateAccount();
-  const [title, setTitle] = useState('');
-  const [body, setBody] = useState('');
-  const [draftId, setDraftId] = useState(() => crypto.randomUUID());
-  const keyRef = useRef<{ fingerprint: string; key: string } | null>(null);
+  const { drafts } = useClassroomShell();
+  const [title, setTitle] = useDraft(classId, 'new-note-title');
+  const [body, setBody] = useDraft(classId, 'new-note-body');
+  // The same in-page draft can be opened in the classroom and the review
+  // library. An ambiguous write retains both identifiers across navigation.
+  const intent = 'new-note-intent';
   const create = useMutation({
-    mutationFn: () => {
-      const payload: S['ReviewDocumentCreate'] = { class_session_id: classId, title, body_markdown: body, draft_id: draftId };
-      const fingerprint = JSON.stringify(payload);
-      if (!keyRef.current || keyRef.current.fingerprint !== fingerprint) keyRef.current = { fingerprint, key: crypto.randomUUID() };
-      return app.api.createPersonalNote(payload, keyRef.current.key);
+    mutationFn: async () => {
+      const key = drafts.get(classId, intent) || crypto.randomUUID();
+      drafts.set(classId, intent, key);
+      const payload: S['ReviewDocumentCreate'] = { class_session_id: classId, title, body_markdown: body, draft_id: key };
+      try { await app.api.createPersonalNote(payload, key); }
+      catch (error) {
+        if (answered(error) && drafts.get(classId, intent) === key) drafts.set(classId, intent, '');
+        throw error;
+      }
+      // A later edit made from another route must survive this response.
+      if (drafts.get(classId, intent) === key) {
+        drafts.set(classId, intent, ''); setTitle(''); setBody('');
+      }
     },
-    onSuccess: () => { keyRef.current = null; setTitle(''); setBody(''); setDraftId(crypto.randomUUID()); void invalidate(); },
-    onError: error => { if (answered(error)) keyRef.current = null; },
+    onSuccess: () => { void invalidate(); },
   });
+  const edit = (set: typeof setTitle, value: string) => {
+    drafts.set(classId, intent, ''); set(value, value ? 'new-note' : undefined); create.reset();
+  };
   return <form className={pages.form} style={{ maxWidth: 'none', marginTop: 14 }} onSubmit={event => { event.preventDefault(); create.mutate(); }} aria-labelledby="new-note-heading">
     <h3 id="new-note-heading">新建个人笔记</h3>
     <fieldset disabled={create.isPending} className={pages.stack} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-    <div className={pages.field}><label htmlFor="note-title">标题</label><input id="note-title" value={title} maxLength={200} onChange={event => setTitle(event.target.value)} /></div>
-    <div className={pages.field}><label htmlFor="note-body">内容</label><textarea id="note-body" value={body} maxLength={120000} onChange={event => setBody(event.target.value)} /></div>
+    <div className={pages.field}><label htmlFor="note-title">标题</label><input id="note-title" value={title} maxLength={200} onChange={event => edit(setTitle, event.target.value)} /></div>
+    <div className={pages.field}><label htmlFor="note-body">内容</label><textarea id="note-body" value={body} maxLength={120000} onChange={event => edit(setBody, event.target.value)} /></div>
     </fieldset>
     {create.isError && <p role="alert" className={pages.error}>{describeError(create.error)}</p>}
     {create.isSuccess && <p role="status" className={pages.success}>笔记已保存。</p>}

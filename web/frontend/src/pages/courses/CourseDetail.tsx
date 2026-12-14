@@ -57,7 +57,7 @@ export function CourseDetail() {
           actions={online ? <>
             <Link className={styles.buttonSecondary} to={`/courses/${data.id}/edit`} state={location.state}><IconEdit size={15} aria-hidden="true" /> 编辑</Link>
             <button type="button" className={styles.buttonSecondary} disabled={archive.isPending} onClick={() => archive.mutate(data)}><IconArchive size={15} aria-hidden="true" /> {data.archived ? '取消归档' : '归档'}</button>
-            <button type="button" className={styles.buttonDanger} onClick={() => setDeleteOpen(true)}><IconTrash size={15} aria-hidden="true" /> 删除…</button></> : undefined} />
+            {import.meta.env.MODE !== 'alpha' && <button type="button" className={styles.buttonDanger} onClick={() => setDeleteOpen(true)}><IconTrash size={15} aria-hidden="true" /> 删除…</button>}</> : undefined} />
         <div className={styles.row}>{data.archived && <Badge>已归档 · 内容全部保留</Badge>}<Badge>{data.class_session_count} 节课堂</Badge></div>
         {archiveError !== null && <p role="alert" className={styles.error}>{describeError(archiveError)}</p>}
       </div>

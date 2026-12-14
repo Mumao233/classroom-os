@@ -28,6 +28,7 @@ export function AdminPage({ title, detail, children }: { title: string; detail: 
     <nav className={styles.tabs} aria-label="运营后台分区">{tabs.map(tab => <NavLink key={tab.to} className={styles.tab} to={tab.to}>{tab.label}</NavLink>)}</nav>
     <div className={styles.stack}>
       <p className={`${styles.small} ${styles.muted}`} data-testid="admin-boundary">后台只显示账号、额度和运行元数据，不提供查看学生课堂、笔记或录音的入口，也不能以其他用户身份登录。</p>
+      {import.meta.env.MODE === 'alpha' && <p className={styles.small}>内测运营后台目前仅供查看。</p>}
       <OfflineBanner scope="后台只读显示已加载的内容，管理操作已停用；" />
       {children}
     </div>

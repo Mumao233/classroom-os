@@ -1,0 +1,39 @@
+.panel {
+  display: grid;
+  gap: .75rem;
+  padding: 1rem 1.2rem;
+  color: var(--color-text);
+  background: var(--color-card);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-hero);
+  min-width: 0;
+}
+.row, .state, .actions, .notice {
+  display: flex;
+  gap: .6rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.row { justify-content: space-between; }
+.time { font-variant-numeric: tabular-nums; font-weight: 650; }
+.panel p, .notice {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: .875rem;
+  line-height: 1.55;
+}
+.panel p[role="status"] { color: var(--color-warning); }
+.panel audio { width: 100%; min-width: 0; }
+.download {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--button-height);
+  padding: 9px 18px;
+  border-radius: var(--radius-control);
+  font-weight: 650;
+  color: var(--color-on-primary);
+  background: var(--color-primary);
+  text-decoration: none;
+}
+.notice { justify-content: center; padding: .75rem 5%; background: var(--color-surface); }
+.notice a { color: var(--color-primary); font-weight: 650; }

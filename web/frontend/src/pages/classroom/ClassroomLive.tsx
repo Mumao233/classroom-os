@@ -16,6 +16,9 @@ import { ExplanationPanel, QaPanel } from './AiPanels';
 import { SlidesPanel } from './SlidesPanel';
 import styles from './classroom.module.css';
 import { TranscriptionRetry } from './TranscriptionRetry';
+import { ALPHA_BETA } from '../../app/access';
+import { LocalRecordingPanel } from '../../capture/LocalRecordingPanel';
+import { NewNote } from '../review/ClassReview';
 
 type S = components['schemas'];
 type Phase = 'prep' | 'live' | 'stopped_here' | 'ended' | 'elsewhere';
@@ -171,9 +174,12 @@ export function ClassroomLive() {
       <div>
         <p className={styles.eyebrow}>{course.data?.name ?? '课程'} · 课堂</p>
         <h1 ref={heading} tabIndex={-1}>{data.title || '未命名课堂'}</h1>
-        <p className={styles.small}><span className={`${styles.badge} ${phase === 'live' && flows.capture === 'recording' ? styles.toneRecording : ''}`} data-testid="capture-phase">{phase === 'live' ? CAPTURE_LABEL[flows.capture] : phase === 'prep' ? '准备中 · 未开始采集' : phase === 'elsewhere' ? '正在其他设备或页面采集' : phase === 'stopped_here' ? '本机已停止 · 等待服务端确认' : '已结束 · 处理中'}</span></p>
+        {!ALPHA_BETA && <p className={styles.small}><span className={`${styles.badge} ${phase === 'live' && flows.capture === 'recording' ? styles.toneRecording : ''}`} data-testid="capture-phase">{phase === 'live' ? CAPTURE_LABEL[flows.capture] : phase === 'prep' ? '准备中 · 未开始采集' : phase === 'elsewhere' ? '正在其他设备或页面采集' : phase === 'stopped_here' ? '本机已停止 · 等待服务端确认' : '已结束 · 处理中'}</span></p>}
       </div>
-      <FlowStrip flows={flows} />
+      {ALPHA_BETA ? <nav className={styles.row} aria-label="课堂内容">
+        <Link className={styles.button} to={`/classrooms/${classId}/review`}>课堂笔记</Link>
+        <Link className={styles.buttonSecondary} to={`/classrooms/${classId}/record`}>课堂记录</Link>
+      </nav> : <FlowStrip flows={flows} />}
     </header>
     <DataSourceNote />
     {bound?.classId === classId && !revoked && !!bound.interruptions?.length && <p className={styles.bannerDanger} role="alert">
@@ -195,7 +201,16 @@ export function ClassroomLive() {
     {phase === 'stopped_here' && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div>本机已停止采集，停止范围尚未被服务端确认。<Link to={`/classrooms/${classId}/processing`}>前往课后处理确认</Link></div></div>}
     {notice && <div className={`${styles.banner} ${notice.tone === 'danger' ? styles.bannerDanger : notice.tone === 'warning' ? styles.bannerWarning : ''}`} role={notice.tone === 'danger' ? 'alert' : 'status'}><div>{notice.text}</div></div>}
 
-    {revoked ? null : phase === 'prep' || (phase === 'elsewhere' && reopened)
+    {revoked ? null : ALPHA_BETA ? <div className={styles.processingGrid}>
+      <section className={styles.panel} aria-labelledby="new-note-heading"><NewNote classId={classId}/></section>
+      <div className={styles.stack}>
+        <LocalRecordingPanel classId={classId} title={data.title || '未命名课堂'} disabled={readOnly || session.isError}/>
+        <section className={styles.panel}><h2>课堂处理</h2>
+          <p className={styles.muted}>云端转写、AI 问答与总结暂未开放。这里的录音仅供本机下载。</p>
+          <Link className={styles.buttonSecondary} to={`/courses/${data.course_id}/materials`}>课程资料</Link>
+        </section>
+      </div>
+    </div> : phase === 'prep' || (phase === 'elsewhere' && reopened)
       ? <Preparation session={data} courseName={course.data?.name ?? null} blocked={otherActive !== null} busy={busy} unconfirmed={unconfirmed} occupied={occupied} onStart={(consent, takeover) => void start(consent, takeover)} />
       : <>
         <Workspace panels={panels} focus={focus} />

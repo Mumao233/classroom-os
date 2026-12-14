@@ -19,6 +19,7 @@
     "test:ui": "playwright test --config tests/playwright.config.ts",
     "build": "tsc -b --pretty false && vite build --mode production && node scripts/verify-build.mjs",
     "build:text": "tsc -b --pretty false && vite build --mode text && node scripts/verify-build.mjs --text",
+    "build:alpha": "tsc -b --pretty false && vite build --mode alpha && node scripts/verify-build.mjs --alpha",
     "preview": "vite preview --mode production"
   },
   "packageManager": "pnpm@10.34.9+sha512.f49b5a8ea0fdedb44bb3c0c1d6575092a53c2950d95b7ad15df11f17974877a2de3a01c07e934e9b28ce716e51c09a94962c7306d09be2e1e4b18a8c8762fd32",

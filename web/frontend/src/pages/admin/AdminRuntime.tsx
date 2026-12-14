@@ -94,7 +94,7 @@ function Switches() {
     {!shown ? (switches.isError ? <QueryError error={switches.error} retry={() => void switches.refetch()} /> : <Loading label="正在读取平台开关…" />) : <div className={styles.stack} data-testid="admin-switches">
       {switches.isError && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div>刷新失败：{describeError(switches.error)} 以下为上次读取的开关。</div></div>}
       {switchFields.map(field => <label key={field.key} className={styles.choice}>
-        <input type="checkbox" checked={shown[field.key]} disabled={!online || !current} onChange={event => edit({ [field.key]: event.target.checked })} />
+        <input type="checkbox" checked={shown[field.key]} disabled={ALPHA_BETA || !online || !current} onChange={event => edit({ [field.key]: event.target.checked })} />
         <span><strong>{field.label}</strong><br /><span className={styles.hint}>{field.hint}</span></span>
       </label>)}
       <dl className={styles.dl}>
@@ -107,7 +107,7 @@ function Switches() {
         <div className={styles.row}><button type="button" className={styles.buttonSecondary} disabled={!online} onClick={rebase}>按最新状态保留我的修改</button></div>
       </div></div>}
       <div className={styles.row}>
-        <button type="button" className={styles.button} disabled={!online || !current || changed.length === 0} onClick={() => draft && setConfirming({ base: draft.base, edits: draft.edits })}>保存变更</button>
+        {!ALPHA_BETA && <button type="button" className={styles.button} disabled={!online || !current || changed.length === 0} onClick={() => draft && setConfirming({ base: draft.base, edits: draft.edits })}>保存变更</button>}
         {draft && <button type="button" className={styles.buttonSecondary} onClick={() => setDraft(null)}>放弃修改</button>}
       </div>
     </div>}
@@ -175,3 +175,4 @@ function Audit() {
       </>}
   </section>;
 }
+import { ALPHA_BETA } from '../../app/access';

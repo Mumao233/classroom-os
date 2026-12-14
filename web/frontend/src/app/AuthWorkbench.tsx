@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
+import { IconArrowRight, IconBook2 } from '@tabler/icons-react';
 import type { components } from '../generated/openapi';
 import { AuthClient, AuthError, sessionContext } from '../api/auth-client';
 import { Button, Input, Panel } from '../ui';
 import type { WorkspaceHost } from './Workspace';
 import { discardExitInventory } from '../cache/exit-inventory';
 import { ExitReview, type ExitAction, type ExitApproval } from './ExitReview';
-import { OWNER_ONLY } from './access';
+import { ALPHA_BETA, OWNER_ONLY } from './access';
+import signIn from '../text/text.module.css';
 import styles from './AuthWorkbench.module.css';
 
 /** INT-7: both stay off unless the build enables them for a deployment that mounts the matching routes. */
-const TRUST_ENABLED=!OWNER_ONLY && import.meta.env.VITE_OFFLINE==='enabled';
-const ACCOUNT_DELETION_ENABLED=!OWNER_ONLY && import.meta.env.VITE_ACCOUNT_DELETION==='enabled';
+const TRUST_ENABLED=!OWNER_ONLY && !ALPHA_BETA && import.meta.env.VITE_OFFLINE==='enabled';
+const ACCOUNT_DELETION_ENABLED=!OWNER_ONLY && !ALPHA_BETA && import.meta.env.VITE_ACCOUNT_DELETION==='enabled';
 /** Version of the trust notice shown below; the server records it with the device. */
 export const TRUST_CONSENT_VERSION='tbd03-20261209';
 const bytes=(n:number)=>n<1_000_000?`${Math.ceil(n/1000)} KB`:`${(n/1_000_000).toFixed(1)} MB`;
@@ -82,7 +84,8 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   },[]);
   useEffect(()=>{
     if(OWNER_ONLY && (location.pathname!=='/' || location.search || location.hash))history.replaceState(null,'','/');
-    const mailMode=OWNER_ONLY?undefined:MAIL_PATHS[location.pathname as keyof typeof MAIL_PATHS] as 'reset'|'verify'|'confirm_email'|undefined;
+    if(ALPHA_BETA && (location.pathname in MAIL_PATHS || location.pathname==='/recover-receiver'))history.replaceState(null,'','/');
+    const mailMode=OWNER_ONLY||ALPHA_BETA?undefined:MAIL_PATHS[location.pathname as keyof typeof MAIL_PATHS] as 'reset'|'verify'|'confirm_email'|undefined;
     const token=new URLSearchParams(location.hash.slice(1)).get('token');
     if(mailMode&&token){history.replaceState(null,'',location.pathname);if(/^[A-Za-z0-9_-]{43}$/.test(token))setMailIntent({mode:mailMode,token});}
     const client=new AuthClient();api.current=client;let active=true;
@@ -274,6 +277,15 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   async function accept(value:S['LoginResult']) {
     setSeed(null);
     if(OWNER_ONLY && (screen==='login' ? value.state!=='mfa_required' : value.state!=='authenticated'))throw new AuthError('INCOMPATIBLE_CLIENT');
+    if(ALPHA_BETA){
+      if(screen==='login'&&value.state==='mfa_required'){setChallenge(value);setScreen('mfa');return;}
+      if(value.state!=='authenticated'||(value.user.mfa_enabled&&screen!=='mfa'))throw new AuthError('INCOMPATIBLE_CLIENT');
+      const current=await client().bootstrap();
+      if(!current||current.user.id!==value.user.id||current.device_id!==value.device_id||current.csrf_token!==value.csrf_token){
+        client().clear();setScreen('unavailable');return;
+      }
+      adopt(current);setScreen('account');setChallenge(null);return;
+    }
     if(value.state==='authenticated') {
       // The challenge alone, a sign-in from another tab or a restored cookie
       // supplies no proof that the issuer just authenticated on this page.
@@ -360,7 +372,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     event.preventDefault();
     void run(async()=>{
       if(screen==='login') {
-        if(mode==='login')await accept(await client().login({email,password,remember_me:remember,device_name:'浏览器'}));
+        if(mode==='login')await accept(await client().login({email:ALPHA_BETA?email.trim():email,password,remember_me:remember,device_name:'浏览器'}));
         else {
           const path={register:'/auth/register',forgot:'/auth/password/forgot',reset:'/auth/password/reset',verify:'/auth/verify-email',confirm_email:'/auth/email/confirm'}[mode];
           const body=mode==='register'?{email,password,invitation_token:linkToken}:mode==='forgot'?{email}:mode==='reset'?{token:linkToken,new_password:password}:{token:linkToken};
@@ -444,10 +456,10 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
           <Input label="新密码" type="password" autoComplete="new-password" value={newPassword} onChange={e=>setNewPassword(e.target.value)} maxLength={2048}/>
           <div className={styles.actions}><Button disabled={busy||!password||!newPassword} onClick={()=>review('changePassword')}>更改密码</Button>
             <Button disabled={busy||!password} variant="secondary" onClick={()=>review('logoutAll')}>退出全部会话</Button></div>
-          <Input label="新邮箱" type="email" autoComplete="email" value={newEmail} onChange={e=>setNewEmail(e.target.value)} maxLength={254}/>
-          <Button disabled={busy||!password||!newEmail} variant="secondary" onClick={()=>void run(async()=>{await sensitive('requestEmailChange',{new_email:newEmail},'/auth/email/change');setNewEmail('');setMessage('更改请求已接收，请在新邮箱完成确认。');})}>请求更改邮箱</Button>
+          {!ALPHA_BETA&&<><Input label="新邮箱" type="email" autoComplete="email" value={newEmail} onChange={e=>setNewEmail(e.target.value)} maxLength={254}/>
+          <Button disabled={busy||!password||!newEmail} variant="secondary" onClick={()=>void run(async()=>{await sensitive('requestEmailChange',{new_email:newEmail},'/auth/email/change');setNewEmail('');setMessage('更改请求已接收，请在新邮箱完成确认。');})}>请求更改邮箱</Button></>}
         </div>
-        <div className={styles.section}><h2>验证器与恢复码</h2>{seed?<><p>将以下地址导入你自己的验证器，确认前原验证器仍有效。</p><code className={styles.secret}>{seed.otpauth_uri}</code>
+        {!ALPHA_BETA&&<div className={styles.section}><h2>验证器与恢复码</h2>{seed?<><p>将以下地址导入你自己的验证器，确认前原验证器仍有效。</p><code className={styles.secret}>{seed.otpauth_uri}</code>
           <Input label="新验证器验证码" autoComplete="one-time-code" inputMode="numeric" value={newCode} onChange={e=>setNewCode(e.target.value)} maxLength={6}/>
           <Button disabled={busy||!password||newCode.length!==6} onClick={()=>review('confirmMfa')}>确认新验证器</Button></>:
           <div className={styles.actions}><Button disabled={busy||!password} variant="secondary" onClick={()=>void run(async()=>setSeed(await sensitive('enrollMfa',{},'/auth/mfa/enroll') as S['MfaEnrollment']))}>{session.user.mfa_enabled?'更换验证器':'启用验证器'}</Button>
@@ -459,7 +471,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
             })}>生成或轮换恢复码</Button>}
             {session.user.mfa_enabled&&session.user.role==='student'&&<Button disabled={busy||!password} variant="danger" onClick={()=>review('disableMfa')}>关闭双重验证</Button>}</div>}
           {session.user.mfa_enabled&&<p>未收到或丢失恢复码时，请填写当前密码和新的验证器验证码，再选择“生成或轮换恢复码”。旧码将全部失效。</p>}
-        </div>
+        </div>}
         {TRUST_ENABLED&&<div className={styles.section}><h2>信任本设备</h2><p>信任后，草稿和学习缓存可以加密保存在本设备上。每种内容联网验证一次后，断网时最多还能继续使用 30 分钟；到期后内容仍保留在本设备上，但要联网重新验证才能打开。只在你自己的设备上信任。信任设备和同意录音是两件事。</p><p>在上方“查看设备”里找到当前设备，填写当前密码后选择“信任本设备”。</p></div>}
         {ACCOUNT_DELETION_ENABLED&&<div className={styles.section}><h2>注销账户</h2>
           {!erasure?<><p>注销会立即撤销这个账户的全部登录和设备，此后任何人都无法再访问其中的课程、课堂、录音和笔记，无法撤销。录音等媒体文件和账户身份信息随后删除；课程和笔记的记录保持停用、无法访问，目前不会被物理删除。先查看影响范围。</p>
@@ -515,6 +527,55 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     <p role="status">{doubt.failed?'暂时无法连接服务。核对完成前不显示任何账号的内容。':'请稍候。'}</p>
     {doubt.failed&&<Button onClick={()=>{setDoubt({...doubt,failed:false});void verify();}}>重新核对</Button>}</Panel></main>:null;
   if(checking&&!doubt?.keepDrafts)return checking;
+  if(ALPHA_BETA&&(!session||screen!=='account'||client().requiresPasswordChange(session))){
+    if(checking)return checking;
+    const first=screen==='account'&&session;
+    const minimum=session?.user.role==='admin'?12:6;
+    // No learning workspace is mounted until the first password is changed.
+    // Its reauthentication proof must still belong to this exact session.
+    const recheck=async()=>{
+      const current=sessionContext(await client().request('/auth/session'));
+      if(!session||!current||!client().holds(session)||current.session_id!==session.session_id
+        ||current.user.id!==session.user.id||current.device_id!==session.device_id||current.csrf_token!==session.csrf_token
+        ||!client().requiresPasswordChange(current))throw new AuthError('AUTH_CONTEXT_EXPIRED',401);
+    };
+    const change=(event:FormEvent<HTMLFormElement>)=>{
+      event.preventDefault();
+      if(busy||working.current)return;
+      if(password===newPassword){setMessage('请使用与当前密码不同的新密码。');return;}
+      const repeat=event.currentTarget.elements.namedItem('repeat') as HTMLInputElement;
+      if(repeat.value!==newPassword){setMessage('两次输入的新密码不一致。');return;}
+      repeat.value='';
+      void endSession('changePassword',{recheck});
+    };
+    return <div className={signIn.welcome}>
+      <div className={signIn.intro}>
+        <div className={signIn.brand}><IconBook2 size={28} aria-hidden/>课间<span>Classroom OS</span></div>
+        <div><h1>课堂与复习</h1><p>整理课程、记录课堂，随时回看笔记和每一次修订。</p></div>
+        <div className={signIn.paper} aria-hidden><i/><i/><i/><i/></div>
+      </div>
+      <main id="main-content" className={signIn.center}>
+        <form key={first?first.session_id:screen} className={signIn.form} method="post" onSubmit={first?change:submit}>
+          {first?<><h2>首次登录，请修改密码</h2><p>请设置至少 {minimum} 位的新密码。修改后需要重新登录。</p>
+            <Input label="当前密码" name="password" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} maxLength={2048} required/>
+            <Input label="新密码" name="next" type="password" autoComplete="new-password" value={newPassword} onChange={e=>setNewPassword(e.target.value)} minLength={minimum} maxLength={2048} required/>
+            <Input label="确认新密码" name="repeat" type="password" autoComplete="new-password" minLength={minimum} maxLength={2048} required/>
+            {first.user.mfa_enabled&&<p>请等待验证器更新，使用与登录时不同的新验证码。</p>}
+          </>:screen==='login'?<><h2>登录课间</h2><p>请使用内测账号登录，首次登录需要修改密码。</p>
+            <Input label="邮箱" name="email" type="email" autoComplete="username" value={email} onChange={e=>setEmail(e.target.value)} maxLength={254} required/>
+            <Input label="密码" name="password" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} maxLength={2048} required/>
+          </>:screen==='mfa'?<><h2>双重验证</h2><p>在验证器中查看当前账号的动态验证码。</p></>:
+            screen==='loading'?<p role="status">正在核对登录状态…</p>:<><h2>重新连接</h2><p>当前登录状态不可用，请重新登录。</p><Button disabled={busy} onClick={()=>void restartLogin()}>重新打开</Button></>}
+          {(first&&first.user.mfa_enabled||screen==='mfa')&&<Input label="验证器验证码" name="code" inputMode="numeric" autoComplete="one-time-code" value={code} onChange={e=>setCode(e.target.value)} pattern="[0-9]{6}" maxLength={6} required/>}
+          {message&&<p className={signIn.alert} role="alert">{message}</p>}
+          {first?<><Button type="submit" disabled={busy}>{busy?'正在确认…':'确认修改'}</Button>
+            <Button disabled={busy} variant="ghost" onClick={()=>void endSession('logout',{recheck})}>退出登录</Button></>:
+            screen==='login'?<Button type="submit" disabled={busy}>{busy?'正在登录…':'登录'} <IconArrowRight size={19} aria-hidden/></Button>:
+              screen==='mfa'?<><Button type="submit" disabled={busy}>验证</Button><Button variant="ghost" disabled={busy} onClick={()=>void restartLogin()}>返回登录</Button></>:null}
+        </form>
+      </main>
+    </div>;
+  }
   // An email link that needs this account to sign out first keeps the security page in front.
   if(workspace&&screen==='account'&&session&&api.current&&!mailIntent) {
     // A session without proof keeps navigation and ExitWorkspace. During delivery only
