@@ -59,7 +59,7 @@ try {
         New-LedgerDirectory $homeDir
     }
     Assert-LedgerDirectory $homeDir
-    & $python -I -B -X utf8 $entry $action '__SHA__' 'id=__INSTALLATION__'
+    & $python -I -B -X utf8 $entry $action '__SHA__' '__BINDING__'
     $code = $LASTEXITCODE
 } finally {
     $archive = "$job\evidence.zip"

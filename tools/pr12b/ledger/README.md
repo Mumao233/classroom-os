@@ -7,7 +7,7 @@
 ## 入口与边界
 
 - **持久库** 位于来宾 `C:\j\class-assistant\private\pr12b-ledger-v1`，独立于测试副本、网站库及原有 POC。只在操作过程中监听 `127.0.0.1:55438`，完成后停止该实例。既有目录、连接占用、未确认停机、来宾 ACL 缺失或工具摘要不符均会拒绝启动安装。不要把该目录纳入测试清理。
-- **凭据** 由来宾生成，持久保存使用当前 Windows 用户的 DPAPI。初始化使用私有目录中的一次性口令，初始连接后立即轮换。托管员与审计员分别使用 SCRAM，审计员仅有汇总视图的 SELECT 权限。审计模式只解密审计登录与安装标识。备份工具仅在子进程中接收瞬时连接凭据。脚本不读取百炼凭据，不调用外部服务。
+- **凭据** 由来宾生成。启动 initdb 前，当前 Windows 用户的 DPAPI 先分别加密保存一次性口令、托管员口令和审计员口令，并回读确认。initdb 要求的临时明文文件仅存在于私有目录，正常退出或抛出异常时立即移除。轮换与创建审计角色同事务提交，使用新口令另建 SCRAM 连接核对集群与角色后，才删除一次性口令的加密副本。审计模式只解密审计登录与安装标识，审计员仅有汇总视图的 SELECT 权限。备份工具仅在子进程中接收瞬时连接凭据。脚本不读取百炼凭据，不调用外部服务。
 - **宿主** 只准备按白名单打包的迁移、SQL、来宾执行代码和已复核汇总。先核实当前 VMware 目标、进程与启动时间、心跳、队列、Tools、IP、磁盘和只读共享。不改 broker 配置，不删除队列内容。脚本 `prepare.ps1` 只准备材料，未提交作业。
 - **运行前** 确认唯一现存库没有绑定其他路径，没有相同作业正在进行。首次取已独立复核的 PR-06a 脱敏报告及 SHA-256，保存在宿主的私有项目证据目录。不要从候选文件本身自动接受一个新摘要。
 
@@ -29,6 +29,21 @@ $job = & ./tools/pr12b/ledger/prepare.ps1 -Action Audit -BrokerRoot $broker -Exp
 ```
 
 用同一命令把 Audit 换成 Backup 或 RestoreCheck。Backup 导出当前库的自定义格式逻辑备份。RestoreCheck 同样导出，再用 pg_restore 在本实例新建的隔离库中执行单事务恢复。隔离目标只允许托管员连接，核对安装编号、历史摘要、金额、关闭约束、登录角色数和审计可见范围，确认一致后释放该临时库。不会覆盖原库。校验失败保留异常现场。
+
+## 首次安装中断
+
+先归档原作业的提交记录和已有回执，确认原进程及数据库已停止，检查安装阶段、路径、ACL 和工具摘要。若只是回执传输失败，优先回收原回执。遇到仍在运行、超时未明、残留 postmaster.pid、initdb 未确认完成、残留 first-use 或私有文件异常，立即保留现场，禁止重发、清理、删库或再执行 Install。勿读取、复制或打印口令文件。
+
+若 initdb 已有完成记录且确定需要续作，从宿主首次 **Install** 的 submission.json 取得原始包摘要。只允许同一来宾、同一 Windows 用户、同一私有目录和相同的迁移与 SQL。不得传入新的合计、报告、预算或安装号。新建一次独立的 Resume 作业，按下方同一流程归档，保留此前的失败记录。
+
+```powershell
+$first = Get-Content -LiteralPath "$firstArchive/submission.json" -Raw | ConvertFrom-Json
+$job = & ./tools/pr12b/ledger/prepare.ps1 -Action Resume -BrokerRoot $broker -InstallSourceSha256 $first.SourceSha256
+```
+
+- 续作不会运行 initdb。对尚未轮换的集群，只允许补全已记录的 initdb 原始配置；轮换结果不明时，先核实新口令能否连接原集群。数据库已存在而口令尚未轮换时须确认库为空。
+- 历史事务提交前，独占写入并回读 DPAPI 保护的待确认锚点，包含集群标识、安装编号、历史合计及事务号。提交后核对审计员只读汇总、托管员只读检查和 PostgreSQL 事务状态，全部匹配后在原目录内将锚点改名为 anchor.dpapi，禁止覆盖。常规 Audit 和 Backup 不接管待确认的安装。
+- 恢复时若已提交，只读复核，不再记账。只有 PostgreSQL 明确显示 aborted、集群与安装编号一致，并确认开发预算、历史表和视图均未落库，才允许保留旧锚点后重新执行该事务。状态不明、已有记录缺少锚点或摘要不符均停止。已确认但丢失回执时，Resume 只读核对并重新出具回执。
 
 ## 提交及归档
 
@@ -70,6 +85,12 @@ if ($result.action -in 'backup','restorecheck') {
     }
 }
 if ($result.action -eq 'restorecheck' -and -not $result.restore_verified) { throw 'Restore unconfirmed' }
+if ($result.action -in 'install','resume') {
+    $pin = if ($result.action -eq 'install') { $job.SourceSha256 } else { $first.SourceSha256 }
+    if (-not $result.anchor_confirmed -or $result.install_source_sha256 -cne $pin) {
+        throw 'Unconfirmed installation'
+    }
+}
 ```
 
 首次对照 `result.summary` 与已核报告，独立保留 `result.installation_id` 与各项摘要。后续每次核对相同安装、来源与录入时间。首次成功后至少再作一次 Audit 和 RestoreCheck。只允许清理已确认归档且停止的当次临时作业目录。不能删除持久目录、共享依赖、未确认现场或其他作业。

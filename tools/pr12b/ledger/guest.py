@@ -55,6 +55,12 @@ RECORD = """SELECT billing_api.check_development_history(
     :installation,:source,:requests,:inputs,:outputs,:estimate,:paid)"""
 SECRETS = HOME / 'custodian.dpapi'
 AUDITOR = HOME / 'auditor.dpapi'
+BOOTSTRAP = HOME / 'bootstrap.dpapi'
+INTENT = HOME / 'install.dpapi'
+INITIALIZED = HOME / 'initialized.dpapi'
+CLUSTER = HOME / 'cluster.dpapi'
+LOCK = HOME / 'operation.lock'
+PENDING = HOME / 'anchor.pending.dpapi'
 ANCHOR = HOME / 'anchor.dpapi'
 report = {}
 
@@ -93,8 +99,19 @@ def dpapi(raw, *, protect):
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dest.data))
 
 
+def publish(source, target):
+    # Same private NTFS directory, MOVEFILE_WRITE_THROUGH, no replace/copy.
+    require(source.parent == target.parent == HOME)
+    if not ctypes.windll.kernel32.MoveFileExW(str(source), str(target), 8):
+        raise ctypes.WinError()
+
+
 def save(path, data):
-    write_once(path, dpapi(json.dumps(data, sort_keys=True).encode(), protect=True))
+    temp = HOME / (uuid4().hex + '.pending')
+    write_once(temp, dpapi(json.dumps(data, sort_keys=True).encode(), protect=True))
+    require(load(temp) == data)
+    publish(temp, path)
+    require(load(path) == data)
 
 
 def load(path):
@@ -104,21 +121,37 @@ def load(path):
 
 def run(tool, *args, password=None):
     env = {k: os.environ[k] for k in ('SystemRoot', 'TEMP', 'TMP')}
+    env.update(WINDIR=env['SystemRoot'], COMSPEC=env['SystemRoot'] + r'\System32\cmd.exe')
     env['PATH'] = str(BIN) + ';' + os.environ['SystemRoot'] + r'\System32'
     if password is not None:
         # libpq child only. Never set the parent environment, command line or a passfile.
         env.update(PGPASSWORD=password, PGREQUIREAUTH='scram-sha-256', PGSSLMODE='disable',
                    PGGSSENCMODE='disable', PGCONNECT_TIMEOUT='5')
+    # A Windows postmaster can inherit pg_ctl's output pipe and keep
+    # communicate() waiting for EOF after pg_ctl already reported success.
     result = subprocess.run([str(BIN / (tool + '.exe')), *map(str, args)], cwd=HOME, env=env,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
                             timeout=180, creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
         report.update(tool=tool, tool_exit=result.returncode)
         raise RuntimeError('private PostgreSQL operation failed')
 
 
-def preflight(action):
-    require(action in ('install', 'audit', 'backup', 'restorecheck'))
+def checked_item(item):
+    require(set(item) == {'requests', 'inputs', 'outputs', 'estimate', 'paid', 'source'}
+            and re.fullmatch('[0-9a-f]{64}', item['source']) and item['source'] != '0' * 64
+            and all(type(item[k]) is int and 0 <= item[k] < 2**63 for k in item if k != 'source')
+            and item['requests'] > 0 and item['paid'] == 0 and item['estimate'] > 0
+            and item['estimate'] == item['inputs'] * 6 + (item['outputs'] * 9 + 1) // 2)
+    return item
+
+
+def schema_manifest():
+    return {f.relative_to(BACKEND).as_posix(): digest(f) for f in BACKEND.rglob('*') if f.is_file()}
+
+
+def preflight(action, *, allocated=False):
+    require(action in ('install', 'resume', 'audit', 'backup', 'restorecheck'))
     require(os.name == 'nt' and sys.version_info[:2] == (3, 12) and sys.flags.isolated)
     require(JOB.parent == BASE / 'worktrees' and re.fullmatch('ledger-[0-9a-f]{16}', JOB.name))
     require(digest(JOB / 'source.zip') == sys.argv[2] and HOME.resolve() == HOME and not HOME.is_symlink())
@@ -134,12 +167,8 @@ def preflight(action):
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         probe.bind((HOST, PORT))
     if action == 'install':
-        require(not HOME.exists() and (JOB / 'aggregate.json').is_file())
-        item = json.loads((JOB / 'aggregate.json').read_bytes())
-        require(set(item) == {'requests', 'inputs', 'outputs', 'estimate', 'paid', 'source'}
-                and re.fullmatch('[0-9a-f]{64}', item['source']) and item['requests'] > 0
-                and item['paid'] == 0 and item['inputs'] >= 0 and item['outputs'] >= 0
-                and item['estimate'] == item['inputs'] * 6 + (item['outputs'] * 9 + 1) // 2)
+        require(HOME.exists() == allocated and (JOB / 'aggregate.json').is_file())
+        checked_item(json.loads((JOB / 'aggregate.json').read_bytes()))
     else:
         require(DATA.resolve(strict=True) == DATA and not (DATA / 'postmaster.pid').exists())
     # Resolve imports once before allocating any permanent state.
@@ -166,20 +195,41 @@ def cluster_id(connection):
 
 
 def initialize_cluster():
-    require(not any(HOME.iterdir()))
-    # initdb needs a filename. The bootstrap-only password has no application
-    # use and is rotated before migration. Only encrypted durable secrets survive.
+    require(list(HOME.iterdir()) == [LOCK])
+    item = checked_item(json.loads((JOB / 'aggregate.json').read_bytes()))
+    save(INTENT, dict(source=sys.argv[2], item=item, schema=schema_manifest()))
+    # Persist and verify all three credentials before initializing PostgreSQL.
+    # The transient initdb file is not the recovery copy.
     bootstrap = secrets.token_urlsafe(36)
+    save(BOOTSTRAP, bootstrap)
+    save(SECRETS, secrets.token_urlsafe(36))
+    save(AUDITOR, secrets.token_urlsafe(36))
     temp = HOME / 'first-use'
-    write_once(temp, bootstrap.encode() + b'\n')
+    stream = temp.open('xb')
     try:
+        with stream:
+            stream.write(bootstrap.encode() + b'\n')
         run('initdb', '-D', DATA, '-U', ADMIN, '--encoding=UTF8', '--locale=C',
             '--data-checksums', '--auth=scram-sha-256', f'--pwfile={temp}')
     finally:
         temp.unlink()
-    (DATA / 'postgresql.conf').write_bytes(CONFIG.encode())
-    (DATA / 'pg_hba.conf').write_bytes(HBA.encode())
-    return bootstrap
+    save(INITIALIZED, {name: digest(DATA / name) for name in ('postgresql.conf', 'pg_hba.conf')})
+
+
+def finish_configuration():
+    # Only complete a known successful initdb. Never rewrite a provisioned
+    # cluster, an unrecognized file or an already-running instance.
+    require(DATA.resolve(strict=True) == DATA and not (DATA / 'postmaster.pid').exists())
+    require(not ANCHOR.exists() and not PENDING.exists() and not (HOME / 'first-use').exists())
+    originals = load(INITIALIZED)
+    for name, text in [('postgresql.conf', CONFIG), ('pg_hba.conf', HBA)]:
+        path = DATA / name
+        require(path.resolve(strict=True) == path and path.stat().st_nlink == 1)
+        if path.read_bytes() != text.encode():
+            require(digest(path) == originals[name])
+            temp = DATA / (uuid4().hex + '.pending')
+            write_once(temp, text.encode())
+            temp.replace(path)
 
 
 def verify_config():
@@ -193,49 +243,114 @@ def verify_config():
     require(all(not line.strip() or line.lstrip().startswith('#') for line in auto.read_text().splitlines()))
 
 
-def install(bootstrap):
-    admin = secrets.token_urlsafe(36)
-    audit = secrets.token_urlsafe(36)
-    save(SECRETS, admin)
-    save(AUDITOR, audit)
-    require(load(SECRETS) == admin and load(AUDITOR) == audit)
-    with connect(ADMIN, bootstrap, 'postgres', autocommit=True) as conn:
+def rotate_password(admin):
+    with connect(ADMIN, load(BOOTSTRAP), 'postgres', autocommit=True) as conn:
         system = cluster_id(conn)
+        if not CLUSTER.exists():
+            save(CLUSTER, system)
+        require(load(CLUSTER) == system)
+        require(conn.execute('SELECT rolname FROM pg_roles WHERE rolcanlogin').fetchall() == [(ADMIN,)])
+        # CREATE DATABASE cannot share the password transaction. Reuse only
+        # this cluster's empty database if that statement already succeeded.
+        if conn.execute('SELECT 1 FROM pg_database WHERE datname=%s', (DATABASE,)).fetchone() is None:
+            conn.execute(f'CREATE DATABASE {DATABASE} TEMPLATE template0')
+        with connect(ADMIN, load(BOOTSTRAP)) as fresh:
+            require(cluster_id(fresh) == system and fresh.execute("""
+                SELECT pg_get_userbyid(datdba)=current_user AND NOT EXISTS (
+                    SELECT FROM pg_namespace WHERE left(nspname,3)<>'pg_'
+                      AND nspname NOT IN ('public','information_schema'))
+                    AND NOT EXISTS (SELECT FROM pg_class WHERE relnamespace='public'::regnamespace)
+                FROM pg_database WHERE datname=current_database()""").fetchone()[0])
 
         def verifier(role, password):
             return sql.Literal(conn.pgconn.encrypt_password(password.encode(), role.encode(),
                                                             b'scram-sha-256').decode('ascii'))
 
-        conn.execute(sql.SQL(f'ALTER ROLE {ADMIN} PASSWORD {{}}').format(verifier(ADMIN, admin)))
-        conn.execute(sql.SQL(f'CREATE ROLE {READER} LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS NOCREATEDB '
-                             'NOCREATEROLE NOREPLICATION CONNECTION LIMIT 1 PASSWORD {}').format(verifier(READER, audit)))
-        conn.execute(f'ALTER ROLE {READER} SET default_transaction_read_only=on')
-        conn.execute(f'CREATE DATABASE {DATABASE} TEMPLATE template0')
-        conn.execute(f'REVOKE ALL ON DATABASE {DATABASE} FROM PUBLIC')
-        conn.execute(f'GRANT CONNECT ON DATABASE {DATABASE} TO {READER}')
-    report['phase'] = 'migration'
+        with conn.transaction():
+            conn.execute(sql.SQL(f'ALTER ROLE {ADMIN} PASSWORD {{}}').format(verifier(ADMIN, admin)))
+            conn.execute(sql.SQL(f'CREATE ROLE {READER} LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS NOCREATEDB '
+                                 'NOCREATEROLE NOREPLICATION CONNECTION LIMIT 1 PASSWORD {}')
+                         .format(verifier(READER, load(AUDITOR))))
+            conn.execute(f'ALTER ROLE {READER} SET default_transaction_read_only=on')
+            conn.execute(f'REVOKE ALL ON DATABASE {DATABASE} FROM PUBLIC')
+            conn.execute(f'GRANT CONNECT ON DATABASE {DATABASE} TO {READER}')
+
+
+def provision(admin):
+    if BOOTSTRAP.exists():
+        require(not PENDING.exists() and not ANCHOR.exists())
+        if CLUSTER.exists():
+            # A disconnect during COMMIT may have left the new password live.
+            try:
+                probe = connect(ADMIN, admin, 'postgres')
+            except psycopg.OperationalError:
+                rotate_password(admin)
+            else:
+                with probe:
+                    require(cluster_id(probe) == load(CLUSTER))
+        else:
+            rotate_password(admin)
+    system = load(CLUSTER)
+    with connect(ADMIN, admin) as conn:
+        conn.execute('SET TRANSACTION READ ONLY')
+        require(cluster_id(conn) == system and conn.execute("""
+            SELECT rolcanlogin AND NOT (rolinherit OR rolsuper OR rolbypassrls OR rolcreatedb
+                OR rolcreaterole OR rolreplication) AND rolconnlimit=1
+                AND 'default_transaction_read_only=on'=ANY(rolconfig)
+            FROM pg_roles WHERE rolname=%s""", (READER,)).fetchone()[0])
+    if BOOTSTRAP.exists():
+        BOOTSTRAP.unlink()
+    report['rotation_verified'] = True
+    return system
+
+
+def install(item):
+    admin = load(SECRETS)
+    system = provision(admin)
+    with connect(ADMIN, admin) as conn:
+        conn.execute('SET TRANSACTION READ ONLY')
+        require(cluster_id(conn) == system)
+        prepared, empty = conn.execute("""
+            SELECT EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                           WHERE n.nspname='billing_api' AND p.proname='installation_id' AND p.pronargs=0),
+                   NOT EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                           WHERE n.nspname IN ('billing_control','billing_api')
+                             AND c.relname IN ('development_budget','development_history'))""").fetchone()
+        if PENDING.exists():
+            anchor = load(PENDING)
+            require(prepared and anchor['system'] == system and anchor['item'] == item)
+            installation, status = conn.execute("""
+                SELECT billing_api.installation_id()::text, pg_xact_status(%s::xid8)""",
+                (anchor['xid'],)).fetchone()
+            require(installation == anchor['installation'])
+            if status == 'committed':
+                require(not empty)
+                return anchor
+            require(status == 'aborted' and empty and re.fullmatch('[0-9]+', anchor['xid']))
+            publish(PENDING, HOME / ('aborted-' + anchor['xid'] + '.dpapi'))
+        require(empty)
     engine = sa.create_engine('postgresql+psycopg://', creator=lambda: connect(ADMIN, admin),
                               poolclass=sa.pool.NullPool, echo=False, hide_parameters=True)
     try:
-        cfg = Config(str(BACKEND / 'alembic.ini'))
-        with engine.connect() as db:
-            cfg.attributes['connection'] = db
-            command.upgrade(cfg, 'head')
-        report['phase'] = 'billing'
-
         def execute_asset(db, name):
             file = BACKEND / 'classroom_web/infrastructure' / (name + '.sql')
             db.exec_driver_sql(file.read_text('utf8'), execution_options={'no_parameters': True})
 
+        if not prepared:
+            report['phase'] = 'migration'
+            cfg = Config(str(BACKEND / 'alembic.ini'))
+            with engine.connect() as db:
+                cfg.attributes['connection'] = db
+                command.upgrade(cfg, 'head')
+            report['phase'] = 'billing'
+            with engine.begin() as db:
+                execute_asset(db, 'billing_schema')
+                execute_asset(db, 'billing_integration')
         with engine.begin() as db:
-            execute_asset(db, 'billing_schema')
-            execute_asset(db, 'billing_integration')
-        with engine.begin() as db:
+            report['phase'] = 'history'
             execute_asset(db, 'development_budget')
             execute_asset(db, 'development_history')
             report['phase'] = 'record'
-            item = json.loads((JOB / 'aggregate.json').read_bytes())
-            require(set(item) == {'requests', 'inputs', 'outputs', 'estimate', 'paid', 'source'})
             installation = db.scalar(sa.text('SELECT billing_api.installation_id()'))
             require(installation.version == 4)
             args = dict(installation=installation, **item)
@@ -243,8 +358,12 @@ def install(bootstrap):
             require(db.scalar(sa.text(RECORD), args) is False)
             db.exec_driver_sql(f'GRANT USAGE ON SCHEMA billing_api TO {READER}')
             db.exec_driver_sql(f'GRANT SELECT ON billing_api.development_history TO {READER}')
-        anchor = dict(system=system, installation=str(installation), item=item)
-        save(ANCHOR, anchor)
+            # Commit only after a recoverable, exclusive copy exists. A resume
+            # must prove the fate of this exact transaction before proceeding.
+            anchor = dict(system=system, installation=str(installation), item=item,
+                          xid=db.scalar(sa.text('SELECT pg_current_xact_id()::text')))
+            save(PENDING, anchor)
+            report.update(phase='commit', installation_id=str(installation))
         return anchor
     finally:
         engine.dispose()
@@ -323,22 +442,43 @@ def backup(admin, anchor, summary, restore):
 
 def operate(action):
     report['phase'] = 'identity'
-    expected = sys.argv[3].removeprefix('id=')
-    if action == 'install':
-        require(not expected)
-        report['phase'] = 'initdb'
-        first = initialize_cluster()
+    anchor = None
+    installing = action in ('install', 'resume')
+    if installing:
+        if action == 'install':
+            require(sys.argv[3] == 'id=')
+            report['phase'] = 'initdb'
+            initialize_cluster()
+        intent = load(INTENT)
+        if action == 'resume':
+            require(re.fullmatch('source=[0-9a-f]{64}', sys.argv[3]) and
+                    sys.argv[3] == 'source=' + intent['source'])
+        else:
+            require(intent['source'] == sys.argv[2])
+        require(intent['schema'] == schema_manifest())
+        item = checked_item(intent['item'])
+        report['install_source_sha256'] = intent['source']
+        if ANCHOR.exists():
+            # The confirmation may have landed just before losing the receipt.
+            require(action == 'resume' and not PENDING.exists() and not BOOTSTRAP.exists())
+            anchor = load(ANCHOR)
+            require(anchor['item'] == item and anchor['system'] == load(CLUSTER))
     else:
+        expected = sys.argv[3].removeprefix('id=')
+        require(not PENDING.exists() and not BOOTSTRAP.exists())
         anchor = load(ANCHOR)
         require(anchor['installation'] == expected and UUID(expected).version == 4)
     report['phase'] = 'configuration'
+    if installing and BOOTSTRAP.exists() and not CLUSTER.exists():
+        finish_configuration()
     verify_config()
     report['phase'] = 'start'
     run('pg_ctl', '-D', DATA, '-l', HOME / 'private-postgres.log', '-w', '-t', '40', 'start')
     try:
-        if action == 'install':
+        if anchor is None:
             report['phase'] = 'provision'
-            anchor = install(first)
+            anchor = install(item)
+        require(UUID(anchor['installation']).version == 4)
         report.update(phase='audit', installation_id=anchor['installation'])
         with connect(READER, load(AUDITOR)) as conn:
             summary = read_summary(conn, anchor)
@@ -348,6 +488,16 @@ def operate(action):
             with connect(ADMIN, admin) as conn:
                 conn.execute('SET TRANSACTION READ ONLY')
                 verify_closed(conn, anchor)
+                if installing and PENDING.exists():
+                    require(conn.execute('SELECT pg_xact_status(%s::xid8)',
+                                         (anchor['xid'],)).fetchone()[0] == 'committed')
+            if installing:
+                report['phase'] = 'confirm'
+                if PENDING.exists():
+                    require(load(PENDING) == anchor)
+                    publish(PENDING, ANCHOR)
+                require(load(ANCHOR) == anchor)
+                report['anchor_confirmed'] = True
             if action in ('backup', 'restorecheck'):
                 backup(admin, anchor, summary, action == 'restorecheck')
     finally:
@@ -372,10 +522,18 @@ if __name__ == '__main__':
         if sys.argv[1] == 'preflight':
             preflight(sys.argv[3])
             sys.exit(0)
-        require(sys.argv[1] in ('install', 'audit', 'backup', 'restorecheck') and
-                HOME.resolve() == HOME and JOB.parent == BASE / 'worktrees'
-                and digest(JOB / 'source.zip') == sys.argv[2] and os.name == 'nt')
-        operate(sys.argv[1])
+        action = sys.argv[1]
+        preflight(action, allocated=True)
+        import msvcrt
+
+        # Serialize the check, startup, confirmation and shutdown together.
+        # A process exit closes the handle even if the receipt was lost.
+        require(LOCK.resolve() == LOCK)
+        with LOCK.open('x+b' if action == 'install' else 'a+b') as lock:
+            require(LOCK.stat().st_nlink == 1)
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            operate(action)
         report['passed'] = True
     except Exception as exc:
         # No connection strings, source rows, SQL, command lines, private paths,
@@ -383,7 +541,7 @@ if __name__ == '__main__':
         report.update(error=type(exc).__name__, sqlstate=getattr(getattr(exc, 'orig', exc), 'sqlstate', None))
         trace = exc.__traceback__
         while trace:
-            if trace.tb_frame.f_code.co_filename == __file__:
+            if trace.tb_frame.f_code.co_filename == __file__ and trace.tb_frame.f_code.co_name != 'require':
                 report['line'] = trace.tb_lineno
             trace = trace.tb_next
     write_once(OUTPUT / 'result.json', json.dumps(report, indent=2).encode())

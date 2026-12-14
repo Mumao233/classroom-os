@@ -2,11 +2,12 @@
 # Creates only an inert source bundle and script. Does not enqueue a broker job.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Install','Audit','Backup','RestoreCheck')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Install','Resume','Audit','Backup','RestoreCheck')][string]$Action,
     [Parameter(Mandatory)][string]$BrokerRoot,
     [string]$ExpectedInstallation = '',
     [string]$ReviewedReport = '',
-    [string]$ReviewedSha256 = ''
+    [string]$ReviewedSha256 = '',
+    [string]$InstallSourceSha256 = ''
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -15,6 +16,8 @@ $broker = (Resolve-Path -LiteralPath $BrokerRoot).Path
 if ((Split-Path $broker -Leaf) -ne 'vmware-broker' -or
     -not (Test-Path -LiteralPath "$broker/scripts" -PathType Container)) { throw 'Existing broker required' }
 $install = $Action -eq 'Install'
+if ($Action -ne 'Resume' -and $InstallSourceSha256) { throw 'Install source pin is for Resume only' }
+$binding = "id=$ExpectedInstallation"
 if ($install) {
     if ($ExpectedInstallation -or $ReviewedSha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Missing historical evidence pin' }
     $raw = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ReviewedReport).Path)
@@ -33,7 +36,11 @@ if ($install) {
         estimate = [int64]$fields[4].Value.Replace(',','')
         paid = 0
     }
-} elseif ($ExpectedInstallation -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' -or
+} elseif ($Action -eq 'Resume') {
+    if ($ExpectedInstallation -or $ReviewedReport -or $ReviewedSha256 -or
+        $InstallSourceSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Only the original installation source pin is allowed' }
+    $binding = "source=$InstallSourceSha256"
+} elseif ($ExpectedInstallation -cnotmatch '\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z' -or
     $ReviewedReport -or $ReviewedSha256) { throw 'Supply the installation ID from the independent archived first receipt' }
 
 $id = 'ledger-' + [guid]::NewGuid().ToString('N').Substring(0,16)
@@ -65,7 +72,7 @@ try {
 } finally { $bundle.Dispose() }
 $sha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
 $body = [IO.File]::ReadAllText("$PSScriptRoot/guest.in.ps1").Replace('__RUN__',$id).Replace('__SHA__',$sha).
-    Replace('__ACTION__',$Action.ToLowerInvariant()).Replace('__INSTALLATION__',$ExpectedInstallation)
+    Replace('__ACTION__',$Action.ToLowerInvariant()).Replace('__BINDING__',$binding)
 $writer = [IO.StreamWriter]::new([IO.File]::Open($script, 'CreateNew', 'Write'), [Text.UTF8Encoding]::new($true))
 try { $writer.Write($body) } finally { $writer.Dispose() }
 [pscustomobject]@{
