@@ -102,6 +102,8 @@ it('binds dashboard and account reads to this session without opening a socket o
     fireEvent.click(await screen.findByRole('button', { name: '查看登录会话' }));
     await waitFor(() => expect(paths).toContain('/me/sessions'));
     expect(paths).not.toContain('/ws-tickets');
+    expect(screen.getByText('当前浏览器不支持安全离线存储，请联网使用。')).toBeDefined();
+    expect(screen.queryByRole('button', { name: '解锁草稿' })).toBeNull();
     expect(unbound).toEqual([]);
     expect(microphone).not.toHaveBeenCalled();
     expect(document.body.textContent).not.toMatch(/模拟课堂|请求更改邮箱|生成或轮换恢复码/);

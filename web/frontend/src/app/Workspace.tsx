@@ -28,7 +28,7 @@ import { captureInput } from './capture-source';
 import { createEventStream } from './event-stream';
 import { createLiveClassroom } from './live-classroom';
 import { createViewerClassroomShell } from './viewer-classroom';
-import { ALPHA_BETA, OWNER_ONLY } from './access';
+import { ALPHA_BETA, OWNER_ONLY, hasOfflineStorage } from './access';
 import { createLocalRecordingRoom, LocalRecordingHost } from '../capture/LocalRecordingPanel';
 import { OwnerLearning } from './OwnerLearning';
 import { ShellHeader, ShellMobileNav, ShellRoutes, SkipLink, navigation, useAppearance, useSearchPalette } from './shell';
@@ -228,7 +228,7 @@ function Content(host: WorkspaceHost) {
   const [recordingRevision, setRecordingRevision] = useState(0);
   useEffect(() => registerExitPage(session.session_id, classroom, OFFLINE_ENABLED || ALPHA_BETA, offline), [session.session_id, classroom, offline]);
   useEffect(() => {
-    if (!OFFLINE_ENABLED) return;
+    if (!OFFLINE_ENABLED || (ALPHA_BETA && !hasOfflineStorage())) return;
     // Signed draft outbox budget (05-SECURITY-OFFLINE, TBD-03/06): 20,000,000 bytes and 2,000 operations. Recording stays off here.
     const runtime = client.createOfflineSync({ enabled: true, reportPending: !ALPHA_BETA, limits: { draftBytes: 20_000_000, draftOperations: 2_000, recordingBytes: 1_000_000_000 } });
     const stop = watchOfflineRevocations(revocation, runtime, session.user.id);
@@ -275,6 +275,7 @@ function Content(host: WorkspaceHost) {
     {recording.warning && bound?.active && <p role="status" className={styles.panel}>{recording.warning}</p>}
     <Frame session={session} localActive={ALPHA_BETA && classroom.exitAudio().active} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>
       <ExitWorkspace.Provider value={{ runtime: offline, online }}>{security}</ExitWorkspace.Provider>
+      {ALPHA_BETA && !offline && !hasOfflineStorage() && <p role="status">当前浏览器不支持安全离线存储，请联网使用。</p>}
       {offline && <OfflinePanel runtime={offline} online={online}/>}
       {offline && !ALPHA_BETA && <RecordingPanel client={client} session={session} transport={transport} onChange={() => setRecordingRevision(v => v + 1)}/>}
       {offline && !ALPHA_BETA && <RecoveryPanel client={client} session={session} offline={offline} online={online} recordingRevision={recordingRevision}/>}

@@ -7,12 +7,12 @@ import { Button, Input, Panel } from '../ui';
 import type { WorkspaceHost } from './Workspace';
 import { discardExitInventory } from '../cache/exit-inventory';
 import { ExitReview, type ExitAction, type ExitApproval } from './ExitReview';
-import { ALPHA_BETA, OWNER_ONLY } from './access';
+import { ALPHA_BETA, OWNER_ONLY, hasOfflineStorage } from './access';
 import signIn from '../text/text.module.css';
 import styles from './AuthWorkbench.module.css';
 
 /** INT-7: both stay off unless the build enables them for a deployment that mounts the matching routes. */
-const TRUST_ENABLED=!OWNER_ONLY && (ALPHA_BETA || import.meta.env.VITE_OFFLINE==='enabled');
+const TRUST_ENABLED=!OWNER_ONLY && (ALPHA_BETA ? hasOfflineStorage() : import.meta.env.VITE_OFFLINE==='enabled');
 const ACCOUNT_DELETION_ENABLED=!OWNER_ONLY && !ALPHA_BETA && import.meta.env.VITE_ACCOUNT_DELETION==='enabled';
 /** Version of the trust notice shown below; the server records it with the device. */
 export const TRUST_CONSENT_VERSION='tbd03-20261209';
