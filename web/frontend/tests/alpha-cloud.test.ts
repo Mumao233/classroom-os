@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import { cloudHost, createAlphaCloudClient, type CloudOffer, type CloudChange } from '../src/api/alpha-cloud';
+import { cloudHost, createAlphaCloudClient, resolveCloudUrl, type CloudOffer, type CloudChange } from '../src/api/alpha-cloud';
 import { AdminApi } from '../src/pages/admin/AdminApi';
 import { AppDataProvider, type AppData } from '../src/features/data';
 import { createCaptionStream } from '../src/capture/alpha-stream';
@@ -31,7 +31,7 @@ const result = { partial: '暂定', finals: ['已确认的第一句', '仅供核
 
 function service(admin = false) {
   const calls: Array<{ url: string; method: string; headers: Headers; body: unknown }> = [];
-  const flags = { configured: true, frameStatus: 200, tail: Promise.resolve() };
+  const flags = { configured: true, frameStatus: 200, tail: Promise.resolve(), reasoning: undefined as string | undefined };
   const status = {
     asr: { ...config, api_url: admin ? asrUrl : null },
     ai: { ...aiConfig, api_url: admin ? aiUrl : null },
@@ -54,7 +54,7 @@ function service(admin = false) {
       return Response.json({ partial: '', finals: ['尾句'] });
     }
     if (path === streamPath + '/abort') return Response.json({ accepted: true });
-    if (path === prefix + '/ask') return Response.json({ answer: '这是合成回答。' });
+    if (path === prefix + '/ask') return Response.json({ answer: '这是合成回答。', reasoning_content: flags.reasoning });
     throw new Error('unexpected request');
   });
   return { calls, send, flags, status, api: createAlphaCloudClient(() => 'tab', send) };
@@ -146,6 +146,47 @@ describe('Alpha cloud calls require a fresh user decision', () => {
       await expect(env.api.status(signal)).rejects.toMatchObject({ kind: 'invalid_response' });
     }
     expect(env.send.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+  });
+
+  it('keeps provider notes collapsed per turn, renders only text and never re-sends on toggle', async () => {
+    const env = panel();
+    const ask = async (text: string) => {
+      fireEvent.change(screen.getByLabelText('提问内容'), { target: { value: text } });
+      await click('核对发送内容');
+      await click('确认发送');
+    };
+    env.flags.reasoning = '<b>模拟分析</b>';
+    await ask('第一次');
+    const first = screen.getByText('思考过程');
+    const panelOne = first.closest('details')!;
+    expect(panelOne.open).toBe(false);
+    expect(screen.getByText('这是合成回答。').closest('details')).toBeNull();
+    expect(panelOne.querySelector('b')).toBeNull();
+    fireEvent.click(first);
+    expect(panelOne.open).toBe(true);
+    expect(panelOne.textContent).toContain(env.flags.reasoning);
+    env.flags.reasoning = '第二次分析';
+    await ask('第二次');
+    expect(panelOne.open).toBe(true);
+    expect(screen.getByText('第二次分析').closest('details')?.open).toBe(false);
+    fireEvent.click(first);
+    expect(panelOne.open).toBe(false);
+    env.flags.reasoning = undefined;
+    await ask('第三次');
+    expect(screen.getAllByText('思考过程')).toHaveLength(2);
+    expect(env.calls).toHaveLength(6);
+    expect(env.calls.at(-1)?.body).toEqual({ ...consent, model: aiConfig.model, question: '第三次', context: '' });
+  });
+
+  it('requires a final answer and bounds separately returned reasoning text', async () => {
+    const env = service();
+    for (const reply of [{ reasoning_content: '未完成' }, { answer: '答', reasoning_content: ['分析'] },
+      { answer: '答', reasoning_content: '长'.repeat(16_385) }]) {
+      env.send.mockResolvedValueOnce(Response.json(reply));
+      await expect(env.api.ask({ ...offer, config: aiConfig }, '问题', '', new AbortController().signal))
+        .rejects.toMatchObject({ kind: 'invalid_response' });
+    }
+    expect(env.send).toHaveBeenCalledTimes(3);
   });
 
   it('does not open the microphone on cancel or send anything for a local recording', async () => {
@@ -324,6 +365,70 @@ describe('Alpha administrator settings', () => {
     fireEvent.change(input('管理员当前密码'), { target: { value: change.password } });
     fireEvent.change(input('验证器中的 6 位验证码'), { target: { value: change.mfa_code } });
   };
+  const paste = (field: HTMLInputElement, text: string) => fireEvent.paste(field, { clipboardData: { getData: () => text } });
+
+  it('previews the actual DeepSeek URL and saves a single masked key with the reviewed endpoint', async () => {
+    const env = panel({ role: 'admin', mfa_enabled: true });
+    await screen.findByRole('button', { name: '修改 AI 问答' });
+    await click('修改 AI 问答');
+    const model = 'deepseek-flash', url = 'https://api.deepseek.com', api_url = url + '/chat/completions';
+    fireEvent.change(input('API URL'), { target: { value: url } });
+    fireEvent.change(input('模型名称'), { target: { value: model } });
+    expect(input('API URL').value).toBe(url);
+    expect(screen.getByText(api_url).closest('#cloud-protocol')).toBeTruthy();
+    const key = input('新的 API Key');
+    expect(paste(key, synthetic)).toBe(true);
+    fireEvent.input(key, { target: { value: synthetic } });
+    fireEvent.click(screen.getByRole('checkbox', { name: /我已核实/ }));
+    proof();
+    await click('验证并保存');
+    await screen.findByText(/尚未验证接口可用性/);
+    expect(env.calls.map(call => call.url)).toEqual([prefix + '/status', prefix + '/configuration']);
+    expect(env.calls[1].body).toEqual({ ...change, model, api_url, price_confirmed: true });
+    expect(document.body.innerHTML).not.toContain(synthetic);
+    expect(key.value).toBe('');
+  });
+
+  it('allows single-line paste before validation and locates errors without discarding the edit', async () => {
+    const env = panel({ role: 'admin', mfa_enabled: true });
+    await screen.findByRole('button', { name: '修改 AI 问答' });
+    await click('修改 AI 问答');
+    const key = input('新的 API Key'), url = input('API URL');
+    for (const value of ['https://localhost', 'https://api.deepseek.com/anthropic']) {
+      fireEvent.change(url, { target: { value } });
+      expect(paste(key, synthetic)).toBe(true);
+      fireEvent.input(key, { target: { value: synthetic } });
+      await click('验证并保存');
+      expect(url.getAttribute('aria-invalid')).toBe('true');
+      expect(key.value).toBe(synthetic);
+    }
+    fireEvent.change(url, { target: { value: aiUrl } });
+    expect(key.value).toBe('');
+    expect(paste(key, 'sk-')).toBe(true);
+    fireEvent.input(key, { target: { value: 'sk-' } });
+    await click('验证并保存');
+    expect(key.getAttribute('aria-invalid')).toBe('true');
+    expect(key.value).toBe('sk-');
+    fireEvent.input(key, { target: { value: synthetic } });
+    expect(key.getAttribute('aria-invalid')).toBe('false');
+    expect(paste(key, synthetic + '\n' + synthetic)).toBe(false);
+    expect(key.value).toBe(synthetic);
+    proof();
+    await click('验证并保存');
+    expect(screen.getByRole('alert').textContent).toContain('换行');
+    expect(env.calls).toHaveLength(1);
+  });
+
+  it('only completes HTTPS host inputs and the documented DeepSeek v1 base', () => {
+    for (const base of ['https://api.deepseek.com', 'https://api.deepseek.com/v1', 'https://chat.example.org']) {
+      for (const suffix of ['', '/']) expect(resolveCloudUrl('ai', base + suffix)).toBe(base + '/chat/completions');
+    }
+    for (const url of ['https://chat.example.org/v1', aiUrl, 'https://api.deepseek.com/chat/completions',
+      'https://api.deepseek.com/anthropic', 'https://api.deepseek.com//', 'https://user@api.deepseek.com',
+      'https://api.deepseek.com:443', 'https://localhost', 'https://127.0.0.1', 'http://api.deepseek.com',
+      'https://api.deepseek.com?x=y', 'https://api.deepseek.com/v1#frag']) expect(resolveCloudUrl('ai', url)).toBe(url);
+    expect(resolveCloudUrl('asr', 'wss://api.deepseek.com')).toBe('wss://api.deepseek.com');
+  });
 
   it.each([
     { kind: 'asr' as const, buttonName: '修改实时转写', url: 'wss://speech.example.com/speech/v1', model: 'org/speech-2' },

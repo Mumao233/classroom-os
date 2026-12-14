@@ -101,11 +101,13 @@ async def answer(data):
     choice = result['choices'][0]
     message, usage = choice['message'], result['usage']
     require(choice['finish_reason'] in ('stop', 'length') and message['role'] == 'assistant'
-            and not message.get('tool_calls') and not message.get('function_call')
-            and not message.get('reasoning_content'))
-    output = check_result('ask', dict(answer=message['content'], input_tokens=usage['prompt_tokens'],
-                                      output_tokens=usage['completion_tokens']))
-    require(key not in output['answer'] and type(usage.get('total_tokens')) is int
+            and not message.get('tool_calls') and not message.get('function_call'))
+    # Only the explicit provider field accompanies a final answer. The completion
+    # meter already includes reasoning tokens, so never add or subtract them.
+    output = check_result('ask', dict(answer=message['content'], reasoning_content=message.get('reasoning_content'),
+                                      input_tokens=usage['prompt_tokens'], output_tokens=usage['completion_tokens']),
+                          key=key)
+    require(type(usage.get('total_tokens')) is int
             and usage['total_tokens'] == output['input_tokens'] + output['output_tokens'])
     return output
 

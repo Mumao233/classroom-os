@@ -78,13 +78,20 @@ def validate(action, data):
         return pcm
 
 
-def check_result(action, result):
+def check_result(action, result, *, key=None):
     require(type(result) is dict)
     if action in ('start', 'abort'):
         require(not result)
     elif action == 'ask':
-        require(result.keys() == {'answer', 'input_tokens', 'output_tokens'})
+        require(result.keys() - {'reasoning_content'} == {'answer', 'input_tokens', 'output_tokens'})
         check_text(result['answer'], 16_384)
+        reasoning = result.get('reasoning_content')
+        if reasoning is not None:
+            check_text(reasoning, 16_384, empty=True)
+        if 'reasoning_content' in result and (reasoning is None or not reasoning.strip()):
+            result = {k: v for k, v in result.items() if k != 'reasoning_content'}
+        if key is not None:
+            require(key not in result['answer'] and key not in result.get('reasoning_content', ''))
         for meter, limit in (('input_tokens', 1_048_576), ('output_tokens', 1024)):
             require(type(result[meter]) is int and 0 < result[meter] <= limit)
     else:
@@ -127,7 +134,7 @@ class ProviderClient:
             validate(action, data)
             async with asyncio.timeout(TIMEOUT[action]):
                 result = await exchange(_local(), 'http://localhost/' + action, data, {})
-                return check_result(action, result)
+                return check_result(action, result, key=data.get('key'))
         except Exception:
             # Raise outside the handler so provider or codec diagnostics cannot
             # escape in an exception chain or as the exception's message.

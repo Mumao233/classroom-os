@@ -1,9 +1,10 @@
 import { useLayoutEffect, useRef } from 'react';
 import { IconArrowUp, IconBook2, IconClock, IconMessage2, IconPaperclip, IconX } from '@tabler/icons-react';
+import type { CloudAnswer } from '../api/alpha-cloud';
 import { passageTime, recentRange, type Passage, type Quote } from './studio-segments';
 import s from './Studio.module.css';
 
-export type Turn = { question: string; answer: string; target: string; sources: Passage[] };
+export type Turn = CloudAnswer & { question: string; target: string; sources: Passage[] };
 type Props = {
   current: Passage | undefined; times: number[]; elapsed: number; attach: (passage: Passage) => void;
   show: (passage: Passage) => void; visible: boolean; question: string; edit: (value: string) => void;
@@ -46,6 +47,10 @@ export function StudioChat({
       {turns.map((turn, i) => <article key={i} ref={i === turns.length - 1 ? last : undefined} className={s.turn}>
         <p className={s.bubble}>{turn.question}</p>
         <strong><IconBook2 aria-hidden/>课间 AI</strong>
+        {turn.reasoning_content && <details className={s.reasoning}>
+          <summary>思考过程</summary>
+          <div dir="auto">{turn.reasoning_content}</div>
+        </details>}
         <div className={s.answer}>{turn.answer}</div>
         {!!turn.sources.length && <div className={s.citations} aria-label="本次提问附加的原文">
           {turn.sources.map(range => <button type="button" key={range.first + '-' + range.last}

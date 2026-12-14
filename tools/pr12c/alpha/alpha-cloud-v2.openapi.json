@@ -710,6 +710,12 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 16384
+          },
+          "reasoning_content": {
+            "description": "服务商另行返回的非空思考文本，仅供本次回答折叠查看。",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384
           }
         }
       },
