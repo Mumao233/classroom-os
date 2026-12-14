@@ -1,7 +1,7 @@
 // VMware only. The harness owns a disposable database, pinned HTTPS certificate
 // and fresh synthetic accounts. Never persist the accounts, traces or raw errors.
 import { createHmac, randomBytes } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -197,13 +197,15 @@ export async function exercise({ browser, origin, accounts, output }) {
     await button('停止录音').click();
     const download = page.getByRole('link', { name: '下载 WAV' });
     await visible(download);
-    const wav = await download.evaluate(async link => {
-      if (!link.href.startsWith('blob:')) return false;
-      const data = new DataView(await (await fetch(link.href)).arrayBuffer());
-      return data.byteLength > 44 && data.getUint32(0) === 0x52494646 && data.getUint32(8) === 0x57415645
-        && data.getUint32(40, true) + 44 === data.byteLength;
-    });
-    check(wav);
+    check((await download.getAttribute('href')).startsWith('blob:'));
+    const [wav] = await Promise.all([page.waitForEvent('download'), download.click()]);
+    try {
+      const data = await readFile(await wav.path());
+      check(data.length > 44 && data.readUInt32BE(0) === 0x52494646 && data.readUInt32BE(8) === 0x57415645
+        && data.readUInt32LE(40) + 44 === data.length);
+    } finally {
+      await wav.delete();
+    }
     await button('清除暂存').click();
     await button('确认清除').click();
     await visible(button('开始录音'));
