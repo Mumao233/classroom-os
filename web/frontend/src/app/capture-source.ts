@@ -1,4 +1,5 @@
 import type { CaptureSource } from '../capture/session';
+import { OWNER_ONLY } from './access';
 import { SYNTHETIC_SOURCE_NOTICE, openSyntheticSource } from '../capture/synthetic-source';
 
 /**
@@ -6,4 +7,4 @@ import { SYNTHETIC_SOURCE_NOTICE, openSyntheticSource } from '../capture/synthet
  * device; every other build shows that capture is unavailable. The microphone needs its own authorization (PR-12b).
  */
 export const captureInput: { open: CaptureSource; notice: string } | null =
-  import.meta.env.VITE_CAPTURE_SOURCE === 'synthetic' ? { open: openSyntheticSource, notice: SYNTHETIC_SOURCE_NOTICE } : null;
+  !OWNER_ONLY && import.meta.env.VITE_CAPTURE_SOURCE === 'synthetic' ? { open: openSyntheticSource, notice: SYNTHETIC_SOURCE_NOTICE } : null;

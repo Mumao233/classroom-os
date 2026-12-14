@@ -1,5 +1,11 @@
 -- PR-11a integration candidate, applied after billing_schema.sql.
--- Coordinator assigns the formal revision and 04a predecessor.
+-- Refuse an incomplete install before the admin gateway can mount.
+DO $guard$
+BEGIN
+  IF to_regprocedure('identity_api.admission_used(integer)') IS NULL THEN
+    RAISE EXCEPTION 'billing integration requires 0029_admin_seat';
+  END IF;
+END $guard$;
 GRANT USAGE ON SCHEMA billing_api TO classroom_web_session_writer;
 ALTER TABLE public.quota_reservations ADD CONSTRAINT billing_reservation_period
   FOREIGN KEY(period_start) REFERENCES billing_control.platform_budgets(period_start);
@@ -208,7 +214,7 @@ BEGIN
       -- Registration uses the same singleton. Read current occupancy after the lock
       -- is acquired; restoring an existing account does not consume a new activation.
       SELECT max_active_users INTO STRICT capacity FROM public.identity_capacity WHERE id=1 FOR UPDATE;
-      IF (SELECT count(*) FROM public.users WHERE state='active' AND deleted_at IS NULL) >= capacity THEN
+      IF identity_api.admission_used(capacity) >= capacity THEN
         RETURN jsonb_build_object('error','VALIDATION_FAILED');END IF;
     END IF;
     UPDATE public.users SET state=patch->>'status', revision=revision+1, updated_at=clock_timestamp(),
@@ -566,7 +572,7 @@ BEGIN
     END IF;
 END
 $filetrans$;
-COMMENT ON FUNCTION billing_api.apply_admin(jsonb) IS 'classroom-admin-0.4.0-sql-5';
+COMMENT ON FUNCTION billing_api.apply_admin(jsonb) IS 'classroom-admin-0.4.0-sql-6';
 
 DO $admin_reads$
 BEGIN

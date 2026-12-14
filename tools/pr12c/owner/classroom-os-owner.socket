@@ -1,0 +1,17 @@
+[Unit]
+Description=Classroom OS owner-only HTTP listener
+
+[Socket]
+ListenStream=/run/classroom-os-owner.sock
+Accept=no
+Service=classroom-os-owner.service
+SocketUser=root
+SocketGroup=www-data
+SocketMode=0660
+Backlog=16
+RemoveOnStop=yes
+TriggerLimitIntervalSec=60s
+TriggerLimitBurst=3
+
+[Install]
+WantedBy=sockets.target

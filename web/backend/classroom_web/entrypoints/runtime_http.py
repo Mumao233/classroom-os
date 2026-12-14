@@ -29,7 +29,7 @@ from ..domain.portable import PackageLimits
 from ..infrastructure.auth_admission import HashAdmission
 from ..infrastructure.auth_crypto import Credentials, ListApproval, LocalPasswordPolicy
 from ..infrastructure.auth_mail import AuthMailCipher
-from ..infrastructure.auth_repository import PgAuthRepository, SESSION, TRUST_SESSION, VERIFIER
+from ..infrastructure.auth_repository import PgAuthRepository
 from ..infrastructure.billing_control import PgBillingAdminRepository
 from ..infrastructure.cache_key_crypto import CacheKeyCrypto
 from ..infrastructure.cache_key_repository import PgCacheKeyRepository
@@ -38,6 +38,7 @@ from ..infrastructure.identity_repository import PgIdentityRepository
 from ..infrastructure.qa_provider import FakeProvider
 from ..infrastructure.review_provider import FakeReviewProvider
 from ..infrastructure.ws_admission import WebSocketAdmission
+from .auth_grants import check_authentication_grants
 from .http import create_app
 from .runtime_config import ConfigurationError, RuntimeConfig, checking
 from .runtime_diagnostics import GuestErrors, format_request_error
@@ -91,25 +92,6 @@ def deployment_meta(config, shared):
             limits=dict(max_upload_bytes=shared.media.policy.max_bytes, max_archive_entries=PackageLimits().files,
                         max_audio_chunk_bytes=MAX_CHUNK_BYTES))
     return current
-
-
-def check_authentication_grants(repository, *, trust_device):
-    # Verifier and session are separate NOINHERIT logins. Existing session logins may
-    # have been provisioned before 0025, or may retain the grant during a rollback.
-    for name, required in [('verifier', VERIFIER), ('session', SESSION)]:
-        permitted = SESSION | TRUST_SESSION if name == 'session' else VERIFIER
-        if name == 'session' and trust_device:
-            required = permitted
-        with checking('database.' + name), repository.transaction(verifier=name == 'verifier') as connection:
-            allowed = set(connection.scalars(text("""
-                SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-                 WHERE n.nspname='identity_api' AND p.proname = ANY(:names)
-                   AND p.pronargs=1 AND p.proargtypes[0]='jsonb'::regtype
-                   AND has_schema_privilege(current_user,n.oid,'USAGE')
-                   AND has_function_privilege(current_user,p.oid,'EXECUTE')
-            """), {'names': list(SESSION | TRUST_SESSION | VERIFIER)}))
-            if not required <= allowed <= permitted:
-                raise ConfigurationError(f'database.{name} has incorrect authentication function grants')
 
 
 def build_app(config: RuntimeConfig, stack: ExitStack):

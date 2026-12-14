@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily encrypted Classroom text backup
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 Asia/Shanghai
+Persistent=true
+RandomizedDelaySec=10min
+Unit=classroom-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -33,6 +33,18 @@ IDENTITY = "0004_identity"
 TASKS = "0003_persistent_tasks"
 
 
+class IdentityAt0004(PgIdentityRepository):
+    """Seed this historical schema with its own admission rule, before 0029."""
+
+    def _admitted(self, connection, control, stage):
+        # The original owner and the administrator both occupy seats at 0004.
+        # Keep the real restricted login, capacity lock and activation transaction.
+        users = catalog_tables["users"]
+        active = connection.scalar(sa.select(sa.func.count()).select_from(users).where(
+            users.c.state == "active", users.c.deleted_at.is_(None)))
+        return max(control["activated_count"], active)
+
+
 def function_snapshot(database):
     """Definitions, owners and ACLs must roll back together with migration DDL."""
     with database.engine.connect() as connection:
@@ -83,6 +95,7 @@ def previous_recovery_schema(request, previous_schema,password_policy):
             saved = tx.tasks.store_result(task.id, attempt.id, raw)
         known_tables = catalog_tables | task_tables
         if previous == IDENTITY:
+            assert version(database) == IDENTITY
             hasher = Argon2PasswordHasher()
             admin_id = uuid4()
             with database.engine.begin() as connection:
@@ -91,7 +104,7 @@ def previous_recovery_schema(request, previous_schema,password_policy):
                     normalized_email=f"synthetic-migration-admin-{marker}@example.test",
                     password_hash=hasher.hash("Synthetic-migration-password"),
                     email_verified_at=sa.func.clock_timestamp()))
-            repository = PgIdentityRepository(database.runtime_url.set(username=ilogin).render_as_string(hide_password=False))
+            repository = IdentityAt0004(database.runtime_url.set(username=ilogin).render_as_string(hide_password=False))
             service = IdentityService(repository, hasher,
                                       admin_reauthentication_window=timedelta(minutes=5),password_policy=password_policy)
             invitation = service.create_invitation(principal(admin_id, "admin"), kind="single_use")
@@ -102,6 +115,9 @@ def previous_recovery_schema(request, previous_schema,password_policy):
             assert service.activate(captured.messages[0][1]) is not None
             known_tables |= identity_tables
         initial = snapshot(database, known_tables)
+        if previous == IDENTITY:
+            assert len(initial["users"]) == 3
+            assert initial["identity_capacity"][0]["activated_count"] == 3
         assert len(initial) == (19 if previous == IDENTITY else 13)
         assert all(initial.values()), "all accepted tables must hold real synthetic fixture data"
         yield SimpleNamespace(database=database, previous=previous, tables=known_tables,

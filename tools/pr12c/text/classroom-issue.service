@@ -1,0 +1,53 @@
+[Unit]
+Description=Classroom text beta issue
+Requires=classroom-pg.service
+After=classroom-pg.service
+
+[Service]
+Type=oneshot
+User=classroom-issue
+Group=classroom-issue
+SupplementaryGroups=classroom-passwords
+StateDirectory=classroom-issue
+StateDirectoryMode=0700
+CPUQuota=60%
+MemoryMax=256M
+ExecStart=/opt/classroom-text/venv/bin/python -I -B /opt/classroom-text/current/tools/pr12c/text/site_ops.py issue
+LoadCredential=db-bootstrap:/etc/classroom-text/db-bootstrap
+LoadCredential=key-encryption:/etc/classroom-text/key-encryption
+LoadCredential=key-commitment:/etc/classroom-text/key-commitment
+LoadCredential=passwords-approval:/etc/classroom-text/passwords-approval
+LoadCredential=delivery.der:/etc/classroom-text/delivery.der
+WorkingDirectory=/opt/classroom-text/current
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+SocketBindDeny=any
+InaccessiblePaths=/var/tmp -/etc/letsencrypt -/etc/nginx -/var/www /var/lib/classroom-pg -/opt/personal-web
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=64M,nr_inodes=4096
+MemorySwapMax=0
+TasksMax=48
+LimitNOFILE=512
+IOWeight=40
+LimitCORE=0
+CoredumpFilter=0x0
+StandardOutput=null
+StandardError=null
+TimeoutStopSec=60s
+Restart=no

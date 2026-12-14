@@ -48,10 +48,10 @@ def pg():
 
 
 @contextmanager
-def installed_fee_control(pg):
+def installed_fee_control(pg, *, existing_actor=None, open_period=True):
     tag = uuid4().hex[:12]
     names = {key:'pr02a_billing_'+key+'_'+tag for key in ('gateway','operator','reconciler','scheduler')}
-    actor,price = uuid4(),uuid4()
+    actor,price = existing_actor or uuid4(),uuid4()
     with pg.admin.begin() as connection:
         connection.exec_driver_sql(candidate_ddl()+integration_ddl(),execution_options={'no_parameters':True})
         for key,name in names.items():
@@ -64,7 +64,8 @@ def installed_fee_control(pg):
             else:
                 role = 'classroom_web_scheduler' if key=='scheduler' else 'classroom_billing_'+key
                 connection.exec_driver_sql(f'GRANT {role} TO "{name}"')
-        connection.execute(sa.text("INSERT INTO users(id,role,state) VALUES(:id,'admin','active')"),{'id':actor})
+        if existing_actor is None:
+            connection.execute(sa.text("INSERT INTO users(id,role,state) VALUES(:id,'admin','active')"),{'id':actor})
         connection.execute(sa.text('''INSERT INTO price_catalog(id,provider,model,region,revision,currency,rates,
             minimum_microyuan,synthetic,effective_at) VALUES(:id,'mock','synthetic','synthetic',:revision,'CNY',
             cast(:rates AS jsonb),0,true,'2020-01-01T00:00:00Z')'''),
@@ -76,7 +77,8 @@ def installed_fee_control(pg):
     scheduler = PgTaskScheduler(urls['scheduler'])
     lifecycle = BillingTaskLifecycle(reconciler)
     maintenance = BillingMaintenance(operator,actor,lifecycle)
-    maintenance.run_once()
+    if open_period:
+        maintenance.run_once()
     yield SimpleNamespace(pg=pg,gateway=gateway,operator=operator,reconciler=reconciler,scheduler=scheduler,
         lifecycle=lifecycle,maintenance=maintenance,price=price,actor=actor)
     gateway.dispose();operator.dispose();reconciler.dispose();scheduler.dispose()
