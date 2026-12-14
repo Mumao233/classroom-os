@@ -144,11 +144,31 @@ export default function TextApp() {
       if (!form) { close('无法确认是否退出。请重新打开页面核对，离开前务必确认已退出。'); return; }
       if (error instanceof AuthError) {
         if (error.code === 'RESULT_UNKNOWN') { close('操作结果未确认，请重新打开页面核对。'); return; }
-        if (['AUTH_CONTEXT_EXPIRED', 'STALE_ACCOUNT'].includes(error.code)
-          || (screen.mode === 'signed' && !book.auth.holds(screen.session))) { close(); return; }
-        if (error.status === 429) { setMessage('尝试过于频繁，请稍后重试。'); return; }
+        if (['AUTH_CONTEXT_EXPIRED', 'STALE_ACCOUNT'].includes(error.code)) { close(); return; }
+        const signed = screen.mode === 'signed';
+        if (signed && !book.auth.holds(screen.session)) {
+          if (error.status !== 422 && error.status !== 429) {
+            close(error.status >= 500 ? '密码修改结果未确认，请重新打开页面核对。' : expired);
+            return;
+          }
+          try { await book.resumeAfterRejection(screen.session, screen.required); }
+          catch (problem) {
+            if (generation.current === attempt) {
+              const stale = problem instanceof AuthError && problem.code === 'STALE_ACCOUNT';
+              close(stale ? expired : '未能核实当前登录状态，请稍后重新打开。');
+            }
+            return;
+          }
+          if (generation.current !== attempt) return;
+          form.reset();
+        }
+        const freshCode = signed && screen.session.user.mfa_enabled ? '请等待下一组验证码。' : '';
+        if (error.status === 429) { setMessage('尝试过于频繁，请稍后重试。' + freshCode); return; }
         if (error.status === 401 || error.status === 403) { setMessage('请核对登录信息。已用过的验证码需要等下一组。'); return; }
-        if (error.status === 422) { setMessage('请检查输入。设置新密码时应避免常用或容易猜到的密码。'); return; }
+        if (error.status === 422) {
+          setMessage(signed ? '密码未修改。请检查长度，避免使用常用或容易猜到的密码。' + freshCode : '请检查登录信息的格式。');
+          return;
+        }
       }
       if (screen.mode === 'signed' && !book.auth.signedIn) close(unavailable);
       else setMessage(unavailable);
@@ -187,7 +207,7 @@ export default function TextApp() {
           <Button type="submit" disabled={busy}>{busy ? '正在确认…' : '确认修改'}</Button>
           {!required && <Button variant="ghost" disabled={busy} onClick={() => { setChanging(false); setMessage(''); }}>取消</Button>}
         </form>
-      </main> : <>{alert}<Workspace key={session.session_id} book={book} close={close} dirty={dirty} writing={writing}
+      </main> : <>{alert}<Workspace key={session.session_id} book={book} session={session} close={close} dirty={dirty} writing={writing}
         locked={busy} onEdit={() => setMessage('')} /></>}
     </div>;
   }

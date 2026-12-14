@@ -154,6 +154,7 @@
 .status { gap: 5px; font-size: .85rem; }
 .status svg { color: var(--color-success); }
 .status span + span { margin-left: 8px; }
+.reminder { margin: 12px 0 0; color: var(--color-warning); font-size: .88rem; }
 
 @media (max-width: 840px) {
   .welcome { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }

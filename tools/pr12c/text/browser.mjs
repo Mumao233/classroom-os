@@ -22,7 +22,7 @@ function totp(seed) {
 }
 
 const api = '/api/web/v1';
-const read = /^\/(?:auth\/(?:session|csrf)|semesters|courses|class-sessions|review-documents(?:\/[\da-f-]{36})?|review-revisions\/[\da-f-]{36})$/;
+const read = /^\/(?:me|auth\/(?:session|csrf)|semesters|courses|class-sessions|review-documents(?:\/[\da-f-]{36})?|review-revisions\/[\da-f-]{36})$/;
 const post = /^\/(?:auth\/(?:login(?:\/mfa)?|reauth|password\/change|logout)|semesters|courses|class-sessions|review-documents(?:\/[\da-f-]{36}\/personal-revisions)?)$/;
 
 export async function exercise({ browser, origin, accounts, output }) {
@@ -66,7 +66,8 @@ export async function exercise({ browser, origin, accounts, output }) {
       const path = url.pathname.slice(api.length).replace(/[\da-f-]{36}/g, ':id');
       report.calls.push([response.request().method(), path, response.status()]);
       if (!response.ok() && !(path === '/auth/session' && response.status() === 401)
-        && !(report.stage === 'student-isolation' && path === '/review-documents/:id' && response.status() === 404)) {
+        && !(['student-isolation', 'admin-isolation'].includes(report.stage) && path === '/review-documents/:id' && response.status() === 404)
+        && !(report.stage === 'verify-retry' && path === '/review-documents/:id/personal-revisions' && response.status() === 429)) {
         report.errors.push('API response');
       }
     });
@@ -138,10 +139,40 @@ export async function exercise({ browser, origin, accounts, output }) {
     check(await field('笔记正文').inputValue() === initial);
     done();
     step('save-personal-revision');
+    await page.setViewportSize({ width: 390, height: 844 });
     await field('笔记正文').fill(edited);
     await wait('有未保存的修改');
-    await button('保存笔记').click();
+    // The real transaction commits. Lose only the ensuing read, then reject
+    // the first retry as a busy proxy would. Never store identifiers in logs.
+    const documentURL = origin + api + '/review-documents/' + noteId;
+    const saveURL = documentURL + '/personal-revisions';
+    await page.route(documentURL, route => route.abort('internetdisconnected'), { times: 1 });
+    const saving = page.waitForResponse(saveURL);
+    await field('笔记正文').press('Control+s');
+    const saved = await saving;
+    check(saved.status() === 201);
+    const original = saved.request();
+    await visible(button('核对原提交'));
+    check(await field('笔记正文').inputValue() === edited);
+    done();
+    step('verify-retry');
+    const identical = req => req.method() === 'POST' && req.headers()['idempotency-key']
+      && req.headers()['idempotency-key'] === original.headers()['idempotency-key']
+      && req.postData() === original.postData();
+    await page.route(saveURL, route => route.fulfill({ status: 429, body: '' }), { times: 1 });
+    const busy = page.waitForResponse(saveURL);
+    await button('核对原提交').click();
+    const limited = await busy;
+    check(limited.status() === 429 && identical(limited.request()));
+    await visible(button('核对原提交'));
+    const replaying = page.waitForResponse(saveURL);
+    await button('核对原提交').click();
+    const replayed = await replaying;
+    check(replayed.ok() && identical(replayed.request()));
+    const id = (await saved.json()).id;
+    check(typeof id === 'string' && id === (await replayed.json()).id);
     await wait('已保存');
+    await page.setViewportSize({ width: 1440, height: 940 });
     check(report.calls.some(([method, path, code]) => method === 'POST' && path === '/review-documents/:id/personal-revisions' && code === 201));
     done();
 
@@ -158,7 +189,16 @@ export async function exercise({ browser, origin, accounts, output }) {
     await page.setViewportSize({ width: 390, height: 844 });
     await snap('text-mobile.png');
     await page.setViewportSize({ width: 1440, height: 940 });
+    done();
+    step('old-tab');
+    const old = await context.newPage();
+    old.setDefaultTimeout(15_000);
+    await old.goto('/');
+    await visible(old.getByText('已保存', { exact: true }));
+    check(await old.getByLabel('笔记正文').inputValue() === edited);
     await logout();
+    await visible(old.getByRole('button', { name: '重新打开', exact: true }));
+    check(await old.getByLabel('笔记正文').count() === 0);
     done();
 
     step('student-2-password');
@@ -166,7 +206,9 @@ export async function exercise({ browser, origin, accounts, output }) {
     done();
     step('student-isolation');
     check(await field('笔记正文').count() === 0 && await button('金融学基础').count() === 0);
-    const status = await page.evaluate(async id => {
+    check(await old.getByLabel('笔记正文').count() === 0 && !(await old.locator('body').innerText()).includes(heading));
+    await old.close();
+    const privateStatus = () => page.evaluate(async id => {
       const base = '/api/web/v1';
       const session = await fetch(base + '/auth/session', { cache: 'no-store', redirect: 'error' });
       const { csrf_token } = await session.json();
@@ -175,7 +217,7 @@ export async function exercise({ browser, origin, accounts, output }) {
       });
       return response.status;
     }, noteId);
-    check(status === 404);
+    check(await privateStatus() === 404);
     await logout();
     done();
 
@@ -188,6 +230,28 @@ export async function exercise({ browser, origin, accounts, output }) {
     await button('验证').click();
     await wait('首次登录，请修改密码');
     await visible(field('验证器验证码'));
+    done();
+    step('admin-password');
+    const nextCode = async () => {
+      await delay(30_500 - Date.now() % 30_000);
+      await field('验证器验证码').fill(totp(admin.totp));
+    };
+    const password = randomBytes(30).toString('base64url');
+    await field('当前密码').fill(admin.password);
+    await field('新密码').fill(password);
+    await field('确认新密码').fill(password);
+    await nextCode();
+    await button('确认修改').click();
+    await wait('密码已修改，请使用新密码重新登录。');
+    await login(admin, password);
+    await visible(field('验证器验证码'));
+    await nextCode();
+    await button('验证').click();
+    await visible(button('新建学期'));
+    done();
+    step('admin-isolation');
+    check(await field('笔记正文').count() === 0 && await button('金融学基础').count() === 0);
+    check(await privateStatus() === 404);
     await logout();
     done();
     check(report.errors.length === 0);

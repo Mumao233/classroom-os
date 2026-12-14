@@ -44,6 +44,7 @@ const current = <T extends Row>(rows: T[], row: T) => [row, ...rows.filter(item 
 export class Notebook {
   readonly auth: SessionClient;
   private passwordRequired = false;
+  private lastEditCheck = -Infinity;
 
   constructor() {
     this.auth = new SessionClient(async (input, init) => {
@@ -70,16 +71,45 @@ export class Notebook {
       || result.device_id !== session.device_id || result.csrf_token !== session.csrf_token)) throw new AuthError('STALE_ACCOUNT');
     if (!session) return null;
     if (session.user.role === 'admin' && !session.user.mfa_enabled) throw new AuthError('STALE_ACCOUNT');
+    this.lastEditCheck = -Infinity;
     return { session, required: this.passwordRequired };
   }
 
   async validate(session: Session, required: boolean) {
     const answer = await this.auth.request<Session>('/auth/session');
+    this.match(session, required, answer);
+  }
+
+  // A rejected password write unpublishes the local session even when the
+  // server kept it. Re-establish only that exact authenticated context.
+  async resumeAfterRejection(session: Session, required: boolean) {
+    this.match(session, required, await this.auth.currentSession());
+  }
+
+  private match(session: Session, required: boolean, answer: Session | null) {
     if (!this.auth.holds(session) || !answer || answer.session_id !== session.session_id
       || answer.user?.id !== session.user.id || answer.device_id !== session.device_id
+      || answer.user.role !== session.user.role || answer.user.mfa_enabled !== session.user.mfa_enabled
       || answer.csrf_token !== session.csrf_token || this.passwordRequired !== required) {
       throw new AuthError('STALE_ACCOUNT');
     }
+  }
+
+  // GET /me is a CSRF-bound business read. Unlike the session check it counts
+  // as activity. Only a foreground administrator actually editing can cause it.
+  async onInput(session: Session, event: Pick<Event, 'isTrusted'>) {
+    if (!event.isTrusted || document.hidden || session.user.role !== 'admin') return false;
+    if (!this.auth.holds(session) || this.passwordRequired || this.auth.csrf !== session.csrf_token) {
+      throw new AuthError('STALE_ACCOUNT');
+    }
+    const now = performance.now();
+    if (now - this.lastEditCheck < 120_000) return false;
+    this.lastEditCheck = now;
+    const me = await this.auth.request<S['User']>('/me');
+    if (!this.auth.holds(session) || me?.id !== session.user.id || me.role !== 'admin' || !me.mfa_enabled) {
+      throw new AuthError('STALE_ACCOUNT');
+    }
+    return true;
   }
 
   private async rows<T extends Row>(path: string, query: Record<string, string> = {}) {

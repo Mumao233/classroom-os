@@ -1,7 +1,7 @@
 [Unit]
 Description=Classroom text beta private HTTP listener
-After=classroom-pg.service
-Requires=classroom-pg.service
+# The activated service orders itself after PostgreSQL. Ordering this socket
+# after a regular service would cycle through basic.target and sockets.target.
 
 [Socket]
 ListenStream=/run/classroom-text/http.sock

@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { IconBook2, IconCheck, IconFileText, IconNotebook, IconPlus, IconRefresh } from '@tabler/icons-react';
 import { AuthError } from '../api/auth-client';
 import { Button, Input } from '../ui';
-import type { Group, Notebook, Page, Selection } from './api';
+import type { Group, Notebook, Page, Selection, Session } from './api';
 import s from './text.module.css';
 
 type Props = {
   book: Notebook;
+  session: Session;
   close: () => void;
   dirty: RefObject<boolean>;
   writing: RefObject<boolean>;
@@ -20,7 +21,7 @@ const fields = {
 };
 type Action = { kind: 'read' | 'create' | 'save'; request: () => Promise<Page> };
 
-export function Workspace({ book, close, dirty, writing, locked, onEdit }: Props) {
+export function Workspace({ book, session, close, dirty, writing, locked, onEdit }: Props) {
   const [page, setPage] = useState<Page>();
   const [group, setGroup] = useState<Group>();
   const [name, setName] = useState('');
@@ -30,6 +31,7 @@ export function Workspace({ book, close, dirty, writing, locked, onEdit }: Props
   const [busy, setBusy] = useState<Action['kind']>();
   const [pending, setPending] = useState<Action>();
   const [conflict, setConflict] = useState(false);
+  const [offline, setOffline] = useState(false);
   const version = useRef(0);
   const invalidate = useCallback(() => { version.current++; }, []);
   const modified = title !== (page?.note?.title ?? '') || body !== (page?.content?.body_markdown ?? '');
@@ -44,10 +46,11 @@ export function Workspace({ book, close, dirty, writing, locked, onEdit }: Props
     setError('');
     setPending(undefined);
     setConflict(false);
+    setOffline(false);
     dirty.current = false;
   }, [dirty]);
 
-  const run = useCallback(async (action: Action) => {
+  const run = useCallback(async (action: Action, replay = false) => {
     if (writing.current) return;
     const attempt = ++version.current;
     writing.current = action.kind !== 'read';
@@ -61,16 +64,18 @@ export function Workspace({ book, close, dirty, writing, locked, onEdit }: Props
       const status = cause instanceof AuthError ? cause.status : 0;
       if ((cause instanceof AuthError && ['STALE_ACCOUNT', 'AUTH_CONTEXT_EXPIRED'].includes(cause.code))
           || status === 401 || status === 403) { close(); return; }
-      if (action.kind === 'save' && status === 409) {
+      if (action.kind === 'save' && status === 409 && cause instanceof AuthError && cause.code === 'REVISION_CONFLICT') {
         setPending(undefined);
         setConflict(true);
         setError('这篇笔记已有新版本。本页仍保留你的修改，可以另存一篇，或重新读取最新版本。');
-      } else if (action.kind !== 'read' && (!status || status >= 500
+      } else if (action.kind !== 'read' && (replay || !status || status >= 500
           || (cause instanceof AuthError && cause.code === 'RESULT_UNKNOWN'))) {
         // Retry the identical operation with its original idempotency key.
-        // In particular, a lost GET after a successful POST is not a new draft.
+        // Rejection of a later attempt (e.g. an ingress 429) cannot rule out
+        // a committed first request. Keep its original key and draft.
         setPending(action);
-        setError('还没确认保存结果。恢复连接后可核对原提交，避免重复创建。');
+        setError(status === 429 ? '请求过于频繁，原提交尚未确认。请稍后再核对。'
+          : '还没确认保存结果。恢复连接后可核对原提交，避免重复创建。');
       } else {
         setPending(undefined);
         setError(status === 422 ? '请检查输入内容和长度。' : status === 429 ? '操作过于频繁，请稍后再试。'
@@ -97,11 +102,19 @@ export function Workspace({ book, close, dirty, writing, locked, onEdit }: Props
     if (leave()) void run({ kind: 'read', request: () => book.load() });
   }
 
-  function edit(nextTitle: string, nextBody: string) {
+  function edit(nextTitle: string, nextBody: string, input: Event) {
     setTitle(nextTitle);
     setBody(nextBody);
     dirty.current = nextTitle !== (page?.note?.title ?? '') || nextBody !== (page?.content?.body_markdown ?? '');
     onEdit();
+    const attempt = version.current;
+    void book.onInput(session, input).then(checked => {
+      if (checked && attempt === version.current) setOffline(false);
+    }, cause => {
+      if (attempt !== version.current) return;
+      if (cause instanceof AuthError && (cause.status === 401 || cause.status === 403 || cause.code === 'STALE_ACCOUNT')) close();
+      else setOffline(true);
+    });
   }
 
   async function save(copy = false) {
@@ -116,7 +129,7 @@ export function Workspace({ book, close, dirty, writing, locked, onEdit }: Props
 
   const warning = error && <div className={s.alert} role="alert">
     <span>{error}</span>
-    {pending && <Button variant="secondary" disabled={locked || !!busy} onClick={() => void run(pending)}>核对原提交</Button>}
+    {pending && <Button variant="secondary" disabled={locked || !!busy} onClick={() => void run(pending, true)}>核对原提交</Button>}
     {conflict && <>
       <Button disabled={blocked || !body.trim()} onClick={() => void save(true)}>另存为副本</Button>
       <Button disabled={blocked} variant="secondary" onClick={refresh}>读取最新版本</Button>
@@ -211,9 +224,14 @@ export function Workspace({ book, close, dirty, writing, locked, onEdit }: Props
           }
         }}>
         <input aria-label="笔记标题" placeholder="笔记标题" type="text" value={title} maxLength={200} autoComplete="off"
-          readOnly={!!note || blocked || !!group} required onChange={event => edit(event.target.value, body)} />
+          readOnly={!!note || blocked || !!group} required onChange={event => edit(event.target.value, body, event.nativeEvent)} />
         <textarea aria-label="笔记正文" placeholder="写下课堂重点、例题或待解的问题…" value={body} maxLength={120000}
-          readOnly={blocked || !!group} autoComplete="off" spellCheck={false} required onChange={event => edit(title, event.target.value)} />
+          readOnly={blocked || !!group} autoComplete="off" spellCheck={false} required onChange={event => edit(title, event.target.value, event.nativeEvent)} />
+        {modified && <p className={s.reminder} role="status">
+          {offline && '暂时无法确认登录状态。'}
+          {session.user.role === 'admin' && '管理员闲置 15 分钟或登录满 8 小时会退出。'}
+          请及时保存（Ctrl / ⌘ + S），退出或切换账号会清除未保存的内容。
+        </p>}
         <div className={s.row}>
           <div className={s.status} role="status">
             {!modified && (note ? <IconCheck aria-hidden size={17} /> : <IconFileText aria-hidden size={17} />)}

@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 import secrets
 import socket
+from stat import S_ISREG
 import subprocess
 import sys
+import time
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -162,7 +164,6 @@ def period():
 
 
 def check_issuance(db):
-    from stat import S_ISREG
     info = ISSUED.lstat()
     require(S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o077 and 0 < info.st_size < 32768)
     digest = sha256(ISSUED.read_bytes()).digest()
@@ -170,22 +171,64 @@ def check_issuance(db):
         AND recipient_sha256=:recipient FROM identity_control.beta_bootstrap_authorization"""),
         dict(digest=digest, recipient=sha256((CONF / 'delivery.der').read_bytes()).digest())))
     require(db.execute(sa.text('SELECT count(*),count(changed_at) FROM identity_control.beta_issuance')).one() == (11, 0))
-    require(db.scalar(sa.text("""SELECT NOT rolcanlogin AND rolpassword IS NULL FROM pg_authid
-                                WHERE rolname='classroom_beta_bootstrap'""")))
+    require(db.scalar(sa.text("""SELECT NOT rolcanlogin AND rolpassword IS NULL
+        AND NOT has_database_privilege(oid,current_database(),'CONNECT')
+        AND NOT EXISTS (SELECT FROM pg_stat_activity WHERE usename='classroom_beta_bootstrap')
+        FROM pg_authid WHERE rolname='classroom_beta_bootstrap'""")))
+    require(db.scalar(sa.text("""SELECT NOT registration_enabled AND activated_count=10
+        AND max_active_users=10 AND identity_api.admission_used(10)=10 AND identity_api.admission_used(30)=11
+        FROM public.identity_capacity WHERE id=1""")))
     print('issued=11 changed=0 encrypted_sha256=' + digest.hex())
 
 
 def seal(db):
-    db.exec_driver_sql('ALTER ROLE classroom_beta_bootstrap NOLOGIN PASSWORD NULL')
-    db.exec_driver_sql('REVOKE CONNECT ON DATABASE classroom_text FROM classroom_beta_bootstrap')
+    # Commit the login revocation independently of all subsequent checks.
+    with db.begin():
+        db.exec_driver_sql('ALTER ROLE classroom_beta_bootstrap NOLOGIN PASSWORD NULL')
+        db.exec_driver_sql('REVOKE CONNECT ON DATABASE classroom_text FROM classroom_beta_bootstrap')
+    # NOLOGIN does not terminate an already connected issuer. Never kill a
+    # transaction with an uncertain outcome or try to issue a replacement.
+    deadline = time.monotonic() + 10
+    while True:
+        with db.begin():
+            if db.scalar(sa.text("""SELECT NOT EXISTS (SELECT FROM pg_stat_activity
+                                    WHERE usename='classroom_beta_bootstrap')""")):
+                return
+        require(time.monotonic() < deadline)
+        time.sleep(.2)
+
+
+def finish_issuance(db):
+    """Complete the committed batch without issuing a new credential or changing the actor."""
+    with db.begin():
+        check_issuance(db)
+        actor = db.execute(sa.text(ACTOR_SQL)).scalar_one()
+    path = CONF / 'period-actor'
+    expected = str(actor).encode('ascii')
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        create(path, expected)
+        info = path.lstat()
+    require(S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o077
+            and info.st_nlink == 1 and info.st_size == len(expected) and path.read_bytes() == expected)
+    # maintain_period serializes by Shanghai calendar month and returns the
+    # existing period if an earlier invocation committed before interruption.
+    subprocess.run(['/usr/bin/systemctl', 'start', 'classroom-period.service'], timeout=60, check=True)
+    with db.begin():
+        require(db.scalar(sa.text("""SELECT EXISTS (
+            SELECT FROM billing_control.platform_budgets b JOIN billing_control.audit a
+            ON a.action='open_period' AND a.actor_id=:actor
+               AND (a.detail->>'period_start')::timestamptz=b.period_start
+            WHERE b.stage=10 AND b.period_start<=clock_timestamp() AND clock_timestamp()<b.period_end
+        )"""), {'actor': actor}))
+    print('period=confirmed stage=10')
 
 
 def seal_and_verify():
     with operator() as db:
-        with db.begin():
-            seal(db)
-        with db.begin():
-            check_issuance(db)
+        seal(db)
+        finish_issuance(db)
 
 
 def provision():
@@ -203,13 +246,8 @@ def provision():
         try:
             subprocess.run(['/usr/bin/systemctl', 'start', 'classroom-issue.service'], timeout=150, check=True)
         finally:
-            with db.begin():
-                seal(db)
-        with db.begin():
-            check_issuance(db)
-            actor = db.execute(sa.text(ACTOR_SQL)).scalar_one()
-            create(CONF / 'period-actor', str(actor).encode())
-        subprocess.run(['/usr/bin/systemctl', 'start', 'classroom-period.service'], timeout=60, check=True)
+            seal(db)
+        finish_issuance(db)
 
 
 def genesis():

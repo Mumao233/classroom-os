@@ -4,6 +4,7 @@ import { createElement } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import TextApp from '../src/text/App';
+import { Notebook } from '../src/text/api';
 
 const at = '2026-12-13T03:00:00Z';
 const row = () => ({ id: crypto.randomUUID(), revision: 1, created_at: at, updated_at: at });
@@ -22,7 +23,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function server(options: { signed?: boolean; admin?: boolean; pending?: boolean; lose?: boolean; truncated?: boolean; conflict?: boolean; throttle?: boolean } = {}) {
+function server(options: {
+  signed?: boolean; admin?: boolean; pending?: boolean; lose?: boolean; truncated?: boolean;
+  conflict?: boolean; throttle?: boolean; slowRetry?: boolean; rejectChange?: number; switchUser?: boolean;
+} = {}) {
   const user = { ...row(), email: 'reader@example.test', nickname: '', school: '', major: '', role: options.admin ? 'admin' : 'student',
     status: 'active', mfa_enabled: !!options.admin };
   const session = { user, session_id: crypto.randomUUID(), device_id: crypto.randomUUID(), csrf_token: 's'.repeat(43) };
@@ -37,7 +41,7 @@ function server(options: { signed?: boolean; admin?: boolean; pending?: boolean;
   const reads: string[] = [];
   const unexpected: string[] = [];
   const state = { signed: options.signed ?? true, pending: options.pending ?? false, fail: !!options.lose || !!options.truncated, created: false,
-    throttle: !!options.throttle };
+    throttle: !!options.throttle, slowRetry: !!options.slowRetry, rejectChange: options.rejectChange };
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), location.href);
     const path = url.pathname.slice('/api/web/v1'.length);
@@ -60,6 +64,12 @@ function server(options: { signed?: boolean; admin?: boolean; pending?: boolean;
       return Response.json({ state: 'authenticated', user, device_id: session.device_id, csrf_token: session.csrf_token, challenge_id: null });
     }
     if (path === '/auth/reauth') return Response.json({ reauth_token: 'r'.repeat(43) });
+    if (path === '/auth/password/change' && state.rejectChange) {
+      const status = state.rejectChange;
+      state.rejectChange = undefined;
+      if (options.switchUser) session.session_id = crypto.randomUUID();
+      return Response.json({ error: { code: status === 422 ? 'VALIDATION_FAILED' : 'RATE_LIMITED' } }, { status });
+    }
     if (path === '/auth/password/change' || path === '/auth/logout') {
       if (path === '/auth/password/change' && headers.get('X-Reauth-Token') !== 'r'.repeat(43)) unexpected.push('missing proof');
       state.signed = false;
@@ -70,6 +80,7 @@ function server(options: { signed?: boolean; admin?: boolean; pending?: boolean;
     if (state.pending || headers.get('X-CSRF-Token') !== session.csrf_token) unexpected.push('invalid account scope');
     if (!write) {
       reads.push(path);
+      if (path === '/me') return Response.json(user);
       if (path === '/review-documents/' + note.id) {
         if (state.throttle) {
           state.throttle = false;
@@ -83,6 +94,10 @@ function server(options: { signed?: boolean; admin?: boolean; pending?: boolean;
       if (path in pages) return Response.json({ items: pages[path as keyof typeof pages], next_cursor: null });
     }
     if (path === '/review-documents' && write) {
+      if (state.created && state.slowRetry) {
+        state.slowRetry = false;
+        return new Response('Too Many Requests', { status: 429 });
+      }
       note.title = payload.title;
       content.body_markdown = payload.body_markdown;
       state.created = true;
@@ -184,5 +199,95 @@ it('closes the workspace when another tab changes the session', async () => {
   fireEvent(window, new Event('focus'));
   await waitFor(() => expect(screen.queryByLabelText('笔记正文')).toBeNull());
   expect(screen.getByText('重新打开')).toBeDefined();
+  expect(api.writes).toEqual([]);
+});
+
+it('keeps the same key when a lost receipt is followed by HTTP 429 at the proxy', async () => {
+  const api = server({ lose: true, slowRetry: true });
+  render(createElement(TextApp));
+  await screen.findByLabelText('笔记标题');
+  fill('笔记标题', '课堂记录');
+  fill('笔记正文', '第一版');
+  click('保存笔记');
+  await screen.findByText('核对原提交');
+  click('核对原提交');
+  await screen.findByText(/请求过于频繁，原提交尚未确认/);
+  expect((button('保存笔记') as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByText('已保存')).toBeNull();
+  click('核对原提交');
+  await screen.findByText('已保存');
+  expect(api.writes).toEqual([api.writes[0], api.writes[0], api.writes[0]]);
+  expect(api.unexpected).toEqual([]);
+});
+
+function changeAdminPassword(code: string) {
+  fill('当前密码', 'initial-password');
+  fill('新密码', 'sample-password');
+  fill('确认新密码', 'sample-password');
+  fill('验证器验证码', code);
+  click('确认修改');
+}
+
+it.each([422, 429])('rechecks identity after changePassword rejects with %i and allows a new proof', async status => {
+  const api = server({ admin: true, pending: true, rejectChange: status });
+  render(createElement(TextApp));
+  await screen.findByLabelText('当前密码');
+  changeAdminPassword('123456');
+  const warning = await screen.findByRole('alert');
+  expect(warning.textContent).toMatch(status === 422 ? /避免使用常用/ : /尝试过于频繁/);
+  expect(warning.textContent).toContain('下一组验证码');
+  expect(screen.queryByText('重新打开')).toBeNull();
+  expect(screen.queryByDisplayValue('123456')).toBeNull();
+  expect(api.reads).toEqual([]);
+  changeAdminPassword('654321');
+  await screen.findByLabelText('邮箱');
+  expect(api.writes.map(item => item.path)).toEqual(['/auth/reauth', '/auth/password/change', '/auth/reauth', '/auth/password/change']);
+  expect(api.writes[2].payload.mfa_code).toBe('654321');
+  expect(api.writes[3].key).not.toBe(api.writes[1].key);
+  expect(api.unexpected).toEqual([]);
+});
+
+it('does not restore a rejected password form into a different session', async () => {
+  const api = server({ admin: true, pending: true, rejectChange: 422, switchUser: true });
+  render(createElement(TextApp));
+  await screen.findByLabelText('当前密码');
+  changeAdminPassword('123456');
+  await screen.findByText('重新打开');
+  expect(screen.queryByLabelText('当前密码')).toBeNull();
+  expect(api.reads).toEqual([]);
+});
+
+it('counts only trusted, visible administrator edits as activity and throttles profile reads', async () => {
+  const api = server({ admin: true });
+  const book = new Notebook();
+  const login = await book.start();
+  const session = login!.session;
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  expect(await book.onInput(session, { isTrusted: true })).toBe(false);
+  hidden.mockReturnValue(false);
+  expect(await book.onInput(session, { isTrusted: false })).toBe(false);
+  expect(await book.onInput(session, { isTrusted: true })).toBe(true);
+  clock.mockReturnValue(119_999);
+  expect(await book.onInput(session, { isTrusted: true })).toBe(false);
+  clock.mockReturnValue(120_000);
+  expect(await book.onInput(session, { isTrusted: true })).toBe(true);
+  await book.validate(session, false);
+  expect(api.reads).toEqual(['/me', '/me']);
+  expect(api.writes).toEqual([]);
+  expect(api.unexpected).toEqual([]);
+});
+
+it('warns about unsaved edits and discards the private text on expiry', async () => {
+  const api = server({ admin: true });
+  render(createElement(TextApp));
+  await screen.findByDisplayValue('草稿');
+  fill('笔记正文', '本页临时草稿');
+  expect(screen.getByText(/管理员闲置 15 分钟/)).toBeDefined();
+  expect(api.reads).not.toContain('/me');
+  api.state.signed = false;
+  fireEvent(window, new Event('focus'));
+  await screen.findByText('重新打开');
+  expect(screen.queryByDisplayValue('本页临时草稿')).toBeNull();
   expect(api.writes).toEqual([]);
 });

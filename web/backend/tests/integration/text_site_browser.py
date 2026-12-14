@@ -54,8 +54,11 @@ def test_text_site_browser(pg, tmp_path):
                 scope = dict(scope, client=None, headers=headers + [(b'x-classroom-source', b'127.0.0.1')])
             await app(scope, receive, send)
 
+        # Bound the drain of Chromium's speculative TLS connections on Windows.
+        # The browser must finish its requests and close before shutdown starts.
         server = uvicorn.Server(uvicorn.Config(local_proxy, ssl_certfile=str(cert), ssl_keyfile=str(key),
-                                               proxy_headers=False, access_log=False, ws='none', log_level='error'))
+                                               proxy_headers=False, access_log=False, ws='none', log_level='error',
+                                               timeout_graceful_shutdown=5))
         thread = threading.Thread(target=server.run, kwargs={'sockets': [listener]}, daemon=True)
         thread.start()
         try:
@@ -71,5 +74,7 @@ def test_text_site_browser(pg, tmp_path):
                 assert (output / name).stat().st_size > 0
         finally:
             server.should_exit = True
-            thread.join(10)
+            thread.join(15)
             assert not thread.is_alive()
+            assert not server.server_state.tasks
+            assert all(not endpoint.is_serving() for endpoint in server.servers)
