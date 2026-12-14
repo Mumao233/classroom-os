@@ -3,6 +3,8 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'reac
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { components } from '../../generated/openapi';
 import { ApiClientError } from '../../api/client';
+import { ALPHA_BETA } from '../../app/access';
+import { NoteTitle, RevisionMark } from './NoteMarks';
 import {
   audioState, formatMs, kindLabel, lineDiff, markdownBlocks, newestFirst, readingRevision, resolveSource, revisionRole, revisionText, roleLabel, sourceStatusText,
   type Block, type Doc, type Revision,
@@ -73,7 +75,10 @@ export function ReviewReader() {
   const editorAccess = personalEditorAccess(revisions);
   const list = useMemo(() => [...(readableRevisions?.items ?? [])].sort(newestFirst), [readableRevisions]);
   const opening = doc ? readingRevision(doc, list) : null;
-  const shown = list.find(item => item.id === selectedId) ?? opening?.revision ?? null;
+  // A mark names one immutable revision. If it disappeared, never silently
+  // present another version as its target. Manual version selection still works.
+  const markedLink = ALPHA_BETA && searchParams.has('mark') && selectedId === linkedRevision;
+  const shown = list.find(item => item.id === selectedId) ?? (markedLink ? null : opening?.revision) ?? null;
   const back = (location.state as { from?: string } | null)?.from;
   // INT-7: keep what is shown in the encrypted learning cache; read it back when the server is away.
   // A refusal of either read counts: the server checks the revisions' source access apart from the document's.
@@ -110,7 +115,7 @@ export function ReviewReader() {
   });
 
   if (document.isPending) return <main id="main-content" className={styles.page}><p role="status" className={pages.muted}>正在读取复习资料…</p></main>;
-  if (offlineCopy && missing) return <OfflineCopy copy={offlineCopy} />;
+  if (offlineCopy && missing && (!markedLink || offlineCopy.revision.id === linkedRevision)) return <OfflineCopy copy={offlineCopy} />;
   if (!doc) return <main id="main-content" className={styles.page}><div className={`${pages.banner} ${pages.bannerDanger}`} role="alert"><div>{describeError(document.error)} <Link to="/review">返回复习</Link></div></div></main>;
 
   const role = shown ? revisionRole(doc, shown) : null;
@@ -120,6 +125,8 @@ export function ReviewReader() {
       <div className={pages.wrap}>
         <p>{course.data?.name ?? '课程'} · {session.data?.title || '课堂'} · {kindLabel[doc.kind]}</p>
         <h1 ref={heading} tabIndex={-1}>{doc.title || '未命名'}</h1>
+        {ALPHA_BETA && doc.kind === 'note' && editorAccess === 'open' &&
+          <ReadOnlyWhile stale={stale}><NoteTitle doc={doc} /></ReadOnlyWhile>}
         <p data-testid="document-state">{doc.understood ? '已理解' : '尚未理解'} · {doc.adopted_revision_id ? '已有采用版本' : doc.latest_personal_revision_id ? '只有个人稿' : '尚未采用任何版本'}</p>
       </div>
       <div className={pages.row}>
@@ -153,13 +160,16 @@ export function ReviewReader() {
       {comparing && <Compare revisions={list} doc={doc} />}
     </section>
 
+    {markedLink && !shown ? <p role="status" className={pages.muted}>{revisions.isPending ? '正在读取标记所在版本…' : '标记所在版本暂不可用。你可以从版本列表中选择其他版本。'}</p> :
     <ReadOnlyWhile stale={stale}>{shown ? <ReadingArea key={shown.id} area={reading} doc={doc} revision={shown} role={role!} showSources={showSources} setShowSources={setShowSources} memory={memory} session={session.data} />
       : <div className={pages.empty}><h3>还没有可阅读的版本</h3><p>生成的候选或保存的个人稿会出现在这里。</p></div>}
+    {ALPHA_BETA && doc.kind === 'note' && shown && editorAccess === 'open' &&
+      <RevisionMark doc={doc} revision={shown} revisions={list} select={setSelectedId} />}
 
     {editorAccess === 'checking' ? <div className={pages.empty} data-testid="editor-checking"><p role="status">正在读取版本，个人稿编辑稍后可用。</p></div> :
     editorAccess !== 'open' ? <div className={pages.empty} data-testid="editor-hidden"><h3>个人稿编辑暂不可用</h3><p>{editorAccess === 'denied' ? '版本来源已不可访问，从版本复制的内容不再显示。' : '版本暂时无法读取，从版本复制的内容不显示。'}你写的草稿保留在本机，恢复访问后可继续编辑。</p></div> :
     <PersonalEditor doc={doc} basis={shown} onQueued={() => setNotice({ tone: 'success', text: '个人稿已加密保存在本设备。联网后在账号与安全页解锁草稿，即会提交为新的个人版本。' })} onSaved={revision => { setSelectedId(revision.id); setNotice({ tone: 'success', text: '个人稿已保存为新版本；采用版本和 AI 候选保持不变。' }); }}
-      onConflict={() => { void document.refetch(); void revisions.refetch(); setNotice({ tone: 'warning', text: '这份资料已在其他地方更新。你提交的内容已另存为未生效的个人稿（见版本列表），编辑框里的草稿也保留；看过最新版本后，可以选择基于最新版本再保存。' }); }} />}</ReadOnlyWhile>
+      onConflict={() => { void document.refetch(); void revisions.refetch(); setNotice({ tone: 'warning', text: '这份资料已在其他地方更新。你提交的内容已另存为未生效的个人稿（见版本列表），编辑框里的草稿也保留；看过最新版本后，可以选择基于最新版本再保存。' }); }} />}</ReadOnlyWhile>}
   </main>;
 }
 

@@ -104,6 +104,8 @@ def test_text_backup_authentication_and_isolated_restore(pg, tmp_path, monkeypat
 
     with _isolated(pg) as (database, beta, urls):
         keys = dict(encryption=beta.encryption_key, commitment=beta.commitment_key, cursor=token_bytes(32))
+        backup_key = token_bytes(32)
+        key_version = sha256(b'classroom-alpha-cache-v1\x00' + backup_key).hexdigest()
         config = TextConfig(ORIGIN, _frontend(tmp_path), json.loads(CONTRACT.read_bytes()), 'v1',
                             urls, keys, beta.policy.path, beta.policy.approval)
         with ExitStack() as resources:
@@ -119,16 +121,30 @@ def test_text_backup_authentication_and_isolated_restore(pg, tmp_path, monkeypat
             backup.validate_database(db)
             assert db.scalar(sa.text('SELECT public.classroom_web_deletion_admission()'))
             ids = db.execute(sa.text('SELECT id FROM public.users ORDER BY normalized_email')).scalars().all()
+            # This synthetic envelope belonged to a live device at snapshot time.
+            # A restore cannot tell whether the owner subsequently resolved it.
+            cache_id = db.scalar(sa.text("""INSERT INTO public.cache_keys
+                (id,owner_id,device_id,purpose,wrapped_dek,kek_version,key_version)
+                SELECT gen_random_uuid(),owner_id,device_id,'draft',:wrapped,:version,1
+                FROM public.auth_sessions WHERE revoked_at IS NULL RETURNING id"""),
+                {'wrapped': token_bytes(61), 'version': key_version})
+            assert cache_id is not None
         sources = backup.pg_sources(_tools()[0], database=url.database, user=url.username, host=url.host,
                                     port=url.port, env=_environment())
         components = {'key-' + name: value for name, value in keys.items()}
-        components.update({'period-actor': str(ids[0]).encode(), 'passwords': beta.policy.path.read_bytes(),
+        components.update({'key-cache': backup_key, 'period-actor': str(ids[0]).encode(), 'passwords': beta.policy.path.read_bytes(),
                            'passwords-approval': b'{"synthetic":true}', 'release': b'{"synthetic":true}'})
         sources.update({name: io.BytesIO(data) for name, data in components.items()})
         path = tmp_path / 'fixture.ctb'
         expected = archive.pack(path, public, sources)
         data = path.read_bytes()
-        assert data.startswith(archive.MAGIC) and sha256(data).hexdigest() == expected
+        assert data.startswith(archive.OFFLINE_MAGIC) and sha256(data).hexdigest() == expected
+        assert backup_key not in data
+        legacy = tmp_path / 'legacy.ctb'
+        minimal = {name: io.BytesIO(token_bytes(low)) for name, (low, _) in archive.FILES.items()}
+        legacy_digest = archive.pack(legacy, public, minimal)
+        assert legacy.read_bytes().startswith(archive.MAGIC)
+        assert archive.verify(legacy, legacy_digest, unwrap, public)
         assert all(value not in data for value in keys.values())
         assert archive.verify(path, expected, unwrap, public)
         offline = tmp_path / 'offline.ctb'
@@ -168,6 +184,8 @@ def test_text_backup_authentication_and_isolated_restore(pg, tmp_path, monkeypat
                 check_restore.seal_restored(db)
             with clone.begin() as db:
                 assert db.scalar(active) == 0
+                assert db.scalar(sa.text("""SELECT revoked_at IS NOT NULL FROM public.cache_keys
+                                      WHERE id=:id"""), {'id': cache_id}) is True
                 assert db.scalar(sa.text("SELECT count(*) FROM public.users WHERE state='disabled'")) == 11
                 assert db.scalar(sa.text('SELECT count(*) FROM billing_control.platform_budgets')) == 1
                 # Only the two known synthetic owners are re-enabled in this disposable

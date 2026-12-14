@@ -5,7 +5,7 @@ import type { CacheOptions } from '../cache/types';
 import { AuthenticatedSyncClient } from './client';
 import { OfflineSyncRuntime, SyncError } from './runtime';
 
-export type OfflineSyncOptions = Omit<CacheOptions, 'recordingEnabled'> & { reportPending?: boolean };
+export type OfflineSyncOptions = Omit<CacheOptions, 'recordingEnabled'> & { reportPending?: boolean | (() => boolean) };
 
 class OfflineSyncCache extends AuthenticatedCache {
   protected override get allowsSyncRecords(): boolean { return true; }
@@ -31,7 +31,8 @@ export class AuthenticatedOfflineSync extends OfflineSyncRuntime {
    * Advisory only. A zero count can predate offline edits and never resolves a draft key or cancels reminders.
    */
   private async reportPending(): Promise<void> {
-    if (this.configuration.reportPending === false || this.reportsRefused) return;
+    const allowed = this.configuration.reportPending;
+    if (this.reportsRefused || allowed === false || (typeof allowed === 'function' && !allowed())) return;
     if (this.reporting) { this.reportAgain = true; return; }
     this.reporting = true;
     try {
@@ -41,6 +42,7 @@ export class AuthenticatedOfflineSync extends OfflineSyncRuntime {
         const key = this.snapshot().unlocked ? cache.openKeyId('drafts') : null;
         if (!key || !this.deviceId) return;
         const items = Math.min((await cache.pendingDraftReferences()).length, 100_000);
+        if (typeof allowed === 'function' && !allowed()) return;
         if (this.reported?.key === key && this.reported.items === items) continue;
         const body: components['schemas']['CachePendingReport'] = { device_id: this.deviceId, key_id: key, pending_items: items };
         await this.auth.request('/me/cache-pending', body);

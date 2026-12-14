@@ -104,7 +104,8 @@ export class HistoricalRecovery extends OfflineSyncRuntime {
       { outcome, resolution_confirmed: true }, { key: this.resolution.key });
     if (result.key_id !== this.source.key_id || result.outcome !== outcome) throw new SyncError('INVALID_RECEIPT');
     this.historical.lock();
-    await removeLeftover(session.user.id, session.device_id, { deviceId: this.source.source_device_id, keyId: this.source.key_id }, this.databaseName);
+    await removeLeftover(session.user.id, session.device_id,
+      { deviceId: this.source.source_device_id, keyId: this.source.key_id, scope: this.source.scope }, this.databaseName);
     return result;
   }
 

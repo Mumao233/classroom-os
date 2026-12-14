@@ -21,12 +21,17 @@ from test_text_beta import (CONTRACT, ORIGIN, SOURCE, _activate, _frontend, _iso
                             _login, _post, _read, _student, _write_note)
 
 
-def _cache(db, urls, enabled):
+def _offline_transition(db, urls, mode):
     sql = (ROOT / 'tools/pr12c/alpha/offline.sql').read_text(encoding='utf-8')
-    db.exec_driver_sql("SET LOCAL classroom.offline = 'upgrade'" if enabled
-                       else "SET LOCAL classroom.offline = 'rollback'")
+    db.execute(sa.text("SELECT set_config('classroom.offline', :mode, true)"), {'mode': mode})
     db.exec_driver_sql(sql.replace('classroom_text_session', urls['session'].username),
                        execution_options={'no_parameters': True})
+
+
+def _cache(db, urls, enabled):
+    # Pass through the exact previous release in both directions.
+    for mode in (('upgrade', 'history') if enabled else ('history-rollback', 'rollback')):
+        _offline_transition(db, urls, mode)
 
 
 def _manage(db, database, urls, enabled):
@@ -39,7 +44,7 @@ def _manage(db, database, urls, enabled):
 
 
 @contextmanager
-def _isolated(pg):
+def _isolated(pg, *, history=True):
     gateway = 'pr02a_observer_' + uuid4().hex
     try:
         with _text_isolated(pg) as (database, beta, urls):
@@ -52,7 +57,9 @@ def _isolated(pg):
                 db.exec_driver_sql(sql, execution_options={'no_parameters': True})
                 db.exec_driver_sql(f'ALTER ROLE "{gateway}" LOGIN')
                 _manage(db, database, urls, True)
-                _cache(db, urls, True)
+                _offline_transition(db, urls, 'upgrade')
+                if history:
+                    _offline_transition(db, urls, 'history')
             yield database, beta, urls
     finally:
         with pg.admin.begin() as db:
@@ -140,7 +147,7 @@ def test_alpha_activation_and_observer_privileges(pg, tmp_path):
         with _client(alpha_beta.workspace, config, tmp_path) as client:
             csrf = _student(client, beta.accounts[1], initial=True)['csrf_token']
             for path in ('/me/sessions', '/me/devices', '/me/quota', '/me/preferences', '/search?q=lesson',
-                         '/notifications', '/tasks', '/questions', '/sync/bootstrap'):
+                         '/notifications', '/tasks', '/questions', '/sync/bootstrap', '/me/cache-recovery'):
                 assert _read(client, path, csrf).status_code == 403, path
             assert _patch(client, '/me', csrf, base_revision=1, nickname='Blocked').status_code == 403
             student = _read(client, '/me', csrf).json()['id']
@@ -197,12 +204,12 @@ def test_alpha_upgrade_existing_sessions_learning_admin_and_rollback(pg, tmp_pat
                 assert page.status_code == 200 and b'alpha-beta' in page.content
                 assert page.headers['permissions-policy'] == 'microphone=(self), camera=(), geolocation=()'
             meta = client.get(PREFIX + '/meta').json()
-            assert {k for k, enabled in meta['features'].items() if enabled} == {'trusted_cache'}
+            assert {k for k, enabled in meta['features'].items() if enabled} == {'trusted_cache', 'cache_recovery'}
             assert meta['capture_consents'] is None
             assert _read(client, revision, csrf).json()['body_markdown'] == '持久内容，第二稿'
             me = _read(client, '/me', csrf).json()
             assert _patch(client, '/me', csrf, base_revision=me['revision'], nickname='Synthetic').status_code == 200
-            for path in ('/me/sessions', '/me/devices', '/me/quota', '/me/preferences', '/notifications',
+            for path in ('/me/sessions', '/me/devices', '/me/quota', '/me/preferences', '/notifications', '/me/cache-recovery',
                          '/sync/bootstrap', room + '/slides', room + '/marks', '/search?q=lesson',
                          '/tasks?class_session_id=' + room.split('/')[-1],
                          '/questions?class_session_id=' + room.split('/')[-1]):

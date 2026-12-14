@@ -30,13 +30,17 @@ export async function listLeftovers(ownerId: string, currentDeviceId: string, da
     request.onsuccess = () => done(request.result as CacheMetadata[]);
   });
   const found = new Map<string, Leftover>();
+  const counted = new Set<string>();
   for (const { namespace, header, accessedAt } of records) {
     const deviceId = leftoverDevice(namespace, ownerId);
-    if (!deviceId || deviceId === currentDeviceId || header.scope === 'learning' || isCaptureState(header)) continue;
+    if (!deviceId || header.deviceId !== deviceId || header.ownerId !== ownerId || deviceId === currentDeviceId
+      || (header.scope !== 'drafts' && header.scope !== 'recording_recovery') || isCaptureState(header)) continue;
     const id = JSON.stringify([deviceId, header.keyId, header.scope]);
     const entry = found.get(id) ?? { deviceId, keyId: header.keyId, scope: header.scope, items: 0, lastUsedAt: 0 };
-    // A saved resolution belongs to the edit it resolves: the two are one item.
-    if (!header.resolutionOf) entry.items++;
+    // Count a resolution alone after an interrupted acknowledgement, as in the exit inventory.
+    const original = header.resolutionOf ?? header;
+    const slot = JSON.stringify([id, header.objectId, original.operationId, original.revision, original.generation]);
+    if (!counted.has(slot)) { entry.items++; counted.add(slot); }
     entry.lastUsedAt = Math.max(entry.lastUsedAt, accessedAt);
     found.set(id, entry);
   }
@@ -44,13 +48,17 @@ export async function listLeftovers(ownerId: string, currentDeviceId: string, da
 }
 
 /** Deletes what one earlier device left here under one key. The caller has the user's decision and the server's answer. */
-export async function removeLeftover(ownerId: string, currentDeviceId: string, leftover: Pick<Leftover, 'deviceId' | 'keyId'>, databaseName = DATABASE_NAME): Promise<void> {
+export async function removeLeftover(ownerId: string, currentDeviceId: string, leftover: Pick<Leftover, 'deviceId' | 'keyId' | 'scope'>, databaseName = DATABASE_NAME): Promise<void> {
   if (leftover.deviceId === currentDeviceId) throw new CacheError('INVALID_INPUT');
   const namespace = namespaceOf({ ownerId, deviceId: leftover.deviceId, sessionId: '' });
   await cacheTransaction<void>(databaseName, 'readwrite', (tx, done) => {
     const request = tx.objectStore('metadata').index('namespace').getAll(namespace);
     request.onsuccess = () => {
-      for (const record of request.result as CacheMetadata[]) if (record.header.keyId === leftover.keyId) deleteCacheRecord(tx, record.id);
+      for (const record of request.result as CacheMetadata[]) {
+        const { header } = record;
+        if (header.keyId === leftover.keyId && header.scope === leftover.scope && header.ownerId === ownerId
+          && header.deviceId === leftover.deviceId) deleteCacheRecord(tx, record.id);
+      }
       done();
     };
   });
@@ -70,7 +78,10 @@ export class HistoricalCache extends TrustedCache {
     this.unsubscribe = auth.subscribeSession(session => {
       const same = session && this.session && session.session_id === this.session.session_id
         && session.user.id === this.session.user.id && session.device_id === this.session.device_id;
-      if (this.session && !same) void this.invalidate().catch(() => this.lock());
+      if (this.session && !same) {
+        this.recovered = false;
+        void this.invalidate().catch(() => this.lock());
+      }
       this.session = session;
       this.bind(session ? { ownerId: session.user.id, deviceId: source.source_device_id, sessionId: session.session_id } : null);
     });

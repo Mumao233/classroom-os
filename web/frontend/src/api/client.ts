@@ -328,6 +328,7 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     transcriptSegments: (versionId: string, signal?: AbortSignal) => allPages<S['TranscriptSegment']>(`/transcript-versions/${segment(versionId)}/segments`, signal),
     marks: (id: string, signal?: AbortSignal) => allPages<S['Mark']>(`/class-sessions/${segment(id)}/marks`, signal),
     createMark: (id: string, body: S['MarkCreate'], key?: string) => post<S['Mark']>(`/class-sessions/${segment(id)}/marks`, body, key),
+    updateMark: (id: string, body: S['MarkPatch'], key: string) => patch<S['Mark']>(`/marks/${segment(id)}`, body, key),
     slides: (id: string, signal?: AbortSignal) => allPages<S['Slide']>(`/class-sessions/${segment(id)}/slides`, signal),
     createMediaUpload: (body: S['MediaUploadCreate'], key?: string) => post<S['MediaUpload']>('/media/uploads', body, key),
     putMediaContent: (upload: S['MediaUpload'], bytes: Uint8Array<ArrayBuffer>, digestBase64: string, key: string) => putBytes<S['MediaUpload']>(upload.upload_path, bytes, digestBase64, key),

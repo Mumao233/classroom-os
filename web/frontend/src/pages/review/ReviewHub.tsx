@@ -87,7 +87,7 @@ export function ReviewHub({ notice }: { notice?: ReactNode } = {}) {
           <ul className={pages.list} data-testid="library-list">{library.data.items.map(doc => <li key={doc.id} className={pages.listItem} data-document-id={doc.id}>
             <div><strong>{doc.title || '未命名'}</strong><p>{kindLabel[doc.kind]} · {docState(doc)} · {doc.understood ? '已理解' : '尚未理解'}</p><p>{where(doc.class_session_id)}</p></div>
             <Link to={`/review/items/${doc.id}`} state={{ from }}>打开</Link></li>)}</ul>}
-      <p className={`${pages.small} ${pages.muted}`}>全局、课程和单课三个入口显示的是同一批资料；在任一入口的修改都会同步出现。正式文本搜索在后续版本提供。</p>
+      <p className={`${pages.small} ${pages.muted}`}>全局、课程和单课三个入口共用同一份资料。想按内容查找？<Link to="/search">搜索已同步的笔记</Link></p>
     </section>
   </main>;
 }

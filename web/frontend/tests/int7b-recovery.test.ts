@@ -55,6 +55,38 @@ beforeEach(()=>{vi.stubGlobal('crypto',webcrypto);Object.assign(port,{keys:[],lo
 afterEach(()=>{cleanup();vi.unstubAllGlobals();});
 
 describe('INT-7b recovery of earlier sign-ins',()=>{
+  it('offers only same-browser drafts in Alpha and requires confirmation, password and configured MFA',async()=>{
+    const {RecoveryPanel}=await import('../src/app/RecoveryPanel');
+    const here=key(),away=key({source_device_name:'其他浏览器'}),audio=key({scope:'recording_recovery',source_device_name:'历史录音'}),
+      learning=key({scope:'learning',source_device_name:'历史学习'}),mismatch=key({source_device_name:'错误来源'});
+    port.keys=[here,away,audio,learning,mismatch];
+    port.local=[leftover(here),leftover(audio),leftover(learning),{...leftover(mismatch),deviceId:crypto.randomUUID()}];
+    const mfaSession={user:{...user,mfa_enabled:true},device_id:crypto.randomUUID()};
+    render(createElement(MemoryRouter,null,createElement(RecoveryPanel,{client:{} as never,session:mfaSession as never,
+      offline:new Offline() as never,online:true,localDraftsOnly:true,recordingRevision:0})));
+    await screen.findByText(/这里只能取回此账号/);
+    expect(document.body.textContent).not.toMatch(/其他浏览器|历史录音|历史学习|错误来源|待上传录音|从本浏览器删除/);
+    expect(button('打开').disabled).toBe(true);
+    identify();
+    expect(button('打开').disabled).toBe(true);
+    const code=screen.getByLabelText('取回内容用的验证码（如已开启）');
+    fireEvent.change(code,{target:{value:'12345'}});
+    expect(button('打开').disabled).toBe(true);
+    expect(port.opened).toEqual([]);
+    fireEvent.change(code,{target:{value:'123456'}});
+    fireEvent.click(button('打开'));
+    await screen.findByText('已打开，最多可查看 30 分钟。');
+    expect(opened().calls).toEqual([['unlock','synthetic-password','123456']]);
+  });
+
+  it('counts only local drafts in the Alpha reminder',async()=>{
+    const {LeftoverNotice}=await import('../src/app/RecoveryPanel');
+    port.local=[leftover(key(),1),leftover(key({scope:'recording_recovery'}),4),leftover(key({scope:'learning'}),3)];
+    render(createElement(MemoryRouter,null,createElement(LeftoverNotice,{session,accountPath:'/account/security',localDraftsOnly:true})));
+    await screen.findByText(/1 条未提交的草稿/);
+    expect(document.body.textContent).not.toMatch(/录音|7 天/);
+  });
+
   it('opens only after the password and the confirmation, submits on request, and keeps content until the user decides',async()=>{
     const source=key();port.keys=[source];port.local=[leftover(source)];
     await panel();

@@ -1,6 +1,6 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { BrowserRouter, Link, Route, useLocation } from 'react-router';
-import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { components } from '../generated/openapi';
 import type { AuthClient } from '../api/auth-client';
 import { createApiClient } from '../api/client';
@@ -226,11 +226,19 @@ function Content(host: WorkspaceHost) {
   // INT-7: one offline runtime per session, kept while the user moves between pages.
   const [offline, setOffline] = useState<OfflineSyncRuntime | null>(null);
   const [recordingRevision, setRecordingRevision] = useState(0);
+  // In Alpha, only the server can confirm that historical draft keys are available.
+  // Do not recreate the current draft runtime when this answer changes.
+  const meta = useQuery({ queryKey: ['account', accountKey, 'meta'], queryFn: ({ signal }) => api.meta(signal),
+    enabled: ALPHA_BETA && hasOfflineStorage() && online });
+  const localDraftRecovery = ALPHA_BETA && !meta.isError && meta.data?.features?.trusted_cache === true
+    && meta.data.features.cache_recovery === true;
+  const reportPending = useRef(false);
+  reportPending.current = !ALPHA_BETA || localDraftRecovery;
   useEffect(() => registerExitPage(session.session_id, classroom, OFFLINE_ENABLED || ALPHA_BETA, offline), [session.session_id, classroom, offline]);
   useEffect(() => {
     if (!OFFLINE_ENABLED || (ALPHA_BETA && !hasOfflineStorage())) return;
     // Signed draft outbox budget (05-SECURITY-OFFLINE, TBD-03/06): 20,000,000 bytes and 2,000 operations. Recording stays off here.
-    const runtime = client.createOfflineSync({ enabled: true, reportPending: !ALPHA_BETA, limits: { draftBytes: 20_000_000, draftOperations: 2_000, recordingBytes: 1_000_000_000 } });
+    const runtime = client.createOfflineSync({ enabled: true, reportPending: () => reportPending.current, limits: { draftBytes: 20_000_000, draftOperations: 2_000, recordingBytes: 1_000_000_000 } });
     const stop = watchOfflineRevocations(revocation, runtime, session.user.id);
     setOffline(runtime);
     return () => { stop(); setOffline(current => current === runtime ? null : current); runtime.close(); };
@@ -274,19 +282,20 @@ function Content(host: WorkspaceHost) {
     {recording.dialog}
     {recording.warning && bound?.active && <p role="status" className={styles.panel}>{recording.warning}</p>}
     <Frame session={session} localActive={ALPHA_BETA && classroom.exitAudio().active} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>
-      <ExitWorkspace.Provider value={{ runtime: offline, online }}>{security}</ExitWorkspace.Provider>
+      <ExitWorkspace.Provider value={{ runtime: offline, online, localDraftRecovery }}>{security}</ExitWorkspace.Provider>
       {ALPHA_BETA && !offline && !hasOfflineStorage() && <p role="status">当前浏览器不支持安全离线存储，请联网使用。</p>}
       {offline && <OfflinePanel runtime={offline} online={online}/>}
       {offline && !ALPHA_BETA && <RecordingPanel client={client} session={session} transport={transport} onChange={() => setRecordingRevision(v => v + 1)}/>}
-      {offline && !ALPHA_BETA && <RecoveryPanel client={client} session={session} offline={offline} online={online} recordingRevision={recordingRevision}/>}
-    </SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} />
+      {offline && (!ALPHA_BETA || localDraftRecovery) && <RecoveryPanel client={client} session={session} offline={offline}
+        online={online} recordingRevision={recordingRevision} localDraftsOnly={ALPHA_BETA} onApplied={refreshSoon}/>}
+    </SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} localDraftRecovery={localDraftRecovery} />
   </>;
   return <AppDataProvider value={appData}>
     {ALPHA_BETA ? <LocalRecordingHost room={classroom} client={client} session={session}>{application}</LocalRecordingHost> : application}
   </AppDataProvider>;
 }
 
-function Frame({ session, security, noticeToken, onVerify, offline, localActive }: { session: Session; security: ReactNode; noticeToken: number; onVerify: () => void; offline: OfflineSyncRuntime | null; localActive: boolean }) {
+function Frame({ session, security, noticeToken, onVerify, offline, localActive, localDraftRecovery }: { session: Session; security: ReactNode; noticeToken: number; onVerify: () => void; offline: OfflineSyncRuntime | null; localActive: boolean; localDraftRecovery: boolean }) {
   const appearance = useAppearance();
   const me = useMe();
   // The server answers for whoever the cookie names: a different user means this tab shows the wrong account.
@@ -338,7 +347,7 @@ function Frame({ session, security, noticeToken, onVerify, offline, localActive 
       </DialogCapture.Provider>}
     {warning && <p className={styles.panel} role="alert">{warning.text}<Link to={warning.to}>{warning.label}</Link></p>}
     {offline && !foreign && <OfflineNotice runtime={offline} accountPath={ACCOUNT_PATH} className={styles.panel}/>}
-    {offline && !foreign && !ALPHA_BETA && <LeftoverNotice session={session} accountPath={ACCOUNT_PATH} className={styles.panel}/>}
+    {offline && !foreign && (!ALPHA_BETA || localDraftRecovery) && <LeftoverNotice session={session} accountPath={ACCOUNT_PATH} className={styles.panel} localDraftsOnly={ALPHA_BETA}/>}
     {bound?.active && !foreign && <CaptureBar bound={bound}/>}
     {!foreign && <ShellSearchPalette open={palette.open} onClose={palette.close} onStopCapture={stop}/>}
     <ShellMobileNav nav={nav} liveTarget={liveTarget}/>

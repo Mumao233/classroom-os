@@ -39,7 +39,7 @@ def test_alpha_site_browser(pg, tmp_path):
     release = dict(frontend=manifest, build=build, contract_sha256=sha256(CONTRACT.read_bytes()).hexdigest())
     (output / 'release.json').write_text(json.dumps(release, sort_keys=True), encoding='utf-8')
     cert, key, pin = _certificate(tmp_path, 'temporary', uuid4().hex)
-    with _isolated(pg) as (_, beta, urls), ExitStack() as stack, socket.socket() as listener:
+    with _isolated(pg, history=True) as (_, beta, urls), ExitStack() as stack, socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         origin = 'https://127.0.0.1:' + str(listener.getsockname()[1])
         config = TextConfig(origin, site, json.loads(CONTRACT.read_bytes()), build, urls,

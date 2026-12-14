@@ -32,7 +32,7 @@ const failure = (error: unknown) => {
 
 
 /** Shown on every page: an earlier sign-in left unsynced content here. Reads only this account's metadata on this browser. */
-export function LeftoverNotice({ session, accountPath, className }: { session: Session; accountPath: string; className?: string }) {
+export function LeftoverNotice({ session, accountPath, className, localDraftsOnly = false }: { session: Session; accountPath: string; className?: string; localDraftsOnly?: boolean }) {
   const [items, setItems] = useState(0);
   const [audio, setAudio] = useState(false);
   const owner = session.user.id, device = session.device_id;
@@ -44,22 +44,23 @@ export function LeftoverNotice({ session, accountPath, className }: { session: S
     setAudio(false);
     if (pathname === accountPath) return;
     void listLeftovers(owner, device).then(found => {
-      if (active) setItems(found.filter(row => row.scope !== 'recording_recovery').reduce((sum, value) => sum + value.items, 0));
+      if (active) setItems(found.filter(row => row.scope === 'drafts' && row.deviceId !== device).reduce((sum, value) => sum + value.items, 0));
     }, () => undefined);
-    void listRecordings(owner).then(found => { if (active) setAudio(found.length > 0); }, () => undefined);
+    if (!localDraftsOnly) void listRecordings(owner).then(found => { if (active) setAudio(found.length > 0); }, () => undefined);
     return () => { active = false; };
-  }, [owner, device, pathname, accountPath]);
+  }, [owner, device, pathname, accountPath, localDraftsOnly]);
   if (!items && !audio) return null;
   return <div className={className} role="status">
-    <p>{items > 0 && <>上次登录在这个浏览器里留下 {items} 条未提交的内容，已加密保留。</>}
+    <p>{items > 0 && <>上次登录在这个浏览器里留下 {items} 条未提交的{localDraftsOnly ? '草稿' : '内容'}，已加密保留。</>}
       {audio && '本浏览器有未确认上传的录音。请在停录或租约失效后 7 天内补传或导出。'}<Link to={accountPath}>前往处理</Link></p>
     <Button variant="ghost" onClick={() => { setItems(0); setAudio(false); }}>知道了</Button>
   </div>;
 }
 
 /** Account page section: what earlier sign-ins left unsynced, and the way to submit, export or give it up. */
-export function RecoveryPanel({ client, session, offline, online, recordingRevision }: {
-  client: AuthClient; session: Session; offline: OfflineSyncRuntime; online: boolean; recordingRevision: number;
+export function RecoveryPanel({ client, session, offline, online, recordingRevision, localDraftsOnly = false, onApplied }: {
+  client: AuthClient; session: Session; offline: OfflineSyncRuntime; online: boolean; recordingRevision: number; localDraftsOnly?: boolean;
+  onApplied?: () => void;
 }) {
   const owner = session.user.id, device = session.device_id;
   const [listing, setListing] = useState<Listing | null>(null);
@@ -72,18 +73,21 @@ export function RecoveryPanel({ client, session, offline, online, recordingRevis
   const [message, setMessage] = useState('');
 
   const load = useCallback(async (): Promise<Listing> => {
-    const local = await listLeftovers(owner, device);
+    const local = (await listLeftovers(owner, device)).filter(value =>
+      value.deviceId !== device && (!localDraftsOnly || value.scope === 'drafts'));
+    if (localDraftsOnly && !local.length) return { entries: [], orphans: [], disabled: false };
     let keys: RecoverableKey[] = [], disabled = false;
     try { keys = await listRecoverableKeys(client); }
     catch (error) {
       if ((error as { code?: string }).code !== 'SERVICE_DISABLED') throw error;
       disabled = true;
     }
-    const entries = keys.map(key => ({ key, local: local.find(value => value.keyId === key.key_id && value.deviceId === key.source_device_id) ?? null }))
-      .filter(({ key, local }) => local || key.scope !== 'recording_recovery' || key.reported_pending !== 0);
+    const entries = keys.filter(key => !localDraftsOnly || (key.scope === 'drafts' && key.class_session_id === null && key.capture_epoch_id === undefined))
+      .map(key => ({ key, local: local.find(value => value.keyId === key.key_id && value.deviceId === key.source_device_id && value.scope === key.scope) ?? null }))
+      .filter(({ key, local }) => local || (!localDraftsOnly && (key.scope !== 'recording_recovery' || key.reported_pending !== 0)));
     return { disabled, entries,
-      orphans: local.filter(value => value.scope === 'drafts' && !keys.some(key => key.key_id === value.keyId)) };
-  }, [client, owner, device]);
+      orphans: local.filter(value => value.scope === 'drafts' && !entries.some(entry => entry.local === value)) };
+  }, [client, owner, device, localDraftsOnly]);
   useEffect(() => {
     if (!online) return;
     let active = true;
@@ -121,6 +125,11 @@ export function RecoveryPanel({ client, session, offline, online, recordingRevis
     if (!opened.snapshot().unlocked) closed();
     return () => { opened.removeEventListener('locked', closed); opened.removeEventListener('expired', closed); };
   }, [opened]);
+  useEffect(() => {
+    if (!opened || !onApplied) return;
+    opened.addEventListener('applied', onApplied);
+    return () => opened.removeEventListener('applied', onApplied);
+  }, [opened, onApplied]);
 
   const run = async (work: () => Promise<string>) => {
     setBusy(true);
@@ -137,6 +146,7 @@ export function RecoveryPanel({ client, session, offline, online, recordingRevis
   };
   const open = (entry: Entry) => (event: FormEvent) => {
     event.preventDefault();
+    if (!ready || !entry.local || entry.key.scope !== 'drafts' || entry.key.requires_new_login) return;
     void run(async () => {
       const recovery = new HistoricalRecovery(client, entry.key);
       activeRecovery.current = recovery;
@@ -160,14 +170,15 @@ export function RecoveryPanel({ client, session, offline, online, recordingRevis
   });
 
   if (!listing || (!listing.entries.length && !listing.orphans.length)) return message ? <Panel><p role="status">{message}</p></Panel> : null;
-  const ready = online && !busy && !!password && confirmed;
+  const ready = online && !busy && !!password && confirmed && (!session.user.mfa_enabled || /^\d{6}$/.test(mfa));
   return <Panel>
     <h2>上次登录留下的内容</h2>
-    <p>每次完整登录都算一台新设备。之前的登录结束时没有提交的修改仍加密保留在当时的浏览器里，你可以取回后提交、导出或放弃。</p>
+    {localDraftsOnly ? <p>这里只能取回此账号在本浏览器中留下的加密草稿，不含学习缓存或录音。请联网验证身份。打开后不会自动提交，可以先导出核对。</p>
+      : <p>每次完整登录都算一台新设备。之前的登录结束时没有提交的修改仍加密保留在当时的浏览器里，你可以取回后提交、导出或放弃。</p>}
     {listing.disabled && <p>此部署未开启恢复，下面的内容暂时无法打开。</p>}
     {!opened && listing.entries.length > 0 && <div className={styles.form}>
       <Input label="取回内容用的当前密码" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} />
-      <Input label="取回内容用的验证码（如已开启）" type="text" inputMode="numeric" autoComplete="one-time-code" value={mfa} onChange={e => setMfa(e.target.value)} />
+      {(!localDraftsOnly || session.user.mfa_enabled) && <Input label="取回内容用的验证码（如已开启）" type="text" inputMode="numeric" maxLength={6} autoComplete="one-time-code" value={mfa} onChange={e => setMfa(e.target.value)} />}
       <label className={styles.check}><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />我确认处理自己之前登录留下的内容</label>
     </div>}
     <ul className={styles.list}>
@@ -195,7 +206,7 @@ export function RecoveryPanel({ client, session, offline, online, recordingRevis
           <strong>{value.scope === 'drafts' ? '草稿' : '录音'}</strong> · 本浏览器 {value.items} 条 · 最后使用于 {date(value.lastUsedAt)}
           {!listing.disabled && <p>服务端没有列出它的密钥：那次登录可能仍然有效（可在登录列表里结束它），也可能已过恢复期限。</p>}
         </div>
-        {!listing.disabled && (giveUp === value.keyId
+        {!localDraftsOnly && !listing.disabled && (giveUp === value.keyId
           ? <Button variant="danger" disabled={busy} onClick={() => void run(async () => { await removeLeftover(owner, device, value); setGiveUp(null); await refresh(); return '已从本浏览器删除。'; })}>确认删除，无法找回</Button>
           : <Button variant="ghost" disabled={busy} onClick={() => setGiveUp(value.keyId)}>从本浏览器删除</Button>)}
       </li>)}

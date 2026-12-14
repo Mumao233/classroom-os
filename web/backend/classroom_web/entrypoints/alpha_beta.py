@@ -18,7 +18,7 @@ from ..application.sync_browser import SyncBrowser
 from ..domain.auth import AuthRejected
 from ..domain.identity import AuthorizationDenied
 from ..infrastructure.billing_control import PgBillingAdminRepository
-from .alpha_cache import cache_service
+from .alpha_cache import cache_service, check_scope
 from .http import PREFIX, create_app
 from .owner_http import guard_parameters
 from .runtime_config import ConfigurationError
@@ -29,10 +29,11 @@ from .text_beta_config import ORIGIN, _DB, _check_bundle, _load_verified
 
 _REVOKE = frozenset(('revokeSession', 'revokeDevice'))
 _MANAGE = frozenset(('adminUpdateUser', 'adminAdjustQuota'))
-_OFFLINE = frozenset(('trustDevice', 'unlockCache'))
+_OFFLINE = frozenset(('trustDevice', 'unlockCache', 'recoverCache'))
 _ROUTES = {
     'GET': TEXT_ROUTES['GET'] | {
         'getQuota', 'getPreferences', 'listSessions', 'listDevices', 'listCourseMaterials',
+        'listRecoverableCacheKeys',
         'listSlides', 'listMarks', 'getMark', 'listTasks', 'getTask', 'listQuestions', 'getQuestion',
         'getSourceSnapshot', 'bootstrapSync', 'getChanges', 'getOperationReceipt', 'getConflict',
         'search', 'listNotifications', 'adminListUsers', 'adminListInvitations', 'adminGetUserQuota',
@@ -40,6 +41,7 @@ _ROUTES = {
     },
     'POST': TEXT_ROUTES['POST'] | _REVOKE | _OFFLINE | {
         'writeCourseMaterial', 'createMark', 'syncOperations', 'resolveConflict',
+        'reportCachePending', 'resolveRecoverableCacheKey',
         'readNotification', 'submitFeedback', 'adminAdjustQuota',
     },
     'PATCH': TEXT_ROUTES['PATCH'] | {'updateProfile', 'updatePreferences', 'updateMark', 'updateQuestion',
@@ -83,8 +85,12 @@ class AlphaAuth(TextAuth):
         self._activated(self.principal(ctx))
 
     def reauthenticate(self, ctx, body, **options):
-        if body['operation']['purpose'] in _REVOKE | _MANAGE | _OFFLINE:
+        operation = body['operation']
+        purpose = operation['purpose']
+        if purpose in _REVOKE | _MANAGE | _OFFLINE:
             self._activated(self.principal(ctx))
+            if purpose in ('unlockCache', 'recoverCache'):
+                check_scope(operation['candidate_parameters']['body'], recovery=purpose == 'recoverCache')
             return AuthService.reauthenticate(self, ctx, body, **options)
         return super().reauthenticate(ctx, body, **options)
 
@@ -176,7 +182,7 @@ class _AlphaAdmin(BillingAdmin):
 
 
 def workspace(config, state, stack):
-    auth, admission, catalog = _services(config, state, stack, AlphaAuth, offline=True)
+    auth, admission, catalog = _services(config, state, stack, AlphaAuth, offline=True, draft_history=True)
     db = auth.database
     gateway = _AlphaGateway(config.database['gateway'])
     stack.callback(gateway.dispose)

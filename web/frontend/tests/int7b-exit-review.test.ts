@@ -23,6 +23,7 @@ const idle = { audio: { active: false, pending: 0, unsafe: false, fingerprint: '
 const saveLabel = '我已打开导出的文件，确认内容完整';
 const clearFile = '清除已导出的草稿并继续';
 const keep = '保留在锁定恢复区并继续';
+const keepDrafts = '在此浏览器保留加密草稿并继续';
 const acceptLoss = '我已了解无法恢复，继续操作';
 const discard = '放弃本地内容';
 const confirm = '确认放弃并继续';
@@ -50,8 +51,8 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-function review({ online = true, enabled = true, historicalRecovery = true, unlocked = true, action = 'logout' }: {
-  online?: boolean; enabled?: boolean; historicalRecovery?: boolean; unlocked?: boolean; action?: Props['action'];
+function review({ online = true, enabled = true, historicalRecovery = true, localDraftRecovery = false, unlocked = true, action = 'logout' }: {
+  online?: boolean; enabled?: boolean; historicalRecovery?: boolean; localDraftRecovery?: boolean; unlocked?: boolean; action?: Props['action'];
 } = {}) {
   const state = { unlocked, pending: [{ state: 'local_only', reference: { objectId: 'note', operationId: 'edit' } }], revocations: {} };
   const runtime = Object.assign(new EventTarget(), {
@@ -67,17 +68,49 @@ function review({ online = true, enabled = true, historicalRecovery = true, unlo
     sent(choice.discard);
   });
   const props: Props = { session, action, enabled, historicalRecovery, client: { holds } as unknown as Props['client'], approve, cancel, verify };
-  const value = { runtime: enabled ? runtime as unknown as OfflineSyncRuntime : null, online };
+  const value = { runtime: enabled ? runtime as unknown as OfflineSyncRuntime : null, online, localDraftRecovery };
   render(createElement(ExitWorkspace.Provider, { value }, createElement(ExitReview, props)));
   return { runtime, state, holds, cancel, verify, approve, sent };
 }
 
 describe('INT-7b-2 shared-device exit review', () => {
   it.each(['logout', 'logoutAll', 'changePassword', 'disableMfa', 'confirmMfa', 'revokeDevice', 'deleteAccount'] as const)(
+    'limits retention to the current browser and to drafts for %s', async action => {
+      const { sent, runtime } = review({ action, historicalRecovery: false, localDraftRecovery: true });
+      await screen.findByText(/本次登录有 1 条未同步草稿/);
+      absent(keep);
+      expect(sent).not.toHaveBeenCalled();
+      if (action === 'deleteAccount') {
+        absent(keepDrafts);
+        await click(discard);
+        await click(confirm);
+        expect(sent).toHaveBeenCalledWith(draft);
+      } else {
+        screen.getByText(/学习缓存和录音不能恢复/);
+        await click(keepDrafts);
+        expect(sent).toHaveBeenCalledWith(undefined);
+        expect(runtime.flush).not.toHaveBeenCalled();
+      }
+    });
+
+  it.each([0, 1])('does not offer recording recovery alongside %i drafts', async current => {
+    vi.mocked(readExitInventory).mockResolvedValue({ ...(current ? draft : empty), recordings: 1 });
+    const { sent } = review({ historicalRecovery: false, localDraftRecovery: true });
+    await screen.findByText(/本版本无法恢复录音/);
+    absent(keep); absent(keepDrafts);
+    expect(document.body.textContent).not.toMatch(/待上传录音|7 天内/);
+    if (current) { await click(download); absent(clearFile); }
+    await click('仍要继续');
+    expect(sent).not.toHaveBeenCalled();
+    await click(acceptLoss);
+    expect(sent).toHaveBeenCalledWith(undefined);
+  });
+
+  it.each(['logout', 'logoutAll', 'changePassword', 'disableMfa', 'confirmMfa', 'revokeDevice', 'deleteAccount'] as const)(
     'requires an explicit loss decision for %s even with device trust when recovery is unavailable', async action => {
       const { sent, approve } = review({ action, historicalRecovery: false });
       await screen.findByText(/本次登录有 1 条未同步草稿/);
-      absent(keep); absent(acceptLoss);
+      absent(keep); absent(keepDrafts); absent(acceptLoss);
       expect(document.body.textContent).not.toMatch(/锁定恢复区|180 天|验证身份取回/);
       expect(button(submit).disabled).toBe(false);
       expect(button(download).disabled).toBe(false);
