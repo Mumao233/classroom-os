@@ -45,6 +45,8 @@ export function AlphaStudio({ classId, courseId, courseName, title, disabled }: 
   const [focus, setFocus] = useState(false);
   const [ending, setEnding] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const exit = useRef<AbortController | null>(null);
+  useEffect(() => () => exit.current?.abort(), []);
   const [draftTitle] = useDraft(classId, 'new-note-title');
   const [draftBody] = useDraft(classId, 'new-note-body');
   const materials = useMaterials(courseId);
@@ -55,9 +57,25 @@ export function AlphaStudio({ classId, courseId, courseName, title, disabled }: 
   const review = '/classrooms/' + classId + '/review';
   const edit = '/courses/' + courseId + '/materials';
   const leave = async () => {
+    if (exit.current) return;
+    const request = new AbortController();
+    exit.current = request;
     setStopping(true);
-    if (recorder?.snapshot().classId === classId) await recorder.finish(true);
+    const complete = !recorder || await recorder.finishClass(classId);
+    if (request.signal.aborted) return;
+    exit.current = null;
+    if (!complete) {
+      setStopping(false);
+      setEnding(false);
+      return;
+    }
     navigate(review);
+  };
+  const cancelExit = () => {
+    exit.current?.abort();
+    exit.current = null;
+    setStopping(false);
+    setEnding(false);
   };
   const hasDraft = !!(draftTitle || draftBody);
   return <main id="main-content" className={s.studio} data-focus={focus} data-testid="classroom-studio">
@@ -108,10 +126,11 @@ export function AlphaStudio({ classId, courseId, courseName, title, disabled }: 
       <Link to={review}>历史笔记与版本</Link>
       <Link to={'/classrooms/' + classId + '/record'}>课堂记录</Link>
     </Drawer>
-    {ending && <Dialog open title="结束课堂？" onOpenChange={open => { if (!stopping) setEnding(open); }}
+    {ending && <Dialog open title="结束课堂？" onOpenChange={open => { if (!open) cancelExit(); }}
       description="将停止本节录音并前往本课复习。录音与字幕仅留在当前标签页，建议先下载。随堂问答离开后不保留。">
       {hasDraft && <p>随手记还有未保存的内容，进入复习后可以继续编辑。刷新或退出会丢失草稿。</p>}
-      <div className={s.actions}><Button variant="ghost" disabled={stopping} onClick={() => setEnding(false)}>留在课堂</Button>
+      {stopping && <p role="status">正在收尾，请等待最后一段字幕。留在课堂可继续查看或停止发送。</p>}
+      <div className={s.actions}><Button variant="ghost" onClick={cancelExit}>留在课堂</Button>
         <Button disabled={stopping} onClick={() => void leave()}>结束并去复习</Button></div>
     </Dialog>}
   </main>;

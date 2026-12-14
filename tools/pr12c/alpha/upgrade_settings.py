@@ -1,7 +1,9 @@
 """PR-12c cloud settings cutover from the deployed GitHub #69 bundle.
 
-Use the new release's Python 3.12 -I -B script in either direction with
-upgrade|rollback OLD_MANIFEST_SHA256 NEW_MANIFEST_SHA256 BACKUP_SHA256.
+Use the new release's Python 3.12 -I -B script with
+upgrade|rollback|recover OLD_MANIFEST_SHA256 NEW_MANIFEST_SHA256 BACKUP_SHA256.
+After interruption, recover follows the committed database policy. It only
+repairs the two known releases' pointers and workers, never the database.
 Only the application pointer, release descriptor and cloud policy change.
 The HTTP and provider socket units stay up. Never restore a snapshot here.
 """
@@ -123,13 +125,16 @@ def pointer(path):
             and read(RELEASE, 0o600) == read(path / 'release.json'))
 
 
-def check_workers(path):
+def check_workers(*paths, allow_stopped=False):
     for name in (HTTP, u.CLOUD):
         pid = prop(name, 'MainPID')
+        if allow_stopped and pid == b'0':
+            require(prop(name, 'ActiveState') in (b'inactive', b'failed') and prop(name, 'MainPID') == pid)
+            continue
         require(re.fullmatch(rb'[1-9][0-9]*', pid) and int(pid) > 1)
         # /proc/.../cwd points at the directory opened by the running process,
         # independently of the current release symlink and unit template.
-        require((Path('/proc') / pid.decode('ascii') / 'cwd').readlink() == path)
+        require((Path('/proc') / pid.decode('ascii') / 'cwd').readlink() in paths)
         require(prop(name, 'ActiveState') == b'active' and prop(name, 'MainPID') == pid)
 
 
@@ -242,13 +247,19 @@ def mode_ok(db, path):
     """, (path == OLD,)).fetchone() == (True,)
 
 
-def policy(db, before, target):
+def lock_cloud(db):
     global phase
     phase = 'cloud-idle'
     db.execute("SET LOCAL lock_timeout='4s'")
     db.execute("SET LOCAL statement_timeout='12s'")
     db.execute('LOCK TABLE alpha_cloud.credentials, alpha_cloud.requests, alpha_cloud.changes IN ACCESS EXCLUSIVE MODE')
-    require(db.execute(IDLE_SQL).fetchone() == (True,) and mode_ok(db, before))
+    require(db.execute(IDLE_SQL).fetchone() == (True,))
+
+
+def policy(db, before, target):
+    global phase
+    lock_cloud(db)
+    require(mode_ok(db, before))
     phase = 'cloud-migration'
     db.execute('CREATE TEMP TABLE previous_cloud ON COMMIT DROP AS ' + FINGERPRINTS)
     db.execute("SET LOCAL classroom.alpha_cloud='upgrade'" if target == NEW
@@ -298,6 +309,55 @@ def connection():
 def maintenance_lock(db):
     result = db.execute("SELECT pg_try_advisory_lock(hashtextextended('classroom-text-provision',0))")
     require(result.fetchone() == (True,))
+
+
+def committed_release(db):
+    # The first deployment can be interrupted before any v2 columns commit.
+    # A partial schema or different function body is not a #69 installation.
+    columns, = db.execute("""
+        SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute
+        WHERE attrelid='alpha_cloud.credentials'::regclass AND attnum>0 AND NOT attisdropped
+    """).fetchone()
+    original = ['kind', 'model', 'revision', 'sealed']
+    if columns == original:
+        target, source = OLD, FIXED
+    else:
+        require(columns == original + ['api_url', 'envelope_version', 'legacy_mode'])
+        legacy, current = db.execute("""
+            SELECT count(*) FILTER (WHERE legacy_mode), count(*) FILTER (WHERE NOT legacy_mode)
+            FROM alpha_cloud.credentials
+        """).fetchone()
+        require((legacy, current) in ((2, 0), (0, 2)))
+        target, source = (OLD if legacy else NEW), u.OPS
+    sql = read(source / 'cloud.sql')
+    for name, signature in (('access', 'jsonb'), ('limits', 'uuid,timestamptz,timestamptz')):
+        _, body, _ = sql.split(b'$' + name.encode('ascii') + b'$')
+        require(db.execute("""
+            SELECT prosecdef AND proconfig=ARRAY['search_path=pg_catalog']
+                AND sha256(convert_to(prosrc,'UTF8'))=%s
+            FROM pg_proc WHERE oid=to_regprocedure(%s)
+        """, (sha256(body).digest(), f'alpha_cloud.{name}({signature})')).fetchone() == (True,))
+    return target
+
+
+def recover(db):
+    global phase
+    # The caller already verified both bundles, snapshot, static units and
+    # maintenance lock. No migration, DML or guessing from a partial publish.
+    with db.transaction():
+        lock_cloud(db)
+        phase = 'recover-policy'
+        database_guard(db)
+        target = committed_release(db)
+        phase = 'recover-files'
+        require(u.CURRENT.is_symlink() and u.CURRENT.lstat().st_uid == 0
+                and u.CURRENT.readlink() in (OLD, NEW)
+                and read(RELEASE, 0o600) in (read(OLD / 'release.json'), read(NEW / 'release.json')))
+        check_workers(OLD, NEW, allow_stopped=True)
+        publish(target, recovering=True)
+        phase = 'recover-verify'
+        require(db.execute(IDLE_SQL).fetchone() == (True,) and committed_release(db) == target)
+    return target
 
 
 def restore(db, before, target):
@@ -351,11 +411,9 @@ def main():
             and sys.flags.isolated and sys.dont_write_bytecode
             and not any(key.upper().startswith('PG') for key in os.environ))
     mode, old_pin, new_pin, backup_pin = sys.argv[1:]
-    require(mode in ('upgrade', 'rollback') and NEW not in (OLD, u.OLD)
+    require(mode in ('upgrade', 'rollback', 'recover') and NEW not in (OLD, u.OLD)
             and all(re.fullmatch('[a-f0-9]{64}', pin) for pin in (old_pin, new_pin, backup_pin)))
     upgrade = mode == 'upgrade'
-    before, target = (OLD, NEW) if upgrade else (NEW, OLD)
-    pointer(before)
     phase = 'bundles'
     require(u.validate(OLD, old_pin) == u.validate(NEW, new_pin))
     require(b'content="alpha-beta"' in read(NEW / 'site/index.html'))
@@ -365,17 +423,22 @@ def main():
     phase = 'guard'
     with connection() as db:
         maintenance_lock(db)
-        pointer(before)
         database_guard(db)
-        require(mode_ok(db, before) and db.execute(IDLE_SQL).fetchone() == (True,))
+        require(db.execute(IDLE_SQL).fetchone() == (True,))
         u.verify_cache(db)
         phase = 'services'
         static_services()
-        if upgrade:
-            phase = 'current-health'
-            health(before)
-            provider_health()
-        transition(db, before, target)
+        if mode == 'recover':
+            target = recover(db)
+        else:
+            before, target = (OLD, NEW) if upgrade else (NEW, OLD)
+            pointer(before)
+            require(mode_ok(db, before))
+            if upgrade:
+                phase = 'current-health'
+                health(before)
+                provider_health()
+            transition(db, before, target)
         print('active=' + target.name + ' socket=active database=preserved')
 
 

@@ -189,7 +189,7 @@ export function Notes({
     }}>
       {!groups.length && <Empty icon={<IconStack2/>}>
         <strong>随课堂自动分段</strong>
-        <span>在本机按字幕出现的间隔和转折词分段，摘录原句。</span>
+        <span>根据停顿和转折词，在本机整理原句。</span>
       </Empty>}
       {from > 0 && <button type="button" className={s.text} onClick={() => {
         setReading(true); setFirst(Math.max(0, from - 30));

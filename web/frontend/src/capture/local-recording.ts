@@ -184,6 +184,27 @@ export function createLocalRecorder() {
   };
   return {
     start, finish, clear, preview,
+    // Local stop and preview remain immediate. Navigation must also wait for
+    // the last provider response, including a stop already initiated by pause.
+    async finishClass(classId: string) {
+      if (view.classId !== classId) return true;
+      const pending = !!stream;
+      await finish(true);
+      if (view.classId === classId && (input || stream)) {
+        await new Promise<void>(resolve => {
+          const drained = () => {
+            if (view.classId === classId && (input || stream)) return;
+            listeners.delete(drained);
+            resolve();
+          };
+          listeners.add(drained);
+          drained();
+        });
+      }
+      if (view.classId !== classId) return false;
+      if (view.phase === 'paused') await finish(true);
+      return !pending || view.cloud !== 'interrupted';
+    },
     stopSending() { stream?.abort(); },
     attach(check: () => boolean) {
       owns = check;

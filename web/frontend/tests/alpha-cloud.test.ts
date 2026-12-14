@@ -31,7 +31,7 @@ const result = { partial: '暂定', finals: ['已确认的第一句', '仅供核
 
 function service(admin = false) {
   const calls: Array<{ url: string; method: string; headers: Headers; body: unknown }> = [];
-  const flags = { configured: true, frameStatus: 200 };
+  const flags = { configured: true, frameStatus: 200, tail: Promise.resolve() };
   const status = {
     asr: { ...config, api_url: admin ? asrUrl : null },
     ai: { ...aiConfig, api_url: admin ? aiUrl : null },
@@ -49,7 +49,10 @@ function service(admin = false) {
     });
     if (path === prefix + '/open') return Response.json({ stream_id: streamId });
     if (path.startsWith(streamPath + '/frames/')) return Response.json(result, { status: flags.frameStatus });
-    if (path === streamPath + '/finish') return Response.json({ partial: '', finals: ['尾句'] });
+    if (path === streamPath + '/finish') {
+      await flags.tail;
+      return Response.json({ partial: '', finals: ['尾句'] });
+    }
     if (path === streamPath + '/abort') return Response.json({ accepted: true });
     if (path === prefix + '/ask') return Response.json({ answer: '这是合成回答。' });
     throw new Error('unexpected request');
@@ -192,6 +195,33 @@ describe('Alpha cloud calls require a fresh user decision', () => {
     await click('继续录音并转写');
     expect(button('允许本次开麦并转写').disabled).toBe(true);
     expect(env.inputs).toHaveLength(1);
+  });
+
+  it.each(['live', 'paused', 'cancel'])('waits for the last caption before classroom navigation from %s', async mode => {
+    const env = panel();
+    const recorder = env.room.localRecorder;
+    let release!: () => void;
+    env.flags.tail = new Promise<void>(resolve => { release = resolve; });
+    await choose();
+    await act(async () => env.inputs[0](new Uint8Array(32000).fill(12)));
+    await screen.findByText('已确认的第一句');
+    expect(recorder.snapshot().captionTimes).toEqual([1, 1]);
+    expect(recorder.snapshot().waveform.some(value => value > 0)).toBe(true);
+    if (mode === 'paused') await click('暂停');
+    const closed = vi.fn();
+    let leaving!: Promise<void>;
+    await act(async () => { leaving = recorder.finishClass(classId).then(closed); });
+    await waitFor(() => expect(env.calls.at(-1)?.url).toBe(streamPath + '/finish'));
+    expect(closed).not.toHaveBeenCalled();
+    await act(async () => {
+      if (mode === 'cancel') recorder.stopSending();
+      release();
+      await leaving;
+    });
+    expect(closed).toHaveBeenCalledWith(mode !== 'cancel');
+    expect(recorder.snapshot().captions.includes('尾句')).toBe(mode !== 'cancel');
+    expect(env.calls.filter(c => c.url.endsWith('/abort'))).toHaveLength(mode === 'cancel' ? 1 : 0);
+    expect(recorder.snapshot().url).toBeTruthy();
   });
 
   it.each([409, 429, 502, 503])('stops cloud sends on HTTP %i without losing the local WAV', async status => {

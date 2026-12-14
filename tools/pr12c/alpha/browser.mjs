@@ -148,7 +148,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     const snap = async name => {
       await page.evaluate(() => document.fonts.ready.then(() => true));
       check(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
-      await page.screenshot({ path: join(output, 'alpha-' + name + '.png'), fullPage: true,
+      await page.screenshot({ path: join(output, 'alpha-' + name + '.png'), fullPage: true, animations: 'disabled',
         mask: [page.getByText(first.login, { exact: true })] });
     };
     const login = async (account, password) => {
