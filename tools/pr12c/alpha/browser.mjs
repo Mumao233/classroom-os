@@ -63,6 +63,7 @@ export async function exercise({ browser, origin, accounts, output }) {
   // Issuance consumes the current time step. Use a later code on first login.
   const afterIssuance = (Math.floor(Date.now() / 30_000) + 1) * 30_000 + 500;
   let context;
+  let disconnected = false;
   try {
     const fresh = async () => {
       await context?.close();
@@ -87,6 +88,9 @@ export async function exercise({ browser, origin, accounts, output }) {
           report.errors.push('unexpected request');
           return route.abort();
         }
+        // Also block loopback while Chromium reports offline. A temporary host
+        // connection change must not leave some paths to the test server open.
+        if (disconnected) return route.abort('internetdisconnected');
         return route.continue();
       });
       const tab = await context.newPage();
@@ -364,18 +368,20 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(page.getByTestId('reader').getByText(updated, { exact: true }));
     const revision = await page.getByTestId('version-list').locator('[aria-current="true"]').getAttribute('data-revision-id');
     check(/^[a-f0-9-]{36}$/.test(revision) && noteId.toUpperCase() !== noteId);
-    await page.waitForFunction(({ id, revision }) => new Promise((resolve, reject) => {
+    const cachedAt = ({ id, revision }) => new Promise((resolve, reject) => {
       const req = indexedDB.open('classroom-os-trusted-cache');
       req.onerror = () => reject(req.error);
       req.onsuccess = () => {
         const database = req.result;
         const rows = database.transaction('metadata', 'readonly').objectStore('metadata').getAll();
         rows.onerror = () => reject(rows.error);
-        rows.onsuccess = () => resolve(rows.result.some(({ header, bytes }) => bytes > 0 && header.scope === 'learning'
-          && header.objectId === id && header.contentRevisionId === revision));
+        rows.onsuccess = () => resolve(rows.result.find(({ header, bytes }) => bytes > 0 && header.scope === 'learning'
+          && header.objectId === id && header.contentRevisionId === revision)?.accessedAt ?? 0);
         database.close();
       };
-    }), { id: noteId, revision });
+    });
+    const selected = { id: noteId, revision };
+    await page.waitForFunction(cachedAt, selected);
     // Let the online reader finish before simulating a network failure. A late successful
     // request after the first failed one is a reconnect and correctly locks both windows.
     await page.waitForLoadState('networkidle');
@@ -387,19 +393,48 @@ export async function exercise({ browser, origin, accounts, output }) {
     await page.waitForLoadState('networkidle');
     const cold = noteId.toUpperCase();
     const resource = origin + api + '/review-documents/' + cold;
-    await context.setOffline(true);
+    const beforeRead = await page.evaluate(cachedAt, selected);
+    check(beforeRead > 0);
+    // Test-only lifecycle counters. Never inspect event details, keys, user
+    // data or ciphertext. Count a relock even if no draft was queued yet.
+    await page.evaluate(() => {
+      const counts = { online: 0, offline: 0, pagehide: 0, visibilitychange: 0, locked: 0, expired: 0, authority: 0 };
+      const count = event => { counts[event.type]++; };
+      for (const type of ['online', 'offline', 'pagehide']) window.addEventListener(type, count);
+      document.addEventListener('visibilitychange', count);
+      const dispatch = EventTarget.prototype.dispatchEvent;
+      EventTarget.prototype.dispatchEvent = function (event) {
+        if (event.type === 'locked' || event.type === 'expired') counts[event.type]++;
+        if (event.type === 'authority-changed') counts.authority++;
+        return dispatch.call(this, event);
+      };
+      window.stopOfflineObservation = () => {
+        EventTarget.prototype.dispatchEvent = dispatch;
+        for (const type of ['online', 'offline', 'pagehide']) window.removeEventListener(type, count);
+        document.removeEventListener('visibilitychange', count);
+        delete window.stopOfflineObservation;
+        return counts;
+      };
+    });
+    disconnected = true;
     try {
-      const [failed] = await Promise.all([
-        page.waitForEvent('requestfailed', { predicate: request => request.method() === 'GET' && request.url() === resource }),
+      await context.setOffline(true);
+      await page.waitForFunction(() => !navigator.onLine);
+      const failedRead = url => page.waitForEvent('requestfailed', { predicate: request =>
+        request.method() === 'GET' && new URL(request.url()).pathname === new URL(url).pathname });
+      const [failed, versions] = await Promise.all([
+        failedRead(resource), failedRead(resource + '/revisions'),
         spa('/review/items/' + cold + '?revision=' + revision),
       ]);
-      check(!!failed.failure());
+      check(!!failed.failure() && !!versions.failure());
       await visible(page.getByTestId('offline-copy'));
       await visible(page.getByTestId('reader').getByText(updated, { exact: true }));
+      check(await page.evaluate(() => !navigator.onLine) && await page.evaluate(cachedAt, selected) > beforeRead);
       await page.getByTestId('edit-personal').click();
       await page.locator('#personal-body').fill(edited);
       await button('加密保存在本设备').click();
       await visible(page.getByTestId('review-notice').filter({ hasText: '个人稿已加密保存在本设备' }));
+      check(await page.evaluate(() => !navigator.onLine) && writes('/sync/operations') === synced);
     } catch (error) {
       // Boolean observations only. Never capture any account, draft or security fields.
       report.offline = await page.evaluate(() => ({
@@ -412,6 +447,10 @@ export async function exercise({ browser, origin, accounts, output }) {
       })).catch(() => null);
       throw error;
     } finally {
+      const lastRead = await page.evaluate(cachedAt, selected).catch(() => 0);
+      report.offlineCache = { present: lastRead > 0, accessed: lastRead > beforeRead,
+        events: await page.evaluate(() => window.stopOfflineObservation()).catch(() => null) };
+      disconnected = false;
       await context.setOffline(false);
     }
     await visible(page.getByRole('alert').filter({ hasText: '已重新联网。离线保存的修改仍加密保留在本设备' }));
