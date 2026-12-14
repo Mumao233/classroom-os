@@ -20,6 +20,7 @@ from test_text_beta import _activate, _post, _read, _student
 def test_invited_device_and_offline_windows(pg, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT))
     from tools.pr12c.alpha.sweep import sweep_batch
+    from tools.pr12c.alpha.upgrade import RETIRE_OVERDUE
     from tools.pr12c.text.recovery import backup
     with _isolated(pg) as (database, beta, urls):
         config = _config(tmp_path, beta, urls)
@@ -84,6 +85,21 @@ def test_invited_device_and_offline_windows(pg, tmp_path, monkeypatch):
                 assert db.scalar(sa.text('SELECT count(wrapped_dek) FROM public.cache_keys')) == 2
             assert _read(client, '/me/cache-recovery', csrf).status_code == 503
             with database.admin.begin() as db:
+                # Expiration during rollback must survive the re-upgrade even
+                # with a zero report. Rewind to test the live path below too.
+                expired = db.begin_nested()
+                db.exec_driver_sql("""UPDATE public.cache_keys SET superseded_at=clock_timestamp(),
+                    destroy_at=clock_timestamp() WHERE destroyed_at IS NULL""")
+                for _ in range(2):
+                    assert db.exec_driver_sql(RETIRE_OVERDUE).scalar_one() is True
+                _offline_transition(db, urls, 'history')
+                assert db.scalar(sa.text('SELECT count(wrapped_dek) FROM public.cache_keys')) == 0
+                notices = sa.text("""SELECT object_id::text FROM public.notifications
+                    WHERE message_code='CACHE_KEY_DESTROYED'""")
+                assert db.scalars(notices).all() == [kid]
+                expired.rollback()
+                assert db.scalars(notices).all() == []
+                assert db.scalar(sa.text('SELECT count(wrapped_dek) FROM public.cache_keys')) == 2
                 _offline_transition(db, urls, 'history')
             with database.admin.begin() as locked, database.admin.begin() as db:
                 locked.exec_driver_sql("SELECT pg_advisory_xact_lock(hashtextextended('classroom-text-provision',0))")

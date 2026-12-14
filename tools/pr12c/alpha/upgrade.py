@@ -39,6 +39,18 @@ BACKUPS = Path('/var/lib/classroom-backup')
 RULE = b'host classroom_text classroom_text_gateway 127.0.0.1/32 scram-sha-256\n'
 phase = 'preflight'
 
+# Recovery is still disabled here, so the normal history sweep cannot run.
+# Use its deduplicated day-180 notice even when the last pending report was 0.
+RETIRE_OVERDUE = """
+    WITH retired AS (
+        UPDATE public.cache_keys SET wrapped_dek=NULL,destroyed_at=clock_timestamp()
+        WHERE destroyed_at IS NULL AND destroy_at<=statement_timestamp()
+        RETURNING owner_id,id,purpose,resolved_at
+    )
+    SELECT count(*)=count(public.int7b_cache_notice(owner_id,id,180))
+    FROM retired WHERE purpose='draft' AND resolved_at IS NULL
+"""
+
 
 def require(ok):
     if not ok:
@@ -246,8 +258,7 @@ def policy(db, upgrade):
             )""").fetchone() == (True,))
             # A rollback can outlast a deadline with the timer inactive.
             # Retire only envelopes already due, preserving their audit rows.
-            db.execute("""UPDATE public.cache_keys SET wrapped_dek=NULL,destroyed_at=clock_timestamp()
-                WHERE destroyed_at IS NULL AND destroy_at<=statement_timestamp()""")
+            require(db.execute(RETIRE_OVERDUE).fetchone() == (True,))
             db.execute("SET LOCAL classroom.offline = 'history'")
         else:
             db.execute("SET LOCAL classroom.offline = 'history-rollback'")
