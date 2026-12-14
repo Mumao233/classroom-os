@@ -72,6 +72,115 @@ def test_windows_receiver_opens_only_the_confirmed_package(tmp_path, pg, _powers
                         assert row['totp'].encode() not in raw
 
 
+def test_password_clipboard_is_local_and_expires_only_its_own_copy(tmp_path, _powershell):
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'HARDWARE\DESCRIPTION\System\BIOS') as bios:
+        assert 'vmware' in winreg.QueryValueEx(bios, 'SystemManufacturer')[0].lower()
+    # Compile the actual viewer with an in-assembly probe. Never launch the
+    # viewer, open a delivery package or attach to an interactive clipboard.
+    src = ROOT / 'tools/pr12c/text/delivery'
+    bootstrap, marker, _ = (src / 'Delivery.ps1').read_text(encoding='utf8').partition('    if ($Initialize) {')
+    assert marker and bootstrap.rstrip().endswith('-Language CSharp')
+    script = tmp_path / 'probe.ps1'
+    script.write_text(bootstrap + r"""
+    [ClassroomBeta.ClipboardProbe]::Run()
+} catch {
+    if ($_.Exception.Message -match '\bCS[0-9]{4}\b') { [Console]::WriteLine($Matches[0]) }
+    else { [Console]::WriteLine('bootstrap') }
+    exit 1
+}
+""", encoding='utf8')
+    probe = r"""
+public static class ClipboardProbe
+{
+    [DllImport("user32.dll")] static extern IntPtr GetProcessWindowStation();
+    [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("user32.dll")] static extern bool GetUserObjectInformationW(
+        IntPtr station, int index, [Out] byte[] flags, uint size, out uint length);
+    [DllImport("user32.dll", SetLastError=true)] static extern int CountClipboardFormats();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern uint RegisterClipboardFormat(string name);
+    [DllImport("user32.dll")] static extern bool IsClipboardFormatAvailable(uint format);
+    [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr owner);
+    [DllImport("user32.dll")] static extern bool CloseClipboard();
+    [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint format);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr handle);
+
+    static void Check(bool ok) { if (!ok) throw new InvalidOperationException(); }
+    static bool Empty() => CountClipboardFormats() == 0 && Marshal.GetLastWin32Error() == 0;
+
+    static void CheckCopy(Form owner, string value)
+    {
+        Check(OpenClipboard(owner.Handle));
+        try {
+            Check(IsClipboardFormatAvailable(RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing")));
+            foreach (uint format in new[] { 13u, RegisterClipboardFormat("CanIncludeInClipboardHistory"),
+                                            RegisterClipboardFormat("CanUploadToCloudClipboard") }) {
+                var handle = GetClipboardData(format);
+                Check(handle != IntPtr.Zero);
+                var p = GlobalLock(handle);
+                Check(p != IntPtr.Zero);
+                try { Check(format == 13 ? Marshal.PtrToStringUni(p) == value : Marshal.ReadInt32(p) == 0); }
+                finally { GlobalUnlock(handle); }
+            }
+        } finally { Check(CloseClipboard()); }
+    }
+
+    public static void Run()
+    {
+        // VMware Tools runs this job on the non-interactive service station.
+        // Refuse the console, an interactive station, or any existing contents.
+        Console.WriteLine("station");
+        var flags = new byte[12];
+        Check(System.Diagnostics.Process.GetCurrentProcess().SessionId == 0
+              && WTSGetActiveConsoleSessionId() != 0 && !Environment.UserInteractive
+              && GetUserObjectInformationW(GetProcessWindowStation(), 1, flags, 12, out var size)
+              && size == 12 && BitConverter.ToUInt32(flags, 8) == 0);
+        Console.WriteLine("private-empty");
+        Check(OpenClipboard(IntPtr.Zero));
+        try { Check(Empty()); }
+        finally { Check(CloseClipboard()); }
+        string phase = "copy";
+        try {
+            using var owner = new Form();
+            using var first = new PasswordClipboard(owner);
+            string Sample() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32))[..43];
+            var value = Sample();
+            Check(!first.Copy(value[..32]) && Empty());
+            Check(first.Copy(value));
+            phase = "privacy-flags";
+            CheckCopy(owner, value);
+            phase = "replacement";
+            using (var second = new PasswordClipboard(owner)) {
+                var replacement = Sample();
+                Check(second.Copy(replacement) && first.ClearIfOwned());
+                CheckCopy(owner, replacement);
+            }
+            Check(Empty());
+            phase = "expiry";
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            Check(first.Copy(value));
+            while (!Empty() && elapsed.Elapsed.TotalSeconds < 36) {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(50);
+            }
+            Check(Empty() && elapsed.Elapsed.TotalSeconds >= 29.5);
+            phase = "passed";
+        } catch { /* Only the fixed phase name may leave this process. */ }
+        Console.WriteLine(phase);
+    }
+}
+"""
+    (tmp_path / 'Delivery.cs').write_text((src / 'Delivery.cs').read_text(encoding='utf8') + '\n' + probe,
+                                         encoding='utf8')
+    process = subprocess.run([str(_powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-STA',
+                              '-File', str(script)], capture_output=True, timeout=65)
+    assert process.returncode == 0 and process.stdout.splitlines() == [
+        b'station', b'private-empty', b'passed',
+    ], process.stdout
+
+
 def test_windows_backup_receiver_requires_digest_recipient_and_authentication(tmp_path, _powershell, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT))
     from tools.pr12c.text.recovery import archive

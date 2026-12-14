@@ -1,4 +1,4 @@
-// The packaged viewer has no provider, network, clipboard or plaintext-export path.
+// Offline viewer. Only a deliberate click can copy one initial password.
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -14,6 +14,127 @@ using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
 namespace ClassroomBeta;
+
+// Publish the Windows privacy formats and the text under one clipboard lock.
+// Never read clipboard contents or clear a subsequent copy, even of identical text.
+internal sealed class PasswordClipboard : IDisposable
+{
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    static extern uint RegisterClipboardFormatW(string name);
+    [DllImport("user32.dll")]
+    static extern bool OpenClipboard(IntPtr window);
+    [DllImport("user32.dll")]
+    static extern bool CloseClipboard();
+    [DllImport("user32.dll")]
+    static extern bool EmptyClipboard();
+    [DllImport("user32.dll")]
+    static extern IntPtr SetClipboardData(uint format, IntPtr data);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetClipboardOwner();
+    [DllImport("user32.dll")]
+    static extern uint GetClipboardSequenceNumber();
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GlobalAlloc(uint flags, nuint size);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GlobalLock(IntPtr memory);
+    [DllImport("kernel32.dll")]
+    static extern bool GlobalUnlock(IntPtr memory);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GlobalFree(IntPtr memory);
+
+    readonly Form owner;
+    readonly System.Windows.Forms.Timer timer = new();
+    readonly uint exclude = RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing");
+    readonly uint history = RegisterClipboardFormatW("CanIncludeInClipboardHistory");
+    readonly uint cloud = RegisterClipboardFormatW("CanUploadToCloudClipboard");
+    uint? sequence;
+    IntPtr window;
+    internal event Action<bool> Expired;
+
+    internal PasswordClipboard(Form owner)
+    {
+        this.owner = owner;
+        timer.Tick += (_, _) => {
+            bool done = ClearIfOwned();
+            Expired?.Invoke(done);
+        };
+    }
+
+    static bool Publish(uint format, byte[] data)
+    {
+        const uint movableZeroed = 0x0042; // GMEM_MOVEABLE | GMEM_ZEROINIT
+        IntPtr block = GlobalAlloc(movableZeroed, (nuint)data.Length);
+        if (block == IntPtr.Zero) return false;
+        try {
+            IntPtr bytes = GlobalLock(block);
+            if (bytes == IntPtr.Zero) return false;
+            try { Marshal.Copy(data, 0, bytes, data.Length); }
+            finally { GlobalUnlock(block); }
+            if (SetClipboardData(format, block) == IntPtr.Zero) return false;
+            block = IntPtr.Zero; // Ownership passed to Windows.
+            return true;
+        } finally {
+            if (block != IntPtr.Zero) {
+                var bytes = GlobalLock(block);
+                if (bytes != IntPtr.Zero) {
+                    Marshal.Copy(new byte[data.Length], 0, bytes, data.Length);
+                    GlobalUnlock(block);
+                }
+                GlobalFree(block);
+            }
+        }
+    }
+
+    internal bool Copy(string value)
+    {
+        const uint unicodeText = 13;
+        if (exclude == 0 || history == 0 || cloud == 0 || owner.IsDisposed
+            || !Regex.IsMatch(value, @"\A[A-Za-z0-9_-]{43}\z")) return false;
+        var handle = owner.Handle;
+        if (!OpenClipboard(handle)) return false;
+        try {
+            if (!EmptyClipboard()) return false;
+            timer.Stop();
+            sequence = null;
+            var off = new byte[4];
+            if (!Publish(exclude, off) || !Publish(history, off) || !Publish(cloud, off)) return false;
+            var text = new byte[(value.Length + 1) * 2];
+            try {
+                Encoding.Unicode.GetBytes(value, 0, value.Length, text, 0);
+                if (!Publish(unicodeText, text)) return false;
+            } finally { CryptographicOperations.ZeroMemory(text); }
+        } finally { CloseClipboard(); }
+        window = handle;
+        sequence = GetClipboardSequenceNumber();
+        timer.Interval = 30000;
+        timer.Start();
+        return true;
+    }
+
+    internal bool ClearIfOwned()
+    {
+        if (!sequence.HasValue) return true;
+        timer.Stop();
+        bool done = false;
+        if (OpenClipboard(window)) {
+            try {
+                done = GetClipboardOwner() != window || GetClipboardSequenceNumber() != sequence || EmptyClipboard();
+            } finally { CloseClipboard(); }
+        }
+        if (done) sequence = null;
+        else {
+            timer.Interval = 500;
+            timer.Start();
+        }
+        return done;
+    }
+
+    public void Dispose()
+    {
+        ClearIfOwned();
+        timer.Dispose();
+    }
+}
 
 public static class Delivery
 {
@@ -260,8 +381,9 @@ public static class Delivery
         using var form = new Form {
             Text = "课间 · 首次登录", StartPosition = FormStartPosition.CenterScreen,
             FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
-            Font = font, AutoScaleMode = AutoScaleMode.Dpi, ClientSize = new Size(685, 394)
+            Font = font, AutoScaleMode = AutoScaleMode.Dpi, ClientSize = new Size(685, 448)
         };
+        using var clipboard = new PasswordClipboard(form);
         Label LabelAt(string text, int y, int height = 28) {
             var label = new Label { Text = text, Location = new Point(24, y), Size = new Size(637, height), AutoSize = false };
             form.Controls.Add(label);
@@ -273,8 +395,12 @@ public static class Delivery
         for (int i = 0; i < 11; i++) picker.Items.Add((i == 0 ? "管理员    " : "学生    ") + Login(i));
         form.Controls.Add(picker);
         LabelAt("初始密码", 108);
-        var factor = LabelAt("验证器设置密钥", 192);
-        var hint = LabelAt("", 286, 82);
+        var copy = new Button { Text = "复制初始密码", Location = new Point(24, 184), Size = new Size(154, 36) };
+        form.Controls.Add(copy);
+        var status = new Label { Location = new Point(190, 190), Size = new Size(470, 48) };
+        form.Controls.Add(status);
+        var factor = LabelAt("验证器设置密钥", 246);
+        var hint = LabelAt("", 340, 90);
         using var timer = new System.Windows.Forms.Timer { Interval = 20000 };
         var reveal = new List<Action>();
         (TextBox box, Button toggle) Secret(string field, int y) {
@@ -307,9 +433,19 @@ public static class Delivery
             foreach (var hide in reveal) hide();
         }
         Secret("password", 136);
-        var seed = Secret("totp", 221);
+        var seed = Secret("totp", 275);
+        const string retry = "剪贴板正忙，正在重试清除。";
+        clipboard.Expired += done => status.Text = done ? "本次复制已到期。" : retry;
+        copy.Click += (_, _) => {
+            HideAll();
+            if (picker.SelectedIndex < 0) return;
+            status.Text = clipboard.Copy(accounts[picker.SelectedIndex].GetProperty("password").GetString())
+                ? "已复制，请在 30 秒内粘贴。换号或关闭窗口会提前清除。"
+                : "未能安全复制，请稍后重试。";
+        };
         picker.SelectedIndexChanged += (_, _) => {
             HideAll();
+            status.Text = clipboard.ClearIfOwned() ? "仅在可信设备上复制，30 秒后自动清除。" : retry;
             bool admin = picker.SelectedIndex == 0;
             factor.Visible = seed.box.Visible = seed.toggle.Visible = admin;
             hint.Text = admin
@@ -319,7 +455,13 @@ public static class Delivery
         picker.SelectedIndex = 1;
         timer.Tick += (_, _) => HideAll();
         form.Deactivate += (_, _) => HideAll();
-        form.FormClosing += (_, _) => HideAll();
+        form.FormClosing += (_, e) => {
+            HideAll();
+            if (!clipboard.ClearIfOwned() && e.CloseReason == CloseReason.UserClosing) {
+                status.Text = retry;
+                e.Cancel = true;
+            }
+        };
         form.ShowDialog();
     }
 }

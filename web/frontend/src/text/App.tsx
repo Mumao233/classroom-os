@@ -212,13 +212,13 @@ export default function TextApp() {
     </div>;
   }
 
-  return <main className={s.welcome}>
+  return <div className={s.welcome}>
     <div className={s.intro}>
       <Brand />
       <div><h1>课堂笔记</h1><p>按学期整理课程，随时回看每一堂课的重点。</p></div>
       <div className={s.paper} aria-hidden><i /><i /><i /><i /></div>
     </div>
-    <div className={s.center}>
+    <main className={s.center}>
       <form key={screen.mode} className={s.form} method="post" onSubmit={submit}>
         {screen.mode === 'starting' && <p role="status">正在核对登录状态…</p>}
         {screen.mode === 'closed' && <><h2>重新连接</h2>{alert}<Button onClick={() => location.reload()}>重新打开</Button></>}
@@ -237,6 +237,6 @@ export default function TextApp() {
           <Button disabled={busy} variant="ghost" onClick={() => { setScreen({ mode: 'login' }); setMessage(''); }}>返回登录</Button>
         </>}
       </form>
-    </div>
-  </main>;
+    </main>
+  </div>;
 }
