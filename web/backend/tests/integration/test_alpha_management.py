@@ -1,5 +1,6 @@
 """Real HTTP + PostgreSQL checks for the two invitation-only Alpha admin mutations."""
 from contextlib import ExitStack
+import json
 from secrets import token_urlsafe
 from uuid import uuid4
 
@@ -11,6 +12,7 @@ import sqlalchemy as sa
 from classroom_web.entrypoints import alpha_beta
 from classroom_web.entrypoints.http import PREFIX
 from classroom_web.entrypoints.runtime_config import ConfigurationError
+from classroom_web.infrastructure.auth_crypto import digest
 from test_alpha_beta import (_activate, _admin_login, _client, _config, _isolated, _manage,
                              _patch, _post, _read, _student, ORIGIN)
 
@@ -129,6 +131,9 @@ def test_alpha_student_status_and_current_quota(pg, tmp_path):
             _, no_mfa = request_proof('adminUpdateUser', patch, student)
             assert no_mfa.status_code == 401
             assert change(patch, {'Idempotency-Key': str(uuid4())}).status_code == 403
+            quota_proof = authorize('adminAdjustQuota', increase)
+            assert _post(client, quota_path, csrf, dict(increase, additional_units=4), **quota_proof).status_code == 403
+            assert _post(client, quota_path, csrf, increase, **quota_proof).status_code == 201
             proof = authorize('adminUpdateUser', patch)
             assert change(patch, proof | {'X-CSRF-Token': 'invalid'}).status_code == 403
             tampered = change(dict(patch, status='active'), proof)
@@ -142,6 +147,12 @@ def test_alpha_student_status_and_current_quota(pg, tmp_path):
             assert conflict.status_code == 409 and conflict.json()['error']['code'] == 'REVISION_CONFLICT'
             denied = _post(client, quota_path, csrf, increase, **authorize('adminAdjustQuota', increase))
             assert denied.status_code == 422
+            # The original operation remains committed. A replay passes the
+            # receipt gate, then the ordinary quota projection hides the student.
+            replay = _post(client, quota_path, csrf, increase, **quota_proof)
+            assert replay.status_code == 404 and replay.json()['error']['code'] == 'NOT_FOUND'
+            mismatch = _post(client, quota_path, csrf, dict(increase, additional_units=4), **quota_proof)
+            assert mismatch.status_code == 409 and mismatch.json()['error']['code'] == 'IDEMPOTENCY_MISMATCH'
             restored = dict(stale, base_revision=revision+1, reason='Synthetic restore')
             result = change(restored, authorize('adminUpdateUser', restored))
             assert result.status_code == 200 and result.json()['status'] == 'active'
@@ -150,10 +161,8 @@ def test_alpha_student_status_and_current_quota(pg, tmp_path):
                             dict(increase, additional_units=9007199254740991)):
                 denied = _post(client, quota_path, csrf, invalid, **authorize('adminAdjustQuota', invalid))
                 assert denied.status_code == 422 and denied.json()['error']['code'] == 'VALIDATION_FAILED'
-            proof = authorize('adminAdjustQuota', increase)
-            assert _post(client, quota_path, csrf, dict(increase, additional_units=4), **proof).status_code == 403
             for _ in range(2):
-                result = _post(client, quota_path, csrf, increase, **proof)
+                result = _post(client, quota_path, csrf, increase, **quota_proof)
                 assert result.status_code == 201
                 current = next(b for b in result.json()['buckets'] if b['kind'] == bucket['kind'])
                 assert current['limit'] == bucket['limit']+3
@@ -164,7 +173,7 @@ def test_alpha_student_status_and_current_quota(pg, tmp_path):
             new = _student(client, account, initial=False)
             updated = _read(client, '/me/quota', new['csrf_token']).json()['buckets']
             assert next(b for b in updated if b['kind'] == bucket['kind'])['limit'] == bucket['limit']+3
-            assert _post(client, quota_path, new['csrf_token'], increase, **proof).status_code == 403
+            assert _post(client, quota_path, new['csrf_token'], increase, **quota_proof).status_code == 403
         assert _protected_state(database) == before
         with database.admin.connect() as db:
             assert db.scalar(sa.text("SELECT identity_api.admission_used(10)")) == 10
@@ -175,3 +184,73 @@ def test_alpha_student_status_and_current_quota(pg, tmp_path):
                 WHERE actor_id=:actor AND action='quota_adjustment'"""), dict(actor=actor)) == 1
             assert db.scalar(sa.text("""SELECT count(*) FROM public.quota_adjustments
                 WHERE owner_id=:student AND delta=3"""), dict(student=student)) == 1
+
+
+def test_alpha_committed_quota_replays_across_periods(pg, tmp_path):
+    with _isolated(pg) as (database, beta, urls):
+        config = _config(tmp_path, beta, urls)
+        admin = dict(beta.accounts[0], password=token_urlsafe(24))
+        with database.admin.begin() as db:
+            db.execute(sa.text("""UPDATE public.users SET security_epoch=security_epoch+1,
+                password_hash=:phc WHERE role='admin'"""), {'phc': beta.crypto.hash(admin['password'])})
+            # Seed a closed Shanghai month in this disposable database. Leave
+            # the actual active budget and the machine clock untouched.
+            start = db.scalar(sa.text("""INSERT INTO billing_control.platform_budgets
+                (period_start,period_end,stage,budget_microyuan,safety_microyuan,fixed_microyuan,pools)
+                SELECT '2000-01-01 00:00+08','2000-02-01 00:00+08',stage,budget_microyuan,
+                       safety_microyuan,fixed_microyuan,pools FROM billing_control.platform_budgets
+                LIMIT 1 RETURNING period_start"""))
+        before = _protected_state(database)
+        with _client(alpha_beta.workspace, config, tmp_path) as client:
+            csrf = _admin_login(client, database, admin, pending=False)
+            actor = _read(client, '/me', csrf).json()['id']
+            users = _read(client, '/admin/users', csrf).json()['items']
+            student = next(item['id'] for item in users if item['role'] == 'student')
+            quota = _read(client, '/admin/users/' + student + '/quota', csrf).json()
+            path = '/admin/quota-adjustments'
+            for kind, end in (('summary_month_count', '2000-02-01T00:00:00+08:00'),
+                              ('asr_day_ms', '2000-01-02T00:00:00+08:00')):
+                key = str(uuid4())
+                body = dict(user_id=student, bucket_kind=kind, period_start=start.isoformat(),
+                            additional_units=3, reason='Synthetic prior-period adjustment')
+                operation = dict(purpose='adminAdjustQuota', target=dict(kind='account', id=actor),
+                                 candidate_parameters=dict(idempotency_key=key, body=body))
+                challenge = dict(password=admin['password'], operation=operation, mfa_code=_totp(database, admin, actor))
+                response = _post(client, '/auth/reauth', csrf, challenge)
+                assert response.status_code == 200
+                proof = {'Idempotency-Key': key, 'X-Reauth-Token': response.json()['reauth_token']}
+                with database.admin.begin() as db:
+                    db.execute(sa.text("""INSERT INTO public.quota_periods
+                        (id,owner_id,resource,period_start,period_end,limit_value)
+                        VALUES(gen_random_uuid(),:owner,:kind,:start,:end,8)"""),
+                        dict(owner=student, kind=kind, start=start, end=end))
+                # Even a pre-existing historical bucket is closed to new Alpha writes.
+                denied = _post(client, path, csrf, body, **proof)
+                assert denied.status_code == 422 and denied.json()['error']['code'] == 'VALIDATION_FAILED'
+                # Reproduce a previously committed operation through the native
+                # PR-11a function, including its proof, immutable audit and receipt.
+                payload = dict(token_hash=digest('session', client.cookies.get('__Host-classroom_session')),
+                               reauth_hash=digest('reauth', proof['X-Reauth-Token']), purpose=operation['purpose'],
+                               target_id=actor, operation_key=key, body=body,
+                               commitment=beta.crypto.commitment('operation', operation))
+                with database.admin.begin() as db:
+                    result = db.scalar(sa.text('SELECT billing_api.apply_admin(CAST(:p AS jsonb))'),
+                                       dict(p=json.dumps(payload)))
+                    assert result == {'user_id': student}
+                bad = _post(client, path, csrf, body, **(proof | {'X-Reauth-Token': token_urlsafe(32)}))
+                assert bad.status_code == 403 and bad.json()['error']['code'] == 'REAUTH_REQUIRED'
+                mismatch = _post(client, path, csrf, dict(body, additional_units=4), **proof)
+                assert mismatch.status_code == 409 and mismatch.json()['error']['code'] == 'IDEMPOTENCY_MISMATCH'
+                replay = _post(client, path, csrf, body, **proof)
+                assert replay.status_code == 201 and replay.json() == quota
+                with database.admin.begin() as db:
+                    assert db.scalar(sa.text("""SELECT limit_value FROM public.quota_periods
+                        WHERE owner_id=:owner AND resource=:kind AND period_start=:start"""),
+                        dict(owner=student, kind=kind, start=start)) == 11
+                    assert db.scalar(sa.text("SELECT count(*) FROM public.quota_adjustments WHERE op_id=:key"),
+                                     dict(key=key)) == 1
+                    assert db.execute(sa.text("""DELETE FROM public.preauth_receipts
+                        WHERE operation='adminAdjustQuota' AND operation_key=:key"""), dict(key=key)).rowcount == 1
+                unknown = _post(client, path, csrf, body, **proof)
+                assert unknown.status_code == 503 and unknown.json()['error']['code'] == 'RESULT_UNKNOWN'
+        assert _protected_state(database) == before

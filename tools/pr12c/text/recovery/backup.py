@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -14,10 +15,11 @@ import sys
 import sqlalchemy as sa
 
 if __name__ == '__main__':
-    sys.path.insert(0, '/opt/classroom-text/current')
-    sys.path.insert(0, '/opt/classroom-text/current/web/backend')
+    root = Path(__file__).resolve(strict=True).parents[4]
+    sys.path.insert(0, str(root))
+    sys.path.insert(0, str(root / 'web/backend'))
 
-from tools.pr12c.text.recovery.archive import FILES, OFFLINE_FILES, LIMIT, MiB, exclusive, pack, require, sync_directory
+from tools.pr12c.text.recovery.archive import FILES, LIMIT, MiB, exclusive, pack, require, sync_directory
 from classroom_web.entrypoints.text_beta_install import _VERIFIED
 
 
@@ -86,6 +88,21 @@ def pg_sources(directory, *, database, host, port, user, env):
     }
 
 
+def cache_source(db, path):
+    # A rollback turns off unlock, but must not discard the existing key.
+    if not os.path.lexists(path):
+        require(db.scalar(sa.text("""SELECT NOT public.classroom_web_trusted_cache_enabled()
+                AND public.classroom_web_cache_keks_available(ARRAY[]::text[])""")) is True)
+        return {}
+    with _read_file(path) as stream:
+        key = stream.read(33)
+    require(len(key) == 32 and any(key))
+    version = sha256(b'classroom-alpha-cache-v1\x00' + key).hexdigest()
+    require(db.scalar(sa.text('SELECT public.classroom_web_cache_keks_available(CAST(:versions AS text[]))'),
+                      {'versions': [version]}) is True)
+    return {'key-cache': BytesIO(key)}
+
+
 def capacity(directory):
     used = sum(item.lstat().st_size for item in directory.iterdir())
     limit = min(LIMIT, CAP - used - 4096, shutil.disk_usage(directory).free - RESERVE - 4096)
@@ -131,12 +148,9 @@ def main():
             path = DEST / (started.strftime('text-%Y%m%dT%H%M%SZ-') + secrets.token_hex(8) + '.ctb')
             sources = pg_sources(BINARY, database=DB, host=PG, port=55437, user='classroom_operator',
                                  env={'LD_LIBRARY_PATH': LIB, 'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
-            # A rollback retains any existing key. Never omit it from an archive of an
-            # enabled deployment even when the file is missing or unreadable.
             with db.begin():
-                offline = db.scalar(sa.text('SELECT public.classroom_web_trusted_cache_enabled()'))
-            entries = OFFLINE_FILES if offline or os.path.lexists(CONF / 'key-cache') else FILES
-            sources.update({name: _read_file(CONF / name) for name in entries if name not in sources})
+                sources.update(cache_source(db, CONF / 'key-cache'))
+            sources.update({name: _read_file(CONF / name) for name in FILES if name not in sources})
             digest = pack(path, public, sources, limit=limit)
             with db.begin():
                 validate_database(db)

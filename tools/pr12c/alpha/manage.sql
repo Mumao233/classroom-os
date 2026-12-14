@@ -54,6 +54,8 @@ BEGIN
       mode text := p->>'mode';
       b jsonb := p->'body';
       actor uuid;
+      verified jsonb;
+      op uuid;
       target uuid;
       student uuid;
       recipient record;
@@ -112,17 +114,40 @@ BEGIN
         PERFORM billing_api.lock_quota_users(p->>'token_hash',student);
         unit := CASE WHEN b->>'bucket_kind'='asr_day_ms' THEN 'day' ELSE 'month' END;
         requested := (b->>'period_start')::timestamptz;
-        IF requested IS DISTINCT FROM
-           (date_trunc(unit,clock_timestamp() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai') THEN
-          RETURN jsonb_build_object('error','VALIDATION_FAILED');
-        END IF;
       END IF;
       SELECT role,state,deleted_at INTO recipient FROM public.users WHERE id=student;
       IF NOT FOUND THEN RETURN jsonb_build_object('error','NOT_FOUND'); END IF;
       IF recipient.role IS DISTINCT FROM 'student' THEN RETURN jsonb_build_object('error','FORBIDDEN'); END IF;
-      IF recipient.deleted_at IS NOT NULL OR recipient.state NOT IN ('active','disabled')
-         OR (action='adminAdjustQuota' AND recipient.state<>'active') THEN
+      IF recipient.deleted_at IS NOT NULL OR recipient.state NOT IN ('active','disabled') THEN
         RETURN jsonb_build_object('error','VALIDATION_FAILED');
+      END IF;
+      IF action='adminAdjustQuota' THEN
+        -- Take the same users -> device/session -> operation locks as apply_admin.
+        -- A concurrent commit must be visible before deciding this is a new write.
+        verified := identity_api.validate_session(jsonb_build_object('token_hash',p->>'token_hash','touch',false));
+        IF verified->>'owner_id' IS DISTINCT FROM actor::text OR verified->>'role' IS DISTINCT FROM 'admin'
+           OR verified->>'mfa_level' IS DISTINCT FROM 'totp' THEN
+          RETURN jsonb_build_object('error','FORBIDDEN');
+        END IF;
+        op := (p->>'operation_key')::uuid;
+        IF op IS NULL THEN RETURN jsonb_build_object('error','VALIDATION_FAILED'); END IF;
+        IF billing_api.lock_adjustment_key(actor,op) THEN
+          -- Immutable audit exists. The pinned function requires its matching
+          -- receipt, commitment and valid proof; it cannot add units again.
+          -- The current quota projection still denies disabled recipients.
+          RETURN billing_api.apply_admin(p-'mode');
+        END IF;
+        IF recipient.state<>'active' OR requested IS DISTINCT FROM
+           (date_trunc(unit,clock_timestamp() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai') THEN
+          -- Preserve the original ambiguous-result contract for a receipt
+          -- without its ledger, including legacy session-scoped receipts.
+          IF EXISTS (SELECT FROM public.preauth_receipts r WHERE r.operation=action AND r.operation_key=op
+                     AND (r.context_hash=actor::text OR EXISTS (SELECT FROM public.auth_sessions s
+                          WHERE s.owner_id=actor AND s.token_hash=r.context_hash))) THEN
+            RETURN jsonb_build_object('error','RESULT_UNKNOWN');
+          END IF;
+          RETURN jsonb_build_object('error','VALIDATION_FAILED');
+        END IF;
       END IF;
       answer := billing_api.apply_admin(p-'mode');
       -- Waiting for a locked quota row may have crossed midnight. Raising

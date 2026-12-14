@@ -74,6 +74,23 @@ def _restored(url, dump):
         control.dispose()
 
 
+def test_backup_service_follows_fixed_release_after_http_rollback(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from tools.pr12c.alpha import upgrade
+
+    template = (ROOT / upgrade.BACKUP_TEMPLATE).read_bytes()
+    candidate = 'b' * 40
+    pinned = upgrade.fixed_backup(template, candidate)
+    base = b'/opt/classroom-text/' + candidate.encode('ascii')
+    assert b'/opt/classroom-text/current' not in pinned
+    assert b'WorkingDirectory=' + base in pinned
+    assert b' -I -B ' + base + b'/tools/pr12c/text/recovery/backup.py' in pinned
+    with pytest.raises(RuntimeError):
+        upgrade.fixed_backup(pinned, candidate)
+    with pytest.raises(RuntimeError):
+        upgrade.fixed_backup(template, '../current')
+
+
 def test_text_backup_authentication_and_isolated_restore(pg, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT))
     from tools.pr12c.text.recovery import archive, backup, check_restore

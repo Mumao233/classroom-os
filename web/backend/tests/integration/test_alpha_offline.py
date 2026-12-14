@@ -11,11 +11,14 @@ import sqlalchemy as sa
 from classroom_web.entrypoints import alpha_beta
 from classroom_web.entrypoints.http import PREFIX
 from classroom_web.entrypoints.runtime_config import ConfigurationError
+from conftest import ROOT
 from test_alpha_beta import _cache, _client, _config, _isolated
 from test_text_beta import _activate, _post, _read, _student
 
 
-def test_invited_device_and_offline_windows(pg, tmp_path):
+def test_invited_device_and_offline_windows(pg, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from tools.pr12c.text.recovery import backup
     with _isolated(pg) as (database, beta, urls):
         config = _config(tmp_path, beta, urls)
         with _client(alpha_beta.workspace, config, tmp_path) as client:
@@ -70,6 +73,18 @@ def test_invited_device_and_offline_windows(pg, tmp_path):
             assert not db.scalar(sa.text("SELECT public.classroom_web_trusted_cache_enabled()"))
             assert not db.scalar(sa.text("SELECT has_function_privilege(:role,'identity_api.trust_current_device(jsonb)','EXECUTE')"),
                                  {'role': urls['session'].username})
+            # Even without unlock privileges, rollback backups still need the original key.
+            path = tmp_path / 'synthetic-cache'
+            with pytest.raises(ValueError):
+                backup.cache_source(db, path)
+            path.write_bytes(wrong.keys['cache'])
+            # Exercise KEK checks with the ordinary synthetic fixture owner on all OSes.
+            monkeypatch.setattr(backup, '_read_file', lambda item: item.open('rb'))
+            with pytest.raises(ValueError):
+                backup.cache_source(db, path)
+            path.write_bytes(config.keys['cache'])
+            with backup.cache_source(db, path)['key-cache'] as included:
+                assert included.read() == config.keys['cache']
             _cache(db, urls, True)
             assert not db.scalar(sa.text("SELECT public.classroom_web_cache_history_enabled()"))
         with _client(alpha_beta.workspace, config, tmp_path) as client:

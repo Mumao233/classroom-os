@@ -29,6 +29,8 @@ CONF = Path('/etc/classroom-text')
 CACHE = CONF / 'key-cache'
 HBA = Path('/var/lib/classroom-pg/data/pg_hba.conf')
 UNIT = Path('/etc/systemd/system/classroom-text.service')
+BACKUP_UNIT = UNIT.with_name('classroom-backup.service')
+BACKUP_TEMPLATE = Path('tools/pr12c/text/recovery') / BACKUP_UNIT.name
 VHOST = Path('/etc/nginx/conf.d/classroom-text.conf')
 BACKUPS = Path('/var/lib/classroom-backup')
 RULE = b'host classroom_text classroom_text_gateway 127.0.0.1/32 scram-sha-256\n'
@@ -101,6 +103,41 @@ def replace(path, value):
             os.fsync(stream.fileno())
     os.replace(temp, path)
     sync(path.parent)
+
+
+def fixed_backup(template, release):
+    # The app symlink can move back after cache envelopes have been issued.
+    marker = b'/opt/classroom-text/current'
+    require(template.count(marker) == 2 and re.fullmatch('[0-9a-f]{40}', release))
+    return template.replace(marker, b'/opt/classroom-text/' + release.encode('ascii'))
+
+
+def pin_backup():
+    global phase
+    phase = 'backup-unit'
+    original = read(OLD / BACKUP_TEMPLATE)
+    require(original == read(NEW / BACKUP_TEMPLATE))
+    pinned = fixed_backup(original, NEW.name)
+    installed = read(BACKUP_UNIT, 0o644)
+    require(installed in (original, pinned))
+
+    def prop(name):
+        return run('systemctl', 'show', BACKUP_UNIT.name, '-p', name, '--value')
+
+    def check_unit():
+        require(prop('FragmentPath') == bytes(BACKUP_UNIT) and not prop('DropInPaths')
+                and prop('ActiveState') == b'inactive')
+
+    check_unit()
+    if installed != pinned:
+        replace(BACKUP_UNIT, pinned)
+    run('systemd-analyze', 'verify', str(BACKUP_UNIT))
+    run('systemctl', 'daemon-reload')
+    check_unit()
+    require(read(BACKUP_UNIT, 0o644) == pinned and prop('NeedDaemonReload') == b'no'
+            and prop('WorkingDirectory') == bytes(NEW)
+            and bytes(NEW / 'tools/pr12c/text/recovery/backup.py') in prop('ExecStart')
+            and run('systemctl', 'is-active', 'classroom-backup.timer') == b'active')
 
 
 def health(path):
@@ -227,6 +264,8 @@ def main():
           AND pg_try_advisory_lock(hashtextextended('classroom-text-provision',0))""").fetchone() == (True,))
         if upgrade:
             health(before)
+        pin_backup()
+        if upgrade:
             phase = 'credential'
             provision_cache(db)
             policy(db, True)
