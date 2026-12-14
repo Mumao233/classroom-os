@@ -13,6 +13,7 @@ import { createConnectivity } from './connectivity';
 import { stopCapture, useClassroomShell } from '../features/classroom';
 import { CaptureBar } from './CaptureBar';
 import { DialogCapture } from '../ui';
+import { Wordmark } from '../ui/Wordmark';
 import { registerExitPage } from './exit-page';
 import { hasClassDraft } from '../cache/classroom-drafts';
 import { shareDraftChanges } from '../features/classroom-sync';
@@ -272,7 +273,7 @@ function Content(host: WorkspaceHost) {
   if (OWNER_ONLY) return <AppDataProvider value={appData}>
     <div className={`${styles.app} ${styles.owner}`}>
       <header className={styles.header}>
-        <div className={styles.ownerBrand}><span className={styles.brandMark} aria-hidden="true"/><strong>课间</strong></div>
+        <div className={styles.ownerBrand}><Wordmark/></div>
         <ExitWorkspace.Provider value={{ runtime: null, online }}>{security}</ExitWorkspace.Provider>
       </header>
       <PageBoundary path="/"><OwnerLearning session={session} onVerify={host.onVerify}/></PageBoundary>

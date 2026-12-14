@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { IconArrowRight, IconKey, IconLogout } from '@tabler/icons-react';
 import { AuthError } from '../api/auth-client';
 import { Button, Input } from '../ui';
+import { Wordmark } from '../ui/Wordmark';
 import { Notebook, type Session } from './api';
 import { Workspace } from './Workspace';
 import s from './text.module.css';
@@ -12,7 +13,7 @@ type Screen = { mode: 'starting' } | { mode: 'login' } | { mode: 'closed' } | { 
   | { mode: 'signed'; session: Session; required: boolean };
 
 function Brand() {
-  return <div className={s.brand}>课间<span>Classroom OS</span></div>;
+  return <div className={s.brand}><Wordmark/><span>Classroom OS</span></div>;
 }
 
 function Totp() {

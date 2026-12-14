@@ -22,13 +22,18 @@ function totp(seed) {
 }
 
 const api = '/api/web/v1';
-async function checkBrand(mark, pseudo = null) {
-  check(await mark.evaluate(async (node, pseudo) => {
+async function checkBrand(container) {
+  const mark = container.getByRole('img', { name: '课间', exact: true });
+  check(await mark.getByTestId('jian-mark').evaluate(async node => {
+    const first = node.previousElementSibling;
+    if (first?.textContent !== '课' || node.parentElement.textContent !== '课'
+        || node.parentElement.children.length !== 2 || node.nextElementSibling) return false;
+    const left = first.getBoundingClientRect(), right = node.getBoundingClientRect();
+    if (left.width < 20 || right.width < 22 || right.height !== right.width
+        || Math.abs(left.right - right.left) > 1 || Math.abs(left.top - right.top) > 1) return false;
     const favicon = document.querySelector('link[rel="icon"]')?.href;
-    const style = getComputedStyle(node, pseudo);
-    if (!favicon?.startsWith('data:image/svg+xml') || !style.backgroundImage.startsWith('url("data:image/svg+xml')
-        || parseFloat(style.width) < 22 || style.width !== style.height) return false;
-    const images = [favicon, style.backgroundImage.slice(5, -2)];
+    if (!favicon?.startsWith('data:image/svg+xml')) return false;
+    const images = [favicon, 'data:image/svg+xml,' + encodeURIComponent(new XMLSerializer().serializeToString(node))];
     for (const src of images) {
       const icon = new Image();
       icon.src = src;
@@ -36,7 +41,7 @@ async function checkBrand(mark, pseudo = null) {
       if (!icon.naturalWidth || icon.naturalWidth !== icon.naturalHeight) return false;
     }
     return true;
-  }, pseudo));
+  }));
 }
 
 async function checkFiling(page) {
@@ -202,7 +207,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     check(await page.locator('meta[name=classroom-access]').getAttribute('content') === 'alpha-beta');
     await visible(field('邮箱'));
     check(!await page.getByText(/注册/).count());
-    await checkBrand(page.getByText('Classroom OS', { exact: true }).locator('..'), '::before');
+    await checkBrand(page.getByText('Classroom OS', { exact: true }).locator('..'));
     await checkFiling(page);
     await snap('login');
     for (const width of [320, 390, 960, 1440]) {
@@ -213,7 +218,15 @@ export async function exercise({ browser, origin, accounts, output }) {
 
     step('student-first-password');
     const password = await activate(first);
-    await checkBrand(page.getByTestId('brand').locator('span').first());
+    await checkBrand(page.getByTestId('brand'));
+    await page.setViewportSize({ width: 320, height: 710 });
+    const compact = page.getByTestId('brand');
+    check(!await compact.getByTestId('jian-mark').isVisible());
+    check(await compact.locator(':scope > span').evaluate(el => {
+      const style = getComputedStyle(el);
+      return el.offsetWidth >= 22 && style.backgroundImage.startsWith('url("data:image/svg+xml');
+    }));
+    await page.setViewportSize({ width: 1440, height: 940 });
     for (const name of ['课程', '课堂', '复习', '设置']) await visible(nav(name));
     check(!await nav('运营').count());
     done();
@@ -244,7 +257,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     check(await button('开始录音').evaluate(node => node.getBoundingClientRect().top < 450));
     await page.waitForLoadState('networkidle');
     const workspace = page.getByTestId('classroom-studio');
-    await checkBrand(workspace.getByRole('link', { name: '课间', exact: true }).locator('span'));
+    await checkBrand(workspace.getByRole('link', { name: '课间', exact: true }));
     const pane = name => workspace.getByRole('heading', { name, exact: true });
     for (const name of ['课堂原文', '意群笔记', '随堂问答']) await visible(pane(name));
     await snap('classroom');

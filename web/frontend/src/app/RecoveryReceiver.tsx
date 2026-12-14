@@ -3,6 +3,7 @@ import {AuthClient,AuthError} from '../api/auth-client';
 import {RecoveryReceiverClient} from '../api/recovery-receiver';
 import type {ReceiverRegisterResponse,ReceiverFactorStartResponse} from '../generated/identity-control';
 import {Button,Input,Panel} from '../ui';
+import { Wordmark } from '../ui/Wordmark';
 import styles from './AuthWorkbench.module.css';
 
 export default function RecoveryReceiver(){
@@ -21,7 +22,7 @@ export default function RecoveryReceiver(){
       }else setMessage('请求被拒绝或服务尚未启用。请核对本次恢复信息和验证码，再联系原执行者。');
     }finally{setBusy(false);setPassword('');setCode('');}
   }
-  return <main className={styles.main} id="main-content"><header className={styles.brand}><span>课间</span><p>Classroom OS · 账户恢复</p></header><Panel className={styles.card}>
+  return <main className={styles.main} id="main-content"><header className={styles.brand}><Wordmark/><p>Classroom OS · 账户恢复</p></header><Panel className={styles.card}>
     <h1>接收新的验证器</h1><p>先完成独立身份核验，再由原执行者批准本页面。刷新或离开会丢失本次接收密钥。</p>
     {stage==='new'&&<Button disabled={busy} onClick={()=>void run(async()=>{const auth=new AuthClient();const csrf=await auth.refreshCsrf();const value=await client.current!.register(csrf.csrf_token);setRegistration(value);setStage('registered');})}>建立本次接收页</Button>}
     {registration&&<section className={styles.section}><h2>交给核验者核对</h2><p>接收端编号</p><code>{registration.receiver_id}</code><p>请通过独立核验渠道逐字核对完整指纹：</p><code className={styles.secret}>{registration.receiver_key_hash}</code></section>}

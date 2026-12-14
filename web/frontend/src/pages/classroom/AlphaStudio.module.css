@@ -28,7 +28,7 @@
   font: inherit; font-size: .91rem; font-weight: 540; white-space: nowrap; cursor: pointer;
   transition: background .18s, color .18s, box-shadow .18s, transform .16s;
 }
-.nav .brand { padding: 0; font-size: 1.36rem; font-weight: 750; gap: 11px; }
+.nav .brand { padding: 0; font-size: 1.375rem; }
 .tools { margin-left: auto; flex: none; }
 .nav button:hover, .nav a:hover, .resources button:hover, .resources a:hover, .drawer button[popovertarget]:hover {
   background: color-mix(in srgb,var(--color-surface) 70%,transparent);
@@ -98,7 +98,7 @@
   .crumbs button { font-size: .8rem; color: var(--color-text-secondary); padding: 3px 5px; }
   .resources .tag { display: inline-flex; }
   .resources button { padding-block: 4px; font-size: .79rem; }
-  .nav .brand { font-size: 1.08rem; gap: 6px; }
+  .nav .brand { font-size: 1.125rem; }
   .nav .end { font-size: .82rem; padding-inline: 9px; }
 }
 @media (max-width: 455px) {

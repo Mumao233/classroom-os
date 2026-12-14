@@ -6,7 +6,7 @@ import { ReadOnlyWhile, readableCache, useClassSessions, useCourses, useMaterial
 import { useDraft } from '../../features/classroom';
 import { Button, Dialog } from '../../ui';
 import { NewNote } from '../review/ClassReview';
-import shell from '../../app/Shell.module.css';
+import { Wordmark } from '../../ui/Wordmark';
 import s from './AlphaStudio.module.css';
 
 type Props = { classId: string; courseId: string; courseName: string; title: string; disabled: boolean };
@@ -80,7 +80,7 @@ export function AlphaStudio({ classId, courseId, courseName, title, disabled }: 
   const hasDraft = !!(draftTitle || draftBody);
   return <main id="main-content" className={s.studio} data-focus={focus} data-testid="classroom-studio">
     <nav className={s.nav} aria-label="课堂导航">
-      <Link to="/" className={s.brand}><span className={shell.brandMark} aria-hidden="true"/>课间</Link>
+      <Link to="/" className={s.brand}><Wordmark/></Link>
       <div className={s.crumbs}>
         <button popoverTarget="studio-courses" aria-label={'切换课程，' + courseName}><span>{courseName}</span></button>
         <IconChevronRight size={16}/>
