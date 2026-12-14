@@ -19,6 +19,7 @@ import { AdminUsers } from '../pages/admin/AdminUsers';
 import { AdminInvites } from '../pages/admin/AdminInvites';
 import { AdminUsage } from '../pages/admin/AdminUsage';
 import { AdminRuntime } from '../pages/admin/AdminRuntime';
+import { AdminApi } from '../pages/admin/AdminApi';
 import { SearchRoute } from '../pages/search/SearchRoute';
 import { NotificationsRoute } from '../pages/notifications/NotificationsRoute';
 import { FeedbackPage } from '../pages/feedback/FeedbackPage';
@@ -116,6 +117,7 @@ export function ShellRoutes({ appearance, noticeToken, reviewNotice, extra }: { 
     <Route path="/admin/invites" element={<AdminInvites/>}/>
     <Route path="/admin/usage" element={<AdminUsage/>}/>
     <Route path="/admin/runtime" element={<AdminRuntime/>}/>
+    {ALPHA_BETA && <Route path="/admin/api" element={<AdminApi/>}/>}
     <Route path="/tasks" element={ALPHA_BETA ? <TaskHistory/> : <Placeholder title="待处理" detail="查看需要关注的任务。"/>}/>
     <Route path="/notifications" element={<NotificationsRoute refreshToken={noticeToken}/>}/>
     <Route path="/search" element={<SearchRoute/>}/>

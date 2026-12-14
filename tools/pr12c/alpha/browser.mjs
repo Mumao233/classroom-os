@@ -63,6 +63,7 @@ export async function exercise({ browser, origin, accounts, output }) {
   // Issuance consumes the current time step. Use a later code on first login.
   const afterIssuance = (Math.floor(Date.now() / 30_000) + 1) * 30_000 + 500;
   let context;
+  let disconnected = false;
   try {
     const fresh = async () => {
       await context?.close();
@@ -77,11 +78,19 @@ export async function exercise({ browser, origin, accounts, output }) {
       await context.route('**/*', route => {
         const req = route.request();
         const url = new URL(req.url());
+        // The fixture may store a synthetic credential, never open a provider stream or ask a model.
+        const unexpectedCloud = url.pathname.startsWith(api + '/alpha-cloud/') &&
+          !(!url.search && ((req.method() === 'GET' && url.pathname === api + '/alpha-cloud/status')
+            || (req.method() === 'POST' && url.pathname === api + '/alpha-cloud/configuration'
+              && ['admin-api-save', 'admin-api-disable'].includes(report.stage))));
         if (url.origin !== origin || /\/(media|capture|asr-streams|generation-plans|ws-tickets)(\/|$)/.test(url.pathname)
-            || (req.method() !== 'GET' && !url.pathname.startsWith(api + '/'))) {
+            || unexpectedCloud || (req.method() !== 'GET' && !url.pathname.startsWith(api + '/'))) {
           report.errors.push('unexpected request');
           return route.abort();
         }
+        // Also block loopback while Chromium reports offline. A temporary host
+        // connection change must not leave some paths to the test server open.
+        if (disconnected) return route.abort('internetdisconnected');
         return route.continue();
       });
       const tab = await context.newPage();
@@ -214,6 +223,19 @@ export async function exercise({ browser, origin, accounts, output }) {
     check(await button('开始录音').evaluate(node => node.getBoundingClientRect().top < 450));
     await snap('classroom');
     done();
+    step('student-api-unconfigured');
+    const cloudCalls = () => report.calls.filter(([, path]) => path.startsWith('/alpha-cloud/'));
+    check(cloudCalls().length === 0);
+    await button('录音并实时转写').click();
+    await visible(page.getByText(/实时转写尚未配置/));
+    await page.getByRole('textbox', { name: '提问内容', exact: true }).fill('模拟问题，仅核对配置');
+    await button('核对发送内容').click();
+    await visible(page.getByText(/AI 问答尚未配置/));
+    await page.getByRole('textbox', { name: '提问内容', exact: true }).fill('');
+    check(cloudCalls().length === 2 && cloudCalls().every(([method, path, status]) =>
+      method === 'GET' && path === '/alpha-cloud/status' && status === 200));
+    check(await page.evaluate(() => window.captureStats.length === 0));
+    done();
     step('recorder-cancel');
     try {
       await button('开始录音').click();
@@ -343,29 +365,92 @@ export async function exercise({ browser, origin, accounts, output }) {
     const synced = writes('/sync/operations');
     await spa(note);
     await visible(page.getByTestId('reader'));
-    await page.waitForFunction(id => new Promise((resolve, reject) => {
+    await visible(page.getByTestId('reader').getByText(updated, { exact: true }));
+    const revision = await page.getByTestId('version-list').locator('[aria-current="true"]').getAttribute('data-revision-id');
+    check(/^[a-f0-9-]{36}$/.test(revision) && noteId.toUpperCase() !== noteId);
+    const cachedAt = ({ id, revision }) => new Promise((resolve, reject) => {
       const req = indexedDB.open('classroom-os-trusted-cache');
       req.onerror = () => reject(req.error);
       req.onsuccess = () => {
         const database = req.result;
         const rows = database.transaction('metadata', 'readonly').objectStore('metadata').getAll();
         rows.onerror = () => reject(rows.error);
-        rows.onsuccess = () => resolve(rows.result.some(({ header }) => header.scope === 'learning'
-          && header.objectId === id && header.contentRevisionId));
+        rows.onsuccess = () => resolve(rows.result.find(({ header, bytes }) => bytes > 0 && header.scope === 'learning'
+          && header.objectId === id && header.contentRevisionId === revision)?.accessedAt ?? 0);
         database.close();
       };
-    }), noteId);
+    });
+    const selected = { id: noteId, revision };
+    await page.waitForFunction(cachedAt, selected);
+    // Let the online reader finish before simulating a network failure. A late successful
+    // request after the first failed one is a reconnect and correctly locks both windows.
+    await page.waitForLoadState('networkidle');
     await spa('/account/security');
     await visible(button('退出当前会话'));
-    await context.setOffline(true);
+    for (const label of ['草稿', '学习缓存']) {
+      await visible(page.getByRole('listitem').filter({ hasText: label + '：已解锁' }));
+    }
+    await page.waitForLoadState('networkidle');
+    const cold = noteId.toUpperCase();
+    const resource = origin + api + '/review-documents/' + cold;
+    const beforeRead = await page.evaluate(cachedAt, selected);
+    check(beforeRead > 0);
+    // Test-only lifecycle counters. Never inspect event details, keys, user
+    // data or ciphertext. Count a relock even if no draft was queued yet.
+    await page.evaluate(() => {
+      const counts = { online: 0, offline: 0, pagehide: 0, visibilitychange: 0, locked: 0, expired: 0, authority: 0 };
+      const count = event => { counts[event.type]++; };
+      for (const type of ['online', 'offline', 'pagehide']) window.addEventListener(type, count);
+      document.addEventListener('visibilitychange', count);
+      const dispatch = EventTarget.prototype.dispatchEvent;
+      EventTarget.prototype.dispatchEvent = function (event) {
+        if (event.type === 'locked' || event.type === 'expired') counts[event.type]++;
+        if (event.type === 'authority-changed') counts.authority++;
+        return dispatch.call(this, event);
+      };
+      window.stopOfflineObservation = () => {
+        EventTarget.prototype.dispatchEvent = dispatch;
+        for (const type of ['online', 'offline', 'pagehide']) window.removeEventListener(type, count);
+        document.removeEventListener('visibilitychange', count);
+        delete window.stopOfflineObservation;
+        return counts;
+      };
+    });
+    disconnected = true;
     try {
-      await spa('/review/items/' + noteId.toUpperCase());
+      await context.setOffline(true);
+      await page.waitForFunction(() => !navigator.onLine);
+      const failedRead = url => page.waitForEvent('requestfailed', { predicate: request =>
+        request.method() === 'GET' && new URL(request.url()).pathname === new URL(url).pathname });
+      const [failed, versions] = await Promise.all([
+        failedRead(resource), failedRead(resource + '/revisions'),
+        spa('/review/items/' + cold + '?revision=' + revision),
+      ]);
+      check(!!failed.failure() && !!versions.failure());
       await visible(page.getByTestId('offline-copy'));
+      await visible(page.getByTestId('reader').getByText(updated, { exact: true }));
+      check(await page.evaluate(() => !navigator.onLine) && await page.evaluate(cachedAt, selected) > beforeRead);
       await page.getByTestId('edit-personal').click();
       await page.locator('#personal-body').fill(edited);
       await button('加密保存在本设备').click();
       await visible(page.getByTestId('review-notice').filter({ hasText: '个人稿已加密保存在本设备' }));
+      check(await page.evaluate(() => !navigator.onLine) && writes('/sync/operations') === synced);
+    } catch (error) {
+      // Boolean observations only. Never capture any account, draft or security fields.
+      report.offline = await page.evaluate(() => ({
+        browserOffline: !navigator.onLine,
+        copy: !!document.querySelector('[data-testid="offline-copy"]'),
+        editor: !!document.querySelector('[data-testid="edit-personal"]'),
+        reader: !!document.querySelector('[data-testid="reader"]'),
+        pending: document.querySelector('main')?.textContent.includes('正在读取复习资料') ?? false,
+        transportError: document.querySelector('main')?.textContent.includes('无法连接服务') ?? false,
+      })).catch(() => null);
+      throw error;
     } finally {
+      const lastRead = await page.evaluate(cachedAt, selected).catch(() => 0);
+      report.offlineCache = { present: lastRead > 0, accessed: lastRead > beforeRead,
+        events: await page.evaluate(() => window.stopOfflineObservation()).catch(() => null) };
+      disconnected = false;
       await context.setOffline(false);
     }
     await visible(page.getByRole('alert').filter({ hasText: '已重新联网。离线保存的修改仍加密保留在本设备' }));
@@ -494,6 +579,11 @@ export async function exercise({ browser, origin, accounts, output }) {
     step('student-admin-denied');
     await go('/admin/users');
     await visible(page.getByTestId('admin-denied'));
+    const readsBeforeDenial = cloudCalls().length;
+    await go('/admin/api');
+    await visible(page.getByTestId('admin-denied'));
+    check(!await page.locator('#cloud-secret').count() && !await button('配置实时转写密钥').count());
+    check(cloudCalls().length === readsBeforeDenial);
     check(!report.calls.some(([, path]) => path.startsWith('/admin/')));
     done();
     let adminPassword;
@@ -628,6 +718,77 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(target);
     check((await readQuota()).limit === adjusted.limit);
     check(adminWrites().length === 3);
+    done();
+    step('admin-api-read');
+    await page.getByRole('link', { name: 'API 设置', exact: true }).click();
+    await page.waitForURL('**/admin/api');
+    const transcription = page.getByRole('region', { name: '实时转写', exact: true });
+    const questions = page.getByRole('region', { name: 'AI 问答', exact: true });
+    await visible(transcription.getByText('未配置', { exact: true }));
+    await visible(questions.getByText('未配置', { exact: true }));
+    await visible(transcription.getByText('wss://dashscope.aliyuncs.com/api-ws/v1/inference', { exact: true }));
+    await visible(questions.getByText('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', { exact: true }));
+    await button('配置AI 问答密钥').click();
+    check((await field('模型').locator('option').allTextContents()).join() === 'qwen-plus,qwen-flash');
+    await button('取消').click();
+    check(writes('/alpha-cloud/configuration') === 0);
+    done();
+
+    step('admin-api-save');
+    const model = 'fun-asr-realtime-2026-02-28';
+    const synthetic = 'sk-vm._-' + randomBytes(32).toString('hex');
+    const operations = new Set();
+    const submitCloud = async (disable, revision) => {
+      await field('管理员当前密码').fill(adminPassword);
+      await delay(30_500 - Date.now() % 30_000);
+      const code = totp(admin.totp);
+      await field('验证器中的 6 位验证码').fill(code);
+      const [receipt] = await Promise.all([
+        posted('/alpha-cloud/configuration'),
+        button(disable ? '确认禁用实时转写' : '验证并保存').click(),
+      ]);
+      const request = receipt.request();
+      const op = await request.headerValue('Idempotency-Key');
+      check(receipt.status() === 200 && /^[a-f0-9-]{36}$/.test(op) && !operations.has(op));
+      operations.add(op);
+      check(!!await request.headerValue('X-CSRF-Token'));
+      const data = request.postDataJSON();
+      check(data.kind === 'asr' && data.model === model && data.revision === revision
+        && data.key === (disable ? null : synthetic) && data.password === adminPassword && data.mfa_code === code);
+      const saved = await receipt.json();
+      check(Object.keys(saved).sort().join() === 'ai,asr');
+      for (const item of [saved.ai, saved.asr]) check(Object.keys(item).sort().join() === 'configured,model,revision');
+      check(saved.asr.configured === !disable && saved.asr.revision === revision + 1 && saved.asr.model === model
+        && !saved.ai.configured && saved.ai.revision === 0 && saved.ai.model === 'qwen-plus');
+      await visible(transcription.getByText(disable ? '已禁用' : '已配置', { exact: true }));
+      check(!await page.locator('#cloud-secret').count() && !((await page.content()).includes(synthetic)));
+      await go('/admin/api');
+      await visible(transcription.getByText('版本 ' + (revision + 1), { exact: true }));
+      await visible(transcription.getByText(disable ? '已禁用' : '已配置', { exact: true }));
+    };
+    await button('配置实时转写密钥').click();
+    check((await field('模型').locator('option').allTextContents()).join() === 'fun-asr-realtime,' + model);
+    await field('模型').selectOption(model);
+    const secret = field('新的 API Key');
+    check(await secret.evaluate(input => input.type === 'password' && input.autocomplete === 'off'
+      && input.form === null && input.value === ''));
+    await secret.fill(synthetic);
+    await button('验证并保存').click();
+    await visible(page.getByText(/请填写当前密码和验证器/));
+    check(writes('/alpha-cloud/configuration') === 0);
+    await submitCloud(false, 0);
+    done();
+    step('admin-api-disable');
+    await button('替换实时转写密钥').click();
+    check(await secret.inputValue() === '' && await field('管理员当前密码').inputValue() === '');
+    await button('取消').click();
+    await button('禁用实时转写').click();
+    await button('取消').click();
+    check(writes('/alpha-cloud/configuration') === 1);
+    await button('禁用实时转写').click();
+    check(!await secret.count());
+    await submitCloud(true, 1);
+    check(writes('/alpha-cloud/configuration') === 2);
     adminPassword = undefined;
     done();
     check(report.errors.length === 0);

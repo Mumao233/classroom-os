@@ -1,0 +1,17 @@
+[Unit]
+Description=Classroom Web Alpha private provider listener
+
+[Socket]
+ListenStream=/run/classroom-cloud.sock
+FileDescriptorName=classroom-cloud
+Accept=no
+SocketUser=root
+SocketGroup=classroom-text
+SocketMode=0660
+RemoveOnStop=yes
+Backlog=8
+TriggerLimitIntervalSec=60s
+TriggerLimitBurst=3
+
+[Install]
+WantedBy=sockets.target

@@ -67,7 +67,7 @@ export function ClassroomRecord() {
     {session.isError && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="record-refresh-error"><div>{describeError(session.error)}</div></div>}
     <div className={styles.processingGrid}>
       <section className={styles.panel} aria-labelledby="record-transcript"><h2 id="record-transcript">正式字幕</h2>
-        {ALPHA_BETA ? <p className={styles.muted}>云端转写暂未开放。你可以在课堂笔记中查看保存的内容和版本。</p> :
+        {ALPHA_BETA ? <p className={styles.muted}>实时字幕暂存在原课堂标签页。请在该页下载字幕，或复制到课堂笔记中保存。</p> :
           transcript.isError ? <p className={styles.error} role="alert">{describeError(transcript.error)}</p> : <TranscriptTimeline entries={entries} label="课堂正式字幕" emptyText="这节课没有正式字幕。" focus={focus} />}
       </section>
       <div className={styles.stack}>

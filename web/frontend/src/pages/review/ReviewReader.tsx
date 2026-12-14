@@ -83,7 +83,12 @@ export function ReviewReader() {
   // INT-7: keep what is shown in the encrypted learning cache; read it back when the server is away.
   // A refusal of either read counts: the server checks the revisions' source access apart from the document's.
   const denied = readerDenied([document, revisions], isTransportFailure);
-  const missing = !doc || (!shown && revisions.isError && isTransportFailure(revisions.error));
+  // A cold query starts without data even online. Start the encrypted read only
+  // after both access checks settle, so a pending response cannot grant a
+  // fallback or consume the only read before the transport failure arrives.
+  const missing = !document.isPending && !revisions.isPending && !denied
+    && ((!doc && document.isError && isTransportFailure(document.error))
+      || (!shown && revisions.isError && isTransportFailure(revisions.error)));
   const listed = revisions.status === 'success' ? { items: revisions.data.items, at: revisions.dataUpdatedAt } : null;
   const offlineCopy = useOfflineReview(app.offline, { documentId, document: doc ?? undefined, shown, reachable: app.online && !document.isError,
     denied, linkedRevision, openingRevisionId: opening?.revision.id ?? null, missing, listed });

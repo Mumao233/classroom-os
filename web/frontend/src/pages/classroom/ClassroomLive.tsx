@@ -205,8 +205,7 @@ export function ClassroomLive() {
       <section className={styles.panel} aria-labelledby="new-note-heading"><ReadOnlyWhile stale={session.isError || readOnly}><NewNote classId={classId}/></ReadOnlyWhile></section>
       <div className={styles.stack}>
         <LocalRecordingPanel classId={classId} title={data.title || '未命名课堂'} disabled={readOnly || session.isError}/>
-        <section className={styles.panel}><h2>课堂处理</h2>
-          <p className={styles.muted}>云端转写、AI 问答与总结暂未开放。这里的录音仅供本机下载。</p>
+        <section className={styles.panel}><h2>课堂资料</h2>
           <Link className={styles.buttonSecondary} to={`/courses/${data.course_id}/materials`}>课程资料</Link>
         </section>
       </div>

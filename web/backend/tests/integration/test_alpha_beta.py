@@ -34,6 +34,15 @@ def _cache(db, urls, enabled):
         _offline_transition(db, urls, mode)
 
 
+def _cloud(db, database, urls, enabled):
+    assert database.name.startswith('pr02a_test_') and urls['gateway'].username.startswith('pr02a_observer_')
+    sql = (ROOT / 'tools/pr12c/alpha/cloud.sql').read_text(encoding='utf-8')
+    sql = sql.replace('classroom_text_gateway', urls['gateway'].username).replace('classroom_text', database.name)
+    db.exec_driver_sql("SET LOCAL classroom.alpha_cloud = 'upgrade'" if enabled
+                       else "SET LOCAL classroom.alpha_cloud = 'rollback'")
+    db.exec_driver_sql(sql, execution_options={'no_parameters': True})
+
+
 def _manage(db, database, urls, enabled):
     assert database.name.startswith('pr02a_test_') and urls['gateway'].username.startswith('pr02a_observer_')
     sql = (ROOT / 'tools/pr12c/alpha/manage.sql').read_text(encoding='utf-8')
@@ -57,6 +66,7 @@ def _isolated(pg, *, history=True):
                 db.exec_driver_sql(sql, execution_options={'no_parameters': True})
                 db.exec_driver_sql(f'ALTER ROLE "{gateway}" LOGIN')
                 _manage(db, database, urls, True)
+                _cloud(db, database, urls, True)
                 _offline_transition(db, urls, 'upgrade')
                 if history:
                     _offline_transition(db, urls, 'history')
@@ -183,6 +193,7 @@ def test_alpha_upgrade_existing_sessions_learning_admin_and_rollback(pg, tmp_pat
         # Simulate a pre-existing administrator whose first password was changed.
         admin = dict(beta.accounts[0], password=token_urlsafe(24))
         with database.admin.begin() as db:
+            _cloud(db, database, urls, False)
             _cache(db, urls, False)
             _manage(db, database, urls, False)
             db.execute(sa.text("""UPDATE public.users SET security_epoch=security_epoch+1,
@@ -195,6 +206,7 @@ def test_alpha_upgrade_existing_sessions_learning_admin_and_rollback(pg, tmp_pat
         with database.admin.begin() as db:
             _manage(db, database, urls, True)
             _cache(db, urls, True)
+            _cloud(db, database, urls, True)
         with _client(alpha_beta.workspace, config, tmp_path) as client:
             client.cookies.update(cookies)
             assert client.get(PREFIX + '/auth/session').headers['x-password-change-required'] == '0'
@@ -272,6 +284,7 @@ def test_alpha_upgrade_existing_sessions_learning_admin_and_rollback(pg, tmp_pat
             assert _post(client, '/me/devices/' + device + '/revoke', csrf, {}, **bound).status_code == 200
             assert _read(client, latest, csrf).status_code == 401
         with database.admin.begin() as db:
+            _cloud(db, database, urls, False)
             _cache(db, urls, False)
             _manage(db, database, urls, False)
         with _client(text_beta.workspace, previous, tmp_path) as old:
