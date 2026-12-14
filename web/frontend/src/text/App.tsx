@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { IconArrowRight, IconBook2, IconKey, IconLogout } from '@tabler/icons-react';
+import { IconArrowRight, IconKey, IconLogout } from '@tabler/icons-react';
 import { AuthError } from '../api/auth-client';
 import { Button, Input } from '../ui';
 import { Notebook, type Session } from './api';
@@ -12,7 +12,7 @@ type Screen = { mode: 'starting' } | { mode: 'login' } | { mode: 'closed' } | { 
   | { mode: 'signed'; session: Session; required: boolean };
 
 function Brand() {
-  return <div className={s.brand}><IconBook2 size={28} aria-hidden />课间<span>Classroom OS</span></div>;
+  return <div className={s.brand}>课间<span>Classroom OS</span></div>;
 }
 
 function Totp() {
