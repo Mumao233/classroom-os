@@ -448,7 +448,13 @@ export async function exercise({ browser, origin, accounts, output }) {
       };
     });
     const selected = { id: noteId, revision };
-    await page.waitForFunction(cachedAt, selected);
+    // The IndexedDB query is asynchronous. Poll its resolved timestamp, not
+    // the Promise, before navigating away from the online reader.
+    const cacheDeadline = Date.now() + 12_000;
+    while (!(await page.evaluate(cachedAt, selected) > 0)) {
+      check(Date.now() < cacheDeadline);
+      await delay(50);
+    }
     // Let the online reader finish before simulating a network failure. A late successful
     // request after the first failed one is a reconnect and correctly locks both windows.
     await page.waitForLoadState('networkidle');
