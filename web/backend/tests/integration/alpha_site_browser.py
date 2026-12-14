@@ -68,7 +68,7 @@ def test_alpha_site_browser(pg, tmp_path):
                 time.sleep(.05)
             result = subprocess.run([node, str(ROOT / 'tools/pr12c/alpha/check-browser.mjs')],
                                     input=json.dumps(dict(origin=origin, spki=pin, output=str(output),
-                                                          accounts=beta.accounts)).encode(), timeout=340)
+                                                          accounts=beta.accounts)).encode(), timeout=440)
             assert result.returncode == 0
             for name in ['alpha-notes.png', 'alpha-mobile.png', 'alpha-summary.json']:
                 assert (output / name).stat().st_size > 0

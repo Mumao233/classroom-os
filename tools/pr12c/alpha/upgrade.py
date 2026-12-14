@@ -2,9 +2,10 @@
 
 Takes only the published bundle manifest digests and a pinned encrypted snapshot
 digest. Run the reviewed release file with the dedicated Python 3.12 interpreter.
-The existing virtual host and socket stay
-in place. Only the HTTP process restarts. Both directions keep all user rows.
+The existing HTTP socket stays in place. Reload only the Classroom vhost
+change. Both directions keep all user rows, cloud settings and exposure.
 """
+import grp
 from hashlib import sha256
 import json
 import os
@@ -15,6 +16,7 @@ import stat
 import subprocess
 import sys
 import time
+from uuid import uuid4
 
 import psycopg
 
@@ -26,10 +28,15 @@ NEW = Path(__file__).resolve(strict=True).parents[3]
 OPS = NEW / 'tools/pr12c/alpha'
 LEGACY = OLD / 'tools/pr12c/alpha'
 OLD_NGINX = ORIGINAL / 'tools/pr12c/alpha/class.mumao.cc.conf'
+NEW_NGINX = OPS / OLD_NGINX.name
 CONF = Path('/etc/classroom-text')
 CACHE = CONF / 'key-cache'
 SWEEP = 'classroom-cache-sweep'
 TIMER = SWEEP + '.timer'
+CLOUD = 'classroom-cloud.service'
+LISTENER = 'classroom-cloud.socket'
+PRIVATE_SOCKET = Path('/run/classroom-cloud.sock')
+STATUS = '/api/web/v1/alpha-cloud/status'
 HBA = Path('/var/lib/classroom-pg/data/pg_hba.conf')
 UNIT = Path('/etc/systemd/system/classroom-text.service')
 BACKUP_UNIT = UNIT.with_name('classroom-backup.service')
@@ -159,27 +166,57 @@ def sweep_files():
     return {service: template.replace(marker, bytes(NEW)), UNIT.with_name(TIMER): read(OPS / TIMER)}
 
 
-def check_sweep():
-    for path, payload in sweep_files().items():
+def cloud_files():
+    return {UNIT.with_name(name): read(OPS / name) for name in (CLOUD, LISTENER)}
+
+
+def check_units(files):
+    for path, payload in files.items():
         require(read(path, 0o644) == payload)
         require(run('systemctl', 'show', path.name, '-p', 'FragmentPath', '--value') == bytes(path))
         require(not run('systemctl', 'show', path.name, '-p', 'DropInPaths', '--value'))
         require(run('systemctl', 'show', path.name, '-p', 'NeedDaemonReload', '--value') == b'no')
+
+
+def check_sweep():
+    check_units(sweep_files())
     require(bytes(NEW / 'tools/pr12c/alpha/sweep.py') in
             run('systemctl', 'show', SWEEP + '.service', '-p', 'ExecStart', '--value'))
 
 
-def install_sweep():
+def check_cloud():
+    check_units(cloud_files())
+    require(bytes(CURRENT / 'tools/pr12c/alpha/provider.py') in
+            run('systemctl', 'show', CLOUD, '-p', 'ExecStart', '--value'))
+    require(run('systemctl', 'show', CLOUD, '-p', 'DynamicUser', '--value') == b'yes')
+
+
+def inactive_unit(path, payload):
+    try:
+        state = run('systemctl', 'show', path.name, '--all', '-p',
+                    'LoadState,ActiveState,DropInPaths,FragmentPath')
+    except subprocess.CalledProcessError as exc:
+        # Some systemctl versions report EXIT_PROGRAM_OR_SERVICE_STATUS_UNKNOWN.
+        require(exc.returncode == 4 and b'LoadState=not-found' in exc.output.splitlines())
+        state = exc.output
+    props = dict(pair.split(b'=', 1) for pair in state.splitlines())
+    require(not props[b'DropInPaths'] and props[b'ActiveState'] in (b'inactive', b'failed'))
+    if os.path.lexists(path):
+        require(read(path, 0o644) == payload and props[b'FragmentPath'] == bytes(path))
+    else:
+        require(props[b'LoadState'] == b'not-found' and not props[b'FragmentPath'])
+    if props[b'ActiveState'] == b'failed':
+        require(props[b'FragmentPath'] == bytes(path))
+        run('systemctl', 'reset-failed', path.name)
+
+
+def install_units():
     global phase
-    phase = 'prepare-sweep'
-    files = sweep_files()
+    phase = 'prepare-units'
+    files = sweep_files() | cloud_files()
+    require(not os.path.lexists(PRIVATE_SOCKET))
     for path, payload in files.items():
-        require(not run('systemctl', 'show', path.name, '-p', 'DropInPaths', '--value'))
-        if os.path.lexists(path):
-            require(read(path, 0o644) == payload)
-        else:
-            require(run('systemctl', 'show', path.name, '-p', 'LoadState', '--value') == b'not-found')
-        require(run('systemctl', 'show', path.name, '-p', 'ActiveState', '--value') == b'inactive')
+        inactive_unit(path, payload)
     for path, payload in files.items():
         if not os.path.lexists(path):
             temp = path.with_name('.classroom-' + secrets.token_hex(12))
@@ -194,6 +231,7 @@ def install_sweep():
     run('systemd-analyze', 'verify', *(str(path) for path in files))
     run('systemctl', 'daemon-reload')
     check_sweep()
+    check_cloud()
 
 
 def start_timer():
@@ -209,11 +247,69 @@ def stop_timer():
     check_sweep()
     run('systemctl', 'disable', '--now', TIMER)
     require(run('systemctl', 'show', TIMER, '-p', 'ActiveState', '--value') == b'inactive')
+    require(run('systemctl', 'show', TIMER, '-p', 'UnitFileState', '--value') == b'disabled')
+
+
+def start_cloud():
+    global phase
+    phase = 'activate-cloud'
+    require(CURRENT.resolve(strict=True) == NEW and not os.path.lexists(PRIVATE_SOCKET))
+    check_cloud()
+    run('systemctl', 'enable', '--now', LISTENER)
+    info = PRIVATE_SOCKET.lstat()
+    require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o660
+            and info.st_gid == grp.getgrnam('classroom-text').gr_gid)
+    require(run('systemctl', 'is-enabled', LISTENER) == b'enabled')
+    run('systemctl', 'start', CLOUD)
+    # Type=exec only proves execve. Abort a nonexistent stream over the private
+    # socket. No provider connections, credentials, audio or billable requests.
+    require(run('curl', '-q', '-fsS', '--noproxy', '*', '--unix-socket', str(PRIVATE_SOCKET),
+                '--max-time', '12', '-H', 'Content-Type: application/json', '--data-binary',
+                json.dumps({'stream_id': str(uuid4())}), 'http://localhost/abort') == b'{}')
+    for name in (LISTENER, CLOUD):
+        require(run('systemctl', 'is-active', name) == b'active')
+
+
+def stop_cloud():
+    check_cloud()
+    # Stop both in one systemd transaction so the listener cannot reactivate
+    # the service as the old application comes back.
+    run('systemctl', 'stop', LISTENER, CLOUD)
+    run('systemctl', 'disable', LISTENER)
+    require(run('systemctl', 'show', LISTENER, '-p', 'UnitFileState', '--value') == b'disabled')
+    for name in (LISTENER, CLOUD):
+        require(run('systemctl', 'show', name, '-p', 'ActiveState', '--value') in (b'inactive', b'failed'))
+    require(not os.path.lexists(PRIVATE_SOCKET))
+
+
+def change_vhost(target):
+    global phase
+    phase = 'nginx'
+    require(target in (OLD_NGINX, NEW_NGINX) and VHOST.is_symlink()
+            and VHOST.readlink() in (OLD_NGINX, NEW_NGINX))
+    if VHOST.readlink() != target:
+        replace(VHOST, target)
+    run('nginx', '-t')
+    run('systemctl', 'reload', 'nginx.service')
+    # Nginx reload is asynchronous. The new worker must reject plaintext
+    # cloud paths, while the old site used a redirect. Never follow it.
+    expected = b'403' if target == NEW_NGINX else b'308'
+    for _ in range(20):
+        time.sleep(.25)
+        if status_code('http', 80) == expected:
+            return
+    raise RuntimeError('virtual host not ready')
+
+
+def status_code(scheme, port):
+    return run('curl', '-q', '-sS', '--noproxy', '*', '--max-time', '4', '--resolve',
+               f'class.mumao.cc:{port}:127.0.0.1', '-o', '/dev/null', '-w', '%{http_code}',
+               f'{scheme}://class.mumao.cc' + STATUS)
 
 
 def health(path):
     def fetch(endpoint):
-        return run('curl', '-fsS', '--max-time', '6', '--resolve', 'class.mumao.cc:443:127.0.0.1',
+        return run('curl', '-q', '-fsS', '--noproxy', '*', '--max-time', '6', '--resolve', 'class.mumao.cc:443:127.0.0.1',
                    'https://class.mumao.cc' + endpoint)
     for _ in range(15):
         time.sleep(.6)
@@ -225,6 +321,8 @@ def health(path):
                     and meta['features'] == dict.fromkeys(('registration', 'asr', 'ai', 'trusted_cache',
                                                           'cache_recovery', 'persistent_recovery'), False)
                     | {'trusted_cache': True, 'cache_recovery': path == NEW})
+            if path == NEW:
+                require(status_code('https', 443) in (b'401', b'403'))
             require(run('systemctl', 'is-active', UNIT.name) == b'active')
             return
         except subprocess.CalledProcessError:
@@ -241,7 +339,7 @@ def verify_cache(db):
                        ([version],)).fetchone() == (True,))
 
 
-def policy(db, upgrade):
+def policy(db, upgrade, *, automatic=False):
     global phase
     phase = 'permissions'
     with db.transaction():
@@ -260,15 +358,41 @@ def policy(db, upgrade):
             # Retire only envelopes already due, preserving their audit rows.
             require(db.execute(RETIRE_OVERDUE).fetchone() == (True,))
             db.execute("SET LOCAL classroom.offline = 'history'")
+            db.execute("SET LOCAL classroom.alpha_cloud = 'upgrade'")
         else:
             db.execute("SET LOCAL classroom.offline = 'history-rollback'")
+            db.execute("SET LOCAL classroom.alpha_cloud = 'rollback'")
         db.execute(read(OPS / 'offline.sql').decode('utf-8'))
+        db.execute(read(OPS / 'cloud.sql').decode('utf-8'))
+        require(db.execute("""SELECT
+            has_schema_privilege('classroom_text_gateway','alpha_cloud','USAGE'),
+            has_function_privilege('classroom_text_gateway','alpha_cloud.access(jsonb)','EXECUTE'),
+            has_schema_privilege('classroom_text_gateway','alpha_cloud','CREATE'),
+            has_function_privilege('classroom_text_gateway',
+                'alpha_cloud.limits(uuid,timestamptz,timestamptz)','EXECUTE'),
+            NOT EXISTS (SELECT FROM pg_class WHERE relnamespace='alpha_cloud'::regnamespace
+              AND relkind IN ('r','p','v','m') AND (
+                has_any_column_privilege('classroom_text_gateway',oid,'SELECT,INSERT,UPDATE,REFERENCES')
+                OR has_table_privilege('classroom_text_gateway',oid,'DELETE,TRUNCATE,TRIGGER'))),
+            (SELECT count(*) FROM alpha_cloud.credentials WHERE kind IN ('asr','ai'))
+        """).fetchone() == (upgrade, upgrade, False, False, True, 2))
         require(db.execute("""SELECT public.classroom_web_trusted_cache_enabled(),
             public.classroom_web_cache_history_enabled(), to_regprocedure('billing_api.alpha_manage(jsonb)') IS NOT NULL,
             has_function_privilege('classroom_text_gateway','billing_api.apply_admin(jsonb)','EXECUTE'),
             has_function_privilege('classroom_text_session','identity_api.trust_current_device(jsonb)','EXECUTE'),
             count(*) FROM pg_constraint WHERE conname LIKE 'text_only_%' AND convalidated
         """).fetchone() == (True, upgrade, True, False, True, 20))
+        if not upgrade and not automatic:
+            # Wait for committed reservations before the final idle check.
+            # Abort a planned downgrade if the provider is in use. Failed
+            # cutovers must close admission; outstanding costs stay reserved.
+            phase = 'cloud-idle'
+            db.execute('LOCK TABLE alpha_cloud.requests IN SHARE MODE')
+            require(db.execute("""SELECT NOT EXISTS (
+                SELECT FROM alpha_cloud.requests WHERE state='active'
+                  AND last_seen > clock_timestamp() - interval '90 seconds'
+            )""").fetchone() == (True,))
+            phase = 'permissions'
 
 
 def switch(path):
@@ -280,12 +404,50 @@ def switch(path):
     phase = 'publish'
     replace(CONF / 'release', read(path / 'release.json'))
     replace(CURRENT, path)
+    if path == NEW:
+        start_cloud()
+    phase = 'restart-http'
     run('systemctl', 'restart', UNIT.name, timeout=85)
     phase = 'readiness'
     health(path)
-    headers = run('curl', '-fsSI', '--max-time', '8', '--resolve', 'class.mumao.cc:443:127.0.0.1',
+    headers = run('curl', '-q', '-fsSI', '--noproxy', '*', '--max-time', '8', '--resolve', 'class.mumao.cc:443:127.0.0.1',
                   'https://class.mumao.cc/').lower()
     require(headers.count(b'permissions-policy:') == 1 and b'microphone=(self)' in headers)
+
+
+def rollback(db, *, automatic):
+    global phase
+    failed = []
+    try:
+        policy(db, False, automatic=automatic)
+    except BaseException:
+        if not automatic:
+            raise  # Transaction aborted before any service or vhost changes.
+        failed.append('permissions')
+    # Keep attempting the other independent restorations even after an error.
+    # Never overwrite the database with the pre-cutover snapshot.
+    for name, action in (('cloud', stop_cloud), ('http', lambda: switch(OLD)),
+                         ('nginx', lambda: change_vhost(OLD_NGINX)), ('timer', stop_timer)):
+        try:
+            action()
+        except BaseException:
+            failed.append(name)
+    if failed:
+        phase = 'rollback-' + '-'.join(failed)
+        raise RuntimeError('rollback incomplete')
+    phase = 'rolled-back'
+
+
+def check_active(before):
+    require(CURRENT.is_symlink() and CURRENT.resolve(strict=True) == before)
+    require(read(CONF / 'release', 0o600) == read(before / 'release.json'))
+    require(read(UNIT, 0o644) == read((LEGACY if before == OLD else OPS) / UNIT.name))
+    require(not run('systemctl', 'show', UNIT.name, '-p', 'DropInPaths', '--value'))
+    require(VHOST.is_symlink() and VHOST.readlink() == (OLD_NGINX if before == OLD else NEW_NGINX))
+    require(read(OLD_NGINX) == read(LEGACY / OLD_NGINX.name))
+    require(b'location ^~ /api/web/v1/alpha-cloud/' in read(NEW_NGINX))
+    if before == OLD:
+        run('nginx', '-t')
 
 
 def main():
@@ -301,12 +463,6 @@ def main():
     require(CURRENT.is_symlink() and CURRENT.resolve(strict=True) == before)
     require(validate(OLD, old_pin) == validate(NEW, new_pin))
     require(b'content="alpha-beta"' in read(NEW / 'site/index.html'))
-    require(read(CONF / 'release', 0o600) == read(before / 'release.json'))
-    require(read(UNIT, 0o644) == read((LEGACY if upgrade else OPS) / UNIT.name))
-    require(not run('systemctl', 'show', UNIT.name, '-p', 'DropInPaths', '--value'))
-    nginx = OPS / 'class.mumao.cc.conf'
-    require(VHOST.is_symlink() and VHOST.readlink() == OLD_NGINX)
-    require(read(OLD_NGINX) == read(nginx))
     original = read(OLD / 'tools/pr12c/text/pg_hba.conf')
     require(read(HBA, 0o600, HBA.parent.stat().st_uid) == RULE + original)
     for name in ['classroom-pg.service', UNIT.name, 'classroom-text.socket', 'nginx.service']:
@@ -338,29 +494,27 @@ def main():
           AND EXISTS (SELECT FROM public.classroom_web_ledger_witness()
                       WHERE generation=0 AND entry_hash=repeat('0',64))
           AND pg_try_advisory_lock(hashtextextended('classroom-text-provision',0))""").fetchone() == (True,))
+        check_active(before)
         if upgrade:
             health(before)
         pin_backup()
         phase = 'credential'
         verify_cache(db)
         if upgrade:
-            install_sweep()
+            install_units()
             policy(db, True)
             try:
+                change_vhost(NEW_NGINX)
                 start_timer()
                 switch(NEW)
             except BaseException:
                 print('upgrade interrupted at ' + phase, flush=True)
-                policy(db, False)
-                switch(OLD)
-                stop_timer()
-                phase = 'rolled-back'
+                rollback(db, automatic=True)
                 raise
         else:
             check_sweep()
-            policy(db, False)
-            switch(OLD)
-            stop_timer()
+            check_cloud()
+            rollback(db, automatic=False)
         print('active=' + CURRENT.resolve(strict=True).name + ' socket=active database=preserved')
 
 

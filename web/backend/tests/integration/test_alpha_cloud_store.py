@@ -1,0 +1,246 @@
+"""Cloud provider admission in the disposable VMware Alpha database, no provider I/O."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import replace
+import pickle
+from secrets import token_urlsafe
+from unittest.mock import patch
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+
+from classroom_web.domain.auth import AuthRejected, BrowserContext
+from classroom_web.entrypoints import alpha_beta
+from classroom_web.entrypoints.alpha_cloud_store import CloudStore
+from classroom_web.entrypoints.runtime_config import ConfigurationError
+from conftest import ROOT
+from test_alpha_beta import (_activate, _admin_login, _client, _config, _isolated, _read, _student,
+                             _write_note)
+from test_alpha_management import _protected_state, _totp
+
+
+def _install(db, database, urls, mode):
+    assert database.name.startswith('pr02a_test_') and urls['gateway'].username.startswith('pr02a_observer_')
+    sql = (ROOT / 'tools/pr12c/alpha/cloud.sql').read_text(encoding='utf-8')
+    sql = sql.replace('classroom_text_gateway', urls['gateway'].username).replace('classroom_text', database.name)
+    db.scalar(sa.text("SELECT set_config('classroom.alpha_cloud',:mode,true)"), {'mode': mode})
+    db.exec_driver_sql(sql, execution_options={'no_parameters': True})
+
+
+def _ctx(client, csrf):
+    return BrowserContext(session=client.cookies.get('__Host-classroom_session'), csrf=csrf, source='192.0.2.8')
+
+
+@contextmanager
+def _site(config, tmp_path):
+    # Share the mounted service's actual per-login connection limits.
+    handles = []
+    constructor = alpha_beta._AlphaAdmin
+
+    def capture(*args, **kwargs):
+        admin = constructor(*args, **kwargs)
+        handles.append(admin)
+        return admin
+
+    with patch.object(alpha_beta, '_AlphaAdmin', capture), _client(alpha_beta.workspace, config, tmp_path) as client:
+        admin, = handles
+        yield client, CloudStore(config, admin.auth, admin.repository)
+
+
+def _state(database, operation):
+    with database.admin.connect() as db:
+        return db.execute(sa.text("""SELECT state,samples,units,risk_microyuan FROM alpha_cloud.requests
+            WHERE operation_id=:op"""), {'op': operation}).one()
+
+
+def test_cloud_restricted_gateway_and_rollback(pg, tmp_path):
+    with _isolated(pg) as (database, beta, urls):
+        config = _config(tmp_path, beta, urls)
+        with database.admin.begin() as db:
+            db.exec_driver_sql(f"""SET LOCAL ROLE "{urls['gateway'].username}" """)
+            for table in ('credentials', 'changes', 'requests'):
+                with pytest.raises(sa.exc.DBAPIError), db.begin_nested():
+                    db.exec_driver_sql(f'SELECT * FROM alpha_cloud.{table}')
+            for sql in ("SELECT alpha_cloud.limits(NULL,NULL,NULL)",
+                        "SELECT billing_api.apply_admin('{}'::jsonb)",
+                        "SELECT identity_api.validate_session('{}'::jsonb)"):
+                with pytest.raises(sa.exc.DBAPIError), db.begin_nested():
+                    db.exec_driver_sql(sql)
+            for action in ('status', 'begin', 'configure', 'advance', 'finish'):
+                result = db.scalar(sa.text("""SELECT alpha_cloud.access(jsonb_build_object(
+                    'action',cast(:action AS text),'op',gen_random_uuid()))"""), dict(action=action))
+                assert 'error' in result
+        with _site(config, tmp_path) as (client, store):
+            csrf = _student(client, beta.accounts[1], initial=True)['csrf_token']
+            with pytest.raises(AuthRejected, match='FORBIDDEN'):
+                store.status(_ctx(client, csrf))
+            with database.admin.begin() as db:
+                _install(db, database, urls, 'rollback')
+                _install(db, database, urls, 'rollback')
+            with pytest.raises(ConfigurationError):
+                CloudStore(config, store._auth, store._gateway)
+            with database.admin.begin() as db:
+                _install(db, database, urls, 'upgrade')
+                db.exec_driver_sql('GRANT USAGE ON SCHEMA alpha_cloud TO PUBLIC')
+            with pytest.raises(ConfigurationError):
+                CloudStore(config, store._auth, store._gateway)
+            with database.admin.begin() as db:
+                db.exec_driver_sql('REVOKE USAGE ON SCHEMA alpha_cloud FROM PUBLIC')
+            CloudStore(config, store._auth, store._gateway)
+
+
+def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
+    with _isolated(pg) as (database, beta, urls):
+        config = _config(tmp_path, beta, urls)
+        admin = dict(beta.accounts[0], password=token_urlsafe(24))
+        with database.admin.begin() as db:
+            db.execute(sa.text("""UPDATE public.users SET security_epoch=security_epoch+1,
+                password_hash=:phc WHERE role='admin'"""), {'phc': beta.crypto.hash(admin['password'])})
+        with _site(config, tmp_path) as (client, store):
+            _, csrf = _activate(client, beta.accounts[1])
+            student = _ctx(client, csrf)
+            room = _write_note(client, csrf)[2].split('/')[-1]
+            owner = _read(client, '/me', csrf).json()['id']
+            client.cookies.clear()
+            csrf = _admin_login(client, database, admin, pending=False)
+            actor = _read(client, '/me', csrf).json()['id']
+            manager = _ctx(client, csrf)
+            before = _protected_state(database)
+            assert store.status(student) == store.status(manager) == {
+                'asr': {'model': 'fun-asr-realtime', 'revision': 0, 'configured': False},
+                'ai': {'model': 'qwen-plus', 'revision': 0, 'configured': False}}
+            with pytest.raises(AuthRejected, match='FORBIDDEN'):
+                store.status(replace(student, csrf=manager.csrf))
+            key = 'sk-._-' + 'a' * 506
+            op = str(uuid4())
+            args = dict(kind='asr', model='fun-asr-realtime-2026-02-28', key=key, revision=0,
+                        password=admin['password'], operation_id=op, mfa_code='000000')
+            with pytest.raises(AuthRejected, match='FORBIDDEN'):
+                store.configure(student, **args)
+            for bad in ('sk-' + 'a'*12, key+'a', 'sk-sp-'+'b'*28, 'Bearer '+key[:24], 'LTAI'+'x'*20,
+                        key[:22]+' ', key[:22]+'\n', key[:22]+'\\', key[:22]+'\0'):
+                with pytest.raises(AuthRejected, match='VALIDATION_FAILED'):
+                    store.configure(manager, **dict(args, key=bad))
+            args['mfa_code'] = _totp(database, admin, actor)
+            with pytest.raises(AuthRejected, match='UNAUTHENTICATED'):
+                store.configure(manager, **dict(args, password='incorrect'))
+            saved = store.configure(manager, **args)
+            assert saved['asr'] == dict(model=args['model'], configured=True, revision=1)
+            assert key not in str(saved)
+            with pytest.raises(AuthRejected, match='UNAUTHENTICATED'):
+                store.configure(manager, **dict(args, revision=1, operation_id=str(uuid4())))
+
+            def configure(**changes):
+                return store.configure(manager, **dict(args, operation_id=str(uuid4()),
+                                                       mfa_code=_totp(database, admin, actor)) | changes)
+
+            with pytest.raises(AuthRejected, match='IDEMPOTENCY_MISMATCH'):
+                configure(revision=1, operation_id=op)
+            with pytest.raises(AuthRejected, match='REVISION_CONFLICT'):
+                configure(revision=0)
+            small = 'sk-'+'z'*13
+            configure(kind='ai', model='qwen-plus', key=small)
+            with database.admin.connect() as db:
+                rows = db.execute(sa.text("SELECT kind,sealed FROM alpha_cloud.credentials")).all()
+                assert len(rows) == 2 and key not in str(rows) and small not in str(rows)
+                assert db.scalar(sa.text('SELECT count(*) FROM alpha_cloud.changes')) == 2
+
+            def begin(kind='asr', user=student, ev=None, **kwargs):
+                params = dict(classroom_id=room, operation_id=ev or str(uuid4()), kind=kind,
+                              revision=1, model=args['model'] if kind == 'asr' else 'qwen-plus')
+                return store.begin(user, **(params | kwargs))
+
+            with pytest.raises(AuthRejected, match='FORBIDDEN'):
+                begin(user=manager)
+            with pytest.raises(AuthRejected, match='REVISION_CONFLICT'):
+                begin(model='fun-asr-realtime')
+
+            def race(_):
+                try:
+                    return begin()
+                except AuthRejected as exc:
+                    assert exc.code == 'TASK_CONFLICT'
+                    return None
+
+            with ThreadPoolExecutor(2) as pool:
+                permit, = [p for p in pool.map(race, range(2)) if p]
+            assert permit.key == key and key not in repr(permit)
+            with pytest.raises(TypeError):
+                pickle.dumps(permit)
+            assert _state(database, permit.id) == ('active', 0, 120, 39600)
+            with pytest.raises(AuthRejected, match='FORBIDDEN'):
+                store.advance(manager, permit, 16000)
+            store.advance(student, permit, 16000)
+            with pytest.raises(AuthRejected, match='TASK_CONFLICT'):
+                store.advance(student, permit, 16000)
+            store.advance(student, permit, 16000*110+1)
+            assert _state(database, permit.id) == ('active', 16000*110+1, 150, 49500)
+            assert store.finish(permit, seconds=110) == 'unknown'
+            assert _state(database, permit.id) == ('unknown', 16000*110+1, 150, 49500)
+            assert permit.key is None
+            with pytest.raises(AuthRejected, match='TASK_CONFLICT'):
+                store.finish(permit, seconds=111)
+            with pytest.raises(AuthRejected, match='IDEMPOTENCY_MISMATCH'):
+                begin(ev=permit.id)
+            success = begin()
+            store.advance(student, success, 16001)
+            assert store.finish(success, seconds=2) == 'settled'
+            assert _state(database, success.id) == ('settled', 16001, 2, 660)
+            stale = begin()
+            with database.admin.begin() as db:
+                db.execute(sa.text("""UPDATE alpha_cloud.requests SET last_seen=clock_timestamp()-interval '2 minutes'
+                    WHERE operation_id=:op"""), {'op': stale.id})
+            with pytest.raises(AuthRejected, match='TASK_CONFLICT'):
+                store.advance(student, stale, 16000)
+            assert _state(database, stale.id) == ('unknown', 0, 120, 39600)
+            previous = begin()
+            with database.admin.begin() as db:
+                db.execute(sa.text("UPDATE alpha_cloud.requests SET day_start=day_start-interval '1 day' "
+                                   "WHERE operation_id=:op"), {'op': previous.id})
+            with pytest.raises(AuthRejected, match='TASK_CONFLICT'):
+                store.advance(student, previous, 16000)
+            assert store.finish(previous) == 'unknown'
+            current = begin()
+            disabled = configure(revision=1, key=None)
+            assert disabled['asr'] == dict(model=args['model'], configured=False, revision=2)
+            with pytest.raises(AuthRejected, match='SERVICE_DISABLED'):
+                store.advance(student, current, 1000)
+            assert store.finish(current) == 'unknown'
+            with database.admin.connect() as db:
+                assert db.scalar(sa.text("SELECT sealed FROM alpha_cloud.credentials WHERE kind='asr'")) is None
+            request = begin('ai')
+            assert request.key == small and _state(database, request.id) == ('active', 0, 1, 5082317)
+            assert store.finish(request, cost_microyuan=9000) == 'settled'
+            assert _state(database, request.id) == ('settled', 0, 1, 9000)
+            configure(kind='ai', model='qwen-flash', key=small, revision=1)
+
+            def ask(**kwargs):
+                return begin('ai', model='qwen-flash', revision=2, **kwargs)
+
+            uncertain = ask()
+            assert store.finish(uncertain) == 'unknown'
+            assert _state(database, uncertain.id) == ('unknown', 0, 1, 1270580)
+            with database.admin.begin() as db:
+                _install(db, database, urls, 'rollback')
+                _install(db, database, urls, 'upgrade')
+            assert _state(database, uncertain.id) == ('unknown', 0, 1, 1270580)
+            with pytest.raises(AuthRejected, match='IDEMPOTENCY_MISMATCH'):
+                ask(ev=uncertain.id)
+            with database.admin.begin() as db:
+                db.execute(sa.text("""INSERT INTO public.quota_periods
+                    (id,owner_id,resource,period_start,period_end,limit_value)
+                    SELECT gen_random_uuid(),:owner,'interactive_month_count',period_start,period_end,2
+                    FROM billing_control.platform_budgets WHERE period_start<=clock_timestamp()
+                      AND period_end>clock_timestamp() ON CONFLICT(owner_id,resource,period_start)
+                      DO UPDATE SET limit_value=2"""), dict(owner=owner))
+            with pytest.raises(AuthRejected, match='QUOTA_EXCEEDED'):
+                ask()
+            with database.admin.begin() as db:
+                db.execute(sa.text("""UPDATE public.quota_periods SET limit_value=20 WHERE owner_id=:owner
+                    AND resource='interactive_month_count'"""), dict(owner=owner))
+                db.execute(sa.text("""UPDATE alpha_cloud.requests SET risk_microyuan=104000000
+                    WHERE operation_id=:op"""), dict(op=uncertain.id))
+            with pytest.raises(AuthRejected, match='BUDGET_EXCEEDED'):
+                ask()
+            assert _protected_state(database) == before

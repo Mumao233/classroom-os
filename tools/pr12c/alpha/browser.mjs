@@ -77,8 +77,13 @@ export async function exercise({ browser, origin, accounts, output }) {
       await context.route('**/*', route => {
         const req = route.request();
         const url = new URL(req.url());
+        // The fixture may store a synthetic credential, never open a provider stream or ask a model.
+        const unexpectedCloud = url.pathname.startsWith(api + '/alpha-cloud/') &&
+          !(!url.search && ((req.method() === 'GET' && url.pathname === api + '/alpha-cloud/status')
+            || (req.method() === 'POST' && url.pathname === api + '/alpha-cloud/configuration'
+              && ['admin-api-save', 'admin-api-disable'].includes(report.stage))));
         if (url.origin !== origin || /\/(media|capture|asr-streams|generation-plans|ws-tickets)(\/|$)/.test(url.pathname)
-            || (req.method() !== 'GET' && !url.pathname.startsWith(api + '/'))) {
+            || unexpectedCloud || (req.method() !== 'GET' && !url.pathname.startsWith(api + '/'))) {
           report.errors.push('unexpected request');
           return route.abort();
         }
@@ -213,6 +218,19 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(button('开始录音'));
     check(await button('开始录音').evaluate(node => node.getBoundingClientRect().top < 450));
     await snap('classroom');
+    done();
+    step('student-api-unconfigured');
+    const cloudCalls = () => report.calls.filter(([, path]) => path.startsWith('/alpha-cloud/'));
+    check(cloudCalls().length === 0);
+    await button('录音并实时转写').click();
+    await visible(page.getByText(/实时转写尚未配置/));
+    await field('提问内容').fill('模拟问题，仅核对配置');
+    await button('核对发送内容').click();
+    await visible(page.getByText(/AI 问答尚未配置/));
+    await field('提问内容').fill('');
+    check(cloudCalls().length === 2 && cloudCalls().every(([method, path, status]) =>
+      method === 'GET' && path === '/alpha-cloud/status' && status === 200));
+    check(await page.evaluate(() => window.captureStats.length === 0));
     done();
     step('recorder-cancel');
     try {
@@ -494,6 +512,11 @@ export async function exercise({ browser, origin, accounts, output }) {
     step('student-admin-denied');
     await go('/admin/users');
     await visible(page.getByTestId('admin-denied'));
+    const readsBeforeDenial = cloudCalls().length;
+    await go('/admin/api');
+    await visible(page.getByTestId('admin-denied'));
+    check(!await page.locator('#cloud-secret').count() && !await button('配置实时转写密钥').count());
+    check(cloudCalls().length === readsBeforeDenial);
     check(!report.calls.some(([, path]) => path.startsWith('/admin/')));
     done();
     let adminPassword;
@@ -628,6 +651,77 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(target);
     check((await readQuota()).limit === adjusted.limit);
     check(adminWrites().length === 3);
+    done();
+    step('admin-api-read');
+    await page.getByRole('link', { name: 'API 设置', exact: true }).click();
+    await page.waitForURL('**/admin/api');
+    const transcription = page.getByRole('region', { name: '实时转写', exact: true });
+    const questions = page.getByRole('region', { name: 'AI 问答', exact: true });
+    await visible(transcription.getByText('未配置', { exact: true }));
+    await visible(questions.getByText('未配置', { exact: true }));
+    await visible(transcription.getByText('wss://dashscope.aliyuncs.com/api-ws/v1/inference', { exact: true }));
+    await visible(questions.getByText('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', { exact: true }));
+    await button('配置AI 问答密钥').click();
+    check((await field('模型').locator('option').allTextContents()).join() === 'qwen-plus,qwen-flash');
+    await button('取消').click();
+    check(writes('/alpha-cloud/configuration') === 0);
+    done();
+
+    step('admin-api-save');
+    const model = 'fun-asr-realtime-2026-02-28';
+    const synthetic = 'sk-vm._-' + randomBytes(32).toString('hex');
+    const operations = new Set();
+    const submitCloud = async (disable, revision) => {
+      await field('管理员当前密码').fill(adminPassword);
+      await delay(30_500 - Date.now() % 30_000);
+      const code = totp(admin.totp);
+      await field('验证器中的 6 位验证码').fill(code);
+      const [receipt] = await Promise.all([
+        posted('/alpha-cloud/configuration'),
+        button(disable ? '确认禁用实时转写' : '验证并保存').click(),
+      ]);
+      const request = receipt.request();
+      const op = await request.headerValue('Idempotency-Key');
+      check(receipt.status() === 200 && /^[a-f0-9-]{36}$/.test(op) && !operations.has(op));
+      operations.add(op);
+      check(!!await request.headerValue('X-CSRF-Token'));
+      const data = request.postDataJSON();
+      check(data.kind === 'asr' && data.model === model && data.revision === revision
+        && data.key === (disable ? null : synthetic) && data.password === adminPassword && data.mfa_code === code);
+      const saved = await receipt.json();
+      check(Object.keys(saved).sort().join() === 'ai,asr');
+      for (const item of [saved.ai, saved.asr]) check(Object.keys(item).sort().join() === 'configured,model,revision');
+      check(saved.asr.configured === !disable && saved.asr.revision === revision + 1 && saved.asr.model === model
+        && !saved.ai.configured && saved.ai.revision === 0 && saved.ai.model === 'qwen-plus');
+      await visible(transcription.getByText(disable ? '已禁用' : '已配置', { exact: true }));
+      check(!await page.locator('#cloud-secret').count() && !((await page.content()).includes(synthetic)));
+      await go('/admin/api');
+      await visible(transcription.getByText('版本 ' + (revision + 1), { exact: true }));
+      await visible(transcription.getByText(disable ? '已禁用' : '已配置', { exact: true }));
+    };
+    await button('配置实时转写密钥').click();
+    check((await field('模型').locator('option').allTextContents()).join() === 'fun-asr-realtime,' + model);
+    await field('模型').selectOption(model);
+    const secret = field('新的 API Key');
+    check(await secret.evaluate(input => input.type === 'password' && input.autocomplete === 'off'
+      && input.form === null && input.value === ''));
+    await secret.fill(synthetic);
+    await button('验证并保存').click();
+    await visible(page.getByText(/请填写当前密码和验证器/));
+    check(writes('/alpha-cloud/configuration') === 0);
+    await submitCloud(false, 0);
+    done();
+    step('admin-api-disable');
+    await button('替换实时转写密钥').click();
+    check(await secret.inputValue() === '' && await field('管理员当前密码').inputValue() === '');
+    await button('取消').click();
+    await button('禁用实时转写').click();
+    await button('取消').click();
+    check(writes('/alpha-cloud/configuration') === 1);
+    await button('禁用实时转写').click();
+    check(!await secret.count());
+    await submitCloud(true, 1);
+    check(writes('/alpha-cloud/configuration') === 2);
     adminPassword = undefined;
     done();
     check(report.errors.length === 0);

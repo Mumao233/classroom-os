@@ -1,0 +1,631 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Classroom OS Web Alpha 内测云端字幕与问答",
+    "version": "1.0.0",
+    "description": "alpha-cloud-v1 为独立内测扩展，主契约 0.7.0 保持不变。仅在已认证同源标签页使用。所有响应禁止缓存。"
+  },
+  "security": [
+    {
+      "Session": [],
+      "TabCSRF": []
+    }
+  ],
+  "paths": {
+    "/api/web/v1/alpha-cloud/status": {
+      "get": {
+        "operationId": "getAlphaCloudStatus",
+        "summary": "查看服务配置状态，不返回密钥",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Status" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        }
+      }
+    },
+    "/api/web/v1/alpha-cloud/configuration": {
+      "post": {
+        "operationId": "configureAlphaCloud",
+        "summary": "管理员复核密码和动态验证码后配置或禁用一项服务",
+        "parameters": [
+          { "$ref": "#/components/parameters/Origin" },
+          { "$ref": "#/components/parameters/FetchSite" },
+          { "$ref": "#/components/parameters/Operation" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Configuration" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Status" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        }
+      }
+    },
+    "/api/web/v1/alpha-cloud/open": {
+      "post": {
+        "operationId": "openAlphaCloudStream",
+        "summary": "登记一条经本人确认的实时字幕流",
+        "parameters": [
+          { "$ref": "#/components/parameters/Origin" },
+          { "$ref": "#/components/parameters/FetchSite" },
+          { "$ref": "#/components/parameters/Operation" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Open" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Opened" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        }
+      }
+    },
+    "/api/web/v1/alpha-cloud/streams/{stream_id}/frames/{sequence}": {
+      "post": {
+        "operationId": "appendAlphaCloudFrame",
+        "summary": "按序提交一帧音频，不可重发",
+        "parameters": [
+          { "$ref": "#/components/parameters/Origin" },
+          { "$ref": "#/components/parameters/FetchSite" },
+          { "$ref": "#/components/parameters/Operation" },
+          { "$ref": "#/components/parameters/Stream" },
+          { "$ref": "#/components/parameters/Sequence" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "minLength": 2,
+                "maxLength": 32000,
+                "x-byte-multiple": 2,
+                "description": "单声道 16 kHz signed PCM16LE 原始字节。长度为偶数，2 至 32000 字节。无容器头和 Base64。"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Delta" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        }
+      }
+    },
+    "/api/web/v1/alpha-cloud/streams/{stream_id}/finish": {
+      "post": {
+        "operationId": "finishAlphaCloudStream",
+        "summary": "结束送音并等待剩余字幕",
+        "parameters": [
+          { "$ref": "#/components/parameters/Origin" },
+          { "$ref": "#/components/parameters/FetchSite" },
+          { "$ref": "#/components/parameters/Operation" },
+          { "$ref": "#/components/parameters/Stream" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Empty" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Delta" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        }
+      }
+    },
+    "/api/web/v1/alpha-cloud/streams/{stream_id}/abort": {
+      "post": {
+        "operationId": "abortAlphaCloudStream",
+        "summary": "停止并丢弃在途字幕",
+        "parameters": [
+          { "$ref": "#/components/parameters/Origin" },
+          { "$ref": "#/components/parameters/FetchSite" },
+          { "$ref": "#/components/parameters/Operation" },
+          { "$ref": "#/components/parameters/Stream" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Empty" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Aborted" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        }
+      }
+    },
+    "/api/web/v1/alpha-cloud/ask": {
+      "post": {
+        "operationId": "askAlphaCloud",
+        "summary": "逐次确认后提交问题和所选文字",
+        "parameters": [
+          { "$ref": "#/components/parameters/Origin" },
+          { "$ref": "#/components/parameters/FetchSite" },
+          { "$ref": "#/components/parameters/Operation" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Ask" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Answer" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "Session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-classroom_session"
+      },
+      "TabCSRF": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-CSRF-Token"
+      }
+    },
+    "parameters": {
+      "Origin": {
+        "name": "Origin",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uri"
+        },
+        "description": "当前站点的精确 HTTPS Origin。"
+      },
+      "FetchSite": {
+        "name": "Sec-Fetch-Site",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "enum": [
+            "same-origin"
+          ]
+        }
+      },
+      "Operation": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "description": "本次提交的唯一 UUID。不能据此重发帧或重复扣费。"
+      },
+      "Stream": {
+        "name": "stream_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "Sequence": {
+        "name": "sequence",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740990
+        },
+        "description": "每条流从 0 连续递增，每次只提交一帧。"
+      }
+    },
+    "responses": {
+      "Failure": {
+        "description": "沿用现有 failure() 信封。收到不确定结果不得自动重发，即使 retryable 为 true。",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Failure" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "ASRModel": {
+        "type": "string",
+        "enum": [
+          "fun-asr-realtime",
+          "fun-asr-realtime-2026-02-28"
+        ]
+      },
+      "AIModel": {
+        "type": "string",
+        "enum": [
+          "qwen-plus",
+          "qwen-flash"
+        ]
+      },
+      "Status": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "asr",
+          "ai"
+        ],
+        "properties": {
+          "asr": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "configured",
+              "model",
+              "revision"
+            ],
+            "properties": {
+              "configured": { "type": "boolean" },
+              "model": { "$ref": "#/components/schemas/ASRModel" },
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740990
+              }
+            }
+          },
+          "ai": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "configured",
+              "model",
+              "revision"
+            ],
+            "properties": {
+              "configured": { "type": "boolean" },
+              "model": { "$ref": "#/components/schemas/AIModel" },
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740990
+              }
+            }
+          }
+        }
+      },
+      "Configuration": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "model",
+          "revision",
+          "key",
+          "password",
+          "mfa_code"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "asr",
+              "ai"
+            ]
+          },
+          "model": { "type": "string" },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740990
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 16,
+            "maxLength": 512,
+            "pattern": "^sk-(?!sp-)[a-zA-Z0-9._-]{13,509}$",
+            "writeOnly": true,
+            "description": "管理员输入北京区通用 API Key。明确传 null 禁用该项。禁止省略、截断或去除空白。"
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "minLength": 1,
+            "maxLength": 1024,
+            "writeOnly": true
+          },
+          "mfa_code": {
+            "type": "string",
+            "pattern": "^[0-9]{6}$",
+            "writeOnly": true
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "asr"
+              },
+              "model": { "$ref": "#/components/schemas/ASRModel" }
+            }
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "ai"
+              },
+              "model": { "$ref": "#/components/schemas/AIModel" }
+            }
+          }
+        ]
+      },
+      "Open": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "class_session_id",
+          "confirmed",
+          "consent",
+          "revision",
+          "model"
+        ],
+        "properties": {
+          "class_session_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "confirmed": {
+            "const": true
+          },
+          "consent": {
+            "const": "alpha-cloud-v1"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740990
+          },
+          "model": { "$ref": "#/components/schemas/ASRModel" }
+        }
+      },
+      "Opened": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stream_id"
+        ],
+        "properties": {
+          "stream_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "Empty": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {}
+      },
+      "Delta": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "partial",
+          "finals"
+        ],
+        "properties": {
+          "partial": {
+            "type": "string",
+            "maxLength": 8192,
+            "description": "未定稿预览，每次替换。"
+          },
+          "finals": {
+            "type": "array",
+            "maxItems": 128,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 8192
+            },
+            "description": "当前回执新确认的句子，按顺序追加一次。"
+          }
+        }
+      },
+      "Aborted": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "accepted"
+        ],
+        "properties": {
+          "accepted": {
+            "const": true
+          }
+        }
+      },
+      "Ask": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "class_session_id",
+          "confirmed",
+          "consent",
+          "revision",
+          "model",
+          "question",
+          "context"
+        ],
+        "properties": {
+          "class_session_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "confirmed": {
+            "const": true
+          },
+          "consent": {
+            "const": "alpha-cloud-v1"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740990
+          },
+          "model": { "$ref": "#/components/schemas/AIModel" },
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "\\S"
+          },
+          "context": {
+            "type": "string",
+            "maxLength": 4000
+          }
+        }
+      },
+      "Answer": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "answer"
+        ],
+        "properties": {
+          "answer": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384
+          }
+        }
+      },
+      "Failure": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "message",
+              "request_id",
+              "retryable",
+              "retry_after_seconds",
+              "current_revision",
+              "conflict_id",
+              "task_id"
+            ],
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "request_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "retryable": { "type": "boolean" },
+              "retry_after_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "current_revision": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "conflict_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              },
+              "task_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

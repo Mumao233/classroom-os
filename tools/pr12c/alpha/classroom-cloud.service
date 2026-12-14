@@ -1,0 +1,49 @@
+[Unit]
+Description=Classroom Web Alpha isolated Beijing provider
+Requires=classroom-cloud.socket
+After=classroom-cloud.socket network.target nss-lookup.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=classroom-cloud
+Group=classroom-cloud
+WorkingDirectory=/opt/classroom-text/current
+ExecStart=/opt/classroom-text/venv/bin/python -I -B /opt/classroom-text/current/tools/pr12c/alpha/provider.py
+UMask=0077
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy SSLKEYLOGFILE DASHSCOPE_API_KEY OPENAI_API_KEY
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SocketBindDeny=any
+# Preserve DNS (including the systemd-resolved stub) and provider TLS.
+# No loopback PostgreSQL, instance metadata or application credential paths.
+IPAddressDeny=127.0.0.1/32 ::1/128 100.100.100.200/32 169.254.169.254/32
+InaccessiblePaths=-/run/classroom-text -/run/classroom-pg -/run/credentials -/etc/classroom-text -/var/lib/classroom-text -/var/lib/classroom-pg -/var/lib/classroom-issue -/var/lib/classroom-backup
+InaccessiblePaths=-/etc/letsencrypt -/etc/nginx -/var/www -/opt/personal-web
+CPUQuota=40%
+MemoryHigh=96M
+MemoryMax=144M
+MemorySwapMax=0
+TasksMax=16
+LimitNOFILE=128
+LimitCORE=0
+CoredumpFilter=0x0
+StandardOutput=null
+StandardError=null
+TimeoutStopSec=10s
+Restart=no

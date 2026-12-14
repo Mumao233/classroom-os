@@ -1,0 +1,135 @@
+import { ApiClientError } from './client';
+
+export type CloudModel = { configured: boolean; model: string; revision: number };
+export type CaptionBatch = { partial: string; finals: string[] };
+export type CloudOffer = { classId: string; config: CloudModel; confirmed: true };
+export const cloudModels = {
+  asr: ['fun-asr-realtime', 'fun-asr-realtime-2026-02-28'],
+  ai: ['qwen-plus', 'qwen-flash'],
+};
+export type CloudKind = keyof typeof cloudModels;
+export type CloudStatus = Record<CloudKind, CloudModel>;
+export type CloudChange = {
+  kind: CloudKind; model: string; revision: number;
+  key: string | null; password: string; mfa_code: string;
+};
+export const validCloudKey = (value: string) => /^sk-(?!sp-)[a-zA-Z0-9._-]{13,509}$/.test(value);
+type PCM = Uint8Array<ArrayBuffer>;
+const prefix = '/api/web/v1/alpha-cloud';
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const invalid = (): never => { throw new ApiClientError('invalid_response'); };
+
+function validSelection(kind: CloudKind, model: string, revision: number) {
+  return (kind === 'asr' || kind === 'ai') && cloudModels[kind].includes(model)
+    && Number.isSafeInteger(revision) && revision >= 0 && revision < Number.MAX_SAFE_INTEGER;
+}
+function model(kind: CloudKind, value: CloudModel): CloudModel {
+  if (typeof value?.configured !== 'boolean' || !validSelection(kind, value.model, value.revision)) invalid();
+  return { configured: value.configured, model: value.model, revision: value.revision };
+}
+function status(value: CloudStatus): CloudStatus {
+  return { asr: model('asr', value?.asr), ai: model('ai', value?.ai) };
+}
+function offer(kind: CloudKind, { classId, config, confirmed }: CloudOffer) {
+  if (confirmed !== true || !uuid.test(classId) || !model(kind, config).configured) invalid();
+  return { class_session_id: classId, confirmed: true, model: config.model, revision: config.revision, consent: 'alpha-cloud-v1' };
+}
+function batch(value: CaptionBatch): CaptionBatch {
+  if (typeof value?.partial !== 'string' || !Array.isArray(value.finals)
+    || value.finals.some(line => typeof line !== 'string')) invalid();
+  return { partial: value.partial, finals: value.finals };
+}
+function stream(id: string) {
+  if (!uuid.test(id)) invalid();
+  return '/streams/' + id;
+}
+
+/** Session-scoped requests. Every send is one attempt, including after a missing response. */
+export function createAlphaCloudClient(token: () => string | null, transport: typeof fetch = fetch) {
+  async function request<T>(path: string, body: object | undefined, timeout: number, signal?: AbortSignal): Promise<T> {
+    const csrf = token();
+    if (!csrf || signal?.aborted) throw new ApiClientError('stale');
+    const stop = new AbortController();
+    const abort = () => stop.abort();
+    const timer = setTimeout(abort, timeout);
+    signal?.addEventListener('abort', abort, { once: true });
+    const assertSession = () => {
+      if (signal?.aborted || csrf !== token()) throw new ApiClientError('stale');
+      if (stop.signal.aborted) throw new ApiClientError('network');
+    };
+    try {
+      const binary = body instanceof Uint8Array;
+      const headers: Record<string, string> = { 'X-CSRF-Token': csrf };
+      if (body) {
+        headers['Idempotency-Key'] = crypto.randomUUID();
+        headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json';
+      }
+      const response = await transport.call(globalThis, prefix + path, {
+        credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: stop.signal,
+        method: body ? 'POST' : 'GET', headers,
+        body: binary ? body as PCM : body ? JSON.stringify(body) : undefined,
+      });
+      assertSession();
+      if (!response.ok) throw new ApiClientError('http', response.status);
+      const result = await response.json();
+      assertSession();
+      return result;
+    } catch (error) {
+      assertSession();
+      if (error instanceof ApiClientError) throw error;
+      throw new ApiClientError('network');
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    }
+  }
+  return {
+    async status(signal: AbortSignal) {
+      return status(await request<CloudStatus>('/status', undefined, 10_000, signal));
+    },
+    async configure({ kind, model, revision, key, password, mfa_code }: CloudChange, signal: AbortSignal) {
+      if (!validSelection(kind, model, revision) || (key !== null && (typeof key !== 'string' || !validCloudKey(key)))
+        || typeof password !== 'string' || !password || [...password].length > 1024
+        || typeof mfa_code !== 'string' || !/^[0-9]{6}$/.test(mfa_code)) invalid();
+      const updated = status(await request<CloudStatus>('/configuration', {
+        kind, model, revision, key, password, mfa_code,
+      }, 15_000, signal));
+      const saved = updated[kind];
+      if (saved.revision !== revision + 1 || saved.model !== model || saved.configured !== (key !== null)) invalid();
+      return updated;
+    },
+    async open(input: CloudOffer, signal: AbortSignal) {
+      const result = await request<{ stream_id: string }>('/open', offer('asr', input), 10_000, signal);
+      if (typeof result?.stream_id !== 'string' || !uuid.test(result.stream_id)) invalid();
+      return result.stream_id;
+    },
+    async frame(id: string, sequence: number, bytes: PCM, signal: AbortSignal) {
+      if (!Number.isSafeInteger(sequence) || sequence < 0 || !bytes.length || bytes.length % 2 || bytes.length > 32000) invalid();
+      return batch(await request<CaptionBatch>(stream(id) + '/frames/' + sequence, bytes, 12_000, signal));
+    },
+    async finish(id: string, signal: AbortSignal) {
+      return batch(await request<CaptionBatch>(stream(id) + '/finish', {}, 15_000, signal));
+    },
+    async abort(id: string) {
+      const result = await request<{ accepted: boolean }>(stream(id) + '/abort', {}, 7_000);
+      if (result?.accepted !== true) invalid();
+    },
+    async ask(input: CloudOffer, question: string, context: string, signal: AbortSignal) {
+      if (!question.trim() || question.length > 512 || context.length > 4000) invalid();
+      const result = await request<{ answer: string }>('/ask', { ...offer('ai', input), question, context }, 32_000, signal);
+      if (typeof result?.answer !== 'string' || !result.answer.trim()) invalid();
+      return result.answer;
+    },
+  };
+}
+export type AlphaCloudClient = ReturnType<typeof createAlphaCloudClient>;
+
+export function cloudError(error: unknown) {
+  switch (error instanceof ApiClientError ? error.status : undefined) {
+    case 401: case 403: return '当前登录或授权已失效，请先核对账号。';
+    case 409: return '服务忙或模型配置已变化，请稍后重新核对。';
+    case 429: return '已达可用额度或请求次数上限。';
+    case 502: case 503: return '云端服务暂不可用，请稍后查看或联系管理员。';
+    default: return '未收到有效结果，调用可能已计费，不会自动重试。';
+  }
+}

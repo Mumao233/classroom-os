@@ -1,0 +1,146 @@
+"""PR-12c invitation-only HTTP assembly. Only the private provider RPC is mocked."""
+from inspect import signature
+from secrets import token_urlsafe
+from unittest.mock import AsyncMock, patch
+from uuid import UUID, uuid4
+
+from httpx import Cookies
+import sqlalchemy as sa
+
+from classroom_web.entrypoints import alpha_beta
+from classroom_web.entrypoints.alpha_provider import ProviderClient, ProviderError
+from classroom_web.entrypoints.http import PREFIX
+from test_alpha_beta import (_activate, _admin_login, _client, _config, _isolated, _post,
+                             _read, _student, _write_note, ORIGIN)
+from test_alpha_cloud_store import _state
+from test_alpha_management import _totp
+
+
+ROOT = '/alpha-cloud'
+
+
+def _arguments(mock, method):
+    call = getattr(mock, method).await_args
+    return signature(getattr(ProviderClient, method)).bind(mock, *call.args, **call.kwargs).arguments
+
+
+def _switch(client, cookies):
+    client.cookies.clear()
+    client.cookies.update(cookies)
+
+
+def test_cloud_invited_http(pg, tmp_path):
+    provider = AsyncMock(spec=ProviderClient)
+    provider.start.return_value = provider.abort.return_value = None
+    provider.ask.return_value = dict(answer='复利计息。', input_tokens=167, output_tokens=9)
+    provider.push.return_value = dict(partial='复利', finals=[])
+    provider.finish.return_value = dict(partial='', finals=['复利计息。'], duration_seconds=1)
+    with _isolated(pg) as (database, beta, urls):
+        config = _config(tmp_path, beta, urls)
+        admin = dict(beta.accounts[0], password=token_urlsafe(24))
+        with database.admin.begin() as db:
+            db.execute(sa.text("""UPDATE public.users SET security_epoch=security_epoch+1,
+                password_hash=:phc WHERE role='admin'"""), dict(phc=beta.crypto.hash(admin['password'])))
+        with patch('classroom_web.entrypoints.alpha_cloud_http.ProviderClient', return_value=provider), \
+                _client(alpha_beta.workspace, config, tmp_path) as client:
+            status = ROOT + '/status'
+            assert _read(client, status, 'missing').status_code in (401, 403)
+            student, csrf = _activate(client, beta.accounts[1])
+            room = _write_note(client, csrf)[2].split('/')[-1]
+            first = Cookies(client.cookies)
+            assert client.get(PREFIX + status).status_code == 403
+            empty = _read(client, status, csrf)
+            assert empty.status_code == 200 and 'no-store' in empty.headers['cache-control']
+            assert all(value['configured'] is False for value in empty.json().values())
+            common = dict(class_session_id=room, confirmed=True, consent='alpha-cloud-v1')
+            ask = dict(common, question='如何计息？', context='仅本次选中的句子', model='qwen-plus', revision=1)
+            live = dict(common, model='fun-asr-realtime', revision=1)
+            for path, data in (('/ask', ask), ('/open', live)):
+                assert _post(client, ROOT + path, csrf, dict(data, revision=0)).status_code == 503
+            client.cookies.clear()
+            second_token = _student(client, student, initial=False)['csrf_token']
+            second = Cookies(client.cookies)
+            client.cookies.clear()
+            admin_token = _admin_login(client, database, admin, pending=False)
+            actor = _read(client, '/me', admin_token).json()['id']
+            secret = 'sk-test._-' + token_urlsafe(24)
+            for kind, model in (('ai', ask['model']), ('asr', live['model'])):
+                change = dict(kind=kind, model=model, revision=0, password=admin['password'],
+                              key=secret, mfa_code=_totp(database, admin, actor))
+                saved = _post(client, ROOT + '/configuration', admin_token, change)
+                assert saved.status_code == 200 and 'no-store' in saved.headers['cache-control']
+                assert saved.json()[kind] == dict(model=model, revision=1, configured=True)
+                assert secret not in saved.text and admin['password'] not in saved.text
+            # An administrator cannot spend against a student's classroom.
+            for path, data in (('/ask', ask), ('/open', live)):
+                assert _post(client, ROOT + path, admin_token, data).status_code in (403, 404)
+            _switch(client, first)
+            assert _post(client, ROOT + '/configuration', csrf, change).status_code == 403
+            current = _read(client, status, csrf)
+            assert current.json() == saved.json() and secret not in current.text
+            assert _post(client, ROOT + '/ask', second_token, ask).status_code == 403
+            assert _post(client, ROOT + '/ask', csrf, ask, Origin='https://other.example.org').status_code == 403
+            for path, data in (('/ask', ask), ('/open', live)):
+                for bad in (dict(confirmed=False), dict(consent='obsolete')):
+                    assert _post(client, ROOT + path, csrf, data | bad).status_code in (403, 422)
+                assert _post(client, ROOT + path, csrf, dict(data, revision=0)).status_code == 409
+            for bad in (dict(question='问'*513), dict(context='文'*4001)):
+                assert _post(client, ROOT + '/ask', csrf, ask | bad).status_code == 422
+            assert not provider.mock_calls
+
+            def submit(path, body, op):
+                return _post(client, ROOT + path, csrf, body, **{'Idempotency-Key': op})
+
+            question_id = str(uuid4())
+            response = submit('/ask', ask, question_id)
+            assert response.status_code == 200 and response.json() == {'answer': '复利计息。'}
+            args = _arguments(provider, 'ask')
+            assert args['key'] == secret and args['model'] == ask['model']
+            assert args['question'] == ask['question'] and args['context'] == ask['context']
+            assert _state(database, question_id) == ('settled', 0, 1, 152)
+            assert submit('/ask', ask, question_id).status_code == 409
+            provider.ask.assert_awaited_once()
+            provider.ask.side_effect = ProviderError()
+            lost = str(uuid4())
+            failure = submit('/ask', ask, lost)
+            assert failure.status_code in (502, 503) and 'error' in failure.json()
+            assert secret not in failure.text and ask['context'] not in failure.text
+            assert _state(database, lost) == ('unknown', 0, 1, 5082317)
+            assert submit('/ask', ask, lost).status_code == 409 and provider.ask.await_count == 2
+
+            def open_stream(op):
+                response = submit('/open', live, op)
+                assert response.status_code == 200
+                return ROOT + '/streams/' + str(UUID(response.json()['stream_id']))
+
+            def frame(stream, number, token=csrf):
+                return client.post(PREFIX + stream + '/frames/' + str(number), content=pcm,
+                                   headers={'Content-Type': 'application/octet-stream', 'Origin': ORIGIN,
+                                            'Sec-Fetch-Site': 'same-origin', 'Idempotency-Key': str(uuid4()),
+                                            'X-CSRF-Token': token})
+
+            pcm = b'\x01\x00' * 8000
+            recording = str(uuid4())
+            stream = open_stream(recording)
+            _switch(client, second)
+            assert frame(stream, 0, second_token).status_code in (403, 404, 409)
+            provider.push.assert_not_awaited()
+            _switch(client, first)
+            for number in (0, 1):
+                reply = frame(stream, number)
+                assert reply.status_code == 200 and reply.json() == dict(partial='复利', finals=[])
+            assert _arguments(provider, 'start')['key'] == secret
+            assert _arguments(provider, 'push')['pcm'] == pcm
+            end = _post(client, stream + '/finish', csrf, {})
+            assert end.status_code == 200 and end.json() == dict(partial='', finals=['复利计息。'])
+            assert _state(database, recording) == ('settled', 16000, 1, 330)
+            assert submit('/open', live, recording).status_code == 409
+            assert _post(client, stream + '/finish', csrf, {}).status_code in (404, 409)
+            provider.finish.assert_awaited_once()
+
+            stream = open_stream(str(uuid4()))
+            assert frame(stream, 0).status_code == 200
+            assert frame(stream, 0).status_code in (404, 409)
+            assert frame(stream, 2).status_code in (404, 409)
+            assert provider.push.await_count == 3
+            assert _post(client, stream + '/abort', csrf, {}).status_code in (200, 404, 409)

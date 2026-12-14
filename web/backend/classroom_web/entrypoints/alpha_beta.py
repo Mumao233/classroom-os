@@ -1,8 +1,8 @@
 """PR-12c invitation-only Web Alpha on the existing isolated beta database.
 
 Business reads and edits use the same owners, sessions, receipts and admission
-as the previous release. Administrative writes are limited to student status
-and current-period individual quota additions. No provider is mounted here.
+as the previous release. Provider credentials require administrator reauthentication.
+The private bridge accepts only consent-bound, metered calls.
 """
 from pathlib import Path
 from uuid import UUID
@@ -18,6 +18,7 @@ from ..application.sync_browser import SyncBrowser
 from ..domain.auth import AuthRejected
 from ..domain.identity import AuthorizationDenied
 from ..infrastructure.billing_control import PgBillingAdminRepository
+from .alpha_cloud_http import mount_cloud
 from .alpha_cache import cache_service, check_scope
 from .http import PREFIX, create_app
 from .owner_http import guard_parameters
@@ -188,7 +189,7 @@ def workspace(config, state, stack):
     stack.callback(gateway.dispose)
     guard_parameters(gateway.engine)
     # Enable existing *readers* for authorized questions and source revisions.
-    # No generation, retry, provider or worker is mounted.
+    # The consent-bound single-turn API is separate from durable generation jobs.
     qa = QaBrowser(auth=auth, database=db, config={'enabled': True}, deletion=admission)
     app = create_app(
         auth=auth, contract=config.contract, origin=config.origin, deletion=admission, catalog=catalog,
@@ -198,6 +199,7 @@ def workspace(config, state, stack):
         operations=OperationsService(auth=auth, database=db), classroom=True,
         sync=SyncBrowser(auth=auth, database=db, enabled=True), stream_drafts=True)
     _select_routes(app, _ROUTES)
+    mount_cloud(app, config, auth, gateway)
     app.mount('/', FrontendFiles(config.frontend, config.build))
     app.add_middleware(SameOriginHeaders, origin=config.origin, microphone=True)
     return TextProxy(app)

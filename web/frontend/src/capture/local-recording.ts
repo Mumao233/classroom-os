@@ -2,6 +2,7 @@ import type { LiveClassroom } from '../app/live-classroom';
 import { createMicrophoneSource } from './microphone-source';
 import { wavHeader } from './recovery';
 import type { CaptureSource } from './session';
+import { createCaptionStream, type CaptionStatus, type CloudStart } from './alpha-stream';
 
 const BYTES_PER_SECOND = 32_000;
 const LIMIT = BYTES_PER_SECOND * 60 * 120;
@@ -11,8 +12,12 @@ const FULL = '已达到本页暂存上限，录音已停止。请下载并核对
 const INTERRUPTED = '录音中断，之后的声音未录入。请检查已录片段。';
 const FAILED = '未能开启麦克风，请检查浏览器授权和输入设备。';
 type Phase = 'idle' | 'permission' | 'recording' | 'finishing' | 'paused' | 'stopped';
-type View = { classId: string | null; phase: Phase; bytes: number; url: string | null; message: string };
-const empty = (): View => ({ classId: null, phase: 'idle', bytes: 0, url: null, message: '' });
+type View = {
+  classId: string | null; phase: Phase; bytes: number; url: string | null; message: string;
+  captions: string[]; partial: string; cloud: CaptionStatus | null; cloudError: string;
+};
+const empty = (): View => ({ classId: null, phase: 'idle', bytes: 0, url: null, message: '',
+  captions: [], partial: '', cloud: null, cloudError: '' });
 type Input = {
   controller: AbortController;
   handle?: Awaited<ReturnType<CaptureSource>>;
@@ -21,11 +26,13 @@ type Input = {
   full: boolean;
 };
 
-/** One volatile recording per signed-in workspace. There is no transport, automatic download or local database. */
+/** One volatile WAV per workspace. Only a new, explicit cloud grant can forward new microphone frames. */
 export function createLocalRecorder() {
   let owns = () => false;
   let view = empty();
   let input: Input | undefined;
+  let stream: ReturnType<typeof createCaptionStream> | undefined;
+  let characters = 0;
   let revision = 0;
   const parts: Blob[] = [];
   const listeners = new Set<() => void>();
@@ -37,6 +44,10 @@ export function createLocalRecorder() {
   const clear = () => {
     const old = input;
     input = undefined;
+    const prior = stream;
+    stream = undefined;
+    prior?.abort();
+    characters = 0;
     clearInterval(old?.timer);
     old?.controller.abort();
     if (view.url) URL.revokeObjectURL(view.url);
@@ -58,6 +69,7 @@ export function createLocalRecorder() {
     }
   };
   const finish = async (stop: boolean, message = '') => {
+    if (message) stream?.abort();
     const current = input;
     if (!current) {
       if (stop && view.phase === 'paused') publish({ phase: 'stopped' });
@@ -74,18 +86,39 @@ export function createLocalRecorder() {
       if (current.handle?.failed() && !message) message = INTERRUPTED;
     } catch { message = '录音已停止，最后一小段可能不完整。请回放核对。'; }
     if (current !== input || !mayUse()) return;
+    if (message) stream?.abort();
+    else stream?.finish();
     input = undefined;
     const phase = !view.bytes ? 'idle' : stop || current.full ? 'stopped' : 'paused';
     publish({ phase, message: current.full ? FULL : message || (view.bytes ? '' : '没有录到声音。') });
     preview();
   };
-  const start = async (classId: string, click: Event) => {
+  const start = async (classId: string, click: Event, cloud?: CloudStart) => {
     if (!mayUse() || !classId || input || !['idle', 'paused'].includes(view.phase)
-      || (view.bytes && view.classId !== classId)) return;
+      || (view.bytes && view.classId !== classId) || stream
+      || (cloud && (cloud.offer.classId !== classId || !cloud.offer.confirmed || !cloud.offer.config.configured))) return;
     const current: Input = { controller: new AbortController(), lastFrame: performance.now(), full: false };
     input = current;
     if (view.url) URL.revokeObjectURL(view.url);
-    publish({ classId, phase: 'permission', url: null, message: '' });
+    publish({ classId, phase: 'permission', url: null, message: '', cloud: null, cloudError: '', partial: '' });
+    if (cloud) {
+      const active = createCaptionStream(cloud, () => owns() && document.visibilityState === 'visible', update => {
+        if (stream !== active) return;
+        const { status, batch } = update;
+        if (batch) {
+          characters += batch.finals.reduce((sum, line) => sum + line.length, 0);
+          if (characters + batch.partial.length > 500_000 || view.captions.length + batch.finals.length > 12_000) {
+            active.abort('字幕已达本页上限，请先下载已有字幕。');
+            return;
+          }
+        }
+        if (status === 'finished' || status === 'interrupted') stream = undefined;
+        publish({ cloud: status, cloudError: update.reason ?? '',
+          partial: status === 'interrupted' ? '' : batch?.partial ?? view.partial,
+          captions: batch?.finals.length ? view.captions.concat(batch.finals) : view.captions });
+      });
+      stream = active;
+    }
     const open = createMicrophoneSource((_scope, allow) => {
       // The caller is the dialog's explicit consent button. The adapter still
       // verifies a trusted click, active user gesture, visibility and TLS.
@@ -99,6 +132,9 @@ export function createLocalRecorder() {
           if (!bytes.length || bytes.length % 2 || bytes.length > BYTES_PER_SECOND) throw new Error('Invalid PCM');
           const length = Math.min(bytes.length, LIMIT - view.bytes);
           parts.push(new Blob([bytes.subarray(0, length)]));
+          // Networking must never stall the audio worklet or the local WAV.
+          try { stream?.append(bytes.subarray(0, length)); }
+          catch { stream?.abort(); }
           current.lastFrame = performance.now();
           publish({ bytes: view.bytes + length });
           if (view.bytes >= LIMIT || parts.length >= MAX_PARTS) {
@@ -120,7 +156,7 @@ export function createLocalRecorder() {
       }
       current.handle = handle;
       current.lastFrame = performance.now();
-      publish({ phase: 'recording' });
+      publish({ phase: 'recording', cloud: stream ? 'connecting' : view.cloud });
       if (current.full) { void finish(true); return; }
       current.timer = setInterval(() => {
         if (current !== input || !mayUse()) return;
@@ -132,12 +168,16 @@ export function createLocalRecorder() {
   };
   return {
     start, finish, clear, preview,
+    stopSending() { stream?.abort(); },
     attach(check: () => boolean) {
       owns = check;
       return () => { owns = () => false; clear(); };
     },
     leave(classId: string) {
-      if (view.classId === classId && input) void finish(false, '已离开课堂，麦克风已关闭。');
+      if (view.classId === classId) {
+        stream?.abort();
+        if (input) void finish(false, '已离开课堂，麦克风已关闭。');
+      }
     },
     snapshot: () => view,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
@@ -169,7 +209,7 @@ export function createLocalRecordingRoom(room: LiveClassroom): RecordingRoom {
   });
   return {
     ...room, localRecorder,
-    captureUnavailable: '本页支持本机录音，暂不提供云端录音和自动转写。',
+    captureUnavailable: '在本页选择本机录音或经授权的实时转写。',
     capture: { ...room.capture, stopLocal: () => { void localRecorder.finish(true); } },
     exitAudio: localRecorder.exit,
     hasPendingAudio: () => localRecorder.exit().unsafe,
