@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ApiClientError } from '../../api/client';
-import { cloudDefaults, cloudHost, customPrice, validCloudKey, validCloudModel,
+import { cloudDefaults, cloudHost, customPrice, resolveCloudUrl, validCloudKey, validCloudModel,
   type AlphaCloudClient, type CloudChange, type CloudKind, type CloudModel, type CloudStatus } from '../../api/alpha-cloud';
 import { useAlphaCloudClient } from '../../capture/LocalRecordingPanel';
 import { useAppData } from '../../features/data';
@@ -132,13 +132,17 @@ function ChangeDialog({ kind, disable, current, close, save }: Action & {
   const [model, setModel] = useState(current.model);
   const [priced, setPriced] = useState(false);
   const [error, setError] = useState('');
+  const [urlError, setUrlError] = useState('');
+  const [keyError, setKeyError] = useState('');
+  const address = useRef<HTMLInputElement>(null);
   const secret = useRef<HTMLInputElement>(null);
   const password = useRef<HTMLInputElement>(null);
   const code = useRef<HTMLInputElement>(null);
   const { name, protocol, pricing } = services[kind];
   const defaults = cloudDefaults[kind];
-  const host = cloudHost(kind, url);
-  const needsPrice = !disable && customPrice(kind, url, model);
+  const endpoint = disable || url === current.api_url ? url : resolveCloudUrl(kind, url);
+  const host = cloudHost(kind, endpoint);
+  const needsPrice = !disable && customPrice(kind, endpoint, model);
   const keyHint = host === 'dashscope.aliyuncs.com'
     ? '请粘贴百炼北京区通用 API Key。以 sk- 开头，长度 16–512 位，不支持 sk-sp-。'
     : '请输入 16–512 位的 API Key，省略 Bearer 前缀和空格。';
@@ -148,6 +152,8 @@ function ChangeDialog({ kind, disable, current, close, save }: Action & {
     setModel(nextModel);
     setPriced(false);
     setError('');
+    setUrlError('');
+    setKeyError('');
   }
   useLayoutEffect(() => {
     const clear = () => {
@@ -158,16 +164,31 @@ function ChangeDialog({ kind, disable, current, close, save }: Action & {
   }, []);
   function submit() {
     const key = disable ? null : secret.current!.value;
-    if (!host) { setError('请填写与协议匹配的完整公网地址，使用小写域名和路径，勿带端口、密钥、查询参数或片段。'); return; }
+    setError('');
+    if (!disable && /^https:\/\/api\.deepseek\.com\/anthropic(?:\/|$)/.test(url)) {
+      setUrlError('请选择 OpenAI 兼容接口，填写 https://api.deepseek.com 即可。');
+      address.current?.focus();
+      return;
+    }
+    if (!host) {
+      setUrlError('请使用' + (kind === 'ai' ? ' HTTPS 公网地址' : '带路径的 WSS 公网地址') + '，域名小写，勿带端口、密钥、查询参数或片段。');
+      address.current?.focus();
+      return;
+    }
     if (!validCloudModel(model)) { setError('模型名称应为 1–128 位，以字母或数字开头，支持 . _ : / - 符号。'); return; }
-    if (key !== null && !validCloudKey(key, host)) { setError(keyHint); return; }
-    if (key !== null && (url.includes(key) || model.includes(key))) { setError('请从接口地址和模型名称中移除密钥。'); return; }
+    if (key !== null && keyError) { secret.current?.focus(); return; }
+    if (key !== null && !validCloudKey(key, host)) {
+      setKeyError(!key ? '请填写新的 API Key。' : /\s/.test(key) ? '请只粘贴密钥本身，去掉空格和 Bearer 前缀。' : keyHint);
+      secret.current?.focus();
+      return;
+    }
+    if (key !== null && (endpoint.includes(key) || model.includes(key))) { setError('请从接口地址和模型名称中移除密钥。'); return; }
     if (needsPrice && !priced) { setError('请先核对服务商的计费方式和用量上报。'); return; }
     if (!password.current?.value || !code.current || !/^[0-9]{6}$/.test(code.current.value)) {
       setError('请填写当前密码和验证器中的 6 位验证码。');
       return;
     }
-    const change = { kind, model, api_url: url, price_confirmed: needsPrice && priced,
+    const change = { kind, model, api_url: endpoint, price_confirmed: needsPrice && priced,
       revision: current.revision, key, password: password.current.value, mfa_code: code.current.value };
     password.current.value = '';
     code.current.value = '';
@@ -182,10 +203,16 @@ function ChangeDialog({ kind, disable, current, close, save }: Action & {
       {!disable && <>
         <div className={styles.field}>
           <label htmlFor="cloud-url">API URL</label>
-          <input id="cloud-url" type="text" inputMode="url" value={url} placeholder={defaults.url}
-            autoComplete="off" autoCapitalize="none" spellCheck={false} aria-describedby="cloud-protocol"
+          <input id="cloud-url" ref={address} type="text" inputMode="url" value={url} placeholder={defaults.url}
+            autoComplete="off" autoCapitalize="none" spellCheck={false} aria-invalid={!!urlError}
+            aria-describedby={urlError ? 'cloud-url-error' : 'cloud-protocol'}
             onChange={event => edit(event.target.value, model)}/>
-          <span className={styles.hint} id="cloud-protocol">{protocol} 请填完整请求地址，勿附密钥或查询参数。</span>
+          {urlError && <span id="cloud-url-error" role="alert" className={styles.error}>{urlError}</span>}
+          <span className={styles.hint + ' ' + styles.wrap} id="cloud-protocol">
+            {endpoint !== url ? <>实际请求地址 <code>{endpoint}</code></> : kind === 'ai'
+              ? '支持 OpenAI 兼容的完整请求地址。只填 HTTPS 域名时会补上 /chat/completions。'
+              : <>{protocol} 请填完整请求地址，勿附密钥或查询参数。</>}
+          </span>
         </div>
         <div className={styles.field}>
           <label htmlFor="cloud-model">模型名称</label>
@@ -207,14 +234,17 @@ function ChangeDialog({ kind, disable, current, close, save }: Action & {
         <div className={styles.field}>
           <label htmlFor="cloud-secret">新的 API Key</label>
           <input id="cloud-secret" ref={secret} type="password" autoComplete="off" autoCapitalize="none" spellCheck={false}
-            aria-describedby="cloud-destination"
+            aria-invalid={!!keyError} aria-describedby={keyError ? 'cloud-key-error cloud-destination' : 'cloud-destination'}
+            onInput={() => { setKeyError(''); setError(''); }}
             data-1p-ignore="true" data-lpignore="true" onPaste={event => {
-              if (!host || !validCloudKey(event.clipboardData.getData('text/plain'), host)) {
+              // Password fields silently concatenate lines. Let the browser
+              // handle all single-line edits, including partial pastes.
+              if (/[\r\n]/.test(event.clipboardData.getData('text/plain'))) {
                 event.preventDefault();
-                event.currentTarget.value = '';
-                setError(host ? keyHint : '请先核对 API URL。');
-              } else setError('');
+                setKeyError('粘贴内容包含换行，请只复制一行密钥。');
+              }
             }}/>
+          {keyError && <span id="cloud-key-error" role="alert" className={styles.error}>{keyError}</span>}
           <span id="cloud-destination" className={styles.wrap + ' ' + styles.hint}>
             {host ? <>使用时将向 <strong>{host}</strong> 发送此密钥。请使用该服务商提供的专用密钥。</> : '请先核对 API URL。'}
           </span>

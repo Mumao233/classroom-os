@@ -356,6 +356,45 @@ export async function exercise({ browser, origin, accounts, output }) {
       method === 'GET' && path === '/alpha-cloud/status' && status === 200));
     check(await page.evaluate(() => window.captureStats.length === 0));
     done();
+    step('student-api-local-fold');
+    // Respond inside this page only. The context guard still blocks any
+    // unexpected cloud requests, including another POST on expand/collapse.
+    const localModel = { configured: true, model: 'demo', revision: 1, host: 'chat.example.org', api_url: null };
+    const query = '模拟练习，复利比单利多了什么？';
+    const reasoning = '先比较两种计息方式在第二期使用的本金。';
+    const answer = '复利会把前一期产生的利息计入下一期的本金。';
+    await page.route(origin + api + '/alpha-cloud/status', route =>
+      route.fulfill({ json: { ai: localModel, asr: { ...localModel, configured: false } } }), { times: 1 });
+    let localReplies = 0;
+    await page.route(origin + api + '/alpha-cloud/ask', route => {
+      const req = route.request();
+      if (req.method() !== 'POST' || req.postDataJSON().question !== query || req.postDataJSON().context !== '') return route.abort();
+      localReplies++;
+      return route.fulfill({ json: { answer, reasoning_content: reasoning } });
+    }, { times: 1 });
+    await field('提问内容').fill(query);
+    await button('核对发送内容').click();
+    await visible(page.getByRole('dialog').getByText(localModel.host, { exact: true }));
+    await button('确认发送').click();
+    const fold = page.locator('summary').filter({ hasText: '思考过程' });
+    const notes = page.getByText(reasoning, { exact: true });
+    await visible(page.getByText(answer, { exact: true }));
+    check(await notes.count() === 1 && !await notes.isVisible());
+    await fold.focus();
+    await fold.press('Enter');
+    await visible(notes);
+    await snap('fold-open');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await button('问答').click();
+    await visible(notes);
+    await fold.click();
+    check(!await notes.isVisible() && localReplies === 1 && cloudCalls().length === 4);
+    await visible(page.getByText(answer, { exact: true }));
+    await snap('fold-compact');
+    await button('原文').click();
+    await page.setViewportSize({ width: 1440, height: 940 });
+    report.localAnswer = { synthetic: true, replies: localReplies, keyboard: true, compact: true };
+    done();
     step('recorder-cancel');
     try {
       await button('开始录音').click();
@@ -892,7 +931,24 @@ export async function exercise({ browser, origin, accounts, output }) {
     await button('配置 AI 问答').click();
     check(await field('模型名称').inputValue() === 'qwen-plus');
     await snap('api-settings');
+    await field('API URL').fill('https://api.deepseek.com');
+    await field('模型名称').fill('deepseek-flash');
+    await visible(page.getByText('https://api.deepseek.com/chat/completions', { exact: true }));
+    await snap('deepseek-url');
+    const keyInput = field('新的 API Key');
+    const sampleKey = 'mock._-' + randomBytes(24).toString('hex');
+    await keyInput.focus();
+    // Untrusted paste events don't insert text. Check cancellation, then
+    // simulate the browser's insertion without accessing the OS clipboard.
+    check(await keyInput.evaluate((node, value) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', value);
+      return node.dispatchEvent(new ClipboardEvent('paste', { clipboardData, cancelable: true, bubbles: true }));
+    }, sampleKey));
+    await page.keyboard.insertText(sampleKey);
+    check(await keyInput.inputValue() === sampleKey && await keyInput.getAttribute('type') === 'password');
     await field('API URL').fill('https://chat.example.org/v1/chat/completions');
+    check(await keyInput.inputValue() === '');
     await field('模型名称').fill('org/assist-v2');
     await field('新的 API Key').fill('mock-' + randomBytes(22).toString('hex'));
     await field('API URL').fill('https://chat.example.org/v2/chat/completions');

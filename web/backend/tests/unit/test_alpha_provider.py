@@ -298,10 +298,50 @@ def test_chat_is_nonreasoning_single_request_with_exact_meter(provider, monkeypa
     body = json.loads(request.content)
     assert body['model'] == model and body['max_tokens'] == 1024 and 'tools' not in body
     assert not body['enable_thinking'] and not body['enable_search'] and not body['stream']
+    assert 'thinking' not in body
     assert KEY.encode() not in request.content
 
 
-@pytest.mark.parametrize('bad', ['redirect', 'oversize', 'unmetered', 'excess', 'echo', 'network'])
+@pytest.mark.parametrize('host,path,reasoning', [
+    ('api.deepseek.com', '/chat/completions', ' 逐项分析。\n再求和。 '),
+    ('api.deepseek.com', '/v1/chat/completions', '甲' * 16_384),
+    ('chat.example.com', '/chat/completions', None),
+    ('chat.example.com', '/chat/completions', ''),
+    ('chat.example.com', '/chat/completions', ' \n\t'),
+], ids=['deepseek', 'deepseek-v1-limit', 'null', 'empty', 'whitespace'])
+def test_chat_carries_only_explicit_nonblank_reasoning_with_final_answer(provider, monkeypatch, host, path, reasoning):
+    client, _, _ = provider
+    sent = []
+
+    async def resolve(name):
+        assert name == host
+        return [address_record(ADDRESS)]
+
+    def handler(request):
+        sent.append(request)
+        message = dict(role='assistant', content='答复', reasoning_content=reasoning, reasoning='忽略其他字段')
+        return httpx.Response(200, json=dict(
+            choices=[dict(message=message, finish_reason='stop')],
+            usage=dict(prompt_tokens=30, completion_tokens=5, total_tokens=35,
+                       completion_tokens_details=dict(reasoning_tokens=3))))
+
+    monkeypatch.setattr(cloud, '_resolve', resolve)
+    monkeypatch.setattr(cloud, '_https', lambda: httpx.MockTransport(handler))
+    output = asyncio.run(client.ask('deepseek-flash', KEY, '为什么', '材料', api_url=f'https://{host}{path}'))
+    expected = dict(answer='答复', input_tokens=30, output_tokens=5)
+    if reasoning and reasoning.strip():
+        expected['reasoning_content'] = reasoning
+    assert output == expected
+    request, = sent
+    assert str(request.url) == f'https://{ADDRESS}{path}'
+    assert request.headers['host'] == request.extensions['sni_hostname'] == host
+    assert request.headers['authorization'] == 'Bearer ' + KEY and KEY.encode() not in request.content
+    body = json.loads(request.content)
+    assert [item['role'] for item in body.pop('messages')] == ['system', 'user']
+    assert body == dict(model='deepseek-flash', max_tokens=1024, stream=False)
+
+
+@pytest.mark.parametrize('bad', ['redirect', 'oversize', 'unmetered', 'excess', 'echo', 'network', 'bad_total'])
 def test_chat_rejects_untrusted_evidence_without_diagnostics_or_retry(provider, monkeypatch, bad):
     client, _, _ = provider
     seen = []
@@ -316,14 +356,49 @@ def test_chat_rejects_untrusted_evidence_without_diagnostics_or_retry(provider, 
             raise RuntimeError(KEY)
         content = KEY if bad == 'echo' else '答复'
         n = 1025 if bad == 'excess' else 5
+        total = n + (11 if bad == 'bad_total' else 12)
         return httpx.Response(200, json=dict(
-            choices=[dict(message=dict(role='assistant', content=content), finish_reason='stop')],
-            usage=None if bad == 'unmetered' else dict(prompt_tokens=12, completion_tokens=n, total_tokens=n+12)))
+            choices=[dict(message=dict(role='assistant', content=content, reasoning_content='推理'), finish_reason='stop')],
+            usage=None if bad == 'unmetered' else dict(prompt_tokens=12, completion_tokens=n, total_tokens=total)))
 
     monkeypatch.setattr(cloud, '_https', lambda: httpx.MockTransport(handler))
     with pytest.raises(rpc.ProviderError) as result:
         asyncio.run(client.ask('qwen-plus', KEY, '问', '', api_url=CHAT))
     assert len(seen) == 1 and KEY not in repr(result.value) and result.value.__context__ is None
+
+
+@pytest.mark.parametrize('invalid', [
+    {'reasoning_content': '甲' * 16_385}, {'reasoning_content': '隐藏\x00内容'},
+    {'reasoning_content': ['非文本']}, {'reasoning_content': '泄漏' + KEY},
+    {'content': ' \n'}, {'content': None}, {'tool_calls': [{'type': 'function'}]}, {'function_call': {'name': 'x'}},
+])
+def test_reasoning_never_replaces_an_answer_or_bypasses_provider_checks(provider, monkeypatch, invalid):
+    client, _, _ = provider
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        message = dict(role='assistant', content='答复', reasoning_content='推理') | invalid
+        return httpx.Response(200, json=dict(
+            choices=[dict(message=message, finish_reason='stop')],
+            usage=dict(prompt_tokens=30, completion_tokens=5, total_tokens=35)))
+
+    monkeypatch.setattr(cloud, '_https', lambda: httpx.MockTransport(handler))
+    with pytest.raises(rpc.ProviderError) as result:
+        asyncio.run(client.ask('qwen-plus', KEY, '问', '', api_url=CHAT))
+    assert len(sent) == 1 and KEY not in repr(result.value) and result.value.__context__ is None
+
+
+def test_private_rpc_rechecks_reasoning_for_credential_echo(provider, monkeypatch):
+    client, _, _ = provider
+
+    def handler(request):
+        return httpx.Response(200, json=dict(answer='答复', input_tokens=30, output_tokens=5, reasoning_content=KEY))
+
+    monkeypatch.setattr(rpc, '_local', lambda: httpx.MockTransport(handler))
+    with pytest.raises(rpc.ProviderError) as result:
+        asyncio.run(client.ask('qwen-plus', KEY, '问', '', api_url=CHAT))
+    assert KEY not in repr(result.value) and result.value.__context__ is None
 
 
 def test_invalid_parameters_never_dial(provider):

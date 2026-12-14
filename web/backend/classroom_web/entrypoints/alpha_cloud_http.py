@@ -209,7 +209,10 @@ def mount_cloud(app, config, auth, gateway, admission):
                                            api_url=permit.api_url)
                 cost = _charge(permit.model, reply, permit.api_url)
                 await run_in_threadpool(store.recheck, ctx, permit)
-                return {'answer': reply['answer']}
+                response = {'answer': reply['answer']}
+                if 'reasoning_content' in reply:
+                    response['reasoning_content'] = reply['reasoning_content']
+                return response
             finally:
                 await run_in_threadpool(store.finish, permit, cost_microyuan=cost)
         finally:

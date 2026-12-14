@@ -12,7 +12,7 @@ function mount() {
   const classId = crypto.randomUUID();
   const config = { configured: true, revision: 4, model: 'model-1', host: 'qa.example.com', api_url: null };
   const status = vi.fn(async () => ({ asr: config, ai: config }));
-  const ask = vi.fn(async () => '合成答复');
+  const ask = vi.fn(async () => ({ answer: '合成答复', reasoning_content: '合成分析' }));
   const api = { ...createAlphaCloudClient(() => null, vi.fn()), status, ask };
   const recorder = createLocalRecorder();
   const original = recorder.snapshot();
@@ -86,6 +86,7 @@ describe('studio classroom', () => {
     edit(field('提问内容'), '新问题');
     await act(async () => { click('核对发送内容'); });
     expect(screen.getByRole('dialog').textContent).not.toContain('合成答复');
+    expect(screen.getByRole('dialog').textContent).not.toContain('合成分析');
     await act(async () => { click('确认发送'); });
     expect(env.ask).toHaveBeenLastCalledWith(expect.anything(), '新问题', '', expect.anything());
   });

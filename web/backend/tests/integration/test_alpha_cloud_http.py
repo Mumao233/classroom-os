@@ -94,7 +94,7 @@ def test_cloud_invited_http(pg, tmp_path):
                     assert _post(client, ROOT + path, csrf, data | bad).status_code in (403, 422)
                 assert _post(client, ROOT + path, csrf, dict(data, host='elsewhere.example.org')).status_code == 409
                 assert _post(client, ROOT + path, csrf, dict(data, revision=0)).status_code == 409
-            for bad in (dict(question='问'*513), dict(context='文'*4001)):
+            for bad in (dict(question='问'*513), dict(context='文'*4001), dict(reasoning_content='旧记录')):
                 assert _post(client, ROOT + '/ask', csrf, ask | bad).status_code == 422
             assert not provider.mock_calls
 
@@ -179,12 +179,17 @@ def test_cloud_invited_http(pg, tmp_path):
                 assert submit(path, old, str(uuid4())).status_code == 409
             assert provider.ask.await_count == 2 and provider.start.await_count == 2
             provider.ask.side_effect = None
+            provider.ask.return_value = dict(answer='复利计息。', reasoning_content='先看本金。\n再看利率。',
+                                             input_tokens=167, output_tokens=9)
             custom_id = str(uuid4())
             answer = submit('/ask', dict(ask, revision=2, host='chat.example.org'), custom_id)
-            assert answer.status_code == 200
+            assert answer.status_code == 200 and 'no-store' in answer.headers['cache-control']
+            assert answer.json() == dict(answer='复利计息。', reasoning_content='先看本金。\n再看利率。')
             args = _arguments(provider, 'ask')
             assert args['key'] == keys['ai'] and args['api_url'] == custom['ai']
             assert _state(database, custom_id) == ('settled', 0, 1, 1234)
+            assert submit('/ask', dict(ask, revision=2, host='chat.example.org'), custom_id).status_code == 409
+            assert provider.ask.await_count == 3
             live = dict(live, model='classroom/voice:2', revision=2, host='voice.example.org')
             stream = open_stream(str(uuid4()))
             args = _arguments(provider, 'start')

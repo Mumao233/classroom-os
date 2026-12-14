@@ -126,7 +126,7 @@ function Workspace({ api, recorder, classId, title, disabled, controlsTarget, vi
     setAskTarget(target);
     const result = await api.ask({ classId, config: input.config, confirmed: true }, input.question, input.context, signal);
     if (signal.aborted || !visible()) return;
-    setTurns(previous => [...previous, { question: input.question, answer: result, target, sources: input.sources }]);
+    setTurns(previous => [...previous, { question: input.question, ...result, target, sources: input.sources }]);
     setQuote(emptyQuote);
     setExpanded(false);
     setQuestion('');

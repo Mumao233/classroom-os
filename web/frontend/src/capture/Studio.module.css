@@ -235,6 +235,14 @@
 }
 .turn strong { display: flex; align-items: center; gap: .6em; margin-bottom: .4em; }
 .turn strong svg { color: var(--blue); width: 1.44em; height: 1.44em; }
+.reasoning { margin-bottom: .5em; color: var(--muted); font-size: .9em; }
+.reasoning summary { width: fit-content; padding: .35em .45em .35em 0; cursor: pointer; color: var(--blue); }
+.reasoning div {
+  margin: .3em 0 1em .25em;
+  padding-inline-start: .9em;
+  border-inline-start: 2px solid var(--line);
+  white-space: pre-wrap;
+}
 .citations { display: flex; flex-wrap: wrap; gap: .5em 1em; margin-top: .8em; }
 .composer {
   flex: none;

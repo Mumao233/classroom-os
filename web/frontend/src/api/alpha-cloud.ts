@@ -2,6 +2,7 @@ import { ApiClientError } from './client';
 
 export type CloudModel = { configured: boolean; model: string; revision: number; host: string; api_url: string | null };
 export type CaptionBatch = { partial: string; finals: string[] };
+export type CloudAnswer = { answer: string; reasoning_content?: string };
 export type CloudOffer = { classId: string; config: CloudModel; confirmed: true };
 export const cloudDefaults = {
   asr: { url: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference', models: ['fun-asr-realtime', 'fun-asr-realtime-2026-02-28'] },
@@ -28,6 +29,15 @@ export function cloudHost(kind: CloudKind, url: string): string | null {
   if (!match || match[1] !== (kind === 'asr' ? 'wss' : 'https') || !validHost(match[2])
     || match[3].split('/').some(part => !part || part === '.' || part === '..')) return null;
   return match[2];
+}
+// Only expand the administrator's input. Stored URLs, wire validation and ASR
+// must continue to use the literal endpoint selected for that revision.
+export function resolveCloudUrl(kind: CloudKind, input: string) {
+  if (kind !== 'ai' || input.length > 512) return input;
+  const base = /^(https:\/\/(?:[a-z0-9.-]+|api\.deepseek\.com\/v1))\/?$/.exec(input);
+  if (!base) return input;
+  const endpoint = base[1] + '/chat/completions';
+  return cloudHost(kind, endpoint) ? endpoint : input;
 }
 export const validCloudModel = (value: string) => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(value);
 export const customPrice = (kind: CloudKind, url: string, model: string) =>
@@ -142,11 +152,12 @@ export function createAlphaCloudClient(token: () => string | null, transport: ty
       const result = await request<{ accepted: boolean }>(stream(id) + '/abort', {}, 7_000);
       if (result?.accepted !== true) invalid();
     },
-    async ask(input: CloudOffer, question: string, context: string, signal: AbortSignal) {
+    async ask(input: CloudOffer, question: string, context: string, signal: AbortSignal): Promise<CloudAnswer> {
       if (!question.trim() || question.length > 512 || context.length > 4000) invalid();
-      const result = await request<{ answer: string }>('/ask', { ...offer('ai', input), question, context }, 32_000, signal);
-      if (typeof result?.answer !== 'string' || !result.answer.trim()) invalid();
-      return result.answer;
+      const result = await request<CloudAnswer>('/ask', { ...offer('ai', input), question, context }, 32_000, signal);
+      const validText = (text: unknown) => typeof text === 'string' && !!text.trim() && [...text].length <= 16_384;
+      if (!validText(result?.answer) || (result.reasoning_content !== undefined && !validText(result.reasoning_content))) invalid();
+      return { answer: result.answer, reasoning_content: result.reasoning_content };
     },
   };
 }
