@@ -4,7 +4,7 @@ import { IconFlag, IconHelpCircle, IconPhoto, IconPlayerPause, IconPlayerPlay, I
 import type { components } from '../../generated/openapi';
 import { ApiClientError } from '../../api/client';
 import { Dialog } from '../../ui';
-import { describeError, useAppData, useCourse, useInvalidateAccount, useMeta, usePreferences, useQuota } from '../../features/data';
+import { describeError, ReadOnlyWhile, useAppData, useCourse, useInvalidateAccount, useMeta, usePreferences, useQuota } from '../../features/data';
 import { CONSENT_TEXT, commandCapture, reconcileCommand, startCapture, startUnconfirmed, stopCapture, textDigest, useClassSession, useClassroomShell, useMarks, useSlides, useTranscript, type BoundCapture, type CaptureConsent } from '../../features/classroom';
 import { buildTimeline, currentThoughtGroup, formatClock, preparationQuotaLines, transcriptionStopText } from '../../domain/classroom';
 import { useClassroomSync } from '../../features/classroom-sync';
@@ -202,7 +202,7 @@ export function ClassroomLive() {
     {notice && <div className={`${styles.banner} ${notice.tone === 'danger' ? styles.bannerDanger : notice.tone === 'warning' ? styles.bannerWarning : ''}`} role={notice.tone === 'danger' ? 'alert' : 'status'}><div>{notice.text}</div></div>}
 
     {revoked ? null : ALPHA_BETA ? <div className={styles.processingGrid}>
-      <section className={styles.panel} aria-labelledby="new-note-heading"><NewNote classId={classId}/></section>
+      <section className={styles.panel} aria-labelledby="new-note-heading"><ReadOnlyWhile stale={session.isError || readOnly}><NewNote classId={classId}/></ReadOnlyWhile></section>
       <div className={styles.stack}>
         <LocalRecordingPanel classId={classId} title={data.title || '未命名课堂'} disabled={readOnly || session.isError}/>
         <section className={styles.panel}><h2>课堂处理</h2>

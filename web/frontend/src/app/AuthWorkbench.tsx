@@ -551,7 +551,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     return <div className={signIn.welcome}>
       <div className={signIn.intro}>
         <div className={signIn.brand}><IconBook2 size={28} aria-hidden/>课间<span>Classroom OS</span></div>
-        <div><h1>课堂与复习</h1><p>整理课程、记录课堂，随时回看笔记和每一次修订。</p></div>
+        <div><h1>课堂与复习</h1><p>整理课程，随时回看笔记和修订记录。</p></div>
         <div className={signIn.paper} aria-hidden><i/><i/><i/><i/></div>
       </div>
       <main id="main-content" className={signIn.center}>

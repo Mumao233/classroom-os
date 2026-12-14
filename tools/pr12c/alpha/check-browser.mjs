@@ -10,7 +10,10 @@ const { origin, accounts, spki, output } = JSON.parse(input);
 input = '';
 if (!/^https:\/\/127\.0\.0\.1:\d{1,5}$/.test(origin) ||
     !/^[A-Za-z0-9+/]{43}=$/.test(spki) || accounts.length !== 11) throw new Error('guest only');
-const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--ignore-certificate-errors-spki-list=' + spki] });
+// Headless Chromium in the VMware service session needs both switches.
+// Only the disposable origin receives a virtual device and a virtual prompt.
+const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream',
+  '--use-fake-ui-for-media-stream', '--ignore-certificate-errors-spki-list=' + spki] });
 const events = [];
 try {
   const create = browser.newContext.bind(browser);

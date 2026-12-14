@@ -214,7 +214,22 @@
   .navActive,.mobileActive { outline: 2px solid Highlight; outline-offset: -3px; color: Highlight; }
   .mobileIndicator { display: none; }
 }
-:global(body):has(> .text-filing) .app { padding-bottom: 3rem; }
+/* The document already stretches #root above its filing footer. In a column
+   flexbox, vertical auto margins on the header would centre it in empty space. */
+.invited { min-height: 0; padding-bottom: 2rem; }
+.invited > .header { margin-block: 0; }
+.invited > main { width: 100%; min-width: 0; }
+.invited .brand { display: inline-flex; width: auto; gap: .65rem; }
+.invited .brandName { color: var(--color-text); font-size: 1.1rem; font-weight: 750; }
+.navLabel { display: none; }
+@media (min-width: 1060px) {
+  .invited .desktopNav { width: auto; gap: .25rem; }
+  .invited .navItem { flex: none; display: flex; gap: .42rem; padding-inline: 1rem; white-space: nowrap; }
+  .invited .navItem .navLabel { display: inline; }
+}
+@media (max-width: 350px) {
+  .invited .brandName { display: none; }
+}
 @media (max-width: 767px) {
-  :global(body):has(.app) > :global(.text-filing) { padding-bottom: calc(76px + env(safe-area-inset-bottom)); }
+  :global(body):has(.invited) > :global(.text-filing) { padding-bottom: calc(98px + env(safe-area-inset-bottom)); }
 }

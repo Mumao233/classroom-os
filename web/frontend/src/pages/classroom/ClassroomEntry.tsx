@@ -9,6 +9,7 @@ import styles from './classroom.module.css';
 type S = components['schemas'];
 
 function destination(session: S['ClassSession']): { to: string; label: string } {
+  if (import.meta.env.MODE === 'alpha') return { to: `/classrooms/${session.id}/live`, label: '进入课堂' };
   if (session.capture_ended_at !== null) return { to: `/classrooms/${session.id}/processing`, label: '课后处理' };
   return { to: `/classrooms/${session.id}/live`, label: session.started_at ? '返回课堂' : '继续准备' };
 }
@@ -76,7 +77,7 @@ export function ClassroomEntry() {
             </fieldset>
             {!app.online && <p className={styles.toneWarning}>离线时不能新建课堂。</p>}
             {error !== null && <p className={styles.error} role="alert">{describeError(error)}</p>}
-            <div className={styles.row}><button type="submit" className={styles.button} disabled={busy || !app.online || !title.trim()}>{busy ? '正在创建…' : '创建并进入准备'}</button></div>
+            <div className={styles.row}><button type="submit" className={styles.button} disabled={busy || !app.online || !title.trim()}>{busy ? '正在创建…' : import.meta.env.MODE === 'alpha' ? '创建并进入课堂' : '创建并进入准备'}</button></div>
           </form>}
       </section>
       <section className={styles.panel} aria-labelledby="recent-classes">

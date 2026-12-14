@@ -326,7 +326,7 @@ function Frame({ session, security, noticeToken, onVerify, offline, localActive 
       label: unconfirmed.key ? '前往课后处理核对' : '返回课堂核对' } : null;
   const liveTarget = bound?.active ? `/classrooms/${bound.classId}/live` : '/classrooms';
   const name = (me.data?.nickname ?? session.user.nickname) || session.user.email;
-  return <div className={styles.app}>
+  return <div className={ALPHA_BETA ? `${styles.app} ${styles.invited}` : styles.app}>
     <SkipLink/>
     <ShellHeader nav={nav} liveTarget={liveTarget} account={{ to: ACCOUNT_PATH, label: '账号与安全', initial: [...name][0]?.toUpperCase() ?? '·' }}/>
     {foreign ? <main id="main-content" className={styles.page}><p role="status">正在核对当前账号…</p></main>

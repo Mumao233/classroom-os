@@ -48,6 +48,10 @@ export function Badge({ tone = 'neutral', children }: { tone?: string; children:
 /** UI-DASH-07: normal summary, abnormal expanded; each flow named, never one "done" badge for a failure. */
 export function FlowSummaryView({ flows, expandAll = false }: { flows: FlowStates; expandAll?: boolean }) {
   const summary = summarizeFlows(flows);
+  if (import.meta.env.MODE === 'alpha' && !expandAll && !summary.abnormal.length &&
+    flows.capture === 'idle' && flows.upload === 'pending' && flows.asr === 'idle' && flows.ai === 'idle' && flows.sync === 'synced') {
+    return null;
+  }
   const shown = expandAll ? flowItems(flows) : summary.abnormal;
   return <div data-testid="flow-summary" data-complete={String(summary.complete)}>
     <Badge tone={summary.tone}>{summary.complete ? '✓ ' : summary.abnormal.length ? '! ' : '◌ '}{summary.complete ? '云端处理已完成' : summary.headline}</Badge>

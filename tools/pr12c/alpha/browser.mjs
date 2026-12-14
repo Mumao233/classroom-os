@@ -203,9 +203,10 @@ export async function exercise({ browser, origin, accounts, output }) {
     await go('/classrooms');
     await page.locator('#class-course').selectOption({ label: '金融学基础' });
     await page.locator('#class-title').fill('货币的时间价值');
-    await button('创建并进入准备').click();
+    await button('创建并进入课堂').click();
     await page.waitForURL('**/classrooms/*/live');
     await visible(button('开始录音'));
+    check(await button('开始录音').evaluate(node => node.getBoundingClientRect().top < 450));
     await snap('classroom');
     done();
     step('recorder-cancel');
@@ -277,6 +278,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(nav('首页'));
     await visible(page.getByText('金融学基础', { exact: true }).first());
     await snap('home');
+    check(!await page.getByText('处理中，尚未全部完成', { exact: false }).count());
     await go(note);
     await visible(page.getByText(updated).first());
     await snap('notes');
@@ -297,6 +299,8 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(button('查看登录会话'));
     await button('查看登录会话').click();
     await page.waitForLoadState('networkidle');
+    await go('/tasks');
+    await visible(page.getByText('暂无处理任务', { exact: true }));
     done();
     for (const account of [second, admin]) {
       step(account.role + '-activation');
