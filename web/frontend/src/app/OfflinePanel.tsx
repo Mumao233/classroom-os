@@ -8,7 +8,7 @@ import { useOfflineState } from '../features/offline-review';
 import { Button, Input, Panel, StatusBadge } from '../ui';
 
 /** INT-7: off unless the build enables it for a deployment whose server has trusted devices and cache keys on. */
-export const OFFLINE_ENABLED = !OWNER_ONLY && !ALPHA_BETA && import.meta.env.VITE_OFFLINE === 'enabled';
+export const OFFLINE_ENABLED = !OWNER_ONLY && (ALPHA_BETA || import.meta.env.VITE_OFFLINE === 'enabled');
 
 type Purpose = 'drafts' | 'learning';
 const LABEL: Record<Purpose, string> = { drafts: '草稿', learning: '学习缓存' };
@@ -138,8 +138,8 @@ export function OfflinePanel({ runtime, online }: { runtime: OfflineSyncRuntime;
       })}
     </ul>
     <form onSubmit={unlock('drafts')}>
-      <Input label="当前密码" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} />
-      <Input label="验证器验证码（如已开启）" type="text" inputMode="numeric" autoComplete="one-time-code" value={mfa} onChange={e => setMfa(e.target.value)} />
+      <Input label={ALPHA_BETA ? "离线验证密码" : "当前密码"} type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} />
+      <Input label={ALPHA_BETA ? "离线验证器验证码（如已开启）" : "验证器验证码（如已开启）"} type="text" inputMode="numeric" autoComplete="one-time-code" value={mfa} onChange={e => setMfa(e.target.value)} />
       <Button type="submit" disabled={busy || !online || !password}>解锁草稿</Button>{' '}
       <Button variant="secondary" disabled={busy || !online || !password} onClick={() => void unlock('learning')()}>解锁学习缓存</Button>
     </form>

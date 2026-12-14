@@ -15,19 +15,24 @@ const statusTone: Record<S['User']['status'], string> = { active: 'success', pen
 
 /** AUTH-07 users page: account metadata, status changes and per-user quota — no study content. */
 export function AdminUsers() {
-  return <AdminPage title="用户" detail={ALPHA_BETA ? '查看内测成员的账号状态和个人额度。' : '查看账号状态、停用或恢复账号，并按需追加个人额度。'}><UsersBody /></AdminPage>;
+  return <AdminPage title="用户" detail={ALPHA_BETA ? '管理学生账号的使用状态和个人额度。' : '查看账号状态、停用或恢复账号，并按需追加个人额度。'}><UsersBody /></AdminPage>;
 }
 
 function UsersBody() {
   const users = useAdminUsers();
-  const me = readableCache(useMe());
+  const identity = useMe();
+  const me = readableCache(identity);
+  const mayManage = (user: S['User']) => me && user.id !== me.id && (!ALPHA_BETA || user.role === 'student');
   const [statusTarget, setStatusTarget] = useState<S['User'] | null>(null);
   const [quotaUser, setQuotaUser] = useState<S['User'] | null>(null);
   // A refused projection closes everything opened from it (selected records included).
   const lost = useAdminAccessLost();
   useEffect(() => { if (lost) { setStatusTarget(null); setQuotaUser(null); } }, [lost]);
+  const members = readableCache(users)?.items;
+  const quotaTarget = members?.find(user => user.id === quotaUser?.id && user.status === 'active');
+  const latest = members?.find(user => user.id === statusTarget?.id);
   // A list kept after a failed refresh is read-only: no write is based on a projection marked stale.
-  return <ReadOnlyWhile stale={users.isError}>
+  return <ReadOnlyWhile stale={users.isError || identity.isError}>
     <section className={styles.panel} aria-labelledby="admin-users-title"><h2 id="admin-users-title">账号</h2>
       <AdminData query={users} label="正在读取用户列表…">{page => page.items.length === 0 ? <Empty title="还没有用户" description="通过邀请注册的账号会出现在这里。" /> :
         <div className={styles.tableWrap}><table className={styles.table} data-testid="admin-users">
@@ -40,15 +45,15 @@ function UsersBody() {
             <td>{formatDate(user.created_at)}</td>
             <td><div className={styles.row}>
               {user.status === 'active' && <button type="button" className={styles.buttonGhost} onClick={() => setQuotaUser(user)} aria-label={`查看 ${user.email} 的额度`}>额度</button>}
-              {!ALPHA_BETA && user.id !== me?.id && (user.status === 'active' || user.status === 'disabled') &&
+              {mayManage(user) && (user.status === 'active' || user.status === 'disabled') &&
                 <button type="button" className={user.status === 'active' ? styles.buttonDanger : styles.buttonSecondary} onClick={() => setStatusTarget(user)}>{user.status === 'active' ? '停用' : '恢复'}</button>}
             </div></td>
           </tr>)}</tbody>
         </table></div>}
       </AdminData>
     </section>
-    {quotaUser && users.data?.items.find(user => user.id === quotaUser.id)?.status === 'active' && <QuotaPanel key={quotaUser.id} user={quotaUser} onClose={() => setQuotaUser(null)} />}
-    {statusTarget && <StatusDialog key={statusTarget.id} user={statusTarget} latest={readableCache(users)?.items.find(item => item.id === statusTarget.id)} reload={() => void users.refetch()} onClose={() => setStatusTarget(null)} />}
+    {quotaTarget && <QuotaPanel key={quotaTarget.id} user={quotaTarget} mayAdjust={!ALPHA_BETA || !!mayManage(quotaTarget)} onClose={() => setQuotaUser(null)} />}
+    {statusTarget && latest && mayManage(latest) && <StatusDialog key={statusTarget.id} user={statusTarget} latest={latest} reload={() => void users.refetch()} onClose={() => setStatusTarget(null)} />}
   </ReadOnlyWhile>;
 }
 
@@ -93,7 +98,7 @@ function StatusDialog({ user, latest, reload, onClose }: { user: S['User']; late
     prepareValid={error === null && applicable} build={() => ({ base_revision: base.revision, status: next, reason })} />;
 }
 
-function QuotaPanel({ user, onClose }: { user: S['User']; onClose: () => void }) {
+function QuotaPanel({ user, mayAdjust, onClose }: { user: S['User']; mayAdjust: boolean; onClose: () => void }) {
   const quota = useAdminUserQuota(user.id);
   const [bucket, setBucket] = useState<S['QuotaBucket'] | null>(null);
   // A refused quota read (e.g. NOT_FOUND once the account is no longer active) closes the adjustment it
@@ -107,17 +112,17 @@ function QuotaPanel({ user, onClose }: { user: S['User']; onClose: () => void })
     <AdminData query={quota} label="正在读取额度…">{view => <>
       <p className={`${styles.small} ${styles.muted}`}>转写服务（实时或重新转写）{view.asr_enabled ? '至少一项可用' : '全部暂停'}，AI 服务（问答或总结）{view.ai_enabled ? '至少一项可用' : '全部暂停'}；各项是否开放见运行状态页的平台开关。额度只记录用量数字，不包含任何学习内容。</p>
       <div className={styles.tableWrap}><table className={styles.table}>
-        <thead><tr><th>额度</th><th>周期</th><th>上限</th><th>已结算</th><th>处理中</th><th>结果未知</th><th>剩余</th>{!ALPHA_BETA && <th></th>}</tr></thead>
-        <tbody>{view.buckets.map(item => <tr key={`${item.kind}:${item.period_start}`}>
+        <thead><tr><th>额度</th><th>周期</th><th>上限</th><th>已结算</th><th>处理中</th><th>结果未知</th><th>剩余</th>{mayAdjust && <th>操作</th>}</tr></thead>
+        <tbody>{view.buckets.map(item => <tr key={`${item.kind}:${item.period_start}`} data-testid={`admin-bucket-${item.kind}`}>
           <td>{bucketLabel[item.kind]}</td><td>{formatDateTime(item.period_start)} 起</td>
           <td>{formatUnits(item.kind, item.limit)}</td><td>{formatUnits(item.kind, item.settled)}</td>
           <td>{formatUnits(item.kind, item.reserved + item.submitted)}</td><td>{formatUnits(item.kind, item.unknown)}</td>
           <td><strong>{formatUnits(item.kind, item.remaining)}</strong></td>
-          {!ALPHA_BETA && <td><button type="button" className={styles.buttonGhost} onClick={() => setBucket(item)} aria-label={`追加${bucketLabel[item.kind]}`}>追加</button></td>}
+          {mayAdjust && <td><button type="button" className={styles.buttonGhost} onClick={() => setBucket(item)} aria-label={`追加${bucketLabel[item.kind]}`}>追加</button></td>}
         </tr>)}</tbody>
       </table></div>
     </>}</AdminData>
-    {bucket && live && !refused && <AdjustDialog key={`${bucket.kind}:${bucket.period_start}`} user={user} bucket={live} onClose={() => setBucket(null)} />}
+    {mayAdjust && bucket && live && !refused && <AdjustDialog key={`${bucket.kind}:${bucket.period_start}`} user={user} bucket={live} onClose={() => setBucket(null)} />}
   </section></ReadOnlyWhile>;
 }
 
@@ -131,15 +136,18 @@ function AdjustDialog({ user, bucket, onClose }: { user: S['User']; bucket: S['Q
     onSuccess: onClose,
   });
   const units = additionalUnits(bucket.kind, amount);
+  const overflow = units !== null && !Number.isSafeInteger(bucket.limit + units);
   const error = reasonError(reason);
   return <AdminActionDialog open onClose={onClose} write={write}
     title={`追加${bucketLabel[bucket.kind]}`} description={`为 ${user.email} 在 ${formatDateTime(bucket.period_start)} 起的周期追加额度。追加只增加上限，不会退还或改写已有用量。`}
+    confirmation={ALPHA_BETA && units !== null && !overflow ? `本次追加 ${formatUnits(bucket.kind, units)}，只增加该学生的个人额度。平台预算和服务开关保持不变。` : undefined}
     prepare={<>
       <div className={styles.field}><label htmlFor="quota-amount">追加数量（{isDurationBucket(bucket.kind) ? '分钟' : '次'}）</label>
         <input id="quota-amount" inputMode="numeric" value={amount} onChange={event => setAmount(event.target.value)} aria-invalid={amount !== '' && units === null ? true : undefined} />
         <span className={amount !== '' && units === null ? styles.error : styles.hint}>{amount !== '' && units === null ? '请输入正整数。' : `当前上限 ${formatUnits(bucket.kind, bucket.limit)}，剩余 ${formatUnits(bucket.kind, bucket.remaining)}。`}</span></div>
+      {overflow && <p className={styles.error} role="alert">追加后超过可用上限，请减少数量。</p>}
       <ReasonField id="quota-reason" value={reason} onChange={setReason} error={error} />
     </>}
-    prepareValid={units !== null && error === null}
+    prepareValid={units !== null && !overflow && error === null}
     build={() => ({ user_id: user.id, bucket_kind: bucket.kind, period_start: bucket.period_start, additional_units: units ?? 0, reason })} />;
 }

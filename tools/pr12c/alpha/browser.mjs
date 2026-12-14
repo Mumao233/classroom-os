@@ -205,6 +205,8 @@ export async function exercise({ browser, origin, accounts, output }) {
     await page.locator('#class-title').fill('货币的时间价值');
     await button('创建并进入课堂').click();
     await page.waitForURL('**/classrooms/*/live');
+    const classId = new URL(page.url()).pathname.split('/').at(-2);
+    check(/^[a-f0-9-]{36}$/.test(classId));
     await visible(button('开始录音'));
     check(await button('开始录音').evaluate(node => node.getBoundingClientRect().top < 450));
     await snap('classroom');
@@ -299,14 +301,74 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(button('查看登录会话'));
     await button('查看登录会话').click();
     await page.waitForLoadState('networkidle');
+    done();
+    step('device-trust');
+    await button('查看设备').click();
+    await visible(button('信任本设备'));
+    check(await button('信任本设备').isDisabled());
+    await field('当前密码').fill(password);
+    await button('信任本设备').click();
+    await visible(page.getByText('已信任本设备。', { exact: true }));
+    done();
+    for (const purpose of ['草稿', '学习缓存']) {
+      step(purpose === '草稿' ? 'offline-drafts' : 'offline-learning');
+      const offline = field('离线验证密码');
+      await visible(offline);
+      check(await offline.inputValue() === '' && await button('解锁' + purpose).isDisabled());
+      await offline.fill(password);
+      await button('解锁' + purpose).click();
+      await visible(page.getByText(purpose + '已解锁。', { exact: true }));
+      done();
+    }
+    step('tasks');
     await go('/tasks');
     await visible(page.getByText('暂无处理任务', { exact: true }));
     done();
+    step('note-transfer');
+    await go('/settings/data');
+    const imported = '原文\r\n<img src="https://example.invalid/no.png">';
+    await page.locator('#transfer-classroom').selectOption({ value: classId });
+    await page.locator('#note-file').setInputFiles({
+      name: 'note.md', mimeType: 'text/markdown', buffer: Buffer.from(imported),
+    });
+    const preview = page.getByTestId('note-preview');
+    await visible(preview);
+    check(!await preview.locator('img').count() && (await preview.textContent()).includes('<img src='));
+    await page.locator('#import-title').fill('课堂导入');
+    const noteWrites = () => report.calls.filter(([method, path]) => method === 'POST' && path === '/review-documents').length;
+    const beforeImport = noteWrites();
+    await button('核对导入').click();
+    await page.getByRole('dialog', { name: '确认导入笔记' }).getByRole('button', { name: '取消' }).click();
+    await visible(preview);
+    check(noteWrites() === beforeImport);
+    await button('核对导入').click();
+    await button('确认导入为新笔记').click();
+    const importedLink = page.getByRole('link', { name: '打开新笔记' });
+    await visible(importedLink);
+    const importedId = (await importedLink.getAttribute('href')).split('/').at(-1);
+    check(/^[a-f0-9-]{36}$/.test(importedId) && importedId !== noteId && noteWrites() === beforeImport + 1);
+    await page.locator('#export-note').selectOption({ value: importedId });
+    await page.locator('#export-revision').selectOption({ index: 1 });
+    for (const format of ['Markdown', 'TXT']) {
+      const [file] = await Promise.all([page.waitForEvent('download'), button('下载 ' + format).click()]);
+      try {
+        check(file.suggestedFilename().endsWith(format === 'Markdown' ? '.md' : '.txt'));
+        check((await readFile(await file.path())).equals(Buffer.from(imported)));
+      } finally { await file.delete(); }
+    }
+    done();
+    step('student-admin-denied');
+    await go('/admin/users');
+    await visible(page.getByTestId('admin-denied'));
+    check(!report.calls.some(([, path]) => path.startsWith('/admin/')));
+    done();
+    let adminPassword;
     for (const account of [second, admin]) {
       step(account.role + '-activation');
       page = await fresh();
       await page.goto('/');
-      await activate(account);
+      const activated = await activate(account);
+      if (account === admin) adminPassword = activated;
       done();
       step(account.role + '-isolation');
       check(!await page.getByText(title, { exact: true }).count());
@@ -325,6 +387,113 @@ export async function exercise({ browser, origin, accounts, output }) {
     await nav('运营').click();
     await visible(page.getByTestId('admin-users'));
     check(await page.getByTestId('admin-users').locator('tbody tr').count() > 0);
+    const userRow = account => page.getByTestId('admin-users').locator('tbody tr')
+      .filter({ has: page.getByText(account.login, { exact: true }) });
+    const target = userRow(second);
+    const adminRow = userRow(admin);
+    await visible(adminRow);
+    await visible(target);
+    check(await adminRow.getByRole('button', { name: /停用|恢复/ }).count() === 0);
+    const quotaPanel = page.getByTestId('admin-quota');
+    await adminRow.getByRole('button', { name: /额度/ }).click();
+    await visible(quotaPanel.getByTestId('admin-bucket-summary_month_count'));
+    check(!await quotaPanel.getByRole('button', { name: /^追加/ }).count());
+    await quotaPanel.getByRole('button', { name: '收起' }).click();
+    await go('/admin/invites');
+    await visible(page.getByRole('heading', { name: '邀请' }).first());
+    check(!await page.getByRole('button', { name: /创建邀请|重新签发|撤销/ }).count());
+    await go('/admin/runtime');
+    const switches = page.getByTestId('admin-switches');
+    await visible(switches);
+    check(await switches.getByRole('checkbox').count() > 0 && !await switches.locator('input:enabled').count());
+    check(!await button('保存变更').count());
+    await go('/admin/users');
+    await visible(target);
+    const targetId = (await target.getAttribute('data-testid')).slice('admin-user-'.length);
+    check(/^[a-f0-9-]{36}$/.test(targetId));
+    const adminWrites = () => report.calls.filter(([method, path]) => method !== 'GET' && path.startsWith('/admin/'));
+    const next = button('下一步：验证身份');
+    const perform = button('验证并执行');
+    const act = async (method, path) => {
+      await next.click();
+      await visible(perform);
+      check(await perform.isDisabled());
+      await field('当前密码').fill(adminPassword);
+      await field('验证器中的 6 位验证码').fill('12345');
+      check(await perform.isDisabled());
+      // Each privileged action consumes its own TOTP window. No simulated
+      // proof, time override or bypass of the real HTTP reauthentication.
+      await delay(30_500 - Date.now() % 30_000);
+      await field('验证器中的 6 位验证码').fill(totp(admin.totp));
+      const [verified, receipt] = await Promise.all([
+        page.waitForResponse(r => r.url() === origin + api + '/auth/reauth' && r.request().method() === 'POST'),
+        page.waitForResponse(r => r.url() === origin + api + path && r.request().method() === method),
+        perform.click(),
+      ]);
+      check(verified.ok() && receipt.ok());
+      const proof = verified.request().postDataJSON().operation;
+      const request = receipt.request();
+      check(proof.candidate_parameters.idempotency_key === await request.headerValue('Idempotency-Key'));
+      check(!!await request.headerValue('X-Reauth-Token') && !!await request.headerValue('X-CSRF-Token'));
+      check(JSON.stringify(proof.candidate_parameters.body) === JSON.stringify(request.postDataJSON()));
+      await page.getByTestId('admin-action').waitFor({ state: 'hidden' });
+      return receipt.json();
+    };
+    done();
+
+    step('admin-cancel');
+    const studentAction = name => target.getByRole('button', { name, exact: true });
+    await studentAction('停用').click();
+    check(await next.isDisabled());
+    await field('操作理由').fill('   ');
+    check(await next.isDisabled());
+    await field('操作理由').fill('核验取消不提交');
+    await next.click();
+    await button('取消').click();
+    check(adminWrites().length === 0);
+    done();
+    step('admin-disable');
+    await studentAction('停用').click();
+    await field('操作理由').fill('验证内测学生临时停用');
+    const disabled = await act('PATCH', '/admin/users/' + targetId);
+    check(disabled.id === targetId && disabled.status === 'disabled' && disabled.role === 'student');
+    await visible(studentAction('恢复'));
+    check(!await target.getByRole('button', { name: /额度/ }).count());
+    done();
+    step('admin-restore');
+    await studentAction('恢复').click();
+    await field('操作理由').fill('临时停用验证完成，恢复登录');
+    const restored = await act('PATCH', '/admin/users/' + targetId);
+    check(restored.id === targetId && restored.status === 'active' && restored.revision > disabled.revision);
+    await visible(studentAction('停用'));
+    done();
+    step('admin-quota');
+    const readQuota = async () => {
+      const [response] = await Promise.all([
+        page.waitForResponse(r => r.url() === origin + api + '/admin/users/' + targetId + '/quota'),
+        target.getByRole('button', { name: /额度/ }).click(),
+      ]);
+      check(response.ok());
+      return (await response.json()).buckets.find(bucket => bucket.kind === 'summary_month_count');
+    };
+    const previous = await readQuota();
+    check(previous && Number.isSafeInteger(previous.limit));
+    const bucket = quotaPanel.getByTestId('admin-bucket-summary_month_count');
+    await bucket.getByRole('button', { name: /^追加/ }).click();
+    await field('操作理由').fill('核验学生个人总结额度单次追加');
+    for (const amount of ['0', '-1', '1.5']) {
+      await page.locator('#quota-amount').fill(amount);
+      check(await next.isDisabled());
+    }
+    await page.locator('#quota-amount').fill('1');
+    const adjustment = await act('POST', '/admin/quota-adjustments');
+    const adjusted = adjustment.buckets.find(item => item.kind === previous.kind);
+    check(adjusted?.limit === previous.limit + 1 && adjusted.period_start === previous.period_start);
+    await go('/admin/users');
+    await visible(target);
+    check((await readQuota()).limit === adjusted.limit);
+    check(adminWrites().length === 3);
+    adminPassword = undefined;
     done();
     check(report.errors.length === 0);
     report.stage = 'complete';

@@ -41,8 +41,8 @@ def require(valid):
         raise ConfigurationError('invalid text beta configuration')
 
 
-def _systemd(credentials, state, roles):
-    names = {'db-' + name for name in roles} | {'key-' + name for name in _KEYS} | {'release', 'passwords-approval'}
+def _systemd(credentials, state, roles, keys):
+    names = {'db-' + name for name in roles} | {'key-' + name for name in keys} | {'release', 'passwords-approval'}
     require(sys.platform == 'linux' and sys.version_info[:2] == (3, 12)
             and not any(key.upper().startswith(('INT3_', 'PG', 'AWS_')) for key in os.environ))
     uid = os.getuid()
@@ -106,8 +106,10 @@ def load_config(credentials, state, frontend, contract, passwords, build, origin
                           roles=_DB, check_frontend=_check_frontend)
 
 
-def _load_verified(credentials, state, frontend, contract, passwords, build, origin, *, roles, check_frontend):
-    _systemd(credentials, state, roles)
+def _load_verified(credentials, state, frontend, contract, passwords, build, origin, *, roles, check_frontend,
+                   cache_key=False):
+    key_names = (*_KEYS, 'cache') if cache_key else _KEYS
+    _systemd(credentials, state, roles, key_names)
     release = section(read_json(credentials / 'release'), 'release', ('frontend', 'build', 'contract_sha256'))
     require(origin == ORIGIN and re.fullmatch(r'[a-zA-Z0-9._-]{1,64}', build) and build == release['build'])
     check_frontend(frontend, release['frontend'])
@@ -117,8 +119,8 @@ def _load_verified(credentials, state, frontend, contract, passwords, build, ori
     approval = ListApproval(approved['sha256'], datetime.fromisoformat(approved['expires_at']))
     require(approval.expires_at > datetime.now(timezone.utc) and passwords.stat().st_size <= 64 * 1024 * 1024)
     checked_file(passwords, approval.digest)
-    keys = {name: (credentials / ('key-' + name)).read_bytes() for name in _KEYS}
-    require(len(set(keys.values())) == len(_KEYS) and all(len(k) == 32 and any(k) for k in keys.values()))
+    keys = {name: (credentials / ('key-' + name)).read_bytes() for name in key_names}
+    require(len(set(keys.values())) == len(key_names) and all(len(k) == 32 and any(k) for k in keys.values()))
     urls = {role: _connection(credentials, role) for role in roles}
     require(len({url.password for url in urls.values()}) == len(roles))
     return TextConfig(origin, frontend, schema, build, urls, keys, passwords, approval)

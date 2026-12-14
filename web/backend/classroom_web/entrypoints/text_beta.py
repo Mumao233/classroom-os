@@ -204,7 +204,7 @@ def _select_routes(app, routes=_ROUTES):
     app.router.redirect_slashes = False
 
 
-def _services(config, state, stack, auth_type):
+def _services(config, state, stack, auth_type, *, offline=False):
     def owned(resource):
         stack.callback(resource.dispose)
         return resource
@@ -214,8 +214,8 @@ def _services(config, state, stack, auth_type):
     database = owned(TextDatabase(config.database['runtime'], cursor_secret=config.keys['cursor']))
     for engine in [database.engine, *auth_repository.engines.values()]:
         guard_parameters(engine)
-    check_authentication_grants(auth_repository, trust_device=False)
-    check_policy(database)
+    check_authentication_grants(auth_repository, trust_device=offline)
+    check_policy(database, offline=offline)
     with database._runtime_connection() as db:
         if not db.scalar(text("""SELECT has_function_privilege(current_user,
                 'public.classroom_web_beta_password_pending()','EXECUTE') AND NOT (
@@ -232,10 +232,10 @@ def _services(config, state, stack, auth_type):
         raise ConfigurationError('text database not admitted')
 
     def metadata():
-        check_policy(database)
+        check_policy(database, offline=offline)
         return dict(product_version='web-alpha-0.1.0', schema_revision=SCHEMA, minimum_client_build=config.build,
                     features=dict(registration=False, asr=False, ai=False, persistent_recovery=False,
-                                  trusted_cache=False, cache_recovery=False),
+                                  trusted_cache=offline, cache_recovery=False),
                     limits=dict(max_upload_bytes=MediaPolicy().max_bytes, max_archive_entries=PackageLimits().files,
                                 max_audio_chunk_bytes=MAX_CHUNK_BYTES))
 

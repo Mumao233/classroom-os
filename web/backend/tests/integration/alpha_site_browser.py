@@ -44,7 +44,7 @@ def test_alpha_site_browser(pg, tmp_path):
         origin = 'https://127.0.0.1:' + str(listener.getsockname()[1])
         config = TextConfig(origin, site, json.loads(CONTRACT.read_bytes()), build, urls,
                             dict(encryption=beta.encryption_key, commitment=beta.commitment_key,
-                                 cursor=token_bytes(32)), beta.policy.path, beta.policy.approval)
+                                 cursor=token_bytes(32), cache=token_bytes(32)), beta.policy.path, beta.policy.approval)
         app = workspace(config, tmp_path, stack)
 
         async def local_proxy(scope, receive, send):
@@ -68,7 +68,7 @@ def test_alpha_site_browser(pg, tmp_path):
                 time.sleep(.05)
             result = subprocess.run([node, str(ROOT / 'tools/pr12c/alpha/check-browser.mjs')],
                                     input=json.dumps(dict(origin=origin, spki=pin, output=str(output),
-                                                          accounts=beta.accounts)).encode(), timeout=240)
+                                                          accounts=beta.accounts)).encode(), timeout=340)
             assert result.returncode == 0
             for name in ['alpha-notes.png', 'alpha-mobile.png', 'alpha-summary.json']:
                 assert (output / name).stat().st_size > 0

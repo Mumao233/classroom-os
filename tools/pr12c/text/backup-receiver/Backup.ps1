@@ -22,8 +22,8 @@ try {
         [ClassroomBeta.Backup]::Initialize($Directory, $Synthetic.IsPresent)
         Write-Output '{"initialized":true,"public":"backup.der","pin":"backup.sha256"}'
     } elseif ($Verify) {
-        [ClassroomBeta.Backup]::Verify($Directory, $Synthetic.IsPresent, $Archive, $Digest)
-        Write-Output '{"verified":true,"format":"CTB1"}'
+        $format = [ClassroomBeta.Backup]::Verify($Directory, $Synthetic.IsPresent, $Archive, $Digest)
+        [ordered]@{verified=$true;format=$format} | ConvertTo-Json -Compress
     } else { throw 'Missing action' }
 } catch {
     [Console]::Error.WriteLine('Backup operation unavailable')

@@ -21,6 +21,23 @@ from test_text_beta import (CONTRACT, ORIGIN, SOURCE, _activate, _frontend, _iso
                             _login, _post, _read, _student, _write_note)
 
 
+def _cache(db, urls, enabled):
+    sql = (ROOT / 'tools/pr12c/alpha/offline.sql').read_text(encoding='utf-8')
+    db.exec_driver_sql("SET LOCAL classroom.offline = 'upgrade'" if enabled
+                       else "SET LOCAL classroom.offline = 'rollback'")
+    db.exec_driver_sql(sql.replace('classroom_text_session', urls['session'].username),
+                       execution_options={'no_parameters': True})
+
+
+def _manage(db, database, urls, enabled):
+    assert database.name.startswith('pr02a_test_') and urls['gateway'].username.startswith('pr02a_observer_')
+    sql = (ROOT / 'tools/pr12c/alpha/manage.sql').read_text(encoding='utf-8')
+    sql = sql.replace('classroom_text_gateway', urls['gateway'].username).replace('classroom_text', database.name)
+    db.exec_driver_sql("SET LOCAL classroom.alpha_manage = 'upgrade'" if enabled
+                       else "SET LOCAL classroom.alpha_manage = 'rollback'")
+    db.exec_driver_sql(sql, execution_options={'no_parameters': True})
+
+
 @contextmanager
 def _isolated(pg):
     gateway = 'pr02a_observer_' + uuid4().hex
@@ -29,11 +46,14 @@ def _isolated(pg):
             assert database.name.startswith('pr02a_test_')
             source = (ROOT / 'tools/pr12c/alpha/gateway.sql').read_text(encoding='utf-8')
             sql = source.replace('classroom_text_gateway', gateway).replace('classroom_text', database.name)
+            observer = database.runtime_url.set(username=gateway, password=SYNTHETIC_PASSWORD)
+            urls = dict(urls, gateway=observer)
             with database.admin.begin() as db:
                 db.exec_driver_sql(sql, execution_options={'no_parameters': True})
                 db.exec_driver_sql(f'ALTER ROLE "{gateway}" LOGIN')
-            observer = database.runtime_url.set(username=gateway, password=SYNTHETIC_PASSWORD)
-            yield database, beta, dict(urls, gateway=observer)
+                _manage(db, database, urls, True)
+                _cache(db, urls, True)
+            yield database, beta, urls
     finally:
         with pg.admin.begin() as db:
             db.exec_driver_sql(f'DROP ROLE IF EXISTS "{gateway}"')
@@ -47,7 +67,8 @@ def _site(tmp_path):
 
 
 def _config(tmp_path, beta, urls):
-    keys = dict(encryption=beta.encryption_key, commitment=beta.commitment_key, cursor=token_bytes(32))
+    keys = dict(encryption=beta.encryption_key, commitment=beta.commitment_key, cursor=token_bytes(32),
+                cache=token_bytes(32))
     return TextConfig(ORIGIN, _site(tmp_path), json.loads(CONTRACT.read_bytes()), 'v1',
                       urls, keys, beta.policy.path, beta.policy.approval)
 
@@ -128,8 +149,15 @@ def test_alpha_activation_and_observer_privileges(pg, tmp_path):
             csrf = _admin_login(client, database, beta.accounts[0], pending=True)
             for path in _admin_paths(student):
                 assert _read(client, path, csrf).status_code == 403, path
+            body = dict(user_id=student, bucket_kind='summary_month_count', period_start='2026-01-01T00:00:00+08:00',
+                        additional_units=1, reason='Synthetic')
+            assert _post(client, '/admin/quota-adjustments', csrf, body).status_code == 403
+            assert _patch(client, '/admin/users/' + student, csrf, status='disabled', base_revision=1,
+                          reason='Synthetic').status_code == 403
+            trust = dict(device_name='Synthetic', consent_version='tbd03-20261209', trust_confirmed=True)
+            assert _post(client, '/me/devices/trust', csrf, trust).status_code == 403
             for path in ('/auth/register', '/auth/mfa/disable', '/ws-tickets', '/me/delete', '/media/uploads',
-                         '/exports', '/admin/invitations', '/admin/quota-adjustments',
+                         '/exports', '/admin/invitations', '/me/cache-recovery',
                          '/class-sessions/' + str(uuid4()) + '/generation-plans',
                          '/class-sessions/' + str(uuid4()) + '/capture/acquire'):
                 assert _post(client, path, csrf, {}).status_code in (404, 405), path
@@ -148,12 +176,18 @@ def test_alpha_upgrade_existing_sessions_learning_admin_and_rollback(pg, tmp_pat
         # Simulate a pre-existing administrator whose first password was changed.
         admin = dict(beta.accounts[0], password=token_urlsafe(24))
         with database.admin.begin() as db:
+            _cache(db, urls, False)
+            _manage(db, database, urls, False)
             db.execute(sa.text("""UPDATE public.users SET security_epoch=security_epoch+1,
                 password_hash=:phc WHERE role='admin'"""), {'phc': beta.crypto.hash(admin['password'])})
         with _client(text_beta.workspace, previous, tmp_path) as old:
+            assert not any(old.get(PREFIX + '/meta').json()['features'].values())
             user, csrf = _activate(old, beta.accounts[1])
             _, course, room, document, revision = _write_note(old, csrf)
             cookies = old.cookies
+        with database.admin.begin() as db:
+            _manage(db, database, urls, True)
+            _cache(db, urls, True)
         with _client(alpha_beta.workspace, config, tmp_path) as client:
             client.cookies.update(cookies)
             assert client.get(PREFIX + '/auth/session').headers['x-password-change-required'] == '0'
@@ -163,7 +197,8 @@ def test_alpha_upgrade_existing_sessions_learning_admin_and_rollback(pg, tmp_pat
                 assert page.status_code == 200 and b'alpha-beta' in page.content
                 assert page.headers['permissions-policy'] == 'microphone=(self), camera=(), geolocation=()'
             meta = client.get(PREFIX + '/meta').json()
-            assert not any(meta['features'].values()) and meta['capture_consents'] is None
+            assert {k for k, enabled in meta['features'].items() if enabled} == {'trusted_cache'}
+            assert meta['capture_consents'] is None
             assert _read(client, revision, csrf).json()['body_markdown'] == '持久内容，第二稿'
             me = _read(client, '/me', csrf).json()
             assert _patch(client, '/me', csrf, base_revision=me['revision'], nickname='Synthetic').status_code == 200
@@ -229,6 +264,9 @@ def test_alpha_upgrade_existing_sessions_learning_admin_and_rollback(pg, tmp_pat
             bound = {'Idempotency-Key': key, 'X-Reauth-Token': proof.json()['reauth_token']}
             assert _post(client, '/me/devices/' + device + '/revoke', csrf, {}, **bound).status_code == 200
             assert _read(client, latest, csrf).status_code == 401
+        with database.admin.begin() as db:
+            _cache(db, urls, False)
+            _manage(db, database, urls, False)
         with _client(text_beta.workspace, previous, tmp_path) as old:
             csrf = _student(old, user, initial=False)['csrf_token']
             assert _read(old, latest, csrf).json()['body_markdown'] == '升级后保存'

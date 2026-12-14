@@ -5,6 +5,7 @@ import type { components } from '../../generated/openapi';
 import { describeError, isConflict, useAppData, useDevices, useDeviceSessions, useInvalidateAccount, useMe, useMeta, usePreferences, useQuota } from '../../features/data';
 import { formatDateTime } from '../../domain/dashboard';
 import { DataExport } from './DataExport';
+import { NoteTransfer } from './NoteTransfer';
 import { ALPHA_BETA } from '../../app/access';
 import { Badge, DataSourceNote, Empty, Loading, OfflineBanner, PageHeading, QueryError } from '../common';
 import shell from '../../app/Shell.module.css';
@@ -38,8 +39,8 @@ export function Settings({ theme, setTheme, effects, setEffects }: { theme: Them
         {section === 'appearance' && <Appearance theme={theme} setTheme={setTheme} effects={effects} setEffects={setEffects} />}
         {section === 'ai' && <AiPreferences />}
         {section === 'usage' && <Usage />}
-        {section === 'storage' && (ALPHA_BETA ? <section className={styles.panel}><h2>数据与缓存</h2><p>已保存的笔记可以在登录后重新打开。编辑中的草稿只留在当前标签页，刷新或退出前请保存。离线缓存暂未开放。</p><Link className={styles.buttonSecondary} to="/review">查看笔记与复习资料</Link></section> : <NotYet title="数据与缓存" pr="PR-08a" text="学习缓存、未同步草稿和待上传音频将分三类显示字节数、最早风险和清理影响。可信设备加密缓存尚未启用，本设备当前不保存任何私人学习缓存。" />)}
-        {section === 'data' && (ALPHA_BETA ? <section className={styles.panel}><h2>学习资料</h2><p>整包导入和导出暂未开放。本机录音请在原课堂中下载，刷新或退出后无法找回。</p><Link className={styles.buttonSecondary} to="/classrooms">查看课堂</Link></section> : <><DataExport /><NotYet title="导入课堂包" pr="PR-12a" text="课堂包导入由服务端任务执行，尚未在本页开放。不会在浏览器中执行包内内容。" /></>)}
+        {section === 'storage' && (ALPHA_BETA ? <section className={styles.panel}><h2>数据与缓存</h2><p>只在自己的设备上启用。请打开账号与安全，查看设备并信任当前设备，再分别解锁草稿或学习缓存。断网时最多继续使用 30 分钟，重新联网后请再次解锁，核对待提交的修改。录音不在此缓存中。</p><Link className={styles.buttonSecondary} to="/account/security">管理离线使用</Link></section> : <NotYet title="数据与缓存" pr="PR-08a" text="学习缓存、未同步草稿和待上传音频将分三类显示字节数、最早风险和清理影响。可信设备加密缓存尚未启用，本设备当前不保存任何私人学习缓存。" />)}
+        {section === 'data' && (ALPHA_BETA ? <NoteTransfer /> : <><DataExport /><NotYet title="导入课堂包" pr="PR-12a" text="课堂包导入由服务端任务执行，尚未在本页开放。不会在浏览器中执行包内内容。" /></>)}
         {section === 'privacy' && (ALPHA_BETA ? <section className={styles.panel}><h2>删除与隐私</h2><p>课程和学期可归档，保留课堂与笔记。永久删除暂未开放。录音仅暂存在本机当前标签页，音频不会上传到服务器。</p><Link className={styles.buttonSecondary} to="/courses">管理课程</Link></section> : <NotYet title="删除与隐私" pr="PR-11b" text="账号删除需先查看服务端计算的影响范围并重新验证身份，尚未在本页开放。课程与学期的删除在课程页中进行。" />)}
         {section === 'about' && <About />}
       </div>
