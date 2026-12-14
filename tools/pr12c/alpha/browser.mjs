@@ -22,6 +22,23 @@ function totp(seed) {
 }
 
 const api = '/api/web/v1';
+async function checkBrand(mark, pseudo = null) {
+  check(await mark.evaluate(async (node, pseudo) => {
+    const favicon = document.querySelector('link[rel="icon"]')?.href;
+    const style = getComputedStyle(node, pseudo);
+    if (!favicon?.startsWith('data:image/svg+xml') || !style.backgroundImage.startsWith('url("data:image/svg+xml')
+        || parseFloat(style.width) < 22 || style.width !== style.height) return false;
+    const images = [favicon, style.backgroundImage.slice(5, -2)];
+    for (const src of images) {
+      const icon = new Image();
+      icon.src = src;
+      await icon.decode();
+      if (!icon.naturalWidth || icon.naturalWidth !== icon.naturalHeight) return false;
+    }
+    return true;
+  }, pseudo));
+}
+
 async function checkFiling(page) {
   const footer = page.getByRole('contentinfo', { name: '网站备案' });
   const links = footer.getByRole('link');
@@ -185,6 +202,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     check(await page.locator('meta[name=classroom-access]').getAttribute('content') === 'alpha-beta');
     await visible(field('邮箱'));
     check(!await page.getByText(/注册/).count());
+    await checkBrand(page.getByText('Classroom OS', { exact: true }).locator('..'), '::before');
     await checkFiling(page);
     await snap('login');
     for (const width of [320, 390, 960, 1440]) {
@@ -195,6 +213,7 @@ export async function exercise({ browser, origin, accounts, output }) {
 
     step('student-first-password');
     const password = await activate(first);
+    await checkBrand(page.getByTestId('brand').locator('span').first());
     for (const name of ['课程', '课堂', '复习', '设置']) await visible(nav(name));
     check(!await nav('运营').count());
     done();
@@ -225,6 +244,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     check(await button('开始录音').evaluate(node => node.getBoundingClientRect().top < 450));
     await page.waitForLoadState('networkidle');
     const workspace = page.getByTestId('classroom-studio');
+    await checkBrand(workspace.getByRole('link', { name: '课间', exact: true }).locator('span'));
     const pane = name => workspace.getByRole('heading', { name, exact: true });
     for (const name of ['课堂原文', '意群笔记', '随堂问答']) await visible(pane(name));
     await snap('classroom');

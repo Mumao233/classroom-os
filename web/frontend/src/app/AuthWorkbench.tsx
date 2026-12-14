@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { IconArrowRight, IconBook2 } from '@tabler/icons-react';
+import { IconArrowRight } from '@tabler/icons-react';
 import type { components } from '../generated/openapi';
 import { AuthClient, AuthError, sessionContext } from '../api/auth-client';
 import { Button, Input, Panel } from '../ui';
@@ -554,7 +554,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
     };
     return <div className={signIn.welcome}>
       <div className={signIn.intro}>
-        <div className={signIn.brand}><IconBook2 size={28} aria-hidden/>课间<span>Classroom OS</span></div>
+        <div className={signIn.brand}>课间<span>Classroom OS</span></div>
         <div><h1>课堂与复习</h1><p>整理课程，随时回看笔记和修订记录。</p></div>
         <div className={signIn.paper} aria-hidden><i/><i/><i/><i/></div>
       </div>
