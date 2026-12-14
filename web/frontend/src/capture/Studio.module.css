@@ -7,10 +7,10 @@
   flex-direction: column;
   overflow: hidden;
   color: var(--color-text);
-  background: var(--color-card);
-  border: 1px solid color-mix(in srgb, var(--color-border) 54%, transparent);
+  background: var(--reading-light), var(--reading-fill);
+  border: var(--surface-line);
   border-radius: clamp(20px, 2vw, 32px);
-  box-shadow: var(--shadow-panel);
+  box-shadow: var(--reading-shadow);
   overflow-wrap: anywhere;
 }
 .columns {
@@ -310,10 +310,10 @@
   .heading { margin-bottom: .25em; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .pill, .caption, .addLine, .send { transition: background-color 150ms ease, opacity 150ms ease; }
-  .caption:last-of-type, .turn:last-of-type { animation: arrive .2s ease-out; }
+  .pill, .caption, .addLine, .send { transition: background-color var(--motion-control), opacity var(--motion-control); }
+  .caption:last-of-type, .turn:last-of-type { animation: arrive var(--motion-control) ease-out; }
   @container studio (max-width: 990px) {
-    .original, .notes, .chat { animation: arrive .22s ease-out; }
+    .original, .notes, .chat { animation: arrive var(--motion-panel) ease-out; }
   }
 }
 @keyframes arrive { from { opacity: .4; transform: translateY(3px); } }

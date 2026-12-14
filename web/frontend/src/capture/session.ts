@@ -18,7 +18,8 @@ export type InputScope = {
   interrupted?(reason: InputLoss): void;
 };
 /** Opens an input and delivers 16 kHz mono PCM16 until stopped; stopping flushes the last partial second. */
-export type CaptureSource = (append: (bytes: Uint8Array<ArrayBuffer>) => Promise<void>, scope: InputScope) => Promise<{ stop(): Promise<void>; failed(): boolean }>;
+export type CaptureSource = (append: (bytes: Uint8Array<ArrayBuffer>) => Promise<void>, scope: InputScope) =>
+  Promise<{ stop(): Promise<void>; failed(): boolean; readLevel?(): number }>;
 export type Binding = { captureEpochId: string; fenceToken: number; timelineOffsetMs: number };
 export type CaptureSnapshot = {
   classId: string; captureEpochId: string; fenceToken: number; active: boolean;

@@ -106,8 +106,10 @@
 .pill button[data-cloud-action="stop"] { color: var(--color-danger); }
 .pill button[title] { padding: 5px; }
 .pill button[popovertarget] { background: transparent; border-color: transparent; box-shadow: none; }
-.meter { width: clamp(86px, 9vw, 168px); gap: 3px; height: 24px; }
-.meter i { flex: 1; height: 3px; border-radius: 3px; background: var(--color-primary); transition: height .16s ease-out; }
+.meter { width: clamp(86px, 9vw, 168px); gap: 2px; height: 24px; contain: layout paint; }
+.meter i { flex: 1; height: 23px; border-radius: 3px; background: var(--color-primary); transform: scaleY(.130435); }
+@media (prefers-reduced-motion: reduce) { .meter { display: none; } }
+:global([data-effects='reduced']) .meter { display: none; }
 .playback { margin: 6px auto 0; flex-wrap: wrap; justify-content: flex-end; }
 .playback audio { height: 38px; width: min(200px, 100%); flex: 1 1 150px; }
 .playback .actions { gap: 4px; }

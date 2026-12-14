@@ -102,6 +102,72 @@ export function LocalRecordingPanel({ classId, title, disabled }: { classId: str
   </>;
 }
 
+const BAR_COUNT = 24;
+const BAR_MS = 25;
+
+/** Scroll the last 600 ms of measured levels without publishing React state or reading layout. */
+function Waveform({ recorder }: { recorder: Recorder }) {
+  const meter = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const bars = Array.from(meter.current!.children) as HTMLElement[];
+    const history = new Float32Array(BAR_COUNT);
+    const last = new Int16Array(BAR_COUNT);
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    let frame = 0, previous = 0, offset = 0, level = 0;
+    const tick = (now: number) => {
+      if (document.visibilityState !== 'visible' || recorder.snapshot().phase !== 'recording') return;
+      const elapsed = previous ? Math.min(100, now - previous) : 16;
+      previous = now;
+      const target = recorder.readLevel();
+      // Quick attack for syllables, slower release between them.
+      level += (target - level) * (1 - Math.exp(-elapsed / (target > level ? 20 : 65)));
+      offset += elapsed;
+      while (offset >= BAR_MS) {
+        history.copyWithin(0, 1);
+        history[BAR_COUNT - 1] = level;
+        offset -= BAR_MS;
+      }
+      for (let i = 0; i < BAR_COUNT; i++) {
+        const next = i + 1 < BAR_COUNT ? history[i + 1] : level;
+        const value = history[i] + (next - history[i]) * offset / BAR_MS;
+        const height = Math.round(30 + 200 * value);
+        if (last[i] === height) continue;
+        last[i] = height;
+        bars[i].style.transform = 'scaleY(' + height / 230 + ')';
+      }
+      frame = requestAnimationFrame(tick);
+    };
+    const stop = () => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = previous = offset = level = 0;
+      history.fill(0);
+      last.fill(0);
+      for (const bar of bars) bar.style.removeProperty('transform');
+    };
+    const sync = () => {
+      stop();
+      if (!reduced?.matches && document.documentElement.dataset.effects !== 'reduced'
+          && document.visibilityState === 'visible' && typeof requestAnimationFrame === 'function') {
+        frame = requestAnimationFrame(tick);
+      }
+    };
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-effects'] });
+    reduced?.addEventListener('change', sync);
+    document.addEventListener('visibilitychange', sync);
+    sync();
+    return () => {
+      observer.disconnect();
+      reduced?.removeEventListener('change', sync);
+      document.removeEventListener('visibilitychange', sync);
+      stop();
+    };
+  }, [recorder]);
+  return <div ref={meter} className={styles.meter} data-testid="live-waveform" aria-hidden="true">
+    {Array.from({ length: BAR_COUNT }, (_, i) => <i key={i}/>)}
+  </div>;
+}
+
 function Controls({ recorder, classId, title, disabled, setTarget }: { recorder: Recorder; classId: string; title: string; disabled: boolean; setTarget: (target: HTMLDivElement | null) => void }) {
   const view = useSyncExternalStore(recorder.subscribe, recorder.snapshot);
   const [dialog, setDialog] = useState<'record' | 'discard' | null>(null);
@@ -118,9 +184,7 @@ function Controls({ recorder, classId, title, disabled, setTarget }: { recorder:
         <i aria-label={captions[phase]}/>
         <span className={styles.time} aria-label="已录时长">{duration(bytes)}</span>
       </div>
-      {phase === 'recording' && <div className={styles.meter} aria-hidden="true">
-        {view.waveform.map((value, index) => <i key={index} style={{ height: 3 + 20 * value }}/>)}
-      </div>}
+      {phase === 'recording' && <Waveform recorder={recorder}/>}
       {(phase === 'idle' || phase === 'paused') && <button type="button" disabled={disabled || view.cloud === 'finishing'}
         aria-label={phase === 'idle' ? '开始录音' : '继续录音'} onClick={() => setDialog('record')}>
         <IconMicrophone size={17}/>{phase === 'idle' ? '仅录音' : '继续录音'}

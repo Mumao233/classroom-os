@@ -15,8 +15,8 @@
   justify-content: center;
   gap: 0 24px;
   padding: 8px 12px;
-  border-top: 1px solid var(--color-border);
-  background: var(--color-surface);
+  border-top: 1px solid transparent;
+  background: transparent;
   color: var(--color-text-secondary);
   font-size: .8125rem;
 }
@@ -34,7 +34,6 @@
   text-underline-offset: 3px;
 }
 .welcome, .app {
-  background: var(--color-canvas);
   --page-gutter: clamp(18px, 4vw, 64px);
 }
 /* Keep the static footer under the form, including during MFA and reconnect. */
@@ -42,7 +41,6 @@
   display: grid;
   grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
   grid-template-rows: 1fr auto auto 1fr;
-  background: var(--canvas-light), var(--color-canvas);
 }
 :global(body):has(.welcome) > :global(#root), .welcome { display: contents; }
 .welcome .intro { grid-area: 1 / 1 / -1 / 2; }
@@ -65,8 +63,8 @@
   align-items: start;
   padding: clamp(36px, 6vw, 90px);
   color: var(--color-text);
-  background: linear-gradient(155deg, var(--color-surface) 2%, var(--color-selected) 77%, color-mix(in srgb, var(--color-primary) 22%, var(--color-surface)));
-  border-inline-end: 1px solid var(--color-border);
+  background: linear-gradient(155deg, color-mix(in srgb, var(--color-surface) 15%, transparent), transparent 60%, color-mix(in srgb, var(--color-primary) 7%, transparent));
+  border-inline-end: var(--surface-line);
 }
 .brand, .bar, .row, .actions, .status, .entry, .alert { display: flex; align-items: center; gap: 10px; }
 .brand { white-space: nowrap; font-size: 1.2rem; font-weight: 750; }
@@ -112,8 +110,8 @@
   width: min(100%, 420px);
   padding: clamp(22px, 3vw, 40px);
   border-radius: var(--radius-hero);
-  border: 1px solid var(--color-border);
-  background: var(--color-surface);
+  border: var(--surface-line);
+  background: var(--color-card);
   box-shadow: var(--shadow-panel);
   display: grid;
   gap: 18px;
@@ -223,7 +221,7 @@
 
 @media (max-width: 840px) {
   :global(body):has(.welcome) { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto 1fr; }
-  .welcome .intro { grid-area: 1 / 1; border-inline-end: 0; border-block-end: 1px solid var(--color-border); }
+  .welcome .intro { grid-area: 1 / 1; border-inline-end: 0; border-block-end: var(--surface-line); }
   .welcome .center { grid-area: 2 / 1; }
   :global(body):has(.welcome) > :global(.text-filing) { grid-area: 3 / 1; }
   .intro { padding: 24px var(--page-gutter); gap: 24px; grid-template-rows: auto auto; }

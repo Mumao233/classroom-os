@@ -1,4 +1,4 @@
-.app { min-height: 100vh; padding-bottom: 12rem; color: var(--color-text); background: var(--canvas-light), var(--color-canvas); }
+.app { min-height: 100vh; padding-bottom: 12rem; color: var(--color-text); }
 .skipLink { position: fixed; top: .5rem; left: .5rem; z-index: 99; transform: translateY(-200%); padding: .7rem 1rem; background: var(--color-surface); color: var(--color-text); border: 2px solid var(--color-focus); border-radius: var(--radius-control); }
 .skipLink:focus { transform: none; }
 .header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; max-width: 1536px; height: 82px; padding: 0 3%; margin: auto; }
@@ -73,18 +73,19 @@
 .scenarioDetail select { display: block; width: 100%; max-width: 100%; }
 .scenarioDetail button { max-width: 100%; overflow-wrap: anywhere; }
 .pageHeading { margin: 0 0 20px; }
-.pageHeading h1 { margin: 0 0 2px; font-size: 28px; line-height: 1.3; letter-spacing: -.035em; }
-.pageHeading p:not(.eyebrow) { font-size: 13px; }
+.pageHeading h1 { margin: 0 0 2px; font-size: var(--page-title); line-height: 1.3; letter-spacing: -.025em; }
+.pageHeading p:not(.eyebrow) { font-size: .9rem; }
 .heroGrid { gap: 16px; }
-.panel { border-radius: 20px; background: var(--color-surface); }
-.continueCard { background: var(--color-surface); }
+.panel { border-radius: var(--radius-card); background: var(--color-card); border: var(--surface-line); }
+.continueCard { background: var(--color-card); }
 .sectionLabel { margin: 0; font-size: 13px; }
 .heroBody { margin-top: 16px; }
 .heroBody h2 { font-size: 21px; line-height: 1.35; }
 .heroMeta { margin: 5px 0 0; gap: 13px; font-size: 12.5px; }
 .progress { height: 6px; margin: 18px 0; }
 .heroActions { gap: 9px; }
-.primaryButton,.secondaryButton { min-height: 40px; padding: 0 17px; font-size: 13px; }
+.primaryButton,.secondaryButton { min-height: var(--button-height); padding: 8px 16px; font-size: .9375rem; font-weight: 600; border-radius: var(--radius-control); }
+.secondaryButton { background: var(--control-fill); border: var(--hairline); box-shadow: var(--shadow-control); }
 .courseGrid { gap: 16px; }
 .courseCard { padding: 0; }
 .courseGlyph { display: none; }
@@ -214,7 +215,7 @@
 /* The document already stretches #root above its filing footer. In a column
    flexbox, vertical auto margins on the header would centre it in empty space. */
 .invited { min-height: 0; padding-bottom: 2rem; }
-.invited > .header,.invited > .page { margin-block: 0; max-width: 1440px; }
+.invited > .header,.invited > .page { margin-block: 0; max-width: 1440px; padding-inline: var(--page-gutter); }
 .invited > .page { padding-top: 20px; }
 .invited > main { width: 100%; min-width: 0; }
 .invited .brand { display: inline-flex; width: auto; font-size: 1.375rem; }
