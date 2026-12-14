@@ -226,3 +226,12 @@ def test_windows_backup_receiver_requires_digest_recipient_and_authentication(tm
     assert {file.name for file in directory.iterdir()} == {
         'backup.der', 'backup.sha256', 'backup.dpapi', 'synthetic.ctb'}
     assert all(marker not in file.read_bytes() for file in directory.iterdir())
+
+    path = directory / 'offline.ctb'
+    sources = {name: io.BytesIO(token_bytes(minimum)) for name, (minimum, _) in archive.OFFLINE_FILES.items()}
+    sources['key-cache'] = io.BytesIO(marker)
+    digest = archive.pack(path, public, sources)
+    assert marker not in path.read_bytes()
+    assert verify(digest, True) == {'verified': True, 'format': 'CTB2'}
+    path.write_bytes(archive.MAGIC + path.read_bytes()[8:])
+    verify(sha256(path.read_bytes()).hexdigest())

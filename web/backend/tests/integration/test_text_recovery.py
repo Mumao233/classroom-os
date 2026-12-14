@@ -74,6 +74,23 @@ def _restored(url, dump):
         control.dispose()
 
 
+def test_backup_service_follows_fixed_release_after_http_rollback(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from tools.pr12c.alpha import upgrade
+
+    template = (ROOT / upgrade.BACKUP_TEMPLATE).read_bytes()
+    candidate = 'b' * 40
+    pinned = upgrade.fixed_backup(template, candidate)
+    base = b'/opt/classroom-text/' + candidate.encode('ascii')
+    assert b'/opt/classroom-text/current' not in pinned
+    assert b'WorkingDirectory=' + base in pinned
+    assert b' -I -B ' + base + b'/tools/pr12c/text/recovery/backup.py' in pinned
+    with pytest.raises(RuntimeError):
+        upgrade.fixed_backup(pinned, candidate)
+    with pytest.raises(RuntimeError):
+        upgrade.fixed_backup(template, '../current')
+
+
 def test_text_backup_authentication_and_isolated_restore(pg, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT))
     from tools.pr12c.text.recovery import archive, backup, check_restore
@@ -114,6 +131,15 @@ def test_text_backup_authentication_and_isolated_restore(pg, tmp_path, monkeypat
         assert data.startswith(archive.MAGIC) and sha256(data).hexdigest() == expected
         assert all(value not in data for value in keys.values())
         assert archive.verify(path, expected, unwrap, public)
+        offline = tmp_path / 'offline.ctb'
+        cache_secret = token_bytes(32)
+        extended = {name: io.BytesIO(token_bytes(low)) for name, (low, _) in archive.FILES.items()}
+        extended['key-cache'] = io.BytesIO(cache_secret)
+        checksum = archive.pack(offline, public, extended)
+        assert offline.read_bytes().startswith(archive.OFFLINE_MAGIC) and cache_secret not in offline.read_bytes()
+        restored = tmp_path.resolve() / 'offline-recovery'
+        assert archive.extract(offline, checksum, unwrap, public, restored)
+        assert (restored / 'key-cache').read_bytes() == cache_secret
         with pytest.raises(FileExistsError):
             archive.pack(path, public, sources)
         destination = tmp_path.resolve() / 'new-recovery'

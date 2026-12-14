@@ -28,7 +28,7 @@ import { captureInput } from './capture-source';
 import { createEventStream } from './event-stream';
 import { createLiveClassroom } from './live-classroom';
 import { createViewerClassroomShell } from './viewer-classroom';
-import { ALPHA_BETA, OWNER_ONLY } from './access';
+import { ALPHA_BETA, OWNER_ONLY, hasOfflineStorage } from './access';
 import { createLocalRecordingRoom, LocalRecordingHost } from '../capture/LocalRecordingPanel';
 import { OwnerLearning } from './OwnerLearning';
 import { ShellHeader, ShellMobileNav, ShellRoutes, SkipLink, navigation, useAppearance, useSearchPalette } from './shell';
@@ -228,9 +228,9 @@ function Content(host: WorkspaceHost) {
   const [recordingRevision, setRecordingRevision] = useState(0);
   useEffect(() => registerExitPage(session.session_id, classroom, OFFLINE_ENABLED || ALPHA_BETA, offline), [session.session_id, classroom, offline]);
   useEffect(() => {
-    if (!OFFLINE_ENABLED) return;
+    if (!OFFLINE_ENABLED || (ALPHA_BETA && !hasOfflineStorage())) return;
     // Signed draft outbox budget (05-SECURITY-OFFLINE, TBD-03/06): 20,000,000 bytes and 2,000 operations. Recording stays off here.
-    const runtime = client.createOfflineSync({ enabled: true, limits: { draftBytes: 20_000_000, draftOperations: 2_000, recordingBytes: 1_000_000_000 } });
+    const runtime = client.createOfflineSync({ enabled: true, reportPending: !ALPHA_BETA, limits: { draftBytes: 20_000_000, draftOperations: 2_000, recordingBytes: 1_000_000_000 } });
     const stop = watchOfflineRevocations(revocation, runtime, session.user.id);
     setOffline(runtime);
     return () => { stop(); setOffline(current => current === runtime ? null : current); runtime.close(); };
@@ -242,7 +242,9 @@ function Content(host: WorkspaceHost) {
     if (online && !wasReachable.current) offline?.reconnected();
     wasReachable.current = online;
   }, [online, offline]);
-  const adminReauth = useMemo(() => createHttpAdminReauth(api, () => session.user.role === 'admin' ? session.user.id : null), [api, session.user.role, session.user.id]);
+  const adminReauth = useMemo(() => createHttpAdminReauth(api, () =>
+    session.user.role === 'admin' && session.user.mfa_enabled ? session.user.id : null),
+  [api, session.user.role, session.user.mfa_enabled, session.user.id]);
 
   const draftStatus = useMemo(() => ({
     channel: 'classroom-os:draft-status:' + JSON.stringify([session.user.id, session.device_id]),
@@ -254,7 +256,7 @@ function Content(host: WorkspaceHost) {
     api, accountKey, online, now: () => Date.now(),
     capture: { active: bound?.active === true, classSessionId: bound?.active ? bound.classId : null, title: null },
     localRisk: null, dataSourceLabel: null, accountPath: ACCOUNT_PATH,
-    classroom, revocation, adminReauth: ALPHA_BETA ? undefined : adminReauth, offline, draftStatus,
+    classroom, revocation, adminReauth, offline, draftStatus,
     checkRecordingSpace: offline && captureInput ? () => checkRecordingSpace(session.user.id) : undefined,
   };
   // Keep the session, WSS, revocation and exit lifecycle above. Never mount the
@@ -273,9 +275,10 @@ function Content(host: WorkspaceHost) {
     {recording.warning && bound?.active && <p role="status" className={styles.panel}>{recording.warning}</p>}
     <Frame session={session} localActive={ALPHA_BETA && classroom.exitAudio().active} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>
       <ExitWorkspace.Provider value={{ runtime: offline, online }}>{security}</ExitWorkspace.Provider>
+      {ALPHA_BETA && !offline && !hasOfflineStorage() && <p role="status">当前浏览器不支持安全离线存储，请联网使用。</p>}
       {offline && <OfflinePanel runtime={offline} online={online}/>}
-      {offline && <RecordingPanel client={client} session={session} transport={transport} onChange={() => setRecordingRevision(v => v + 1)}/>}
-      {offline && <RecoveryPanel client={client} session={session} offline={offline} online={online} recordingRevision={recordingRevision}/>}
+      {offline && !ALPHA_BETA && <RecordingPanel client={client} session={session} transport={transport} onChange={() => setRecordingRevision(v => v + 1)}/>}
+      {offline && !ALPHA_BETA && <RecoveryPanel client={client} session={session} offline={offline} online={online} recordingRevision={recordingRevision}/>}
     </SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} />
   </>;
   return <AppDataProvider value={appData}>
@@ -335,7 +338,7 @@ function Frame({ session, security, noticeToken, onVerify, offline, localActive 
       </DialogCapture.Provider>}
     {warning && <p className={styles.panel} role="alert">{warning.text}<Link to={warning.to}>{warning.label}</Link></p>}
     {offline && !foreign && <OfflineNotice runtime={offline} accountPath={ACCOUNT_PATH} className={styles.panel}/>}
-    {offline && !foreign && <LeftoverNotice session={session} accountPath={ACCOUNT_PATH} className={styles.panel}/>}
+    {offline && !foreign && !ALPHA_BETA && <LeftoverNotice session={session} accountPath={ACCOUNT_PATH} className={styles.panel}/>}
     {bound?.active && !foreign && <CaptureBar bound={bound}/>}
     {!foreign && <ShellSearchPalette open={palette.open} onClose={palette.close} onStopCapture={stop}/>}
     <ShellMobileNav nav={nav} liveTarget={liveTarget}/>

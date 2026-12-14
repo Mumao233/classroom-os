@@ -23,6 +23,7 @@ const idle = { audio: { active: false, pending: 0, unsafe: false, fingerprint: '
 const saveLabel = '我已打开导出的文件，确认内容完整';
 const clearFile = '清除已导出的草稿并继续';
 const keep = '保留在锁定恢复区并继续';
+const acceptLoss = '我已了解无法恢复，继续操作';
 const discard = '放弃本地内容';
 const confirm = '确认放弃并继续';
 const submit = '同步本次草稿';
@@ -49,8 +50,8 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-function review({ online = true, enabled = true, unlocked = true, action = 'logout' }: {
-  online?: boolean; enabled?: boolean; unlocked?: boolean; action?: Props['action'];
+function review({ online = true, enabled = true, historicalRecovery = true, unlocked = true, action = 'logout' }: {
+  online?: boolean; enabled?: boolean; historicalRecovery?: boolean; unlocked?: boolean; action?: Props['action'];
 } = {}) {
   const state = { unlocked, pending: [{ state: 'local_only', reference: { objectId: 'note', operationId: 'edit' } }], revocations: {} };
   const runtime = Object.assign(new EventTarget(), {
@@ -65,16 +66,105 @@ function review({ online = true, enabled = true, unlocked = true, action = 'logo
     if (action !== 'logout') await choice.recheck();
     sent(choice.discard);
   });
-  const props: Props = { session, action, enabled, client: { holds } as unknown as Props['client'], approve, cancel, verify };
+  const props: Props = { session, action, enabled, historicalRecovery, client: { holds } as unknown as Props['client'], approve, cancel, verify };
   const value = { runtime: enabled ? runtime as unknown as OfflineSyncRuntime : null, online };
   render(createElement(ExitWorkspace.Provider, { value }, createElement(ExitReview, props)));
   return { runtime, state, holds, cancel, verify, approve, sent };
 }
 
 describe('INT-7b-2 shared-device exit review', () => {
-  it('continues when the inventory is empty without touching the queue', async () => {
+  it.each(['logout', 'logoutAll', 'changePassword', 'disableMfa', 'confirmMfa', 'revokeDevice', 'deleteAccount'] as const)(
+    'requires an explicit loss decision for %s even with device trust when recovery is unavailable', async action => {
+      const { sent, approve } = review({ action, historicalRecovery: false });
+      await screen.findByText(/本次登录有 1 条未同步草稿/);
+      absent(keep); absent(acceptLoss);
+      expect(document.body.textContent).not.toMatch(/锁定恢复区|180 天|验证身份取回/);
+      expect(button(submit).disabled).toBe(false);
+      expect(button(download).disabled).toBe(false);
+      if (action === 'deleteAccount') {
+        absent('仍要继续');
+        await click(discard);
+        expect(approve).not.toHaveBeenCalled();
+        await click(confirm);
+        expect(sent).toHaveBeenCalledWith(draft);
+      } else {
+        screen.getByText(/本版本也无法恢复未同步的内容/);
+        await click('仍要继续');
+        expect(approve).not.toHaveBeenCalled();
+        await click(acceptLoss);
+        expect(sent).toHaveBeenCalledWith(undefined);
+      }
+      expect(discardExitInventory).not.toHaveBeenCalled();
+    });
+
+  it('does not promise historical access for old drafts or recordings when leaving an unsupported browser', async () => {
+    vi.stubGlobal('indexedDB', { databases: async () => [{ name: DATABASE_NAME, version: DATABASE_VERSION }] });
+    vi.mocked(readExitInventory).mockResolvedValue({ ...empty, historical: 1, recordings: 2 });
+    const { sent } = review({ enabled: false, historicalRecovery: false });
+    await screen.findByText(/上次登录还留下 1 条草稿/);
+    expect(document.body.textContent).not.toMatch(/上次登录留下的内容|待上传录音|7 天内|180 天/);
+    absent(keep); absent(submit); absent(download);
+    await click('仍要继续');
+    expect(sent).not.toHaveBeenCalled();
+    await click(acceptLoss);
+    expect(sent).toHaveBeenCalledWith(undefined);
+  });
+
+  it('supports sync and a clean exit without historical recovery', async () => {
+    const { sent } = review({ historicalRecovery: false });
+    await click(submit);
+    absent('仍要继续');
+    await click('继续退出当前会话');
+    expect(sent).toHaveBeenCalledWith(undefined);
+  });
+
+  it('allows a verified offline export before changing a password without recovery', async () => {
+    const { sent } = review({ action: 'changePassword', online: false, historicalRecovery: false });
+    await screen.findByText(/当前离线/);
+    expect(button(submit).disabled).toBe(true);
+    await click(download);
+    expect(button(clearFile).disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText(saveLabel));
+    await click(clearFile);
+    expect(sent).toHaveBeenCalledWith(draft);
+  });
+
+  it.each([0, 1])('does not let export bypass the recording loss warning with %i unsaved edits', async edits => {
+    vi.mocked(readExitInventory).mockResolvedValue({ ...draft, recordings: 1 });
+    vi.mocked(readExitPage).mockResolvedValue({ ...idle, edits, fingerprint: 'unsaved' });
+    const { approve, cancel } = review({ historicalRecovery: false });
+    await click(download);
+    absent(keep); absent(clearFile); absent('只放弃本页内容，保留加密草稿');
+    await click('仍要继续');
+    if (edits) screen.getByText(/本页未保存的编辑将丢失/);
+    await click('取消操作');
+    expect(approve).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('rechecks changed ciphertext instead of reusing a loss decision', async () => {
+    const { sent } = review({ historicalRecovery: false });
+    await click('仍要继续');
+    vi.mocked(readExitInventory).mockResolvedValue({ ...draft, fingerprint: 'changed' });
+    await click(acceptLoss);
+    await screen.findByText(/待处理内容已变化/);
+    absent(acceptLoss);
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it('keeps an exit path when inventory is unreadable without promising recovery', async () => {
+    vi.mocked(readExitInventory).mockRejectedValue(new Error('DATABASE_BLOCKED'));
+    const { sent } = review({ historicalRecovery: false });
+    await click('仍要继续');
+    absent(keep);
+    expect(sent).not.toHaveBeenCalled();
+    await click(acceptLoss);
+    expect(sent).toHaveBeenCalledWith(undefined);
+  });
+
+  it.each([true, false])('continues with an empty inventory without touching the queue (historical recovery %s)', async historicalRecovery => {
     vi.mocked(readExitInventory).mockResolvedValue(empty);
-    const { runtime, sent } = review();
+    const { runtime, sent } = review({ historicalRecovery });
     await waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
     expect(runtime.unlock).not.toHaveBeenCalled();
     expect(runtime.flush).not.toHaveBeenCalled();

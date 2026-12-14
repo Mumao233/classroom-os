@@ -28,7 +28,7 @@ export function AdminPage({ title, detail, children }: { title: string; detail: 
     <nav className={styles.tabs} aria-label="运营后台分区">{tabs.map(tab => <NavLink key={tab.to} className={styles.tab} to={tab.to}>{tab.label}</NavLink>)}</nav>
     <div className={styles.stack}>
       <p className={`${styles.small} ${styles.muted}`} data-testid="admin-boundary">后台只显示账号、额度和运行元数据，不提供查看学生课堂、笔记或录音的入口，也不能以其他用户身份登录。</p>
-      {import.meta.env.MODE === 'alpha' && <p className={styles.small}>内测运营后台目前仅供查看。</p>}
+      {import.meta.env.MODE === 'alpha' && <p className={styles.small}>仅可停用或恢复学生账号，或追加学生个人额度。每次操作都需要填写理由、验证密码和动态验证码。邀请、平台开关与预算仅供查看。</p>}
       <OfflineBanner scope="后台只读显示已加载的内容，管理操作已停用；" />
       {children}
     </div>
@@ -55,9 +55,9 @@ export function AdminData<T>({ query, label, children }: { query: { data: T | un
  * one), then password + current verification code, then the request. A reply that never arrived keeps
  * the same request for an explicit retry; leaving re-reads the server state instead of guessing.
  */
-export function AdminActionDialog<B>({ open, onClose, title, description, write, prepare, prepareValid, build, confirmLabel = '下一步：验证身份', danger = false, conflict, failedAction }: {
+export function AdminActionDialog<B>({ open, onClose, title, description, write, prepare, prepareValid, build, confirmation, confirmLabel = '下一步：验证身份', danger = false, conflict, failedAction }: {
   open: boolean; onClose: () => void; title: string; description: string; write: AdminWrite<B>;
-  prepare?: ReactNode; prepareValid: boolean; build: () => B; confirmLabel?: string; danger?: boolean;
+  prepare?: ReactNode; prepareValid: boolean; build: () => B; confirmation?: string; confirmLabel?: string; danger?: boolean;
   /**
    * CAS writes: after REVISION_CONFLICT the operator keeps the reason and edits, compares them with the
    * re-read state (`detail`) and explicitly rebases onto it. The rebased request is a new intent (new key
@@ -105,6 +105,7 @@ export function AdminActionDialog<B>({ open, onClose, title, description, write,
         </div>
       </>}
       {write.stage === 'reauth' && <form className={styles.stack} onSubmit={event => { event.preventDefault(); if (password && codeValid && canAct && !verifying) void verify(); }}>
+        {confirmation && <p>{confirmation}</p>}
         <p className={`${styles.small} ${styles.muted}`}>管理操作需要重新验证。验证结果只用于这一次操作，短时间内有效。</p>
         <div className={styles.field}><label htmlFor="admin-reauth-password">当前密码</label>
           <input id="admin-reauth-password" type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} /></div>

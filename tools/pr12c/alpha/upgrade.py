@@ -2,8 +2,8 @@
 
 Takes only the published bundle manifest digests and a pinned encrypted snapshot
 digest. Run the reviewed release file with the dedicated Python 3.12 interpreter.
-The old application stays online while preparing the new observer. The socket
-continues to queue requests during the single HTTP service restart.
+The existing virtual host and socket stay
+in place. Only the HTTP process restarts. Both directions keep all user rows.
 """
 from hashlib import sha256
 import json
@@ -17,23 +17,22 @@ import sys
 import time
 
 import psycopg
-from psycopg import sql
-from sqlalchemy import URL
 
 BASE = Path('/opt/classroom-text')
 CURRENT = BASE / 'current'
-OLD = BASE / '34e365d51e059342eb6c5b0251eeba49a2ecd0f2'
-OLD_NGINX = BASE / '81e4a40066e79bc0635153edad5911383c845c48/tools/pr12c/text/class.mumao.cc.conf'
+OLD = BASE / 'facf63c661797554da19e7db725f1a17b6471f92'
 NEW = Path(__file__).resolve(strict=True).parents[3]
 OPS = NEW / 'tools/pr12c/alpha'
-LEGACY = OLD / 'tools/pr12c/text'
+LEGACY = OLD / 'tools/pr12c/alpha'
+OLD_NGINX = LEGACY / 'class.mumao.cc.conf'
 CONF = Path('/etc/classroom-text')
-CREDENTIAL = CONF / 'db-gateway'
+CACHE = CONF / 'key-cache'
 HBA = Path('/var/lib/classroom-pg/data/pg_hba.conf')
 UNIT = Path('/etc/systemd/system/classroom-text.service')
+BACKUP_UNIT = UNIT.with_name('classroom-backup.service')
+BACKUP_TEMPLATE = Path('tools/pr12c/text/recovery') / BACKUP_UNIT.name
 VHOST = Path('/etc/nginx/conf.d/classroom-text.conf')
 BACKUPS = Path('/var/lib/classroom-backup')
-ROLE = 'classroom_text_gateway'
 RULE = b'host classroom_text classroom_text_gateway 127.0.0.1/32 scram-sha-256\n'
 phase = 'preflight'
 
@@ -106,48 +105,39 @@ def replace(path, value):
     sync(path.parent)
 
 
-def install_reader(db):
+def fixed_backup(template, release):
+    # The app symlink can move back after cache envelopes have been issued.
+    marker = b'/opt/classroom-text/current'
+    require(template.count(marker) == 2 and re.fullmatch('[0-9a-f]{40}', release))
+    return template.replace(marker, b'/opt/classroom-text/' + release.encode('ascii'))
+
+
+def pin_backup():
     global phase
-    phase = 'observer'
-    require(not os.path.lexists(CREDENTIAL))
-    require(not db.execute("SELECT FROM pg_roles WHERE rolname=%s", (ROLE,)).fetchall())
-    password = secrets.token_urlsafe(48)
-    dsn = URL.create('postgresql+psycopg', username=ROLE, password=password, host='127.0.0.1',
-                     port=55437, database='classroom_text')
-    verifier = db.pgconn.encrypt_password(password.encode(), ROLE.encode(), b'scram-sha-256').decode('ascii')
-    with db.transaction():
-        db.execute(read(OPS / 'gateway.sql').decode('utf-8'))
-        db.execute(sql.SQL('ALTER ROLE {} LOGIN PASSWORD {}').format(sql.Identifier(ROLE), sql.Literal(verifier)))
-        with CREDENTIAL.open('xb') as stream:
-            stream.write(dsn.render_as_string(hide_password=False).encode('ascii'))
-            stream.flush()
-            os.fsync(stream.fileno())
-        sync(CONF)
+    phase = 'backup-unit'
+    original = read(OLD / BACKUP_TEMPLATE)
+    require(original == read(NEW / BACKUP_TEMPLATE))
+    pinned = fixed_backup(original, NEW.name)
+    installed = read(BACKUP_UNIT, 0o644)
+    require(installed in (original, pinned))
 
+    def prop(name):
+        return run('systemctl', 'show', BACKUP_UNIT.name, '-p', name, '--value')
 
-def reload_hba(db, body):
-    replace(HBA, body)
-    require(db.execute("SELECT NOT EXISTS(SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL)"
-                       " AND pg_reload_conf()").fetchone() == (True,))
+    def check_unit():
+        require(prop('FragmentPath') == bytes(BACKUP_UNIT) and not prop('DropInPaths')
+                and prop('ActiveState') == b'inactive')
 
-
-def check_reader():
-    from sqlalchemy.engine import make_url
-    url = make_url(read(CREDENTIAL, 0o600).decode('ascii'))
-    require(url.username == ROLE and url.database == 'classroom_text' and url.host == '127.0.0.1'
-            and url.port == 55437 and not url.query)
-    for _ in range(20):
-        try:
-            with psycopg.connect(user=ROLE, password=url.password, host=url.host, port=url.port,
-                                 dbname=url.database, connect_timeout=3) as db:
-                require(db.execute("""SELECT current_user, billing_api.installation_id() IS NOT NULL,
-                    has_function_privilege(current_user,'billing_api.read_admin(jsonb)','EXECUTE'),
-                    has_function_privilege(current_user,'billing_api.apply_admin(jsonb)','EXECUTE')
-                """).fetchone() == (ROLE, True, True, False))
-                return
-        except psycopg.OperationalError:
-            time.sleep(.25)
-    raise RuntimeError('reader unavailable')
+    check_unit()
+    if installed != pinned:
+        replace(BACKUP_UNIT, pinned)
+    run('systemd-analyze', 'verify', str(BACKUP_UNIT))
+    run('systemctl', 'daemon-reload')
+    check_unit()
+    require(read(BACKUP_UNIT, 0o644) == pinned and prop('NeedDaemonReload') == b'no'
+            and prop('WorkingDirectory') == bytes(NEW)
+            and bytes(NEW / 'tools/pr12c/text/recovery/backup.py') in prop('ExecStart')
+            and run('systemctl', 'is-active', 'classroom-backup.timer') == b'active')
 
 
 def health(path):
@@ -162,20 +152,55 @@ def health(path):
             meta = json.loads(fetch('/api/web/v1/meta'))
             require(meta['schema_revision'] == '0029_admin_seat' and meta['contract_version'] == '0.7.0'
                     and meta['features'] == dict.fromkeys(('registration', 'asr', 'ai', 'trusted_cache',
-                                                          'cache_recovery', 'persistent_recovery'), False))
+                                                          'cache_recovery', 'persistent_recovery'), False)
+                    | {'trusted_cache': path == NEW})
             require(run('systemctl', 'is-active', UNIT.name) == b'active')
             return
         except subprocess.CalledProcessError:
             continue
     raise RuntimeError('HTTP not ready')
 
-def switch(path, vhost):
+
+def provision_cache(db):
+    # Never regenerate a KEK on retry or overwrite an existing credential.
+    if not os.path.lexists(CACHE):
+        require(db.execute('SELECT NOT EXISTS (SELECT FROM public.cache_keys)').fetchone() == (True,))
+        with CACHE.open('xb') as stream:
+            stream.write(secrets.token_bytes(32))
+            stream.flush()
+            os.fsync(stream.fileno())
+        sync(CONF)
+    key = read(CACHE, 0o600)
+    require(len(key) == 32 and any(key) and all(
+        read(CONF / name, 0o600) != key for name in ('key-encryption', 'key-commitment', 'key-cursor')))
+    version = sha256(b'classroom-alpha-cache-v1\x00' + key).hexdigest()
+    require(db.execute('SELECT public.classroom_web_cache_keks_available(%s::text[])',
+                       ([version],)).fetchone() == (True,))
+
+
+def policy(db, upgrade):
+    global phase
+    phase = 'permissions'
+    with db.transaction():
+        db.execute("SET LOCAL lock_timeout = '4s'")
+        db.execute("SET LOCAL statement_timeout = '10s'")
+        if not upgrade:
+            db.execute("SET LOCAL classroom.alpha_manage = 'rollback'")
+            db.execute("SET LOCAL classroom.offline = 'rollback'")
+        for name in ('manage.sql', 'offline.sql'):
+            db.execute(read(OPS / name).decode('utf-8'))
+        require(db.execute("""SELECT public.classroom_web_trusted_cache_enabled(),
+            public.classroom_web_cache_history_enabled(), to_regprocedure('billing_api.alpha_manage(jsonb)') IS NOT NULL,
+            has_function_privilege('classroom_text_gateway','billing_api.apply_admin(jsonb)','EXECUTE'),
+            has_function_privilege('classroom_text_session','identity_api.trust_current_device(jsonb)','EXECUTE'),
+            count(*) FROM pg_constraint WHERE conname LIKE 'text_only_%' AND convalidated
+        """).fetchone() == (upgrade, False, upgrade, False, upgrade, 20))
+
+
+def switch(path):
     global phase
     phase = 'config'
-    unit = path / 'tools/pr12c' / ('alpha' if path == NEW else 'text') / UNIT.name
-    replace(UNIT, read(unit))
-    replace(VHOST, vhost)
-    run('nginx', '-t')
+    replace(UNIT, read((OPS if path == NEW else LEGACY) / UNIT.name))
     run('systemd-analyze', 'verify', str(UNIT), '/etc/systemd/system/classroom-text.socket')
     run('systemctl', 'daemon-reload')
     phase = 'publish'
@@ -184,12 +209,9 @@ def switch(path, vhost):
     run('systemctl', 'restart', UNIT.name, timeout=85)
     phase = 'readiness'
     health(path)
-    run('systemctl', 'reload', 'nginx')
-    time.sleep(1)
-    health(path)
     headers = run('curl', '-fsSI', '--max-time', '8', '--resolve', 'class.mumao.cc:443:127.0.0.1',
                   'https://class.mumao.cc/').lower()
-    require((b'microphone=(self)' if path == NEW else b'microphone=()') in headers)
+    require(headers.count(b'permissions-policy:') == 1 and b'microphone=(self)' in headers)
 
 
 def main():
@@ -209,12 +231,13 @@ def main():
     require(read(UNIT, 0o644) == read((LEGACY if upgrade else OPS) / UNIT.name))
     require(not run('systemctl', 'show', UNIT.name, '-p', 'DropInPaths', '--value'))
     nginx = OPS / 'class.mumao.cc.conf'
-    require(VHOST.is_symlink() and VHOST.readlink() == (OLD_NGINX if upgrade else nginx))
-    require(read(OLD_NGINX) == read(LEGACY / 'class.mumao.cc.conf'))
-    original = read(LEGACY / 'pg_hba.conf')
-    require(read(HBA, 0o600, HBA.parent.stat().st_uid) == (original if upgrade else RULE + original))
+    require(VHOST.is_symlink() and VHOST.readlink() == OLD_NGINX)
+    require(read(OLD_NGINX) == read(nginx))
+    original = read(OLD / 'tools/pr12c/text/pg_hba.conf')
+    require(read(HBA, 0o600, HBA.parent.stat().st_uid) == RULE + original)
     for name in ['classroom-pg.service', UNIT.name, 'classroom-text.socket', 'nginx.service']:
-        require(run('systemctl', 'is-active', name) == b'active')
+        if name != UNIT.name or upgrade:
+            require(run('systemctl', 'is-active', name) == b'active')
     for name in ['classroom-backup.service', 'classroom-issue.service', 'classroom-period.service']:
         require(run('systemctl', 'show', name, '-p', 'ActiveState', '--value') == b'inactive')
     phase = 'snapshot'
@@ -239,29 +262,24 @@ def main():
           AND EXISTS (SELECT FROM public.classroom_web_ledger_witness()
                       WHERE generation=0 AND entry_hash=repeat('0',64))
           AND pg_try_advisory_lock(hashtextextended('classroom-text-provision',0))""").fetchone() == (True,))
-        health(before)
         if upgrade:
-            install_reader(db)
-            publishing = False
+            health(before)
+        pin_backup()
+        if upgrade:
+            phase = 'credential'
+            provision_cache(db)
+            policy(db, True)
             try:
-                phase = 'reload-reader'
-                reload_hba(db, RULE + original)
-                check_reader()
-                publishing = True
-                switch(NEW, nginx)
+                switch(NEW)
             except BaseException:
                 print('upgrade interrupted at ' + phase, flush=True)
-                phase = 'revert'
-                if publishing:
-                    switch(OLD, OLD_NGINX)
-                reload_hba(db, original)
-                db.execute('ALTER ROLE classroom_text_gateway NOLOGIN PASSWORD NULL')
+                policy(db, False)
+                switch(OLD)
                 phase = 'rolled-back'
                 raise
         else:
-            switch(OLD, OLD_NGINX)
-            reload_hba(db, original)
-            db.execute('ALTER ROLE classroom_text_gateway NOLOGIN PASSWORD NULL')
+            policy(db, False)
+            switch(OLD)
         print('active=' + CURRENT.resolve(strict=True).name + ' socket=active database=preserved')
 
 

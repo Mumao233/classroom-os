@@ -20,6 +20,7 @@ LoadCredential=db-verifier:/etc/classroom-text/db-verifier
 LoadCredential=db-session:/etc/classroom-text/db-session
 LoadCredential=key-encryption:/etc/classroom-text/key-encryption
 LoadCredential=key-commitment:/etc/classroom-text/key-commitment
+LoadCredential=key-cache:/etc/classroom-text/key-cache
 LoadCredential=key-cursor:/etc/classroom-text/key-cursor
 LoadCredential=passwords-approval:/etc/classroom-text/passwords-approval
 LoadCredential=release:/etc/classroom-text/release

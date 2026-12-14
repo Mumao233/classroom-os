@@ -7,12 +7,13 @@ import { Button, Input, Panel } from '../ui';
 import type { WorkspaceHost } from './Workspace';
 import { discardExitInventory } from '../cache/exit-inventory';
 import { ExitReview, type ExitAction, type ExitApproval } from './ExitReview';
-import { ALPHA_BETA, OWNER_ONLY } from './access';
+import { ALPHA_BETA, OWNER_ONLY, hasOfflineStorage } from './access';
 import signIn from '../text/text.module.css';
 import styles from './AuthWorkbench.module.css';
 
-/** INT-7: both stay off unless the build enables them for a deployment that mounts the matching routes. */
-const TRUST_ENABLED=!OWNER_ONLY && !ALPHA_BETA && import.meta.env.VITE_OFFLINE==='enabled';
+/** The invited deployment supports device trust but does not serve historical recovery. */
+const TRUST_ENABLED=!OWNER_ONLY && (ALPHA_BETA ? hasOfflineStorage() : import.meta.env.VITE_OFFLINE==='enabled');
+const HISTORICAL_RECOVERY_ENABLED=!ALPHA_BETA && TRUST_ENABLED;
 const ACCOUNT_DELETION_ENABLED=!OWNER_ONLY && !ALPHA_BETA && import.meta.env.VITE_ACCOUNT_DELETION==='enabled';
 /** Version of the trust notice shown below; the server records it with the device. */
 export const TRUST_CONSENT_VERSION='tbd03-20261209';
@@ -435,6 +436,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   const controls=<><Input label="当前密码" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} maxLength={2048}/>
     {session?.user.mfa_enabled&&<Input label="当前验证器验证码" inputMode="numeric" autoComplete="one-time-code" value={code} onChange={e=>setCode(e.target.value)} maxLength={6}/>}</>;
   const inventory=session&&exit?.session===session.session_id&&<ExitReview session={session} client={client()} action={exit.action} enabled={TRUST_ENABLED}
+    historicalRecovery={HISTORICAL_RECOVERY_ENABLED}
     cancel={()=>setExit(null)} verify={()=>void verify()} approve={approval=>endSession(exit.action,approval)}/>;
   const logout=<Button disabled={busy} variant="secondary" onClick={()=>review('logout')}>退出当前会话</Button>;
   const view=OWNER_ONLY&&screen==='account'&&session?<>{inventory}{logout}{message&&<p role="status">{message}</p>}</>:<main className={styles.main} id="main-content"><header className={styles.brand}><span aria-hidden="true">课间</span><p>Classroom OS · Web Alpha</p></header>
@@ -472,7 +474,9 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
             {session.user.mfa_enabled&&session.user.role==='student'&&<Button disabled={busy||!password} variant="danger" onClick={()=>review('disableMfa')}>关闭双重验证</Button>}</div>}
           {session.user.mfa_enabled&&<p>未收到或丢失恢复码时，请填写当前密码和新的验证器验证码，再选择“生成或轮换恢复码”。旧码将全部失效。</p>}
         </div>}
-        {TRUST_ENABLED&&<div className={styles.section}><h2>信任本设备</h2><p>信任后，草稿和学习缓存可以加密保存在本设备上。每种内容联网验证一次后，断网时最多还能继续使用 30 分钟；到期后内容仍保留在本设备上，但要联网重新验证才能打开。只在你自己的设备上信任。信任设备和同意录音是两件事。</p><p>在上方“查看设备”里找到当前设备，填写当前密码后选择“信任本设备”。</p></div>}
+        {TRUST_ENABLED&&<div className={styles.section}><h2>信任本设备</h2><p>信任后，草稿和学习缓存可以加密保存在本设备上。每种内容联网验证一次后，断网时最多还能继续使用 30 分钟。到期后需要在本次登录中联网重新验证。只在你自己的设备上信任。信任设备和同意录音是两件事。</p>
+          {!HISTORICAL_RECOVERY_ENABLED&&<p>本次登录结束后，未同步的草稿无法在本版本中恢复。请先同步或导出。</p>}
+          <p>在上方“查看设备”里找到当前设备，填写当前密码后选择“信任本设备”。</p></div>}
         {ACCOUNT_DELETION_ENABLED&&<div className={styles.section}><h2>注销账户</h2>
           {!erasure?<><p>注销会立即撤销这个账户的全部登录和设备，此后任何人都无法再访问其中的课程、课堂、录音和笔记，无法撤销。录音等媒体文件和账户身份信息随后删除；课程和笔记的记录保持停用、无法访问，目前不会被物理删除。先查看影响范围。</p>
             <Button disabled={busy} variant="secondary" onClick={()=>void run(async()=>{setErasureAck(false);setErasure(await client().request<S['DeletionPreview']>('/me/deletion-preview'));})}>查看注销影响</Button></>

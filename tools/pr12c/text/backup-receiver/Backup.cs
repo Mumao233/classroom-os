@@ -1,4 +1,4 @@
-// Offline CTB1 receiver. No extraction, subprocess, network or secret-export API.
+// Offline CTB1 and CTB2 receiver. No extraction, subprocess, network or secret-export API.
 using System;
 using System.Buffers.Binary;
 using System.IO;
@@ -162,14 +162,16 @@ public static class Backup
         return rsa.Decrypt(wrapped, RSAEncryptionPadding.OaepSHA256);
     }
 
-    // Same nine ordered records and size bounds as recovery/archive.py FILES.
+    // Same ordered records and size bounds as recovery/archive.py. CTB2 adds the offline KEK.
     // CTB1 does not store filenames. Never interpret content as paths or SQL.
-    static void Records(ReadOnlySpan<byte> data)
+    static void Records(ReadOnlySpan<byte> data, bool offline)
     {
         (int min, int max)[] sizes = {
             (1, 4 * MiB), (5, Limit), (32, 32), (32, 32), (32, 32),
             (1, 64 * MiB), (1, 4096), (36, 36), (1, MiB)
         };
+        if (offline) Array.Resize(ref sizes, sizes.Length + 1);
+        if (offline) sizes[^1] = (32, 32);
         foreach (var (min, max) in sizes) {
             int size = 0;
             while (true) {
@@ -186,7 +188,7 @@ public static class Backup
         Require(data.IsEmpty);
     }
 
-    public static void Verify(string path, bool synthetic, string archive, string expected)
+    public static string Verify(string path, bool synthetic, string archive, string expected)
     {
         Require(Regex.IsMatch(expected, @"\A[0-9a-fA-F]{64}\z"));
         var dir = Folder(path, synthetic, false);
@@ -199,7 +201,8 @@ public static class Backup
         Require(blob.Length > HeaderSize + TagSize &&
             CryptographicOperations.FixedTimeEquals(SHA256.HashData(blob), Convert.FromHexString(expected)));
         var header = blob.AsSpan(0, HeaderSize);
-        Require(header[..8].SequenceEqual("CSTXBKP1"u8));
+        bool offline = header[..8].SequenceEqual("CSTXBKP2"u8);
+        Require(offline || header[..8].SequenceEqual("CSTXBKP1"u8));
         byte[] recipient = Read(dir, "backup.der", 1024);
         byte[] pin = SHA256.HashData(recipient);
         Require(CryptographicOperations.FixedTimeEquals(pin, header.Slice(8, 32)) &&
@@ -213,7 +216,8 @@ public static class Backup
             byte[] clear = new byte[ciphertext.Length];
             try {
                 cipher.Decrypt(header[^12..], ciphertext, blob.AsSpan(blob.Length - TagSize), clear, header);
-                Records(clear);
+                Records(clear, offline);
+                return offline ? "CTB2" : "CTB1";
             } finally { CryptographicOperations.ZeroMemory(clear); }
         } finally { CryptographicOperations.ZeroMemory(aes); }
     }

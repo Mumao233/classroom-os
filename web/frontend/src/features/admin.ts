@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ApiClientError, type ApiClient } from '../api/client';
+import { ALPHA_BETA } from '../app/access';
 import { canonicalJson } from '../domain/admin';
 import type { components } from '../generated/openapi';
 import { isDefinitiveRejection } from './classroom';
@@ -40,6 +41,13 @@ export function createHttpAdminReauth(api: ApiClient, adminId: () => string | nu
     async issue(binding, password, code) {
       const id = adminId();
       if (!id) throw new AdminReauthError('unavailable');
+      // The invited deployment never requests proofs for invitations, switches
+      // or the operator's own account. The server verifies the target role.
+      if (ALPHA_BETA && (!binding.targetId || binding.targetId === id ||
+        (binding.operationId !== 'adminUpdateUser' && binding.operationId !== 'adminAdjustQuota') ||
+        (binding.operationId === 'adminAdjustQuota' && (binding.body as S['QuotaAdjustment'] | null)?.user_id !== binding.targetId))) {
+        throw new AdminReauthError('disabled');
+      }
       try {
         const result = await api.reauthenticate({ password, mfa_code: code, operation: reauthOperation(binding, id) }, newKey());
         return { token: result.reauth_token, expires_at: result.expires_at };

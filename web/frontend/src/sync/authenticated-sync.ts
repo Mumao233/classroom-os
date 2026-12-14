@@ -5,7 +5,7 @@ import type { CacheOptions } from '../cache/types';
 import { AuthenticatedSyncClient } from './client';
 import { OfflineSyncRuntime, SyncError } from './runtime';
 
-export type OfflineSyncOptions = Omit<CacheOptions, 'recordingEnabled'>;
+export type OfflineSyncOptions = Omit<CacheOptions, 'recordingEnabled'> & { reportPending?: boolean };
 
 class OfflineSyncCache extends AuthenticatedCache {
   protected override get allowsSyncRecords(): boolean { return true; }
@@ -31,7 +31,7 @@ export class AuthenticatedOfflineSync extends OfflineSyncRuntime {
    * Advisory only. A zero count can predate offline edits and never resolves a draft key or cancels reminders.
    */
   private async reportPending(): Promise<void> {
-    if (this.reportsRefused) return;
+    if (this.configuration.reportPending === false || this.reportsRefused) return;
     if (this.reporting) { this.reportAgain = true; return; }
     this.reporting = true;
     try {

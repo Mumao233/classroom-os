@@ -1,4 +1,4 @@
-"""CTB1 fixed-entry streaming envelope. Decryption is an offline operator operation."""
+"""CTB1 and CTB2 fixed-entry streaming envelope. Decryption is an offline operator operation."""
 from contextlib import nullcontext
 from hashlib import sha256
 import hmac
@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 
 MAGIC = b'CSTXBKP1'
+OFFLINE_MAGIC = b'CSTXBKP2'
 HEADER = struct.Struct('>8s32s512s12s')
 LENGTH = struct.Struct('>I')
 CHUNK = 128 * 1024
@@ -31,6 +32,7 @@ FILES = {
     'period-actor': (36, 36),
     'release': (1, MiB),
 }
+OFFLINE_FILES = {**FILES, 'key-cache': (32, 32)}
 OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
 
 
@@ -62,10 +64,12 @@ def sync_directory(path):
 
 def pack(path: Path, public_der: bytes, sources: dict, *, limit=LIMIT) -> str:
     """Each source is a context manager yielding a binary stream, including pg_dump pipes."""
-    require(set(sources) == set(FILES) and 0 < limit <= LIMIT)
+    offline = 'key-cache' in sources
+    entries = OFFLINE_FILES if offline else FILES
+    require(set(sources) == set(entries) and 0 < limit <= LIMIT)
     key, nonce = token_bytes(32), token_bytes(12)
     wrapped = recipient(public_der).encrypt(key, OAEP)
-    header = HEADER.pack(MAGIC, sha256(public_der).digest(), wrapped, nonce)
+    header = HEADER.pack(OFFLINE_MAGIC if offline else MAGIC, sha256(public_der).digest(), wrapped, nonce)
     cipher = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
     cipher.authenticate_additional_data(header)
     digest = sha256()
@@ -76,7 +80,7 @@ def pack(path: Path, public_der: bytes, sources: dict, *, limit=LIMIT) -> str:
             digest.update(data)
 
         write(header)
-        for name, (minimum, maximum) in FILES.items():
+        for name, (minimum, maximum) in entries.items():
             size = 0
             with sources[name] as stream:
                 while data := stream.read(CHUNK):
@@ -100,7 +104,8 @@ def _read(stream, count):
 
 
 def _consume(stream, expected, secret, header, size, directory=None):
-    _, _, _, nonce = HEADER.unpack(header)
+    magic, _, _, nonce = HEADER.unpack(header)
+    entries = OFFLINE_FILES if magic == OFFLINE_MAGIC else FILES
     stream.seek(size - 16)
     tag = _read(stream, 16)
     stream.seek(HEADER.size)
@@ -114,7 +119,7 @@ def _consume(stream, expected, secret, header, size, directory=None):
         digest.update(data)
         return cipher.update(data)
 
-    for name, (minimum, maximum) in FILES.items():
+    for name, (minimum, maximum) in entries.items():
         total = 0
         with (exclusive(directory / name) if directory else nullcontext()) as target:
             while count := LENGTH.unpack(read_plain(LENGTH.size))[0]:
@@ -147,7 +152,7 @@ def _open(path, expected_sha256, unwrap, public_der, destination):
         stream.seek(0)
         header = _read(stream, HEADER.size)
         magic, pin, wrapped, _ = HEADER.unpack(header)
-        require(magic == MAGIC and pin == sha256(public_der).digest())
+        require(magic in (MAGIC, OFFLINE_MAGIC) and pin == sha256(public_der).digest())
         secret = unwrap(wrapped)
         require(type(secret) is bytes and len(secret) == 32)
         _consume(stream, expected_sha256, secret, header, info.st_size)
