@@ -306,7 +306,10 @@ describe('Alpha administrator settings', () => {
     fireEvent.change(replacement, { target: { value: synthetic } });
     env.lock();
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(env.calls.filter(call => call.method === 'POST')).toHaveLength(1);
+    // mockResolvedValueOnce bypasses the handler's own request log.
+    const writes = env.send.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(writes).toHaveLength(1);
+    expect(writes[0][0]).toBe(prefix + '/configuration');
   });
 
   it('refuses unsupported models, malformed keys and invalid proof without sending them', async () => {
