@@ -224,10 +224,10 @@ export async function exercise({ browser, origin, accounts, output }) {
     check(cloudCalls().length === 0);
     await button('录音并实时转写').click();
     await visible(page.getByText(/实时转写尚未配置/));
-    await field('提问内容').fill('模拟问题，仅核对配置');
+    await page.getByRole('textbox', { name: '提问内容', exact: true }).fill('模拟问题，仅核对配置');
     await button('核对发送内容').click();
     await visible(page.getByText(/AI 问答尚未配置/));
-    await field('提问内容').fill('');
+    await page.getByRole('textbox', { name: '提问内容', exact: true }).fill('');
     check(cloudCalls().length === 2 && cloudCalls().every(([method, path, status]) =>
       method === 'GET' && path === '/alpha-cloud/status' && status === 200));
     check(await page.evaluate(() => window.captureStats.length === 0));

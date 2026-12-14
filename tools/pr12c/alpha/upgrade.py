@@ -5,7 +5,6 @@ digest. Run the reviewed release file with the dedicated Python 3.12 interpreter
 The existing HTTP socket stays in place. Reload only the Classroom vhost
 change. Both directions keep all user rows, cloud settings and exposure.
 """
-import grp
 from hashlib import sha256
 import json
 import os
@@ -251,6 +250,7 @@ def stop_timer():
 
 
 def start_cloud():
+    import grp  # Linux systemd group lookup, not needed for offline maintenance
     global phase
     phase = 'activate-cloud'
     require(CURRENT.resolve(strict=True) == NEW and not os.path.lexists(PRIVATE_SOCKET))
