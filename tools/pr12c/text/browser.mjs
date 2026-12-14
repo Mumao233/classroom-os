@@ -38,8 +38,19 @@ async function checkFiling(page) {
     check(await link.getAttribute('target') === '_blank' && await link.getAttribute('rel') === 'noopener noreferrer');
   }
   check(await footer.locator('img').evaluate(img => img.src.startsWith('data:image/png;') && img.naturalWidth > 0));
-  check(await footer.evaluate(node => node.getBoundingClientRect().top >= document.querySelector('#root').getBoundingClientRect().bottom - 1
-    && document.documentElement.scrollWidth <= window.innerWidth));
+  check(await footer.evaluate(node => {
+    if (document.documentElement.scrollWidth > window.innerWidth) return false;
+    const box = node.getBoundingClientRect();
+    const form = document.querySelector('form:has(input[autocomplete="username"])');
+    if (!form) return box.top >= document.querySelector('#root').getBoundingClientRect().bottom - 1;
+    const card = form.getBoundingClientRect();
+    const links = Array.from(node.querySelectorAll('a'), a => a.getBoundingClientRect());
+    const center = card.left + card.width / 2;
+    const left = Math.min(...links.map(link => link.left));
+    const right = Math.max(...links.map(link => link.right));
+    return Math.abs((left + right) / 2 - center) <= 1 && links[0].top > card.bottom
+      && links[0].top - card.bottom <= 24 && (innerWidth <= 840 || left > innerWidth * 5 / 11);
+  }));
 }
 
 export async function exercise({ browser, origin, accounts, output }) {
