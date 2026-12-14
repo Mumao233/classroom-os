@@ -31,6 +31,7 @@ _CHECK = sa.text("""
       AND obj_description(n.oid,'pg_namespace')='classroom-alpha-cloud-1'
       AND has_schema_privilege(current_user,n.oid,'USAGE')
       AND NOT has_schema_privilege(current_user,n.oid,'CREATE')
+      AND NOT has_function_privilege(current_user,'public.classroom_web_deletion_admission()','EXECUTE')
       AND NOT EXISTS (
         SELECT FROM aclexplode(n.nspacl) acl WHERE acl.grantee<>n.nspowner
           AND (acl.grantee<>current_user::regrole OR acl.is_grantable OR acl.privilege_type<>'USAGE'))
@@ -52,6 +53,10 @@ _CHECK = sa.text("""
       AND EXISTS (
         SELECT FROM pg_proc p WHERE p.oid=to_regprocedure('alpha_cloud.limits(uuid,timestamptz,timestamptz)')
           AND p.proowner='classroom_web_runtime'::regrole AND p.prosecdef
+          AND has_function_privilege(p.proowner,'public.classroom_web_deletion_admission()','EXECUTE')
+          AND has_function_privilege(p.proowner,'public.classroom_web_ledger_witness()','EXECUTE')
+          AND NOT has_function_privilege(p.proowner,'public.classroom_web_open_deletion_gate(xid8)','EXECUTE')
+          AND NOT has_function_privilege(p.proowner,'public.classroom_web_close_deletion_gate()','EXECUTE')
           AND p.proconfig=ARRAY['search_path=pg_catalog']
           AND obj_description(p.oid,'pg_proc')='classroom-alpha-cloud-1'
           AND p.proacl IS NOT NULL AND has_function_privilege(n.nspowner,p.oid,'EXECUTE')
@@ -85,14 +90,33 @@ def _aad(kind, model, revision):
 
 class _Permit:
     # Deliberately no dataclass, mapping, pickle or repr of the credential.
-    __slots__ = ('id', 'kind', 'model', 'revision', 'key', '_capability')
+    __slots__ = ('id', 'kind', 'model', 'revision', 'key', '_capability', '_gate')
 
-    def __init__(self, op, kind, model, revision, key, capability):
+    def __init__(self, op, kind, model, revision, key, capability, gate):
         self.id, self.kind, self.model, self.revision = op, kind, model, revision
         self.key, self._capability = key, capability
+        self._gate = gate
 
     def __reduce_ex__(self, protocol):
         raise TypeError('provider permits are process local')
+
+
+def cloud_call(gateway, action, **params):
+    try:
+        with gateway._connection() as db:
+            result = db.scalar(sa.text('SELECT alpha_cloud.access(CAST(:p AS jsonb))'),
+                               {'p': json.dumps(dict(action=action, **params))})
+    except (sa.exc.SQLAlchemyError, PermissionError):
+        raise AuthRejected('STORAGE_UNAVAILABLE', 503) from None
+    # Some denials also expire a stale reservation. Commit before raising.
+    if not isinstance(result, dict):
+        raise AuthRejected('STORAGE_UNAVAILABLE', 503)
+    if 'error' in result:
+        code = result['error']
+        if code not in _ERRORS:
+            raise AuthRejected('STORAGE_UNAVAILABLE', 503)
+        raise AuthRejected(code, _ERRORS[code])
+    return result
 
 
 class CloudStore:
@@ -109,21 +133,7 @@ class CloudStore:
             raise ConfigurationError('cloud gateway unavailable') from None
 
     def _call(self, action, **params):
-        try:
-            with self._gateway._connection() as db:
-                result = db.scalar(sa.text('SELECT alpha_cloud.access(CAST(:p AS jsonb))'),
-                                   {'p': json.dumps(dict(action=action, **params))})
-        except (sa.exc.SQLAlchemyError, PermissionError):
-            raise AuthRejected('STORAGE_UNAVAILABLE', 503) from None
-        # Some denials also expire a stale reservation. Commit before raising.
-        if not isinstance(result, dict):
-            raise AuthRejected('STORAGE_UNAVAILABLE', 503)
-        if 'error' in result:
-            code = result['error']
-            if code not in _ERRORS:
-                raise AuthRejected('STORAGE_UNAVAILABLE', 503)
-            raise AuthRejected(code, _ERRORS[code])
-        return result
+        return cloud_call(self._gateway, action, **params)
 
     @staticmethod
     def _public(result):
@@ -171,7 +181,7 @@ class CloudStore:
             raw = self._cipher.decrypt(sealed[:12], sealed[12:], _aad(kind, model, revision))
             key = raw.decode('ascii')
             if _TOKEN.fullmatch(key):
-                return _Permit(op, kind, model, revision, key, cap)
+                return _Permit(op, kind, model, revision, key, cap, result['gate'])
         except (ValueError, TypeError, KeyError, InvalidTag):
             pass
         self._call('finish', op=op, capability=digest('alpha-cloud', cap))
@@ -184,13 +194,13 @@ class CloudStore:
         self._auth.require_csrf(ctx, 'session')
         self._call('advance', token_hash=digest('session', ctx.session), op=permit.id,
                    kind=permit.kind, model=permit.model, revision=permit.revision,
-                   capability=digest('alpha-cloud', permit._capability), samples=total_samples)
+                   capability=digest('alpha-cloud', permit._capability), gate=permit._gate, samples=total_samples)
 
     def recheck(self, ctx, permit):
         self._auth.require_csrf(ctx, 'session')
         self._call('recheck', token_hash=digest('session', ctx.session), op=permit.id,
                    kind=permit.kind, model=permit.model, revision=permit.revision,
-                   capability=digest('alpha-cloud', permit._capability))
+                   capability=digest('alpha-cloud', permit._capability), gate=permit._gate)
 
     def finish(self, permit, *, seconds=None, cost_microyuan=None):
         """Accept only trusted provider usage. Any missing or ambiguous result remains at risk."""

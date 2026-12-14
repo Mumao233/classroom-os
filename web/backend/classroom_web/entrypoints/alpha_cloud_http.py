@@ -133,7 +133,6 @@ class _Live:
             raise AuthRejected('NOT_FOUND', 404)
         if not ctx.session or stream.session != digest('session', ctx.session):
             raise AuthRejected('FORBIDDEN', 403)
-        await run_in_threadpool(self.store._auth.require_csrf, ctx, 'session')
         if stream.busy or self.current is not stream:
             raise AuthRejected('TASK_CONFLICT', 409)
         if action == 'frames' and params['sequence'] != str(stream.sequence):
@@ -164,26 +163,27 @@ class _Live:
             stream.busy = False
 
 
-def mount_cloud(app, config, auth, gateway):
+def mount_cloud(app, config, auth, gateway, admission):
     store = CloudStore(config, auth, gateway)
     provider = ProviderClient()
     live = _Live(store, provider)
     asking = False
     slots = asyncio.Semaphore(8)
 
-    async def dispatch(request, action):
+    async def dispatch(request, action, ctx):
         nonlocal asking
         headers = request.headers
         if (request.scope.get('query_string') or headers.get('origin') not in (None, config.origin)
                 or headers.get('sec-fetch-site') not in (None, 'same-origin', 'none')):
             raise AuthRejected('FORBIDDEN', 403)
-        ctx = request_context(request)
         if action == 'status':
             return await run_in_threadpool(store.status, ctx)
         if headers.get('origin') != config.origin or headers.get('sec-fetch-site') != 'same-origin':
             raise AuthRejected('FORBIDDEN', 403)
         operation = _uuid(headers.get('idempotency-key'))
         data = await _body(request, action)
+        if action != 'abort' and not await run_in_threadpool(lambda: admission.ready):
+            raise AuthRejected('SERVICE_DISABLED', 503)
         if action == 'configuration':
             return await run_in_threadpool(store.configure, ctx, operation_id=operation, **data)
         if action in ('abort', 'finish', 'frames'):
@@ -214,10 +214,14 @@ def mount_cloud(app, config, auth, gateway):
     def endpoint(action):
         async def respond(request: Request):
             try:
+                # Authenticate before reserving a body slot. DeletionGate also
+                # checks the admission generation on entry and before every reply.
+                ctx = request_context(request)
+                await run_in_threadpool(auth.require_csrf, ctx, 'session')
                 if slots.locked():
                     raise AuthRejected('RATE_LIMITED', 429)
                 async with slots:
-                    response = await dispatch(request, action)
+                    response = await dispatch(request, action, ctx)
                     return JSONResponse(response, headers={'Cache-Control': 'no-store',
                                                            'X-Content-Type-Options': 'nosniff'})
             except AuthRejected as exc:

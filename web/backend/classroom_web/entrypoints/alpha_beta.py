@@ -10,7 +10,7 @@ from uuid import UUID
 from sqlalchemy import text
 
 from ..application.auth import AuthService
-from ..application.billing_browser import BillingAdmin, BillingBrowser
+from .alpha_cloud_usage import CloudBillingAdmin, CloudBillingBrowser
 from ..application.operations import OperationsService
 from ..application.qa_browser import QaBrowser
 from ..application.review_browser import ReviewBrowser
@@ -157,7 +157,7 @@ class _AlphaGateway(PgBillingAdminRepository):
         return super().require_current_schema(verify_runtime)
 
 
-class _AlphaAdmin(BillingAdmin):
+class _AlphaAdmin(CloudBillingAdmin):
     PURPOSES = _MANAGE
 
     def _principal(self, ctx, *, write=False):
@@ -194,12 +194,12 @@ def workspace(config, state, stack):
     app = create_app(
         auth=auth, contract=config.contract, origin=config.origin, deletion=admission, catalog=catalog,
         qa=qa, review=ReviewBrowser(auth=auth, database=db, config={'enabled': True}, qa=qa),
-        billing=BillingBrowser(auth, db, None), billing_admin=_AlphaAdmin(auth, db, gateway),
+        billing=CloudBillingBrowser(auth, db, gateway), billing_admin=_AlphaAdmin(auth, db, gateway),
         cache=cache_service(config, auth), trust_device=True,
         operations=OperationsService(auth=auth, database=db), classroom=True,
         sync=SyncBrowser(auth=auth, database=db, enabled=True), stream_drafts=True)
     _select_routes(app, _ROUTES)
-    mount_cloud(app, config, auth, gateway)
+    mount_cloud(app, config, auth, gateway, admission)
     app.mount('/', FrontendFiles(config.frontend, config.build))
     app.add_middleware(SameOriginHeaders, origin=config.origin, microphone=True)
     return TextProxy(app)

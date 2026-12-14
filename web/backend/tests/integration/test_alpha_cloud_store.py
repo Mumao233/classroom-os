@@ -7,6 +7,7 @@ from secrets import token_urlsafe
 from unittest.mock import patch
 from uuid import uuid4
 
+from httpx import Cookies
 import pytest
 import sqlalchemy as sa
 
@@ -14,6 +15,7 @@ from classroom_web.domain.auth import AuthRejected, BrowserContext
 from classroom_web.entrypoints import alpha_beta
 from classroom_web.entrypoints.alpha_cloud_store import CloudStore
 from classroom_web.entrypoints.runtime_config import ConfigurationError
+from classroom_web.entrypoints.text_beta_install import admit_text
 from conftest import ROOT
 from test_alpha_beta import (_activate, _admin_login, _client, _config, _isolated, _read, _student,
                              _write_note)
@@ -63,6 +65,7 @@ def test_cloud_restricted_gateway_and_rollback(pg, tmp_path):
                 with pytest.raises(sa.exc.DBAPIError), db.begin_nested():
                     db.exec_driver_sql(f'SELECT * FROM alpha_cloud.{table}')
             for sql in ("SELECT alpha_cloud.limits(NULL,NULL,NULL)",
+                        "SELECT public.classroom_web_deletion_admission()",
                         "SELECT billing_api.apply_admin('{}'::jsonb)",
                         "SELECT identity_api.validate_session('{}'::jsonb)"):
                 with pytest.raises(sa.exc.DBAPIError), db.begin_nested():
@@ -102,11 +105,24 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
             student = _ctx(client, csrf)
             room = _write_note(client, csrf)[2].split('/')[-1]
             owner = _read(client, '/me', csrf).json()['id']
+            student_cookies = Cookies(client.cookies)
             client.cookies.clear()
             csrf = _admin_login(client, database, admin, pending=False)
             actor = _read(client, '/me', csrf).json()['id']
             manager = _ctx(client, csrf)
+            admin_cookies = Cookies(client.cookies)
             before = _protected_state(database)
+
+            def buckets(path, token=csrf):
+                response = _read(client, path, token)
+                assert response.status_code == 200
+                return {bucket['kind']: bucket for bucket in response.json()['buckets']}
+
+            def usage():
+                response = _read(client, '/admin/usage', csrf)
+                assert response.status_code == 200
+                return response.json()
+
             assert store.status(student) == store.status(manager) == {
                 'asr': {'model': 'fun-asr-realtime', 'revision': 0, 'configured': False},
                 'ai': {'model': 'qwen-plus', 'revision': 0, 'configured': False}}
@@ -169,6 +185,8 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
             with pytest.raises(TypeError):
                 pickle.dumps(permit)
             assert _state(database, permit.id) == ('active', 0, 120, 39600)
+            assert usage()['reserved_microyuan'] == '39600'
+            assert buckets('/me/quota')['asr_day_ms']['reserved'] == 0
             with pytest.raises(AuthRejected, match='FORBIDDEN'):
                 store.advance(manager, permit, 16000)
             store.advance(student, permit, 16000)
@@ -188,9 +206,25 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
             assert store.finish(success, seconds=2) == 'settled'
             assert _state(database, success.id) == ('settled', 16001, 2, 660)
             stale = begin()
+            totals = usage()
+            assert (totals['reserved_microyuan'], totals['unknown_microyuan'],
+                    totals['settled_microyuan']) == ('39600', '49500', '660')
+            quota_path = '/admin/users/' + owner + '/quota'
+            by_admin = buckets(quota_path)
+            client.cookies.clear()
+            client.cookies.update(student_cookies)
+            assert buckets('/me/quota', student.csrf) == by_admin
+            assert _read(client, '/admin/usage', student.csrf).status_code == 403
+            client.cookies.clear()
+            client.cookies.update(admin_cookies)
+            for kind in ('asr_day_ms', 'asr_month_ms'):
+                bucket = by_admin[kind]
+                assert (bucket['reserved'], bucket['unknown'], bucket['settled']) == (120000, 150000, 2000)
+                assert bucket['remaining'] == bucket['limit'] - 272000
             with database.admin.begin() as db:
                 db.execute(sa.text("""UPDATE alpha_cloud.requests SET last_seen=clock_timestamp()-interval '2 minutes'
                     WHERE operation_id=:op"""), {'op': stale.id})
+            assert usage()['unknown_microyuan'] == '89100'
             with pytest.raises(AuthRejected, match='TASK_CONFLICT'):
                 store.advance(student, stale, 16000)
             assert _state(database, stale.id) == ('unknown', 0, 120, 39600)
@@ -201,6 +235,26 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
             with pytest.raises(AuthRejected, match='TASK_CONFLICT'):
                 store.advance(student, previous, 16000)
             assert store.finish(previous) == 'unknown'
+            # A closed recovery gate rejects both admission and publication.
+            # Cleanup can still record the provider meter. Reopening must not
+            # revive a stream authorized against the previous verification.
+            interrupted = begin()
+            in_flight = begin('ai')
+            store.recheck(student, interrupted)
+            with database.admin.begin() as db:
+                db.exec_driver_sql('SELECT public.classroom_web_close_deletion_gate()')
+            with pytest.raises(AuthRejected, match='SERVICE_DISABLED'):
+                begin('ai')
+            with pytest.raises(AuthRejected, match='SERVICE_DISABLED'):
+                store.advance(student, interrupted, 16000)
+            with pytest.raises(AuthRejected, match='SERVICE_DISABLED'):
+                store.recheck(student, in_flight)
+            assert store.finish(in_flight, cost_microyuan=50) == 'settled'
+            with database.admin.begin() as db:
+                admit_text(db)
+            with pytest.raises(AuthRejected, match='SERVICE_DISABLED'):
+                store.recheck(student, interrupted)
+            assert store.finish(interrupted) == 'unknown'
             current = begin()
             disabled = configure(revision=1, key=None)
             assert disabled['asr'] == dict(model=args['model'], configured=False, revision=2)
@@ -219,25 +273,39 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
                 return begin('ai', model='qwen-flash', revision=2, **kwargs)
 
             uncertain = ask()
+            assert buckets(quota_path)['interactive_month_count']['reserved'] == 1
             assert store.finish(uncertain) == 'unknown'
             assert _state(database, uncertain.id) == ('unknown', 0, 1, 1270580)
+            ai = buckets(quota_path)['interactive_month_count']
+            assert (ai['limit'], ai['settled'], ai['unknown'], ai['remaining']) == (20, 2, 1, 17)
             with database.admin.begin() as db:
                 _install(db, database, urls, 'rollback')
                 _install(db, database, urls, 'upgrade')
             assert _state(database, uncertain.id) == ('unknown', 0, 1, 1270580)
             with pytest.raises(AuthRejected, match='IDEMPOTENCY_MISMATCH'):
                 ask(ev=uncertain.id)
+            # No adjustment row exists. The 20th question fits, the 21st must
+            # be denied even with money remaining in the platform pool.
+            with database.admin.connect() as db:
+                assert not db.scalar(sa.text("""SELECT count(*) FROM public.quota_periods
+                    WHERE owner_id=:owner AND resource='interactive_month_count'"""), dict(owner=owner))
+            for _ in range(17):
+                assert store.finish(ask(), cost_microyuan=100) == 'settled'
+            with pytest.raises(AuthRejected, match='QUOTA_EXCEEDED'):
+                ask()
+            assert buckets(quota_path)['interactive_month_count']['remaining'] == 0
             with database.admin.begin() as db:
                 db.execute(sa.text("""INSERT INTO public.quota_periods
                     (id,owner_id,resource,period_start,period_end,limit_value)
-                    SELECT gen_random_uuid(),:owner,'interactive_month_count',period_start,period_end,2
+                    SELECT gen_random_uuid(),:owner,'interactive_month_count',period_start,period_end,0
                     FROM billing_control.platform_budgets WHERE period_start<=clock_timestamp()
                       AND period_end>clock_timestamp() ON CONFLICT(owner_id,resource,period_start)
-                      DO UPDATE SET limit_value=2"""), dict(owner=owner))
+                      DO UPDATE SET limit_value=0"""), dict(owner=owner))
+            assert buckets(quota_path)['interactive_month_count']['limit'] == 0
             with pytest.raises(AuthRejected, match='QUOTA_EXCEEDED'):
                 ask()
             with database.admin.begin() as db:
-                db.execute(sa.text("""UPDATE public.quota_periods SET limit_value=20 WHERE owner_id=:owner
+                db.execute(sa.text("""UPDATE public.quota_periods SET limit_value=21 WHERE owner_id=:owner
                     AND resource='interactive_month_count'"""), dict(owner=owner))
                 db.execute(sa.text("""UPDATE alpha_cloud.requests SET risk_microyuan=104000000
                     WHERE operation_id=:op"""), dict(op=uncertain.id))

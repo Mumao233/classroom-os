@@ -361,28 +361,56 @@ export async function exercise({ browser, origin, accounts, output }) {
     const synced = writes('/sync/operations');
     await spa(note);
     await visible(page.getByTestId('reader'));
-    await page.waitForFunction(id => new Promise((resolve, reject) => {
+    await visible(page.getByTestId('reader').getByText(updated, { exact: true }));
+    const revision = await page.getByTestId('version-list').locator('[aria-current="true"]').getAttribute('data-revision-id');
+    check(/^[a-f0-9-]{36}$/.test(revision) && noteId.toUpperCase() !== noteId);
+    await page.waitForFunction(({ id, revision }) => new Promise((resolve, reject) => {
       const req = indexedDB.open('classroom-os-trusted-cache');
       req.onerror = () => reject(req.error);
       req.onsuccess = () => {
         const database = req.result;
         const rows = database.transaction('metadata', 'readonly').objectStore('metadata').getAll();
         rows.onerror = () => reject(rows.error);
-        rows.onsuccess = () => resolve(rows.result.some(({ header }) => header.scope === 'learning'
-          && header.objectId === id && header.contentRevisionId));
+        rows.onsuccess = () => resolve(rows.result.some(({ header, bytes }) => bytes > 0 && header.scope === 'learning'
+          && header.objectId === id && header.contentRevisionId === revision));
         database.close();
       };
-    }), noteId);
+    }), { id: noteId, revision });
+    // Let the online reader finish before simulating a network failure. A late successful
+    // request after the first failed one is a reconnect and correctly locks both windows.
+    await page.waitForLoadState('networkidle');
     await spa('/account/security');
     await visible(button('退出当前会话'));
+    for (const label of ['草稿', '学习缓存']) {
+      await visible(page.getByRole('listitem').filter({ hasText: label + '：已解锁' }));
+    }
+    await page.waitForLoadState('networkidle');
+    const cold = noteId.toUpperCase();
+    const resource = origin + api + '/review-documents/' + cold;
     await context.setOffline(true);
     try {
-      await spa('/review/items/' + noteId.toUpperCase());
+      const [failed] = await Promise.all([
+        page.waitForEvent('requestfailed', { predicate: request => request.method() === 'GET' && request.url() === resource }),
+        spa('/review/items/' + cold + '?revision=' + revision),
+      ]);
+      check(!!failed.failure());
       await visible(page.getByTestId('offline-copy'));
+      await visible(page.getByTestId('reader').getByText(updated, { exact: true }));
       await page.getByTestId('edit-personal').click();
       await page.locator('#personal-body').fill(edited);
       await button('加密保存在本设备').click();
       await visible(page.getByTestId('review-notice').filter({ hasText: '个人稿已加密保存在本设备' }));
+    } catch (error) {
+      // Boolean observations only. Never capture any account, draft or security fields.
+      report.offline = await page.evaluate(() => ({
+        browserOffline: !navigator.onLine,
+        copy: !!document.querySelector('[data-testid="offline-copy"]'),
+        editor: !!document.querySelector('[data-testid="edit-personal"]'),
+        reader: !!document.querySelector('[data-testid="reader"]'),
+        pending: document.querySelector('main')?.textContent.includes('正在读取复习资料') ?? false,
+        transportError: document.querySelector('main')?.textContent.includes('无法连接服务') ?? false,
+      })).catch(() => null);
+      throw error;
     } finally {
       await context.setOffline(false);
     }

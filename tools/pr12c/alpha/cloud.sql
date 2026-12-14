@@ -43,6 +43,11 @@ BEGIN
      OR NOT has_function_privilege(gateway,'billing_api.alpha_manage(jsonb)','EXECUTE')
      OR NOT has_function_privilege(writer,'public.classroom_web_beta_password_pending()','EXECUTE')
      OR NOT has_function_privilege(runtime,'billing_api.lock_budget(timestamptz)','EXECUTE')
+     OR NOT has_function_privilege(runtime,'public.classroom_web_deletion_admission()','EXECUTE')
+     OR NOT has_function_privilege(runtime,'public.classroom_web_ledger_witness()','EXECUTE')
+     OR has_function_privilege(gateway,'public.classroom_web_deletion_admission()','EXECUTE')
+     OR has_function_privilege(runtime,'public.classroom_web_open_deletion_gate(xid8)','EXECUTE')
+     OR has_function_privilege(runtime,'public.classroom_web_close_deletion_gate()','EXECUTE')
      OR has_function_privilege(gateway,'billing_api.apply_admin(jsonb)','EXECUTE') THEN
     RAISE EXCEPTION 'cloud prerequisites not met';
   END IF;
@@ -90,6 +95,7 @@ BEGIN
     DECLARE
       budget jsonb;
       quotas jsonb;
+      gate text;
       actor uuid := nullif(current_setting('app.owner_id',true),'')::uuid;
     BEGIN
       IF room IS NOT NULL THEN
@@ -97,12 +103,17 @@ BEGIN
         IF NOT FOUND OR public.classroom_web_qa_class_live(room) IS DISTINCT FROM true THEN RETURN NULL; END IF;
       END IF;
       budget := billing_api.lock_budget(month_at);
+      -- Finish must remain possible while recovery blocks all new work.
       IF room IS NULL THEN RETURN budget; END IF;
+      SELECT public.classroom_web_deletion_admission() INTO gate
+        WHERE EXISTS (SELECT FROM public.classroom_web_ledger_witness()
+                      WHERE generation=0 AND entry_hash=repeat('0',64));
+      IF gate IS NULL THEN RETURN jsonb_build_object('error','SERVICE_DISABLED'); END IF;
       SELECT coalesce(jsonb_object_agg(resource,limit_value),'{}'::jsonb) INTO quotas
         FROM public.quota_periods WHERE owner_id=actor
           AND ((period_start=day_at AND resource='asr_day_ms') OR
                (period_start=month_at AND resource IN ('asr_month_ms','interactive_month_count')));
-      RETURN budget||jsonb_build_object('quotas',quotas);
+      RETURN budget||jsonb_build_object('quotas',quotas,'gate',gate);
     END $limits$
   $ddl$;
   ALTER FUNCTION alpha_cloud.limits(uuid,timestamptz,timestamptz) OWNER TO classroom_web_runtime;
@@ -120,6 +131,7 @@ BEGIN
       token text := p->>'capability';
       s jsonb;
       actor uuid;
+      recipient uuid;
       room uuid;
       proof public.auth_challenges%ROWTYPE;
       cred alpha_cloud.credentials%ROWTYPE;
@@ -139,8 +151,8 @@ BEGIN
       daily numeric;
       final_state text := 'unknown';
     BEGIN
-      IF action IS NULL OR action NOT IN ('status','configure','begin','advance','recheck','finish')
-         OR (action<>'status' AND op IS NULL) THEN
+      IF action IS NULL OR action NOT IN ('status','configure','begin','advance','recheck','finish','quota','usage')
+         OR (action NOT IN ('status','quota','usage') AND op IS NULL) THEN
         RETURN jsonb_build_object('error','VALIDATION_FAILED');
       END IF;
       IF action='finish' THEN
@@ -178,6 +190,14 @@ BEGIN
         RETURN jsonb_build_object('state',final_state);
       END IF;
 
+      IF action='quota' AND p->>'recipient' IS NOT NULL THEN
+        -- The existing admin projection locks both users in UUID order before the session.
+        recipient := (p->>'recipient')::uuid;
+        IF billing_api.authorize_quota(p->>'token_hash',recipient) IS DISTINCT FROM 'AUTHORIZED'
+           OR NOT EXISTS (SELECT FROM public.users WHERE id=recipient AND state='active' AND deleted_at IS NULL) THEN
+          RETURN jsonb_build_object('error','FORBIDDEN');
+        END IF;
+      END IF;
       IF action='configure' THEN
         s := identity_api.lock_account(jsonb_build_object('token_hash',p->>'token_hash'));
       ELSE
@@ -191,6 +211,34 @@ BEGIN
       PERFORM set_config('app.owner_id',actor::text,true);
       IF public.classroom_web_beta_password_pending() IS DISTINCT FROM false THEN
         RETURN jsonb_build_object('error','FORBIDDEN');
+      END IF;
+      IF action IN ('quota','usage') THEN
+        IF (action='usage' OR recipient IS NOT NULL) AND s->>'role'<>'admin' THEN
+          RETURN jsonb_build_object('error','FORBIDDEN');
+        END IF;
+        recipient := coalesce(recipient,actor);
+        month_at := (p->>'month_start')::timestamptz;
+        day_at := (p->>'day_start')::timestamptz;
+        IF month_at IS NULL OR (action='quota' AND day_at IS NULL) THEN
+          RETURN jsonb_build_object('error','VALIDATION_FAILED');
+        END IF;
+        -- These are read-only projections. The budget gate counts the raw ledger
+        -- once. A crashed stream stays charged even before the next admission.
+        now_at := clock_timestamp();
+        SELECT coalesce(jsonb_object_agg(phase,amounts),'{}'::jsonb) INTO answer FROM (
+          SELECT CASE WHEN state<>'active' THEN state
+                      WHEN last_seen<=now_at-interval '90 seconds' THEN 'unknown'
+                      ELSE 'reserved' END AS phase,
+            CASE WHEN action='usage' THEN to_jsonb(sum(risk_microyuan))
+                 ELSE jsonb_build_object(
+                   'asr_day_ms',coalesce(sum(units) FILTER (WHERE kind='asr' AND day_start=day_at),0)*1000,
+                   'asr_month_ms',coalesce(sum(units) FILTER (WHERE kind='asr'),0)*1000,
+                   'interactive_month_count',coalesce(sum(units) FILTER (WHERE kind='ai'),0))
+            END AS amounts
+          FROM alpha_cloud.requests WHERE month_start=month_at AND (action='usage' OR owner_id=recipient)
+          GROUP BY 1
+        ) grouped;
+        RETURN answer;
       END IF;
       IF action='configure' THEN
         IF s->>'role'<>'admin' THEN RETURN jsonb_build_object('error','FORBIDDEN'); END IF;
@@ -256,6 +304,10 @@ BEGIN
       -- The existing PR-11a row serializes all risk checks including both pools.
       budget := alpha_cloud.limits(room,month_at,day_at);
       IF budget IS NULL THEN RETURN jsonb_build_object('error','FORBIDDEN'); END IF;
+      IF budget->>'gate' IS NULL OR (action IN ('advance','recheck')
+          AND budget->>'gate' IS DISTINCT FROM p->>'gate') THEN
+        RETURN jsonb_build_object('error','SERVICE_DISABLED');
+      END IF;
       now_at := clock_timestamp();
       IF date_trunc('day',now_at,'Asia/Shanghai')<>day_at OR now_at>=(s->>'expires_at')::timestamptz
          OR budget->>'stage' IS DISTINCT FROM '10' OR (budget->'pools'->>service) IS NULL THEN
@@ -300,7 +352,7 @@ BEGIN
       IF (service='asr' AND (
             (personal+amount)*1000>coalesce((budget->'quotas'->>'asr_month_ms')::bigint,43200000)
             OR (daily+amount)*1000>coalesce((budget->'quotas'->>'asr_day_ms')::bigint,10800000)))
-         OR (service='ai' AND personal+1>(budget->'quotas'->>'interactive_month_count')::bigint) THEN
+         OR (service='ai' AND personal+1>coalesce((budget->'quotas'->>'interactive_month_count')::bigint,20)) THEN
         RETURN jsonb_build_object('error','QUOTA_EXCEEDED');
       END IF;
       IF total+risk+(budget->>'risk')::numeric>
@@ -319,7 +371,7 @@ BEGIN
           cred.revision,token,month_at,day_at,now_at,now_at,'active',0,amount,risk)
         ON CONFLICT DO NOTHING;
       IF NOT FOUND THEN RETURN jsonb_build_object('error','TASK_CONFLICT'); END IF;
-      RETURN jsonb_build_object('sealed',cred.sealed);
+      RETURN jsonb_build_object('sealed',cred.sealed,'gate',budget->>'gate');
     END $access$
   $ddl$;
   ALTER FUNCTION alpha_cloud.access(jsonb) OWNER TO classroom_web_session_writer;

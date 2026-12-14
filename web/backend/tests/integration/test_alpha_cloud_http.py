@@ -78,7 +78,9 @@ def test_cloud_invited_http(pg, tmp_path):
             assert _post(client, ROOT + '/configuration', csrf, change).status_code == 403
             current = _read(client, status, csrf)
             assert current.json() == saved.json() and secret not in current.text
-            assert _post(client, ROOT + '/ask', second_token, ask).status_code == 403
+            with patch('classroom_web.entrypoints.alpha_cloud_http._body', new_callable=AsyncMock) as read:
+                assert _post(client, ROOT + '/ask', second_token, ask).status_code == 403
+                read.assert_not_awaited()
             assert _post(client, ROOT + '/ask', csrf, ask, Origin='https://other.example.org').status_code == 403
             for path, data in (('/ask', ask), ('/open', live)):
                 for bad in (dict(confirmed=False), dict(consent='obsolete')):
