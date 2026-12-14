@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
@@ -22,8 +23,11 @@ export default defineConfig(({ mode }) => ({
       order: 'pre',
       handler(html) {
         if (!html.includes('src="/src/main.tsx"')) throw new Error('Missing app entry')
+        // Keep the filing links in the document even when the app cannot start.
+        const footer = readFileSync(new URL('./src/text/filing.html', import.meta.url), 'utf8')
         return {
-          html: html.replace('src="/src/main.tsx"', 'src="/src/text/main.tsx"'),
+          html: html.replace('src="/src/main.tsx"', 'src="/src/text/main.tsx"')
+            .replace('</body>', () => footer + '</body>'),
           tags: [{ tag: 'meta', attrs: { name: 'classroom-access', content: 'text-only' } }],
         }
       },

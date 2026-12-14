@@ -25,6 +25,23 @@ const api = '/api/web/v1';
 const read = /^\/(?:me|auth\/(?:session|csrf)|semesters|courses|class-sessions|review-documents(?:\/[\da-f-]{36})?|review-revisions\/[\da-f-]{36})$/;
 const post = /^\/(?:auth\/(?:login(?:\/mfa)?|reauth|password\/change|logout)|semesters|courses|class-sessions|review-documents(?:\/[\da-f-]{36}\/personal-revisions)?)$/;
 
+async function checkFiling(page) {
+  const footer = page.getByRole('contentinfo', { name: '网站备案' });
+  const links = footer.getByRole('link');
+  check(await footer.isVisible() && await links.count() === 2);
+  for (const [name, url] of [
+    ['粤ICP备2026191714号', 'https://beian.miit.gov.cn/'],
+    ['粤公网安备44010602017996号', 'https://beian.mps.gov.cn/#/query/webSearch?code=44010602017996'],
+  ]) {
+    const link = footer.getByRole('link', { name, exact: true });
+    check(await link.isVisible() && await link.getAttribute('href') === url);
+    check(await link.getAttribute('target') === '_blank' && await link.getAttribute('rel') === 'noopener noreferrer');
+  }
+  check(await footer.locator('img').evaluate(img => img.src.startsWith('data:image/png;') && img.naturalWidth > 0));
+  check(await footer.evaluate(node => node.getBoundingClientRect().top >= document.querySelector('#root').getBoundingClientRect().bottom - 1
+    && document.documentElement.scrollWidth <= window.innerWidth));
+}
+
 export async function exercise({ browser, origin, accounts, output }) {
   check(typeof origin === 'string' && /^https:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(origin) && new URL(origin).origin === origin);
   check(Array.isArray(accounts));
@@ -109,7 +126,15 @@ export async function exercise({ browser, origin, accounts, output }) {
     check(await page.locator('meta[name=classroom-access]').getAttribute('content') === 'text-only');
     await visible(field('邮箱'));
     check(await page.getByText(/注册|录音|转写/).count() === 0);
+    await checkFiling(page);
+    check(await page.locator('footer').evaluate(el => el.getBoundingClientRect().bottom <= innerHeight + 1));
     await page.screenshot({ path: join(output, 'text-login.png'), fullPage: true });
+    done();
+
+    step('filing-mobile');
+    await page.setViewportSize({ width: 320, height: 740 });
+    await checkFiling(page);
+    await page.setViewportSize({ width: 1440, height: 940 });
     done();
 
     step('student-1-password');
@@ -185,8 +210,10 @@ export async function exercise({ browser, origin, accounts, output }) {
       check(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
       await page.screenshot({ path: join(output, name), fullPage: true, mask: [page.getByText(first.login, { exact: true })] });
     };
+    await checkFiling(page);
     await snap('text-notes.png');
     await page.setViewportSize({ width: 390, height: 844 });
+    await checkFiling(page);
     await snap('text-mobile.png');
     await page.setViewportSize({ width: 1440, height: 940 });
     done();
