@@ -9,6 +9,7 @@ import { TranscriptTimeline } from './TranscriptTimeline';
 import { SlidesPanel } from './SlidesPanel';
 import { useClassroomSync } from '../../features/classroom-sync';
 import { FlowStrip } from './ClassroomLive';
+import { ALPHA_BETA } from '../../app/access';
 import styles from './classroom.module.css';
 
 /**
@@ -48,21 +49,25 @@ export function ClassroomRecord() {
   const data = readableCache(session);
   if (!data) return <main id="main-content" className={styles.page}><div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div>{describeError(session.error)} <Link to="/classrooms">返回课堂入口</Link></div></div></main>;
   const expires = data.audio_expires_at ? Date.parse(data.audio_expires_at) : null;
-  const audio = data.capture_ended_at === null ? '课堂尚未结束。'
+  const audio = ALPHA_BETA ? '本机录音请回到原课堂下载，服务器未保存音频。' : data.capture_ended_at === null ? '课堂尚未结束。'
     : expires === null ? '原音不可用（已删除或未保存），字幕保留原时间位置，不能播放。'
       : expires <= app.now() ? '原音已过期，不能播放或重新识别；字幕保留原时间位置。'
         : `原音保留至 ${data.audio_expires_at!.slice(0, 10)}。暂不支持播放。`;
   return <ReadOnlyWhile stale={session.isError}><main ref={page} id="main-content" className={styles.page}>
     <header className={styles.header}>
       <div><p className={styles.eyebrow}>{course.data?.name ?? '课程'} · 课堂记录</p><h1 ref={heading} tabIndex={-1}>{data.title || '未命名课堂'}</h1><p className={`${styles.small} ${styles.muted}`} data-testid="audio-status">{audio}</p></div>
-      <FlowStrip flows={{ ...data.flows, sync: local.sync }} />
+      {ALPHA_BETA ? <nav className={styles.row} aria-label="课堂内容">
+        <Link className={styles.buttonSecondary} to={`/classrooms/${classId}/live`}>返回课堂</Link>
+        <Link className={styles.button} to={`/classrooms/${classId}/review`}>课堂笔记</Link>
+      </nav> : <FlowStrip flows={{ ...data.flows, sync: local.sync }} />}
       <FeedbackLink within={page} className={styles.buttonSecondary} source={{ object_type: 'class_session', object_id: classId, class_session_id: classId, locator: `classroom/${classId}` }} />
     </header>
     <DataSourceNote />
     {session.isError && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="record-refresh-error"><div>{describeError(session.error)}</div></div>}
     <div className={styles.processingGrid}>
       <section className={styles.panel} aria-labelledby="record-transcript"><h2 id="record-transcript">正式字幕</h2>
-        {transcript.isError ? <p className={styles.error} role="alert">{describeError(transcript.error)}</p> : <TranscriptTimeline entries={entries} label="课堂正式字幕" emptyText="这节课没有正式字幕。" focus={focus} />}
+        {ALPHA_BETA ? <p className={styles.muted}>云端转写暂未开放。你可以在课堂笔记中查看保存的内容和版本。</p> :
+          transcript.isError ? <p className={styles.error} role="alert">{describeError(transcript.error)}</p> : <TranscriptTimeline entries={entries} label="课堂正式字幕" emptyText="这节课没有正式字幕。" focus={focus} />}
       </section>
       <div className={styles.stack}>
         <section className={styles.panel} aria-labelledby="record-marks"><h2 id="record-marks">标记</h2>

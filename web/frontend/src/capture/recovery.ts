@@ -45,7 +45,7 @@ export async function uploadRecording(transport: CaptureTransport, cache: Record
   return count;
 }
 
-function wavHeader(length: number) {
+export function wavHeader(length: number) {
   if (length > 1_000_000_000) throw new CaptureError('CAPACITY_EXCEEDED');
   const header = new Uint8Array(44);
   const view = new DataView(header.buffer);

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ALPHA_BETA } from '../../app/access';
 import { ApiClientError } from '../../api/client';
 import type { components } from '../../generated/openapi';
 import { additionalUnits, bucketLabel, formatUnits, isDurationBucket, reasonError, roleLabel, statusLabel } from '../../domain/admin';
@@ -14,7 +15,7 @@ const statusTone: Record<S['User']['status'], string> = { active: 'success', pen
 
 /** AUTH-07 users page: account metadata, status changes and per-user quota — no study content. */
 export function AdminUsers() {
-  return <AdminPage title="用户" detail="查看账号状态、停用或恢复账号，并按需追加个人额度。"><UsersBody /></AdminPage>;
+  return <AdminPage title="用户" detail={ALPHA_BETA ? '查看内测成员的账号状态和个人额度。' : '查看账号状态、停用或恢复账号，并按需追加个人额度。'}><UsersBody /></AdminPage>;
 }
 
 function UsersBody() {
@@ -39,7 +40,7 @@ function UsersBody() {
             <td>{formatDate(user.created_at)}</td>
             <td><div className={styles.row}>
               {user.status === 'active' && <button type="button" className={styles.buttonGhost} onClick={() => setQuotaUser(user)} aria-label={`查看 ${user.email} 的额度`}>额度</button>}
-              {user.id !== me?.id && (user.status === 'active' || user.status === 'disabled') &&
+              {!ALPHA_BETA && user.id !== me?.id && (user.status === 'active' || user.status === 'disabled') &&
                 <button type="button" className={user.status === 'active' ? styles.buttonDanger : styles.buttonSecondary} onClick={() => setStatusTarget(user)}>{user.status === 'active' ? '停用' : '恢复'}</button>}
             </div></td>
           </tr>)}</tbody>
@@ -106,13 +107,13 @@ function QuotaPanel({ user, onClose }: { user: S['User']; onClose: () => void })
     <AdminData query={quota} label="正在读取额度…">{view => <>
       <p className={`${styles.small} ${styles.muted}`}>转写服务（实时或重新转写）{view.asr_enabled ? '至少一项可用' : '全部暂停'}，AI 服务（问答或总结）{view.ai_enabled ? '至少一项可用' : '全部暂停'}；各项是否开放见运行状态页的平台开关。额度只记录用量数字，不包含任何学习内容。</p>
       <div className={styles.tableWrap}><table className={styles.table}>
-        <thead><tr><th>额度</th><th>周期</th><th>上限</th><th>已结算</th><th>处理中</th><th>结果未知</th><th>剩余</th><th></th></tr></thead>
+        <thead><tr><th>额度</th><th>周期</th><th>上限</th><th>已结算</th><th>处理中</th><th>结果未知</th><th>剩余</th>{!ALPHA_BETA && <th></th>}</tr></thead>
         <tbody>{view.buckets.map(item => <tr key={`${item.kind}:${item.period_start}`}>
           <td>{bucketLabel[item.kind]}</td><td>{formatDateTime(item.period_start)} 起</td>
           <td>{formatUnits(item.kind, item.limit)}</td><td>{formatUnits(item.kind, item.settled)}</td>
           <td>{formatUnits(item.kind, item.reserved + item.submitted)}</td><td>{formatUnits(item.kind, item.unknown)}</td>
           <td><strong>{formatUnits(item.kind, item.remaining)}</strong></td>
-          <td><button type="button" className={styles.buttonGhost} onClick={() => setBucket(item)} aria-label={`追加${bucketLabel[item.kind]}`}>追加</button></td>
+          {!ALPHA_BETA && <td><button type="button" className={styles.buttonGhost} onClick={() => setBucket(item)} aria-label={`追加${bucketLabel[item.kind]}`}>追加</button></td>}
         </tr>)}</tbody>
       </table></div>
     </>}</AdminData>

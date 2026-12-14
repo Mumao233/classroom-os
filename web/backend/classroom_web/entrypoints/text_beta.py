@@ -51,9 +51,22 @@ class _Request:
 # http.py copies the request context into its bounded worker pool. Only a
 # validated GET /auth/session may set a response header via this request.
 _request: ContextVar[_Request] = ContextVar('text_request')
+_active = ContextVar('beta_transaction', default=None)
 
 
 class TextDatabase(Database):
+    @contextmanager
+    def transaction(self, *args, **kwargs):
+        # Classroom and question readers recheck the admission during an owner
+        # transaction. Keep this check on its connection: with two runtime
+        # slots, two readers must never each hold one and wait for the other.
+        with super().transaction(*args, **kwargs) as tx:
+            token = _active.set((self, tx.connection))
+            try:
+                yield tx
+            finally:
+                _active.reset(token)
+
     @contextmanager
     def authorized_transaction(self, principal, **options):
         with super().authorized_transaction(principal, **options) as tx:
@@ -131,6 +144,9 @@ class TextAdmission:
 
     @property
     def ready(self):
+        current = _active.get()
+        if current is not None and current[0] is self.database:
+            return current[1].scalar(ADMISSION) is not None
         return self.admission() is not None
 
 
@@ -173,8 +189,8 @@ class TextProxy:
             _request.reset(token)
 
 
-def _select_routes(app):
-    required = {name: method for method, names in _ROUTES.items() for name in names}
+def _select_routes(app, routes=_ROUTES):
+    required = {name: method for method, names in routes.items() for name in names}
     selected = []
     for route in app.router.routes:
         name = getattr(route, 'operation_id', None)
@@ -188,7 +204,7 @@ def _select_routes(app):
     app.router.redirect_slashes = False
 
 
-def workspace(config, state, stack):
+def _services(config, state, stack, auth_type):
     def owned(resource):
         stack.callback(resource.dispose)
         return resource
@@ -210,7 +226,7 @@ def workspace(config, state, stack):
     crypto = Credentials(encryption_key=config.keys['encryption'], commitment_key=config.keys['commitment'])
     policy = LocalPasswordPolicy(config.passwords, config.approval)
     policy.current(config.approval)
-    auth = TextAuth(auth_repository, crypto, policy, database=database, hash_gate=HashAdmission(state / 'hash-slots'))
+    auth = auth_type(auth_repository, crypto, policy, database=database, hash_gate=HashAdmission(state / 'hash-slots'))
     admission = TextAdmission(auth, database)
     if not admission.ready:
         raise ConfigurationError('text database not admitted')
@@ -223,9 +239,13 @@ def workspace(config, state, stack):
                     limits=dict(max_upload_bytes=MediaPolicy().max_bytes, max_archive_entries=PackageLimits().files,
                                 max_audio_chunk_bytes=MAX_CHUNK_BYTES))
 
-    app = create_app(auth=auth, contract=config.contract, origin=config.origin, deletion=admission,
-                     catalog=CatalogService(auth=auth, database=database, deployment_meta=metadata),
-                     review=ReviewBrowser(auth=auth, database=database, config={'enabled': True}))
+    return auth, admission, CatalogService(auth=auth, database=database, deployment_meta=metadata)
+
+
+def workspace(config, state, stack):
+    auth, admission, catalog = _services(config, state, stack, TextAuth)
+    app = create_app(auth=auth, contract=config.contract, origin=config.origin, deletion=admission, catalog=catalog,
+                     review=ReviewBrowser(auth=auth, database=auth.database, config={'enabled': True}))
     _select_routes(app)
     app.mount('/', FrontendFiles(config.frontend, config.build))
     app.add_middleware(SameOriginHeaders, origin=config.origin)
@@ -235,11 +255,15 @@ def workspace(config, state, stack):
 def build_text_beta(*, credentials: Path, state: Path, frontend: Path, contract: Path,
                     passwords: Path, build: str, origin: str = ORIGIN):
     """Factory for a single systemd service, with proxy_headers and access_log disabled."""
+    return _build('text beta', workspace, load_config, credentials, state, frontend, contract, passwords, build, origin)
+
+
+def _build(label, factory, loader, credentials, state, frontend, contract, passwords, build, origin):
     resources = ExitStack()
     try:
-        with checking('text beta'):
-            config = load_config(credentials, state, frontend, contract, passwords, build, origin)
-            service = workspace(config, state, resources)
+        with checking(label):
+            config = loader(credentials, state, frontend, contract, passwords, build, origin)
+            service = factory(config, state, resources)
     except BaseException:
         resources.close()
         raise

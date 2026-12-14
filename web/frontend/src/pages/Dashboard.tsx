@@ -86,7 +86,8 @@ export function Dashboard() {
       </section>
       <div className={styles.lowerGrid}>
         <section className={styles.panel} aria-labelledby="dash-todo" data-module="todo">
-          <div className={styles.sectionHead}><h2 id="dash-todo"><IconListCheck size={18} aria-hidden="true" /> 待处理</h2></div>
+          <div className={styles.sectionHead}><h2 id="dash-todo"><IconListCheck size={18} aria-hidden="true" /> 待处理</h2>
+            {import.meta.env.MODE === 'alpha' && <Link to="/tasks">任务记录 <IconChevronRight size={14} aria-hidden="true" /></Link>}</div>
           {questions.error && <p className={`${styles.small} ${styles.warning}`}>部分课堂的疑问暂时无法读取，待办可能不完整。</p>}
           {todos.length === 0 ? <Empty title="没有需要处理的事项" description="未同步、冲突、失败、未懂和临近到期的原音会在这里出现。" /> :
             <ul className={styles.list} data-testid="todo-list" id="todo-list">{(showAllTodos ? todos : todos.slice(0, TODO_PREVIEW)).map(todo => <li key={todo.id} className={styles.listItem} data-kind={todo.kind}>
@@ -142,7 +143,7 @@ function QuickStart({ hasCourse }: { hasCourse: boolean }) {
       ? canStart
         ? <button type="button" className={styles.button} onClick={app.onQuickStart}><IconMicrophone size={17} aria-hidden="true" /> {app.capture.active ? '返回模拟课堂' : '开始模拟课堂'}</button>
         : <p className={`${styles.small} ${styles.muted}`}>{app.classroomRevoked ? '该模拟课堂已撤权，不能重新开始。' : !app.online ? '离线时不能开始课堂。' : '开始课堂前需要先创建一门课程。'}</p>
-      : <Link className={styles.button} to="/classrooms">进入课堂准备</Link>}
+      : <Link className={styles.button} to="/classrooms">{import.meta.env.MODE === 'alpha' ? '进入课堂' : '进入课堂准备'}</Link>}
     {app.online ? <Link to="/courses/new" className={styles.buttonSecondary}>＋ 新建课程</Link> : <span className={`${styles.small} ${styles.muted}`}>离线时不能新建课程。</span>}
     <p className={`${styles.small} ${styles.muted}`}>开始课堂不会自动开麦或扣除 AI 次数。{app.onQuickStart ? '当前为开发模拟，不访问麦克风。' : ''}</p>
   </div>;

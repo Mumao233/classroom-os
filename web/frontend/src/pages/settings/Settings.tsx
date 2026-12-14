@@ -5,6 +5,7 @@ import type { components } from '../../generated/openapi';
 import { describeError, isConflict, useAppData, useDevices, useDeviceSessions, useInvalidateAccount, useMe, useMeta, usePreferences, useQuota } from '../../features/data';
 import { formatDateTime } from '../../domain/dashboard';
 import { DataExport } from './DataExport';
+import { ALPHA_BETA } from '../../app/access';
 import { Badge, DataSourceNote, Empty, Loading, OfflineBanner, PageHeading, QueryError } from '../common';
 import shell from '../../app/Shell.module.css';
 import styles from '../pages.module.css';
@@ -37,9 +38,9 @@ export function Settings({ theme, setTheme, effects, setEffects }: { theme: Them
         {section === 'appearance' && <Appearance theme={theme} setTheme={setTheme} effects={effects} setEffects={setEffects} />}
         {section === 'ai' && <AiPreferences />}
         {section === 'usage' && <Usage />}
-        {section === 'storage' && <NotYet title="数据与缓存" pr="PR-08a" text="学习缓存、未同步草稿和待上传音频将分三类显示字节数、最早风险和清理影响。可信设备加密缓存尚未启用，本设备当前不保存任何私人学习缓存。" />}
-        {section === 'data' && <><DataExport /><NotYet title="导入课堂包" pr="PR-12a" text="课堂包导入由服务端任务执行，尚未在本页开放。不会在浏览器中执行包内内容。" /></>}
-        {section === 'privacy' && <NotYet title="删除与隐私" pr="PR-11b" text="账号删除需先查看服务端计算的影响范围并重新验证身份，尚未在本页开放。课程与学期的删除在课程页中进行。" />}
+        {section === 'storage' && (ALPHA_BETA ? <section className={styles.panel}><h2>数据与缓存</h2><p>已保存的笔记可以在登录后重新打开。编辑中的草稿只留在当前标签页，刷新或退出前请保存。离线缓存暂未开放。</p><Link className={styles.buttonSecondary} to="/review">查看笔记与复习资料</Link></section> : <NotYet title="数据与缓存" pr="PR-08a" text="学习缓存、未同步草稿和待上传音频将分三类显示字节数、最早风险和清理影响。可信设备加密缓存尚未启用，本设备当前不保存任何私人学习缓存。" />)}
+        {section === 'data' && (ALPHA_BETA ? <section className={styles.panel}><h2>学习资料</h2><p>整包导入和导出暂未开放。本机录音请在原课堂中下载，刷新或退出后无法找回。</p><Link className={styles.buttonSecondary} to="/classrooms">查看课堂</Link></section> : <><DataExport /><NotYet title="导入课堂包" pr="PR-12a" text="课堂包导入由服务端任务执行，尚未在本页开放。不会在浏览器中执行包内内容。" /></>)}
+        {section === 'privacy' && (ALPHA_BETA ? <section className={styles.panel}><h2>删除与隐私</h2><p>课程和学期可归档，保留课堂与笔记。永久删除暂未开放。录音仅暂存在本机当前标签页，音频不会上传到服务器。</p><Link className={styles.buttonSecondary} to="/courses">管理课程</Link></section> : <NotYet title="删除与隐私" pr="PR-11b" text="账号删除需先查看服务端计算的影响范围并重新验证身份，尚未在本页开放。课程与学期的删除在课程页中进行。" />)}
         {section === 'about' && <About />}
       </div>
     </div>
@@ -80,7 +81,7 @@ function ProfileForm({ user }: { user: S['User'] }) {
   return <form className={`${styles.panel} ${styles.form}`} onSubmit={event => { event.preventDefault(); save.mutate(base); }} aria-label="个人资料">
     <dl className={styles.dl}><dt>登录邮箱</dt><dd>{user.email}</dd><dt>角色</dt><dd>{user.role === 'admin' ? '管理员' : '学生'}</dd></dl>
     {field('nickname', '昵称', 100)}{field('school', '学校', 200)}{field('major', '专业', 200)}
-    <p className={`${styles.small} ${styles.muted}`}>修改登录邮箱需要重新验证身份，在“账号安全与 MFA”中进行。</p>
+    {!ALPHA_BETA && <p className={`${styles.small} ${styles.muted}`}>修改登录邮箱需要重新验证身份，在“账号安全与 MFA”中进行。</p>}
     {save.isError && <p role="alert" className={styles.error}>{describeError(save.error)}{latest !== null && <> <button type="button" className={styles.buttonGhost} onClick={() => { setBase(latest); setLatest(null); save.mutate(latest); }}>以我的输入覆盖最新版本</button></>}</p>}
     {saved && <p role="status" className={styles.success}>已保存。</p>}
     <div><button type="submit" className={styles.button} disabled={!online || save.isPending}>{save.isPending ? '正在保存…' : '保存'}</button></div>
@@ -92,7 +93,7 @@ function Security() {
   return <section className={styles.panel}><h2>账号安全与 MFA</h2>
     {me.isPending ? <Loading label="正在读取…" /> : me.isError ? <QueryError error={me.error} /> :
       <dl className={styles.dl}><dt>两步验证（MFA）</dt><dd>{me.data.mfa_enabled ? <Badge tone="success">已开启</Badge> : <Badge tone="warning">未开启</Badge>}</dd></dl>}
-    <p className={`${styles.small} ${styles.muted}`}>改密、修改邮箱、开启或关闭 MFA、轮换恢复码和退出所有设备都需要重新验证身份，在账号与安全页完成。</p>
+    <p className={`${styles.small} ${styles.muted}`}>{ALPHA_BETA ? '在账号与安全页可以改密、管理设备或退出全部会话。敏感操作需要再次验证。' : '改密、修改邮箱、开启或关闭 MFA、轮换恢复码和退出所有设备都需要重新验证身份，在账号与安全页完成。'}</p>
     <AccountLink label="前往账号与安全" />
   </section>;
 }
@@ -130,7 +131,7 @@ function Trust() {
   if (devices.isError) return <QueryError error={devices.error} retry={() => void devices.refetch()} />;
   if (devices.isPending) return <Loading label="正在读取设备…" />;
   return <section className={styles.panel}><h2>可信设备</h2>
-    <p className={`${styles.small} ${styles.muted}`}>可信设备可以保存加密学习缓存和草稿。设备信任流程与加密缓存尚未启用（PR-05a/08a），这里只显示与撤销。</p>
+    <p className={`${styles.small} ${styles.muted}`}>设备信任与加密缓存暂未开放。可以在账号与安全页查看和撤销设备。</p>
     {revoke.isError && <p role="alert" className={styles.error}>{describeError(revoke.error)}</p>}
     {devices.data.items.length === 0 ? <Empty title="还没有设备记录" description="登录过的设备会显示在这里。" /> :
       <ul className={styles.list}>{devices.data.items.map(item => <li key={item.id} className={styles.listItem}><div><strong>{item.device_name || '未命名设备'}</strong><p>{item.trusted ? '已信任' : '未信任'}{item.revoked_at ? ` · 已撤销 ${formatDateTime(item.revoked_at)}` : ''}</p></div>
@@ -239,6 +240,6 @@ function About() {
   return <section className={styles.panel}><h2>版本与反馈</h2>
     {meta.isError ? <QueryError error={meta.error} /> : meta.isPending ? <Loading label="正在读取版本…" /> :
       <dl className={styles.dl}><dt>前端构建</dt><dd>{__BUILD_ID__}</dd><dt>服务版本</dt><dd>{meta.data.product_version}</dd><dt>接口契约</dt><dd>{meta.data.contract_version}</dd><dt>最低客户端</dt><dd>{meta.data.minimum_client_build}</dd></dl>}
-    <p className={`${styles.small} ${styles.muted}`}>问题反馈入口（PR-11b）尚未开放；反馈默认不会附带正文、密钥或整课音频。</p>
+    <p className={`${styles.small} ${styles.muted}`}>反馈默认不会附带正文、密钥或整课音频。</p><Link className={styles.buttonSecondary} to="/feedback">提交问题反馈</Link>
   </section>;
 }

@@ -70,9 +70,10 @@ class FrontendFiles(StaticFiles):
 
 
 class SameOriginHeaders:
-    def __init__(self, app, origin):
+    def __init__(self, app, origin, *, microphone=False):
         self.app = app
         self.host = urlsplit(origin).netloc
+        self.permissions = ('microphone=(self)' if microphone is True else 'microphone=()') + ', camera=(), geolocation=()'
         self.csp = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                     "img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' data:; "
                     f"connect-src 'self' wss://{self.host}; object-src 'none'; base-uri 'none'; "
@@ -95,7 +96,7 @@ class SameOriginHeaders:
                 headers['Referrer-Policy'] = 'no-referrer'
                 headers['X-Content-Type-Options'] = 'nosniff'
                 headers['X-Frame-Options'] = 'DENY'
-                headers['Permissions-Policy'] = 'microphone=(), camera=(), geolocation=()'
+                headers['Permissions-Policy'] = self.permissions
                 headers.setdefault('Cache-Control', 'no-store')
             await send(message)
         await self.app(scope, receive, secure_send)

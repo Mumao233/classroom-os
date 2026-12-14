@@ -8,6 +8,7 @@ import { exportDraftText } from '../sync/historical-recovery';
 import type { OfflineSyncRuntime } from '../sync/runtime';
 import { Button, Dialog, Input } from '../ui';
 import { readExitPage, type ExitPage } from './exit-page';
+import { ALPHA_BETA } from './access';
 import { downloadDrafts } from './draft-download';
 import styles from './AuthWorkbench.module.css';
 
@@ -179,9 +180,10 @@ export function ExitReview({ session, client, action, enabled, cancel, approve, 
     {!!drafts?.recordings && <p>本浏览器还有 {drafts.recordings} 个加密录音片段未确认上传。{enabled && '请取消操作，在“待上传录音”里补传、导出或放弃。'}
       {deleting ? '注销后将永久无法解密。' : '退出会锁定录音。请在停止采集或租约失效后 7 天内登录此浏览器处理。'}</p>}
     {page?.elsewhere && <p role="alert">另一个标签页还有未保存的编辑或录音任务，请先回到该页处理。</p>}
-    {!!page?.edits && <p role="alert">本页有 {page.edits} 份未保存的编辑。请取消操作，回到个人稿或提问框保存或复制内容。这些编辑只在本页内存中，不会随加密草稿同步、导出或恢复。</p>}
-    {audio?.unsafe && <p role="alert">{audio.active ? '采集尚未结束，请取消操作并先结束采集。' : '录音上传、停止确认或转写尚未完成。'}
-      本页有 {audio.pending} 个录音片段未确认上传。片段只在本页内存中，离开后无法恢复。请联网等待自动续传，再重新检查。</p>}
+    {!!page?.edits && <p role="alert">本页有 {page.edits} 份未保存的编辑。请取消操作，回到课堂笔记、个人稿或提问框保存或复制内容。这些编辑只在本页内存中，不会随加密草稿同步、导出或恢复。</p>}
+    {audio?.unsafe && (ALPHA_BETA ? <p role="alert">录音只暂存在当前页面，请先回到原课堂停止录音并下载。退出后无法恢复。</p> :
+      <p role="alert">{audio.active ? '采集尚未结束，请取消操作并先结束采集。' : '录音上传、停止确认或转写尚未完成。'}
+      本页有 {audio.pending} 个录音片段未确认上传。片段只在本页内存中，离开后无法恢复。请联网等待自动续传，再重新检查。</p>)}
     {clear(check) && <p>本次检查没有发现待处理内容。</p>}
     {message && <p role="status">{message}</p>}
     {!confirm && <>

@@ -8,6 +8,7 @@ import { colorLabels, colorTokens, coursePayload, DEFAULT_LANGUAGE, defaultSemes
 import { describeError, isConflict, useAppData, useCourse, useCourses, useInvalidateAccount, useSemesters } from '../../features/data';
 import { DataSourceNote, Loading, OfflineBanner, PageHeading, QueryError } from '../common';
 import { DeleteDialog } from './DeleteDialog';
+import { ALPHA_BETA } from '../../app/access';
 import shell from '../../app/Shell.module.css';
 import styles from '../pages.module.css';
 
@@ -129,11 +130,11 @@ function SemesterForm({ semester, others = [] }: { semester?: S['Semester']; oth
           <Link className={styles.buttonSecondary} to={semester ? `/courses?semester=${semester.id}` : '/courses'}>取消</Link>
         </div>
       </form>
-      {semester && <section className={styles.panel} aria-labelledby="semester-manage"><h2 id="semester-manage">归档与删除</h2>
-        <p className={`${styles.small} ${styles.muted}`}>归档只是从默认视图隐藏，课程和课堂全部保留；删除需要先查看影响范围。</p>
+      {semester && <section className={styles.panel} aria-labelledby="semester-manage"><h2 id="semester-manage">{ALPHA_BETA ? '归档' : '归档与删除'}</h2>
+        <p className={`${styles.small} ${styles.muted}`}>归档只是从默认视图隐藏，课程和课堂全部保留。{!ALPHA_BETA && '删除需要先查看影响范围。'}</p>
         {archive.isError && <p role="alert" className={styles.error}>{describeError(archive.error)}</p>}
         <div className={styles.row}><button type="button" className={styles.buttonSecondary} disabled={!online || archive.isPending} onClick={() => archive.mutate()}>{semester.archived ? '取消归档' : '归档学期'}</button>
-          <button type="button" className={styles.buttonDanger} disabled={!online} onClick={() => setDeleteOpen(true)}>删除学期…</button></div>
+          {!ALPHA_BETA && <button type="button" className={styles.buttonDanger} disabled={!online} onClick={() => setDeleteOpen(true)}>删除学期…</button>}</div>
         <DeleteDialog open={deleteOpen} onOpenChange={setDeleteOpen} target={{ kind: 'semester', id: semester.id, name: semester.name, revision: baseRevision }}
           destinations={others.map(item => ({ id: item.id, name: item.name }))} onDeleted={() => navigate('/courses', { replace: true })} />
       </section>}

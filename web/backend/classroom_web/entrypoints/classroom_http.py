@@ -103,11 +103,14 @@ class ClassroomRoutes:
                     value = self._admin(tx, ctx, operation, params)
                 if operation == 'adminGetHealth':
                     # A slow object service must not hold the session row or a database connection.
-                    try:
-                        self.deletion.store.validate_private()
-                        value['objects'] = 'healthy'
-                    except ObjectUnavailable:
-                        value['objects'] = 'unavailable'
+                    value['objects'] = 'unavailable'
+                    store = getattr(self.deletion, 'store', None)
+                    if store is not None:
+                        try:
+                            store.validate_private()
+                            value['objects'] = 'healthy'
+                        except ObjectUnavailable:
+                            pass
                 return AuthReply(value)
             with self.database.authorized_transaction(principal, activity=bool(key)) as tx:
                 if not self.deletion.ready:

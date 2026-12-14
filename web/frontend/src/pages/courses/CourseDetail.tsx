@@ -57,7 +57,7 @@ export function CourseDetail() {
           actions={online ? <>
             <Link className={styles.buttonSecondary} to={`/courses/${data.id}/edit`} state={location.state}><IconEdit size={15} aria-hidden="true" /> 编辑</Link>
             <button type="button" className={styles.buttonSecondary} disabled={archive.isPending} onClick={() => archive.mutate(data)}><IconArchive size={15} aria-hidden="true" /> {data.archived ? '取消归档' : '归档'}</button>
-            <button type="button" className={styles.buttonDanger} onClick={() => setDeleteOpen(true)}><IconTrash size={15} aria-hidden="true" /> 删除…</button></> : undefined} />
+            {import.meta.env.MODE !== 'alpha' && <button type="button" className={styles.buttonDanger} onClick={() => setDeleteOpen(true)}><IconTrash size={15} aria-hidden="true" /> 删除…</button>}</> : undefined} />
         <div className={styles.row}>{data.archived && <Badge>已归档 · 内容全部保留</Badge>}<Badge>{data.class_session_count} 节课堂</Badge></div>
         {archiveError !== null && <p role="alert" className={styles.error}>{describeError(archiveError)}</p>}
       </div>
@@ -178,7 +178,7 @@ function Materials({ course }: { course: S['Course'] }) {
   return <div className={styles.stack}>
     {material ? <MaterialEditor key={course.id} material={material} /> : <section className={styles.panel}><Empty title="课程资料暂不可用" description="服务端尚未提供这门课程的资料记录。" /></section>}
     <section className={styles.panel} aria-labelledby="mat-images"><h3 id="mat-images">课堂图片</h3>
-      <p className={`${styles.small} ${styles.muted}`}>课件照片和板书图片在各自课堂中上传与管理（PR-10a），不会混入课程资料。本版不要求上传整份 PDF/PPT。</p>
+      <p className={`${styles.small} ${styles.muted}`}>{import.meta.env.MODE === 'alpha' ? '这里可以整理课程资料和术语。图片及整份课件上传暂未开放。' : '课件照片和板书图片在各自课堂中上传与管理（PR-10a），不会混入课程资料。本版不要求上传整份 PDF/PPT。'}</p>
       <Link className={styles.buttonGhost} to={`/courses/${course.id}/classrooms`}>查看本课程的课堂</Link></section>
   </div>;
 }

@@ -28,7 +28,8 @@ import { captureInput } from './capture-source';
 import { createEventStream } from './event-stream';
 import { createLiveClassroom } from './live-classroom';
 import { createViewerClassroomShell } from './viewer-classroom';
-import { OWNER_ONLY } from './access';
+import { ALPHA_BETA, OWNER_ONLY } from './access';
+import { createLocalRecordingRoom, LocalRecordingHost } from '../capture/LocalRecordingPanel';
 import { OwnerLearning } from './OwnerLearning';
 import { ShellHeader, ShellMobileNav, ShellRoutes, SkipLink, navigation, useAppearance, useSearchPalette } from './shell';
 import styles from './Shell.module.css';
@@ -87,6 +88,14 @@ function Content(host: WorkspaceHost) {
     // A replaced or ended session sends nothing more: the browser would attach the next session's cookie, and a
     // capture upload reads its CSRF token from the shared auth client.
     if (!live.current) throw new TypeError('The signed-in session has changed.');
+    if (ALPHA_BETA) {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+      if (url.origin !== location.origin || !url.pathname.startsWith('/api/web/v1/') || !client.holds(session)
+        || !client.csrf || client.csrf !== session.csrf_token) throw new TypeError('Session boundary changed.');
+      const headers = new Headers(init?.headers);
+      if (url.pathname !== '/api/web/v1/meta') headers.set('X-CSRF-Token', session.csrf_token);
+      init = { ...init, headers, redirect: 'error' };
+    }
     const response = await connectivity.transport(input, init);
     // A refused write may mean that the cookie and the CSRF token no longer belong together.
     if (response.status === 403 && init?.method && init.method !== 'GET' && live.current) hostRef.current.onVerify();
@@ -108,7 +117,8 @@ function Content(host: WorkspaceHost) {
     return queryClient.fetchQuery({ queryKey, queryFn: ({ signal }) => apiRef.current.classSession(classId, signal), staleTime: 0 }).then(() => true, () => false);
   });
   const recording = useRecordingAuthorization(client, session);
-  const [classroom] = useState(() => captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client,
+  const [classroom] = useState(() => ALPHA_BETA ? createLocalRecordingRoom(createViewerClassroomShell(session.device_id))
+    : captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client,
     api: () => apiRef.current, transport, openSource: captureInput.open, readClass, notice: captureInput.notice,
     recording: OFFLINE_ENABLED ? recording.authorize : undefined }) : createViewerClassroomShell(session.device_id));
   useEffect(() => () => classroom.close(), [classroom]);
@@ -159,6 +169,15 @@ function Content(host: WorkspaceHost) {
   }));
   useEffect(() => {
     if (!online) return;
+    if (ALPHA_BETA) {
+      // This private runtime serves authenticated HTTP, without a WS proxy.
+      const timer = setInterval(() => {
+        if (document.hidden || !live.current) return;
+        setNoticeToken(value => value + 1);
+        void queryClient.invalidateQueries({ queryKey: ['account', accountKey, 'notifications'] }, { cancelRefetch: false });
+      }, 60_000);
+      return () => clearInterval(timer);
+    }
     // A local sign-out withdraws the session before sending its HTTP request.
     // Stop delivery now, including any pending ticket, without waiting for a render.
     let stop: (() => void) | undefined;
@@ -167,7 +186,7 @@ function Content(host: WorkspaceHost) {
       else { stop?.(); stop = undefined; }
     });
     return () => { unsubscribe(); stop?.(); };
-  }, [client, session.session_id, events, online]);
+  }, [client, session.session_id, events, online, accountKey, queryClient]);
   // The event stream only announces transcription tasks. Others are read again while a page shows one that is unfinished.
   useEffect(() => {
     if (!online) return;
@@ -189,13 +208,15 @@ function Content(host: WorkspaceHost) {
   const hadLocalWork = useRef(false);
   useEffect(() => { if (hadLocalWork.current && !localWork) refreshSoon(); hadLocalWork.current = localWork; }, [localWork, refreshSoon]);
   const unsafe = classroom.unsafeToLeave();
+  const hasEdits = () => ALPHA_BETA && classroom.drafts.pendingEdits() > 0;
+  const edited = useSyncExternalStore(classroom.drafts.subscribe, hasEdits);
   // Closing the page ends capture and loses audio the server has not confirmed.
   useEffect(() => {
-    if (!unsafe) return;
+    if (!unsafe && !edited) return;
     const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [unsafe]);
+  }, [unsafe, edited]);
   // Reads that failed while the service was away are not repeated by themselves. The session is checked first.
   const wasOnline = useRef(online);
   useEffect(() => {
@@ -205,7 +226,7 @@ function Content(host: WorkspaceHost) {
   // INT-7: one offline runtime per session, kept while the user moves between pages.
   const [offline, setOffline] = useState<OfflineSyncRuntime | null>(null);
   const [recordingRevision, setRecordingRevision] = useState(0);
-  useEffect(() => registerExitPage(session.session_id, classroom, OFFLINE_ENABLED, offline), [session.session_id, classroom, offline]);
+  useEffect(() => registerExitPage(session.session_id, classroom, OFFLINE_ENABLED || ALPHA_BETA, offline), [session.session_id, classroom, offline]);
   useEffect(() => {
     if (!OFFLINE_ENABLED) return;
     // Signed draft outbox budget (05-SECURITY-OFFLINE, TBD-03/06): 20,000,000 bytes and 2,000 operations. Recording stays off here.
@@ -233,7 +254,7 @@ function Content(host: WorkspaceHost) {
     api, accountKey, online, now: () => Date.now(),
     capture: { active: bound?.active === true, classSessionId: bound?.active ? bound.classId : null, title: null },
     localRisk: null, dataSourceLabel: null, accountPath: ACCOUNT_PATH,
-    classroom, revocation, adminReauth, offline, draftStatus,
+    classroom, revocation, adminReauth: ALPHA_BETA ? undefined : adminReauth, offline, draftStatus,
     checkRecordingSpace: offline && captureInput ? () => checkRecordingSpace(session.user.id) : undefined,
   };
   // Keep the session, WSS, revocation and exit lifecycle above. Never mount the
@@ -247,19 +268,22 @@ function Content(host: WorkspaceHost) {
       <PageBoundary path="/"><OwnerLearning session={session} onVerify={host.onVerify}/></PageBoundary>
     </div>
   </AppDataProvider>;
-  return <AppDataProvider value={appData}>
+  const application = <>
     {recording.dialog}
     {recording.warning && bound?.active && <p role="status" className={styles.panel}>{recording.warning}</p>}
-    <Frame session={session} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>
+    <Frame session={session} localActive={ALPHA_BETA && classroom.exitAudio().active} security={<SecurityPage unsafe={unsafe} onLeave={() => hostRef.current.onLeaveSecurity()}>
       <ExitWorkspace.Provider value={{ runtime: offline, online }}>{security}</ExitWorkspace.Provider>
       {offline && <OfflinePanel runtime={offline} online={online}/>}
       {offline && <RecordingPanel client={client} session={session} transport={transport} onChange={() => setRecordingRevision(v => v + 1)}/>}
       {offline && <RecoveryPanel client={client} session={session} offline={offline} online={online} recordingRevision={recordingRevision}/>}
     </SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} />
+  </>;
+  return <AppDataProvider value={appData}>
+    {ALPHA_BETA ? <LocalRecordingHost room={classroom} client={client} session={session}>{application}</LocalRecordingHost> : application}
   </AppDataProvider>;
 }
 
-function Frame({ session, security, noticeToken, onVerify, offline }: { session: Session; security: ReactNode; noticeToken: number; onVerify: () => void; offline: OfflineSyncRuntime | null }) {
+function Frame({ session, security, noticeToken, onVerify, offline, localActive }: { session: Session; security: ReactNode; noticeToken: number; onVerify: () => void; offline: OfflineSyncRuntime | null; localActive: boolean }) {
   const appearance = useAppearance();
   const me = useMe();
   // The server answers for whoever the cookie names: a different user means this tab shows the wrong account.
@@ -283,7 +307,7 @@ function Frame({ session, security, noticeToken, onVerify, offline }: { session:
   // Never navigate out of an open form on a lost reply. The processing page can retry the
   // original stop, with its original key, when the user chooses to leave the form.
   const [unconfirmed, setUnconfirmed] = useState<{ epoch: string; key?: string } | null>(null);
-  const stop = !foreign && bound?.active ? () => {
+  const stop = !foreign && localActive ? () => shell.capture.stopLocal() : !foreign && bound?.active ? () => {
     const current = shell.capture.bound();
     if (!current?.active || current.classId !== bound.classId || current.captureEpochId !== bound.captureEpochId
       || current.fenceToken !== bound.fenceToken || revocation?.isClassRevoked(current.classId)) return;
@@ -302,7 +326,7 @@ function Frame({ session, security, noticeToken, onVerify, offline }: { session:
       label: unconfirmed.key ? '前往课后处理核对' : '返回课堂核对' } : null;
   const liveTarget = bound?.active ? `/classrooms/${bound.classId}/live` : '/classrooms';
   const name = (me.data?.nickname ?? session.user.nickname) || session.user.email;
-  return <div className={styles.app}>
+  return <div className={ALPHA_BETA ? `${styles.app} ${styles.invited}` : styles.app}>
     <SkipLink/>
     <ShellHeader nav={nav} liveTarget={liveTarget} account={{ to: ACCOUNT_PATH, label: '账号与安全', initial: [...name][0]?.toUpperCase() ?? '·' }}/>
     {foreign ? <main id="main-content" className={styles.page}><p role="status">正在核对当前账号…</p></main>
@@ -336,5 +360,5 @@ function SecurityPage({ children, unsafe, onLeave }: { children: ReactNode; unsa
   leave.current = onLeave;
   useEffect(() => () => leave.current(), []);
   // On a phone the navigation has no place for the settings.
-  return <><nav className={styles.accountNav} aria-label="账号"><Link to="/settings/profile">个人设置</Link></nav>{unsafe && <p className={styles.panel} role="alert">课堂仍在采集，或还有录音没有上传、没有提交转写。现在退出登录会丢下这些内容，请先结束课堂，等课后处理页显示可以离开。</p>}{children}</>;
+  return <><nav className={styles.accountNav} aria-label="账号"><Link to="/settings/profile">个人设置</Link></nav>{unsafe && <p className={styles.panel} role="alert">{ALPHA_BETA ? '录音只暂存在当前页面，请先回到原课堂下载，退出后无法恢复。' : '课堂仍在采集，或还有录音没有上传、没有提交转写。现在退出登录会丢下这些内容，请先结束课堂，等课后处理页显示可以离开。'}</p>}{children}</>;
 }
