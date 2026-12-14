@@ -34,3 +34,6 @@
 .changed { border-left: 3px solid var(--color-warning); }
 .devBox { padding: 12px; border: 1px dashed var(--color-control-border); border-radius: 12px; font-size: 13px; }
 .groupTitle { margin: 12px 0 4px; font-size: 14px; color: var(--color-text-secondary); }
+.noteEdit { display: grid; gap: 8px; min-width: 0; width: 100%; overflow-wrap: anywhere; }
+.noteEdit textarea { min-height: 72px; }
+.noteEdit p { margin: 0; }

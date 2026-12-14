@@ -20,13 +20,16 @@ import psycopg
 
 BASE = Path('/opt/classroom-text')
 CURRENT = BASE / 'current'
-OLD = BASE / 'facf63c661797554da19e7db725f1a17b6471f92'
+OLD = BASE / '4e21e7fd4b4cf696354da9b82af3167a926fbfd1'
+ORIGINAL = BASE / 'facf63c661797554da19e7db725f1a17b6471f92'
 NEW = Path(__file__).resolve(strict=True).parents[3]
 OPS = NEW / 'tools/pr12c/alpha'
 LEGACY = OLD / 'tools/pr12c/alpha'
-OLD_NGINX = LEGACY / 'class.mumao.cc.conf'
+OLD_NGINX = ORIGINAL / 'tools/pr12c/alpha/class.mumao.cc.conf'
 CONF = Path('/etc/classroom-text')
 CACHE = CONF / 'key-cache'
+SWEEP = 'classroom-cache-sweep'
+TIMER = SWEEP + '.timer'
 HBA = Path('/var/lib/classroom-pg/data/pg_hba.conf')
 UNIT = Path('/etc/systemd/system/classroom-text.service')
 BACKUP_UNIT = UNIT.with_name('classroom-backup.service')
@@ -35,6 +38,18 @@ VHOST = Path('/etc/nginx/conf.d/classroom-text.conf')
 BACKUPS = Path('/var/lib/classroom-backup')
 RULE = b'host classroom_text classroom_text_gateway 127.0.0.1/32 scram-sha-256\n'
 phase = 'preflight'
+
+# Recovery is still disabled here, so the normal history sweep cannot run.
+# Use its deduplicated day-180 notice even when the last pending report was 0.
+RETIRE_OVERDUE = """
+    WITH retired AS (
+        UPDATE public.cache_keys SET wrapped_dek=NULL,destroyed_at=clock_timestamp()
+        WHERE destroyed_at IS NULL AND destroy_at<=statement_timestamp()
+        RETURNING owner_id,id,purpose,resolved_at
+    )
+    SELECT count(*)=count(public.int7b_cache_notice(owner_id,id,180))
+    FROM retired WHERE purpose='draft' AND resolved_at IS NULL
+"""
 
 
 def require(ok):
@@ -117,9 +132,10 @@ def pin_backup():
     phase = 'backup-unit'
     original = read(OLD / BACKUP_TEMPLATE)
     require(original == read(NEW / BACKUP_TEMPLATE))
-    pinned = fixed_backup(original, NEW.name)
+    pinned = fixed_backup(original, OLD.name)
     installed = read(BACKUP_UNIT, 0o644)
-    require(installed in (original, pinned))
+    require(installed == pinned and read(OLD / 'tools/pr12c/text/recovery/backup.py') ==
+            read(NEW / 'tools/pr12c/text/recovery/backup.py'))
 
     def prop(name):
         return run('systemctl', 'show', BACKUP_UNIT.name, '-p', name, '--value')
@@ -129,15 +145,70 @@ def pin_backup():
                 and prop('ActiveState') == b'inactive')
 
     check_unit()
-    if installed != pinned:
-        replace(BACKUP_UNIT, pinned)
-    run('systemd-analyze', 'verify', str(BACKUP_UNIT))
-    run('systemctl', 'daemon-reload')
-    check_unit()
     require(read(BACKUP_UNIT, 0o644) == pinned and prop('NeedDaemonReload') == b'no'
-            and prop('WorkingDirectory') == bytes(NEW)
-            and bytes(NEW / 'tools/pr12c/text/recovery/backup.py') in prop('ExecStart')
+            and prop('WorkingDirectory') == bytes(OLD)
+            and bytes(OLD / 'tools/pr12c/text/recovery/backup.py') in prop('ExecStart')
             and run('systemctl', 'is-active', 'classroom-backup.timer') == b'active')
+
+
+def sweep_files():
+    service = UNIT.with_name(SWEEP + '.service')
+    template = read(OPS / service.name)
+    marker = bytes(CURRENT)
+    require(marker + b'/tools/pr12c/alpha/sweep.py' in template)
+    return {service: template.replace(marker, bytes(NEW)), UNIT.with_name(TIMER): read(OPS / TIMER)}
+
+
+def check_sweep():
+    for path, payload in sweep_files().items():
+        require(read(path, 0o644) == payload)
+        require(run('systemctl', 'show', path.name, '-p', 'FragmentPath', '--value') == bytes(path))
+        require(not run('systemctl', 'show', path.name, '-p', 'DropInPaths', '--value'))
+        require(run('systemctl', 'show', path.name, '-p', 'NeedDaemonReload', '--value') == b'no')
+    require(bytes(NEW / 'tools/pr12c/alpha/sweep.py') in
+            run('systemctl', 'show', SWEEP + '.service', '-p', 'ExecStart', '--value'))
+
+
+def install_sweep():
+    global phase
+    phase = 'prepare-sweep'
+    files = sweep_files()
+    for path, payload in files.items():
+        require(not run('systemctl', 'show', path.name, '-p', 'DropInPaths', '--value'))
+        if os.path.lexists(path):
+            require(read(path, 0o644) == payload)
+        else:
+            require(run('systemctl', 'show', path.name, '-p', 'LoadState', '--value') == b'not-found')
+        require(run('systemctl', 'show', path.name, '-p', 'ActiveState', '--value') == b'inactive')
+    for path, payload in files.items():
+        if not os.path.lexists(path):
+            temp = path.with_name('.classroom-' + secrets.token_hex(12))
+            with temp.open('xb') as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fchmod(stream.fileno(), 0o644)
+                os.fsync(stream.fileno())
+            os.link(temp, path)
+            temp.unlink()
+            sync(path.parent)
+    run('systemd-analyze', 'verify', *(str(path) for path in files))
+    run('systemctl', 'daemon-reload')
+    check_sweep()
+
+
+def start_timer():
+    global phase
+    phase = 'activate-sweep'
+    run('systemctl', 'enable', '--now', TIMER)
+    require(run('systemctl', 'is-enabled', TIMER) == b'enabled'
+            and run('systemctl', 'is-active', TIMER) == b'active')
+
+
+def stop_timer():
+    # A running job cannot reach any key with the provision lock held.
+    check_sweep()
+    run('systemctl', 'disable', '--now', TIMER)
+    require(run('systemctl', 'show', TIMER, '-p', 'ActiveState', '--value') == b'inactive')
 
 
 def health(path):
@@ -153,7 +224,7 @@ def health(path):
             require(meta['schema_revision'] == '0029_admin_seat' and meta['contract_version'] == '0.7.0'
                     and meta['features'] == dict.fromkeys(('registration', 'asr', 'ai', 'trusted_cache',
                                                           'cache_recovery', 'persistent_recovery'), False)
-                    | {'trusted_cache': path == NEW})
+                    | {'trusted_cache': True, 'cache_recovery': path == NEW})
             require(run('systemctl', 'is-active', UNIT.name) == b'active')
             return
         except subprocess.CalledProcessError:
@@ -161,15 +232,7 @@ def health(path):
     raise RuntimeError('HTTP not ready')
 
 
-def provision_cache(db):
-    # Never regenerate a KEK on retry or overwrite an existing credential.
-    if not os.path.lexists(CACHE):
-        require(db.execute('SELECT NOT EXISTS (SELECT FROM public.cache_keys)').fetchone() == (True,))
-        with CACHE.open('xb') as stream:
-            stream.write(secrets.token_bytes(32))
-            stream.flush()
-            os.fsync(stream.fileno())
-        sync(CONF)
+def verify_cache(db):
     key = read(CACHE, 0o600)
     require(len(key) == 32 and any(key) and all(
         read(CONF / name, 0o600) != key for name in ('key-encryption', 'key-commitment', 'key-cursor')))
@@ -184,17 +247,28 @@ def policy(db, upgrade):
     with db.transaction():
         db.execute("SET LOCAL lock_timeout = '4s'")
         db.execute("SET LOCAL statement_timeout = '10s'")
-        if not upgrade:
-            db.execute("SET LOCAL classroom.alpha_manage = 'rollback'")
-            db.execute("SET LOCAL classroom.offline = 'rollback'")
-        for name in ('manage.sql', 'offline.sql'):
-            db.execute(read(OPS / name).decode('utf-8'))
+        if upgrade:
+            # No key from an unknown device, a previous restore or an expired
+            # deployment may be made recoverable at initial cutover.
+            require(db.execute("""SELECT NOT EXISTS (
+                SELECT FROM public.cache_keys k WHERE k.destroyed_at IS NULL AND (
+                    k.purpose NOT IN ('draft','learning')
+                    OR NOT EXISTS (SELECT FROM public.auth_sessions s
+                         WHERE (s.owner_id,s.device_id)=(k.owner_id,k.device_id)))
+            )""").fetchone() == (True,))
+            # A rollback can outlast a deadline with the timer inactive.
+            # Retire only envelopes already due, preserving their audit rows.
+            require(db.execute(RETIRE_OVERDUE).fetchone() == (True,))
+            db.execute("SET LOCAL classroom.offline = 'history'")
+        else:
+            db.execute("SET LOCAL classroom.offline = 'history-rollback'")
+        db.execute(read(OPS / 'offline.sql').decode('utf-8'))
         require(db.execute("""SELECT public.classroom_web_trusted_cache_enabled(),
             public.classroom_web_cache_history_enabled(), to_regprocedure('billing_api.alpha_manage(jsonb)') IS NOT NULL,
             has_function_privilege('classroom_text_gateway','billing_api.apply_admin(jsonb)','EXECUTE'),
             has_function_privilege('classroom_text_session','identity_api.trust_current_device(jsonb)','EXECUTE'),
             count(*) FROM pg_constraint WHERE conname LIKE 'text_only_%' AND convalidated
-        """).fetchone() == (upgrade, False, upgrade, False, upgrade, 20))
+        """).fetchone() == (True, upgrade, True, False, True, 20))
 
 
 def switch(path):
@@ -244,7 +318,9 @@ def main():
     matches = [f for f in BACKUPS.glob('text-*.json') if json.loads(read(f, 0o600))['sha256'] == backup_pin]
     require(len(matches) == 1)
     snapshot = matches[0].with_suffix('.ctb')
-    require(sha256(read(snapshot, 0o600)).hexdigest() == backup_pin)
+    archive = read(snapshot, 0o600)
+    require(archive.startswith(b'CSTXBKP2') and sha256(archive).hexdigest() == backup_pin)
+    del archive
     if upgrade:
         require(0 <= time.time() - snapshot.stat().st_mtime <= 3600)
     phase = 'guard'
@@ -265,21 +341,26 @@ def main():
         if upgrade:
             health(before)
         pin_backup()
+        phase = 'credential'
+        verify_cache(db)
         if upgrade:
-            phase = 'credential'
-            provision_cache(db)
+            install_sweep()
             policy(db, True)
             try:
+                start_timer()
                 switch(NEW)
             except BaseException:
                 print('upgrade interrupted at ' + phase, flush=True)
                 policy(db, False)
                 switch(OLD)
+                stop_timer()
                 phase = 'rolled-back'
                 raise
         else:
+            check_sweep()
             policy(db, False)
             switch(OLD)
+            stop_timer()
         print('active=' + CURRENT.resolve(strict=True).name + ' socket=active database=preserved')
 
 

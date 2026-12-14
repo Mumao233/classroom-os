@@ -24,33 +24,57 @@ const leftoverDevice = (namespace: string, ownerId: string): string | null => {
  * Drafts and recordings that earlier devices of `ownerId` left here. Each complete sign-in is a new device, so its
  * predecessor's partition stays on disk, encrypted. Other accounts' partitions are neither counted nor mentioned.
  */
-export async function listLeftovers(ownerId: string, currentDeviceId: string, databaseName = DATABASE_NAME): Promise<Leftover[]> {
+export async function listLeftovers(ownerId: string, currentDeviceId: string, databaseName = DATABASE_NAME, includeCompleted = false): Promise<Leftover[]> {
   const records = await cacheTransaction<CacheMetadata[]>(databaseName, 'readonly', (tx, done) => {
     const request = accountMetadata(tx, ownerId);
     request.onsuccess = () => done(request.result as CacheMetadata[]);
   });
   const found = new Map<string, Leftover>();
+  const counted = new Set<string>();
   for (const { namespace, header, accessedAt } of records) {
     const deviceId = leftoverDevice(namespace, ownerId);
-    if (!deviceId || deviceId === currentDeviceId || header.scope === 'learning' || isCaptureState(header)) continue;
+    if (!deviceId || header.deviceId !== deviceId || header.ownerId !== ownerId || deviceId === currentDeviceId
+      || (header.scope !== 'drafts' && header.scope !== 'recording_recovery') || isCaptureState(header)) continue;
     const id = JSON.stringify([deviceId, header.keyId, header.scope]);
     const entry = found.get(id) ?? { deviceId, keyId: header.keyId, scope: header.scope, items: 0, lastUsedAt: 0 };
-    // A saved resolution belongs to the edit it resolves: the two are one item.
-    if (!header.resolutionOf) entry.items++;
+    // Count a resolution alone after an interrupted acknowledgement, as in the exit inventory.
+    const original = header.resolutionOf ?? header;
+    const slot = JSON.stringify([id, header.objectId, original.operationId, original.revision, original.generation]);
+    if (!counted.has(slot)) { entry.items++; counted.add(slot); }
     entry.lastUsedAt = Math.max(entry.lastUsedAt, accessedAt);
     found.set(id, entry);
+  }
+  // Acknowledged ciphertext may be gone before the user explicitly resolves
+  // the key. Keep only a same-browser completion marker, never plaintext.
+  if (includeCompleted) {
+    const ids = await cacheTransaction<IDBValidKey[]>(databaseName, 'readonly', (tx, done) => {
+      const request = tx.objectStore('namespaces').getAllKeys(IDBKeyRange.bound(
+        ['draft-finish-v1', ownerId], ['draft-finish-v1', ownerId, []]));
+      request.onsuccess = () => done(request.result);
+    });
+    for (const id of ids) {
+      if (!Array.isArray(id) || id.length !== 4 || id[1] !== ownerId || id[2] === currentDeviceId
+        || typeof id[2] !== 'string' || typeof id[3] !== 'string') continue;
+      const slot = JSON.stringify([id[2], id[3], 'drafts']);
+      if (!found.has(slot)) found.set(slot, { deviceId: id[2], keyId: id[3], scope: 'drafts', items: 0, lastUsedAt: 0 });
+    }
   }
   return [...found.values()].sort((a, b) => b.lastUsedAt - a.lastUsedAt);
 }
 
 /** Deletes what one earlier device left here under one key. The caller has the user's decision and the server's answer. */
-export async function removeLeftover(ownerId: string, currentDeviceId: string, leftover: Pick<Leftover, 'deviceId' | 'keyId'>, databaseName = DATABASE_NAME): Promise<void> {
+export async function removeLeftover(ownerId: string, currentDeviceId: string, leftover: Pick<Leftover, 'deviceId' | 'keyId' | 'scope'>, databaseName = DATABASE_NAME): Promise<void> {
   if (leftover.deviceId === currentDeviceId) throw new CacheError('INVALID_INPUT');
   const namespace = namespaceOf({ ownerId, deviceId: leftover.deviceId, sessionId: '' });
   await cacheTransaction<void>(databaseName, 'readwrite', (tx, done) => {
+    if (leftover.scope === 'drafts') tx.objectStore('namespaces').delete(['draft-finish-v1', ownerId, leftover.deviceId, leftover.keyId]);
     const request = tx.objectStore('metadata').index('namespace').getAll(namespace);
     request.onsuccess = () => {
-      for (const record of request.result as CacheMetadata[]) if (record.header.keyId === leftover.keyId) deleteCacheRecord(tx, record.id);
+      for (const record of request.result as CacheMetadata[]) {
+        const { header } = record;
+        if (header.keyId === leftover.keyId && header.scope === leftover.scope && header.ownerId === ownerId
+          && header.deviceId === leftover.deviceId) deleteCacheRecord(tx, record.id);
+      }
       done();
     };
   });
@@ -64,13 +88,18 @@ export class HistoricalCache extends TrustedCache {
   private readonly unsubscribe: () => void;
   private session: S['SessionContext'] | null = null;
   private recovered = false;
+  private readonly recoveryDatabase: string;
 
   constructor(private readonly auth: AuthClient, private readonly source: RecoverableKey, options: CacheOptions = {}) {
     super({ ...options, recordingEnabled: source.scope === 'recording_recovery' && options.recordingEnabled === true });
+    this.recoveryDatabase = options.databaseName ?? DATABASE_NAME;
     this.unsubscribe = auth.subscribeSession(session => {
       const same = session && this.session && session.session_id === this.session.session_id
         && session.user.id === this.session.user.id && session.device_id === this.session.device_id;
-      if (this.session && !same) void this.invalidate().catch(() => this.lock());
+      if (this.session && !same) {
+        this.recovered = false;
+        void this.invalidate().catch(() => this.lock());
+      }
       this.session = session;
       this.bind(session ? { ownerId: session.user.id, deviceId: source.source_device_id, sessionId: session.session_id } : null);
     });
@@ -93,6 +122,14 @@ export class HistoricalCache extends TrustedCache {
       grant.expires_at = onLocalClock(grant.expires_at, this.auth.serverClockOffset?.() ?? null);
       return grant;
     }, this.source.capture_epoch_id);
+    const session = this.session;
+    if (session && scope === 'drafts' && this.source.scope === 'drafts') {
+      const id = ['draft-finish-v1', session.user.id, this.source.source_device_id, this.source.key_id];
+      await cacheTransaction<void>(this.recoveryDatabase, 'readwrite', (tx, done) => {
+        tx.objectStore('namespaces').put({ id, generation: 0 });
+        done();
+      });
+    }
   }
 
   /** Proves the recovery to the server without opening anything here, for a key whose content is not in this browser. */

@@ -11,7 +11,7 @@ import { ALPHA_BETA, OWNER_ONLY, hasOfflineStorage } from './access';
 import signIn from '../text/text.module.css';
 import styles from './AuthWorkbench.module.css';
 
-/** The invited deployment supports device trust but does not serve historical recovery. */
+/** Alpha's same-browser draft recovery is enabled separately by the authenticated workspace. */
 const TRUST_ENABLED=!OWNER_ONLY && (ALPHA_BETA ? hasOfflineStorage() : import.meta.env.VITE_OFFLINE==='enabled');
 const HISTORICAL_RECOVERY_ENABLED=!ALPHA_BETA && TRUST_ENABLED;
 const ACCOUNT_DELETION_ENABLED=!OWNER_ONLY && !ALPHA_BETA && import.meta.env.VITE_ACCOUNT_DELETION==='enabled';
@@ -475,7 +475,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
           {session.user.mfa_enabled&&<p>未收到或丢失恢复码时，请填写当前密码和新的验证器验证码，再选择“生成或轮换恢复码”。旧码将全部失效。</p>}
         </div>}
         {TRUST_ENABLED&&<div className={styles.section}><h2>信任本设备</h2><p>信任后，草稿和学习缓存可以加密保存在本设备上。每种内容联网验证一次后，断网时最多还能继续使用 30 分钟。到期后需要在本次登录中联网重新验证。只在你自己的设备上信任。信任设备和同意录音是两件事。</p>
-          {!HISTORICAL_RECOVERY_ENABLED&&<p>本次登录结束后，未同步的草稿无法在本版本中恢复。请先同步或导出。</p>}
+          {ALPHA_BETA&&<p>退出前请先同步或导出草稿。若服务器允许恢复，只能在原浏览器中重新验证后取回加密草稿。学习缓存和录音不能取回。</p>}
           <p>在上方“查看设备”里找到当前设备，填写当前密码后选择“信任本设备”。</p></div>}
         {ACCOUNT_DELETION_ENABLED&&<div className={styles.section}><h2>注销账户</h2>
           {!erasure?<><p>注销会立即撤销这个账户的全部登录和设备，此后任何人都无法再访问其中的课程、课堂、录音和笔记，无法撤销。录音等媒体文件和账户身份信息随后删除；课程和笔记的记录保持停用、无法访问，目前不会被物理删除。先查看影响范围。</p>

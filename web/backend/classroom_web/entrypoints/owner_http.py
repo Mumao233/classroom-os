@@ -149,7 +149,7 @@ def guard_parameters(engine):
             connection.rollback()
 
 
-def check_policy(database, *, offline=False):
+def check_policy(database, *, offline=False, draft_history=False):
     with database._runtime_connection() as cn:
         # Match quota()'s lock order. Only the operator opens a new month.
         with checking('current owner budget'):
@@ -168,7 +168,7 @@ def check_policy(database, *, offline=False):
         """), {'revision': PgBillingAdminRepository.SQL_REVISION}).one()
     require(170000 <= version < 180000 and schema == SCHEMA, 'PostgreSQL or schema version')
     require(billing_current is True, 'billing installation')
-    require(capture is False and trusted is offline and history is False
+    require(capture is False and trusted is offline and history is draft_history and (not history or trusted)
             and isinstance(flags, dict) and flags.keys() == SWITCHES
             and all(flag is False for flag in flags.values()), 'owner-only switches')
 

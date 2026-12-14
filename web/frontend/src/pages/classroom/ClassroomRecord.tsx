@@ -10,6 +10,7 @@ import { SlidesPanel } from './SlidesPanel';
 import { useClassroomSync } from '../../features/classroom-sync';
 import { FlowStrip } from './ClassroomLive';
 import { ALPHA_BETA } from '../../app/access';
+import { ClassroomMark } from '../review/NoteMarks';
 import styles from './classroom.module.css';
 
 /**
@@ -72,7 +73,11 @@ export function ClassroomRecord() {
       <div className={styles.stack}>
         <section className={styles.panel} aria-labelledby="record-marks"><h2 id="record-marks">标记</h2>
           {marks.isError ? <p className={styles.error} role="alert">{describeError(marks.error)}</p> : (marks.data?.items.length ?? 0) === 0 ? <p className={`${styles.small} ${styles.muted}`}>没有标记。</p>
-            : <ul className={styles.list}>{marks.data!.items.map(mark => <li key={mark.id} className={styles.listItem}><div><strong>{mark.kind === 'important' ? '重点' : '没懂'}</strong>{mark.note ? ` · ${mark.note}` : ''}{mark.understood ? ' · 已理解' : ''}</div></li>)}</ul>}
+            : <ul className={styles.list}>{marks.data!.items.map(mark => <li key={mark.id} className={styles.listItem}>
+              {ALPHA_BETA && mark.class_session_id === classId && mark.anchor.kind === 'review_revision'
+                ? <ClassroomMark mark={mark} />
+                : <div><strong>{mark.kind === 'important' ? '重点' : '没懂'}</strong>{mark.note ? ` · ${mark.note}` : ''}{mark.understood ? ' · 已理解' : ''}</div>}
+            </li>)}</ul>}
         </section>
         <section className={styles.panel} aria-labelledby="record-questions"><h2 id="record-questions">问题</h2>
           {questions.isError ? <p className={styles.error} role="alert">{describeError(questions.error)}</p> : (questions.data?.items.length ?? 0) === 0 ? <p className={`${styles.small} ${styles.muted}`}>没有问题。</p>

@@ -19,7 +19,7 @@ const labels = {
 };
 export type ExitAction = keyof typeof labels;
 export type ExitApproval = { recheck(): Promise<void>; discard?: ExitInventory };
-export const ExitWorkspace = createContext<{ runtime: OfflineSyncRuntime | null; online: boolean }>({ runtime: null, online: true });
+export const ExitWorkspace = createContext<{ runtime: OfflineSyncRuntime | null; online: boolean; localDraftRecovery?: boolean }>({ runtime: null, online: true });
 
 type Check = { drafts: ExitInventory | null; page: ExitPage | null; unsaved: boolean };
 const empty: ExitInventory = { current: 0, historical: 0, recordings: 0, currentDraftIds: [], fingerprint: '' };
@@ -56,7 +56,10 @@ type Props = {
 
 /** Waiting for a decision must not block the auth host's cross-tab verification. */
 export function ExitReview({ session, client, action, enabled, historicalRecovery, cancel, approve, verify }: Props) {
-  const { runtime, online } = useContext(ExitWorkspace);
+  const { runtime, online, localDraftRecovery } = useContext(ExitWorkspace);
+  const recoverDrafts = historicalRecovery || !!(enabled && runtime && localDraftRecovery);
+  const recoveryAvailable = useRef(recoverDrafts);
+  useLayoutEffect(() => { recoveryAvailable.current = recoverDrafts; }, [recoverDrafts]);
   const [check, setCheck] = useState<Check | null>(null);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -86,14 +89,17 @@ export function ExitReview({ session, client, action, enabled, historicalRecover
 
   // Never queue a second sign-out behind one from another tab: the cookie might by then have changed.
   const proceed = async (expected: Check, discard = false) => {
+    const losingRecovery = () => recoverDrafts && !recoveryAvailable.current && !discard && action !== 'deleteAccount'
+      && (!!expected.drafts?.current || !!expected.drafts?.historical);
     const submit = async () => {
       const latest = await read();
       if (!current()) return;
       if (!same(expected, latest)) { show(latest, '待处理内容已变化，请重新核对。'); return; }
+      if (losingRecovery()) { show(latest, '草稿恢复暂不可用，请重新核对。'); return; }
       const recheck = async () => {
         const final = await read();
         if (!current()) throw new AuthError('STALE_ACCOUNT');
-        if (!same(expected, final)) throw new AuthError('EXIT_CHANGED');
+        if (!same(expected, final) || losingRecovery()) throw new AuthError('EXIT_CHANGED');
       };
       await approve({ recheck, discard: discard && expected.drafts && (expected.drafts.current || (action === 'deleteAccount' && expected.drafts.historical)) ? expected.drafts : undefined });
     };
@@ -126,7 +132,10 @@ export function ExitReview({ session, client, action, enabled, historicalRecover
   const deleting = action === 'deleteAccount';
   const unlocked = enabled && runtime?.snapshot().unlocked;
   const local = !!drafts?.current;
-  const cannotRecover = !historicalRecovery && !deleting && (!drafts || local || !!drafts.historical || !!drafts.recordings);
+  const audioRisk = !historicalRecovery && !!drafts?.recordings;
+  const cannotRecover = !deleting && (audioRisk || (!historicalRecovery && !drafts)
+    || (!recoverDrafts && (local || !!drafts?.historical)));
+  const retain = recoverDrafts && !cannotRecover && !deleting;
   const blocked = !!audio?.active || !!page?.elsewhere || unsaved;
   const memoryOnly = !!page?.edits || !!audio?.unsafe;
   const finish = (discard = false) => void run(() => proceed(check, discard), '暂时无法核对会话，尚未继续。');
@@ -177,10 +186,11 @@ export function ExitReview({ session, client, action, enabled, historicalRecover
     {unknown && <p role="alert">无法确认{!drafts ? '本地草稿与加密录音' : ''}{!drafts && (!page || page.elsewhere === null) ? '和' : ''}{!page ? '页面编辑与录音状态' : page.elsewhere === null ? '其他标签页的状态' : ''}。请关闭占用存储的旧标签页后重试。继续可能丢失未保存的内容。</p>}
     {unsaved && <p role="alert">合并稿尚未写入本地，退出可能丢失。请重新检查以重试保存。</p>}
     {drafts && local && <p>本次登录有 {drafts.current} 条未同步草稿。{unlocked ? '已解锁。' : '草稿已锁定。'}</p>}
-    {!!drafts?.historical && <p>上次登录还留下 {drafts.historical} 条草稿。{enabled && historicalRecovery && '要同步、导出或放弃这些内容，请取消操作，在“上次登录留下的内容”中单独验证。'}</p>}
+    {!!drafts?.historical && <p>上次登录还留下 {drafts.historical} 条草稿。{enabled && recoverDrafts && '要同步、导出或放弃这些内容，请取消操作，在“上次登录留下的内容”中单独验证。'}</p>}
     {!!drafts?.recordings && <p>本浏览器还有 {drafts.recordings} 个加密录音片段未确认上传。{enabled && historicalRecovery && '请取消操作，在“待上传录音”里补传、导出或放弃。'}
       {deleting ? '注销后将永久无法解密。' : historicalRecovery && '退出会锁定录音。请在停止采集或租约失效后 7 天内登录此浏览器处理。'}</p>}
-    {cannotRecover && <p role="alert">本次登录结束后，即使加密内容仍在本机，本版本也无法恢复未同步的内容。
+    {cannotRecover && recoverDrafts ? <p role="alert">仅草稿支持在原浏览器中尝试恢复。本版本无法恢复录音。</p> :
+      cannotRecover && <p role="alert">本次登录结束后，即使加密内容仍在本机，本版本也无法恢复未同步的内容。
       {local && enabled && '请先同步或导出本次草稿，或取消操作。'}</p>}
     {page?.elsewhere && <p role="alert">另一个标签页还有未保存的编辑或录音任务，请先回到该页处理。</p>}
     {!!page?.edits && <p role="alert">本页有 {page.edits} 份未保存的编辑。请取消操作，回到课堂笔记、个人稿或提问框保存或复制内容。这些编辑只在本页内存中，不会随加密草稿同步、导出或恢复。</p>}
@@ -211,11 +221,12 @@ export function ExitReview({ session, client, action, enabled, historicalRecover
         </>}
       </>}
       {historicalRecovery && !blocked && !unknown && !deleting && (local || !!drafts?.historical) && <p>保留后加密草稿在本浏览器中锁定。恢复功能开启时，可重新登录并验证身份取回。密钥从原设备最后一个会话结束起最多保留 180 天。</p>}
+      {retain && !historicalRecovery && !blocked && !unknown && (local || !!drafts?.historical) && <p>草稿只保存在此浏览器。重新登录后，请在“账号与安全”中联网验证，取回未过期的草稿。密钥从原设备最后一次会话结束起最多保留 180 天。清除浏览器数据会丢失草稿。学习缓存和录音不能恢复。</p>}
       <div className={styles.actions}>
         {clear(check) && <Button disabled={busy} onClick={() => finish()}>继续{labels[action]}</Button>}
         {!blocked && !unknown && !clear(check) && <>
-          {historicalRecovery && !deleting && !memoryOnly && <Button variant="secondary" disabled={busy} onClick={() => finish()}>保留在锁定恢复区并继续</Button>}
-          {historicalRecovery && !deleting && memoryOnly && local && <Button variant="secondary" disabled={busy} onClick={() => setConfirm('page')}>只放弃本页内容，保留加密草稿</Button>}
+          {retain && !memoryOnly && <Button variant="secondary" disabled={busy} onClick={() => finish()}>{historicalRecovery ? '保留在锁定恢复区并继续' : '在此浏览器保留加密草稿并继续'}</Button>}
+          {retain && memoryOnly && local && <Button variant="secondary" disabled={busy} onClick={() => setConfirm('page')}>只放弃本页内容，保留加密草稿</Button>}
           {cannotRecover && <Button variant="danger" disabled={busy} onClick={() => setConfirm('loss')}>仍要继续</Button>}
           {(local || deleting || (memoryOnly && !cannotRecover)) && <Button variant="danger" disabled={busy} onClick={() => setConfirm('discard')}>{cannotRecover ? '清除本次草稿' : '放弃本地内容'}</Button>}
         </>}
@@ -226,6 +237,7 @@ export function ExitReview({ session, client, action, enabled, historicalRecover
     {confirm && <>
       <p role="alert">{confirm === 'unknown' && deleting ? '仍未查明是否有待处理内容。注销将销毁全部恢复密钥，未同步的加密草稿和录音将永久无法恢复。' :
         confirm === 'unknown' ? '仍未查明是否有待处理内容。继续不会主动清除草稿。' :
+        confirm === 'loss' && recoverDrafts ? '继续不会清除本地加密内容，但重新登录后仍无法取回录音。' :
         confirm === 'loss' ? '继续不会清除本地加密内容，但重新登录后仍无法在本版本中取回这些内容。' :
         confirm === 'page' ? '加密草稿将保留在本浏览器中。' :
         deleting && !!drafts?.recordings ? '注销将销毁全部恢复密钥，本账号的未同步草稿和录音将永久无法恢复。' :

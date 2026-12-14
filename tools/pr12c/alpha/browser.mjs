@@ -116,6 +116,9 @@ export async function exercise({ browser, origin, accounts, output }) {
         const path = url.pathname.slice(api.length).replace(/[\da-f-]{36}/g, ':id');
         const status = response.status();
         report.calls.push([response.request().method(), path, status]);
+        // A draft that was created offline has no operation receipt yet.
+        if (status === 404 && path === '/operations/:id' && report.stage === 'draft-recovery-submit'
+          && response.request().method() === 'GET') return;
         if (!response.ok() && !(status === 401 && path === '/auth/session')
           && !(status === 404 && path === '/review-documents/:id' && report.stage.endsWith('-isolation'))) {
           report.errors.push('API response ' + status + ' on ' + path);
@@ -310,16 +313,147 @@ export async function exercise({ browser, origin, accounts, output }) {
     await button('信任本设备').click();
     await visible(page.getByText('已信任本设备。', { exact: true }));
     done();
+    const features = await page.evaluate(async () => (await (await fetch('/api/web/v1/meta', { cache: 'no-store' })).json()).features);
+    check(features.trusted_cache === true && features.cache_recovery === true && features.persistent_recovery === false);
+    const posted = path => page.waitForResponse(response =>
+      new URL(response.url()).pathname === api + path && response.request().method() === 'POST');
     for (const purpose of ['草稿', '学习缓存']) {
       step(purpose === '草稿' ? 'offline-drafts' : 'offline-learning');
       const offline = field('离线验证密码');
       await visible(offline);
       check(await offline.inputValue() === '' && await button('解锁' + purpose).isDisabled());
       await offline.fill(password);
-      await button('解锁' + purpose).click();
+      if (purpose === '草稿') {
+        const [pending] = await Promise.all([posted('/me/cache-pending'), button('解锁草稿').click()]);
+        check(pending.ok() && (await pending.json()).pending_items === 0);
+        check(Object.keys(pending.request().postDataJSON()).sort().join() === 'device_id,key_id,pending_items');
+      } else await button('解锁' + purpose).click();
       await visible(page.getByText(purpose + '已解锁。', { exact: true }));
       done();
     }
+    // Use the existing INT-7 warm/cold reader flow. Only the UUID spelling
+    // changes while offline, so the React query is cold but the encrypted copy is not.
+    const spa = path => page.evaluate(path => {
+      history.pushState(null, '', path);
+      dispatchEvent(new PopStateEvent('popstate'));
+    }, path);
+    step('draft-offline-edit');
+    const edited = '历史草稿：折现率提高时，未来收入的现值下降。';
+    const writes = path => report.calls.filter(([method, url]) => method === 'POST' && path === url).length;
+    const synced = writes('/sync/operations');
+    await spa(note);
+    await visible(page.getByTestId('reader'));
+    await page.waitForFunction(id => new Promise((resolve, reject) => {
+      const req = indexedDB.open('classroom-os-trusted-cache');
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const database = req.result;
+        const rows = database.transaction('metadata', 'readonly').objectStore('metadata').getAll();
+        rows.onerror = () => reject(rows.error);
+        rows.onsuccess = () => resolve(rows.result.some(({ header }) => header.scope === 'learning'
+          && header.objectId === id && header.contentRevisionId));
+        database.close();
+      };
+    }), noteId);
+    await spa('/account/security');
+    await visible(button('退出当前会话'));
+    await context.setOffline(true);
+    try {
+      await spa('/review/items/' + noteId.toUpperCase());
+      await visible(page.getByTestId('offline-copy'));
+      await page.getByTestId('edit-personal').click();
+      await page.locator('#personal-body').fill(edited);
+      await button('加密保存在本设备').click();
+      await visible(page.getByTestId('review-notice').filter({ hasText: '个人稿已加密保存在本设备' }));
+    } finally {
+      await context.setOffline(false);
+    }
+    await visible(page.getByRole('alert').filter({ hasText: '已重新联网。离线保存的修改仍加密保留在本设备' }));
+    done();
+    step('draft-retain-on-exit');
+    await spa('/account/security');
+    await button('退出当前会话').click();
+    const leave = page.getByRole('dialog', { name: '离开前检查' });
+    await visible(leave.getByText(/本次登录有 1 条未同步草稿/));
+    await visible(leave.getByText(/学习缓存和录音不能恢复/));
+    await leave.getByRole('button', { name: '在此浏览器保留加密草稿并继续' }).click();
+    await visible(field('邮箱'));
+    done();
+    step('draft-recovery-proof');
+    await login(first, password);
+    await visible(nav('首页'));
+    await nav('首页').click();
+    await visible(page.getByText(/上次登录在这个浏览器里留下 1 条未提交的草稿/));
+    await page.getByRole('link', { name: '前往处理', exact: true }).click();
+    const historyPanel = page.locator('section').filter({ has: page.getByRole('heading', { name: '上次登录留下的内容', exact: true }) });
+    await visible(historyPanel.getByText(/本浏览器 1 条/));
+    check(!await historyPanel.getByText(/待上传录音|内容不在这个浏览器里/).count());
+    const openDraft = historyPanel.getByRole('button', { name: '打开', exact: true });
+    await historyPanel.getByLabel('取回内容用的当前密码').fill(password);
+    check(await openDraft.isDisabled() && writes('/me/cache-recover') === 0);
+    await historyPanel.getByLabel('我确认处理自己之前登录留下的内容').check();
+    const [proof, release] = await Promise.all([posted('/auth/reauth'), posted('/me/cache-recover'), openDraft.click()]);
+    check(proof.ok() && release.ok() && proof.request().postDataJSON().operation.purpose === 'recoverCache');
+    const grant = release.request().postDataJSON();
+    check(grant.scope === 'drafts' && grant.recovery_confirmed === true && grant.device_id !== grant.source_device_id
+      && grant.class_session_id === null && !('capture_epoch_id' in grant));
+    await visible(historyPanel.getByText('已打开，最多可查看 30 分钟。', { exact: true }));
+    check(writes('/sync/operations') === synced);
+    done();
+    step('draft-recovery-export');
+    const [draftFile] = await Promise.all([page.waitForEvent('download'), historyPanel.getByRole('button', { name: '导出为文件' }).click()]);
+    try { check((await readFile(await draftFile.path(), 'utf8')).includes(edited)); }
+    finally { await draftFile.delete(); }
+    check(writes('/sync/operations') === synced);
+    done();
+    step('draft-recovery-submit');
+    const [push] = await Promise.all([posted('/sync/operations'), historyPanel.getByRole('button', { name: '提交全部' }).click()]);
+    check(push.ok() && push.request().postDataJSON().operations.length === 1);
+    await visible(historyPanel.getByText(/1 条已提交/));
+    await go('/account/security');
+    await visible(historyPanel.getByText(/已没有待提交的草稿/));
+    await historyPanel.getByLabel('取回内容用的当前密码').fill(password);
+    await historyPanel.getByLabel('我确认处理自己之前登录留下的内容').check();
+    await openDraft.click();
+    await visible(historyPanel.getByRole('button', { name: '完成', exact: true }));
+    const [resolution] = await Promise.all([posted('/me/cache-recovery/' + grant.key_id + '/resolve'),
+      historyPanel.getByRole('button', { name: '完成', exact: true }).click()]);
+    check(resolution.ok() && (await resolution.json()).outcome === 'synced');
+    await visible(page.getByText('已处理完毕，本浏览器里的旧内容已清除。', { exact: true }));
+    await go(note);
+    await visible(page.getByText(edited, { exact: true }).first());
+    check(writes('/sync/operations') === synced + 1 && writes('/me/cache-recover') === 2);
+    check(!await page.getByText(/上次登录在这个浏览器里留下/).count());
+    done();
+    step('note-version-mark');
+    await button('重点').click();
+    await field('标记备注（可选）').fill('复习折现计算');
+    const [createdMark] = await Promise.all([posted('/class-sessions/' + classId + '/marks'), button('保存标记').click()]);
+    check(createdMark.ok());
+    const mark = await createdMark.json();
+    check(mark.anchor.kind === 'review_revision' && mark.anchor.document_id === noteId && mark.kind === 'important');
+    await visible(page.getByText('标记已保存', { exact: true }));
+    await page.getByRole('link', { name: '查看课堂标记' }).click();
+    await visible(page.getByText('复习折现计算', { exact: true }));
+    await button('编辑标记').click();
+    await field('标记备注').fill('已核对折现过程');
+    await field('已理解此标记').check();
+    await button('保存修改').click();
+    await visible(page.getByText('已核对折现过程', { exact: true }));
+    await page.getByRole('link', { name: '查看标记版本' }).click();
+    await visible(page.getByText(edited, { exact: true }).first());
+    check(new URL(page.url()).searchParams.get('revision') === mark.anchor.revision_id);
+    done();
+    step('note-rename');
+    const newTitle = '复利和现值推导';
+    await button('修改标题').click();
+    await field('笔记标题').fill(newTitle);
+    await button('保存标题').click();
+    await visible(page.getByText(newTitle, { exact: true }).first());
+    await go(note);
+    await visible(page.getByText(newTitle, { exact: true }).first());
+    await visible(page.getByText(edited, { exact: true }).first());
+    done();
     step('tasks');
     await go('/tasks');
     await visible(page.getByText('暂无处理任务', { exact: true }));
@@ -372,6 +506,7 @@ export async function exercise({ browser, origin, accounts, output }) {
       done();
       step(account.role + '-isolation');
       check(!await page.getByText(title, { exact: true }).count());
+      check(!await page.getByText(newTitle, { exact: true }).count());
       check(await page.evaluate(async id => {
         const base = '/api/web/v1';
         const session = await fetch(base + '/auth/session', { cache: 'no-store', redirect: 'error' });

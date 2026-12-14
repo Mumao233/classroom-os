@@ -1,0 +1,44 @@
+[Unit]
+Description=Classroom draft retention and in-app reminders
+After=classroom-pg.service
+Requisite=classroom-pg.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/opt/classroom-text/venv/bin/python -I -B /opt/classroom-text/current/tools/pr12c/alpha/sweep.py
+WorkingDirectory=/opt/classroom-text/current
+LoadCredential=key-cache:/etc/classroom-text/key-cache
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectProc=invisible
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+InaccessiblePaths=-/var/lib/classroom-pg -/var/lib/classroom-issue -/var/lib/classroom-backup -/etc/classroom-text -/etc/letsencrypt -/etc/nginx -/var/www -/opt/personal-web
+MemoryHigh=80M
+MemoryMax=128M
+MemorySwapMax=0
+TasksMax=6
+CPUQuota=20%
+IOWeight=15
+Nice=12
+LimitCORE=0
+CoredumpFilter=0x0
+TimeoutStartSec=90s
+Restart=no
+StandardOutput=journal
+StandardError=null

@@ -6,8 +6,9 @@ import sys
 import sqlalchemy as sa
 
 if __name__ == '__main__':
-    sys.path.insert(0, '/opt/classroom-text/current')
-    sys.path.insert(0, '/opt/classroom-text/current/web/backend')
+    root = Path(__file__).resolve(strict=True).parents[4]
+    sys.path.insert(0, str(root))
+    sys.path.insert(0, str(root / 'web/backend'))
 
 from tools.pr12c.text.recovery.archive import require
 from tools.pr12c.text.recovery.backup import DB, validate_database
@@ -31,11 +32,17 @@ def seal_restored(db):
     db.exec_driver_sql("""UPDATE public.auth_challenges SET consumed_at=clock_timestamp()
                           WHERE consumed_at IS NULL""")
     db.exec_driver_sql("""UPDATE public.devices SET revoked_at=clock_timestamp() WHERE revoked_at IS NULL""")
+    # Revoking the device alone normally *enables* recovery after a full login.
+    # Never resurrect a resolved or revoked grant using an older snapshot. Only
+    # quarantine on this disconnected clone. Leave the archive untouched.
+    db.exec_driver_sql("""UPDATE public.cache_keys SET revoked_at=clock_timestamp()
+                         WHERE revoked_at IS NULL AND destroyed_at IS NULL""")
     db.exec_driver_sql("""UPDATE public.users SET state='disabled',revision=revision+1,updated_at=clock_timestamp()
                           WHERE state='active'""")
     require(db.scalar(sa.text("""SELECT public.classroom_web_deletion_admission() IS NULL
         AND NOT EXISTS (SELECT FROM public.users WHERE state<>'disabled')
         AND NOT EXISTS (SELECT FROM public.devices WHERE revoked_at IS NULL)
+        AND NOT EXISTS (SELECT FROM public.cache_keys WHERE revoked_at IS NULL AND destroyed_at IS NULL)
         AND NOT EXISTS (SELECT FROM public.auth_sessions WHERE revoked_at IS NULL)
         AND NOT EXISTS (SELECT FROM public.auth_challenges WHERE consumed_at IS NULL)
         AND NOT EXISTS (SELECT FROM public.reauth_proofs WHERE consumed_at IS NULL)
