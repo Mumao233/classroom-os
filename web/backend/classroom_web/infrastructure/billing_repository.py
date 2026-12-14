@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import json
+import re
 from uuid import UUID, uuid4
 
 from sqlalchemy import text
@@ -31,13 +32,18 @@ def billing_runtime_safe(connection):
             AND NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
                 WHERE n.nspname IN ('public','billing_control') AND c.relname IN
                   ('price_catalog','quota_periods','quota_reservations','reservation_allocations',
-                   'usage_receipts','quota_adjustments','billing_permits','platform_budgets','exposures','switches','audit','alerts')
+                   'usage_receipts','quota_adjustments','billing_permits','platform_budgets','exposures','switches',
+                   'audit','alerts','development_budget')
                   AND pg_has_role(current_user,c.relowner,'USAGE'))
             FROM pg_roles r WHERE r.rolname=current_user''')) is True
 
 
 class PgBillingRepository:
-    def __init__(self, transaction, *, synthetic_only=True):
+    def __init__(self, transaction, *, synthetic_only=True, development_approval_sha256=None):
+        if synthetic_only is False and (not isinstance(development_approval_sha256, str)
+                or not re.fullmatch('[a-f0-9]{64}', development_approval_sha256)):
+            raise BillingBlocked('a dedicated development approval is required')
+        self.development_approval_sha256 = development_approval_sha256
         self.tx = transaction
         self.connection = transaction.connection
         self.owner_id = transaction.catalog.owner_id
@@ -118,6 +124,23 @@ class PgBillingRepository:
                      revision=row['revision'], rates=row['rates'], minimum_microyuan=row['minimum_microyuan'],
                      synthetic=row['synthetic'], verified=row['verified_at'] is not None)
 
+    def _check_charge(self, synthetic, reservation_id):
+        # The default Web composition remains synthetic. A dedicated validation
+        # client must never issue real permits against a synthetic price.
+        if synthetic is not self.synthetic_only:
+            raise BillingBlocked('price does not match the execution mode')
+        if synthetic:
+            return
+        try:
+            until = self.connection.scalar(text(
+                'SELECT billing_api.development_authorized_until(:reservation_id, :approval)'),
+                {'reservation_id': reservation_id, 'approval': self.development_approval_sha256})
+        except DBAPIError as error:
+            raise BillingBlocked('development budget unavailable') from error
+        if until is None:
+            raise BillingBlocked('development charge paused')
+        return until
+
     def _quota_used(self, quota_id):
         return self.connection.scalar(text('''
             SELECT coalesce(sum(CASE WHEN r.state='released' THEN 0
@@ -172,7 +195,7 @@ class PgBillingRepository:
         self._switches(request.purpose)
         price = self._price(request.price_id)
         effective = self._rows('SELECT effective_at FROM public.price_catalog WHERE id=:id', id=price.id).one()['effective_at']
-        if effective > now or (self.synthetic_only and not price.synthetic) or (not price.synthetic and not price.verified):
+        if effective > now or price.synthetic is not self.synthetic_only or (not price.synthetic and not price.verified):
             raise BillingBlocked('price is unavailable for this execution mode')
         maximum = price.amount(request.maximum_units)
         if maximum > request.task_max_microyuan:
@@ -221,6 +244,7 @@ class PgBillingRepository:
                 VALUES(:id,:owner,:reservation,:quota,:quantity)''',
                 id=uuid4(), reservation=identity, quota=row['id'], quantity=quantity)
         self._sync(identity, admit=True)
+        self._check_charge(price.synthetic, identity)
         self.tx.receipts.store_task('reserveBilling', request.op_id, request_hash, task)
         return self._get(identity)
 
@@ -249,6 +273,7 @@ class PgBillingRepository:
             raise BillingBlocked('platform risk exceeds the send allowance')
         task = self.tx.tasks.get(row['task_id'])
         price = self._price(row['price_id'])
+        self._check_charge(price.synthetic, reservation_id)
         self.tx.tasks.mark_submitting(task.id, attempt_id, fence, worker)
         self._rows('''UPDATE public.task_attempts SET provider=:provider,model=:model,price_revision=:revision
             WHERE owner_id=:owner AND id=:attempt AND task_id=:task''',
@@ -271,10 +296,11 @@ class PgBillingRepository:
         if not any(quantities.values()):
             raise ValueError('a send unit must consume a positive quantity')
         row = self._lock_existing(reservation_id)
-        previous = self._rows('''SELECT id FROM public.billing_permits
-            WHERE owner_id=:owner AND reservation_id=:id AND submission_key=:key''',
-            id=reservation_id, key=submission_key).one_or_none()
-        if previous is not None:
+        permission = self._rows('''SELECT p.synthetic, EXISTS (
+            SELECT FROM public.billing_permits WHERE owner_id=:owner AND reservation_id=:id AND submission_key=:key
+        ) AS used FROM public.price_catalog p WHERE p.id=:price''',
+            id=reservation_id, key=submission_key, price=row['price_id']).one()
+        if permission['used']:
             raise UnsafeRetry('a consumed permit cannot authorize another send')
         if row['state'] != 'submitted' or not row['period_start'] <= self._now() < row['expires_at']:
             raise BillingBlocked('a current submitted window is required')
@@ -303,11 +329,13 @@ class PgBillingRepository:
                 or budget['risk'] >= budget['budget_microyuan']
                 or budget['pool_risk'].get(row['pool'],0) > budget['pools'][row['pool']]):
             raise BillingBlocked('platform risk exceeds the send allowance')
+        until = self._check_charge(permission['synthetic'], reservation_id)
+        expires_at = min(row['expires_at'], until) if until is not None else row['expires_at']
         identity = uuid4()
         self._rows('''INSERT INTO public.billing_permits(id,owner_id,reservation_id,submission_key,quantities)
             VALUES(:permit,:owner,:id,:key,cast(:quantities AS jsonb))''',
             permit=identity,id=reservation_id,key=submission_key,quantities=json_value(quantities))
-        return dict(id=identity,expires_at=row['expires_at'],quantities=dict(quantities))
+        return dict(id=identity, expires_at=expires_at, quantities=dict(quantities))
 
     def release_unsent(self, reservation_id):
         row = self._lock_existing(reservation_id)
@@ -377,6 +405,10 @@ class PgBillingRepository:
             quantities=json_value(usage.quantities) if usage.quantities is not None else None,
             amount=amount, final=usage.final, bill_month=usage.bill_month, adjustment=usage.adjustment_of, hash=digest)
         if not fresh:
+            # An out-of-order receipt cannot change settlement, but while the
+            # real charge is unknown it can still reveal a larger exposure.
+            if not price.synthetic and row['state'] == 'unknown' and usage.quantities is not None:
+                self._sync(reservation_id)
             return self._get(reservation_id)
         settled = amount if amount is not None else row['settled_microyuan']
         state = 'unknown'

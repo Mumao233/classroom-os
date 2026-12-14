@@ -3,6 +3,7 @@ import type { components } from '../generated/openapi';
 import { ApiClientError, type ApiClient } from '../api/client';
 import type { DraftStore, LiveSegmentInput } from '../domain/classroom';
 import { manifestSha256, type LocalRecording, type RecordingQueue } from '../capture/ports';
+import type { InputInterruption, InputWait } from '../capture/session';
 import { useAccountQuery, useAppData } from './data';
 
 type S = components['schemas'];
@@ -19,6 +20,8 @@ export type BoundCapture = {
   /** The server no longer accepts audio under the consent this class was recorded with. */
   consentWithdrawn?: boolean;
   localRecording?: LocalRecording;
+  inputWait?: InputWait | null;
+  interruptions?: InputInterruption[];
   lastSeq: number;
   lastSample: number;
 };
@@ -42,6 +45,7 @@ export interface ClassroomCapturePort {
   stopLocal(): void;
   durableSeqs(classId: string, captureEpochId: string): number[];
   pendingChunks(classId: string): number;
+  interruptedEpochs?(classId: string): number;
   takeRecording?(classId: string, epochId: string): Promise<RecordingQueue | undefined>;
   liveSegments(classId: string): LiveSegmentInput[];
   /** Transcription this page asks for window by window (the Mock transcribes by itself). */

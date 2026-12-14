@@ -199,6 +199,8 @@ export type ProcessingInput = {
   localStopPending: boolean;
   /** Chunks this device still holds that the server has not durably acknowledged. */
   localPendingChunks: number;
+  /** Locally observed input loss can precede any upload, even with a complete manifest. */
+  interruptedEpochs?: number;
   /** Confirmed audio whose transcription only this page asks for, and recovered audio nobody asked to transcribe. */
   localTranscription?: { waiting: boolean; recovered: number; blocked: string | null };
   tasks: readonly S['Task'][];
@@ -229,6 +231,12 @@ export function assessProcessing(input: ProcessingInput): ProcessingAssessment {
   const { session, manifests } = input;
   const items: ProcessingItem[] = [];
   const missing: string[] = [];
+  const interrupted = (input.interruptedEpochs ?? 0) > 0;
+  if (interrupted) {
+    items.push({ key: 'input', tone: 'warning', title: '音频输入发生过中断',
+      detail: `本页检测到 ${input.interruptedEpochs} 次输入中断，缺失时长待核对。此记录仅保留在当前页面，刷新后将丢失。` });
+    missing.push('音频输入中断，原音可能不完整');
+  }
   const stopped = session.capture_ended_at !== null;
   if (input.localStopPending || !stopped) {
     items.push({ key: 'stop', tone: 'warning', title: '停止范围尚未被服务端确认', detail: input.localStopPending ? '本机已停止采集，但服务端还没有记录停止范围。联网后请重试确认。' : '课堂仍在采集中。' });
@@ -314,7 +322,7 @@ export function assessProcessing(input: ProcessingInput): ProcessingAssessment {
   // All five flows (AI included) plus every task: a queued, running, failed or unknown task is unfinished work.
   const unfinishedTasks = input.tasks.filter(task => task.state === 'queued' || task.state === 'running' || task.state === 'failed' || task.state === 'unknown' || task.state === 'cancel_requested');
   const complete = !input.unsavedEdit && stopped && !input.localStopPending && input.localPendingChunks === 0 && !waiting && recovered === 0 && blocked === null && isClassComplete(session.flows)
-    && unfinishedTasks.length === 0 && audioListed && missingChunks === 0;
+    && unfinishedTasks.length === 0 && audioListed && missingChunks === 0 && !interrupted;
   // The server does not tell which stored audio was never transcribed: only this page knows, until it is closed.
   const undecided = recovered > 0 || blocked !== null;
   const unsavedEdit = input.unsavedEdit || sync === 'editing';

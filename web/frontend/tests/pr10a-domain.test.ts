@@ -134,6 +134,14 @@ describe('processing assessment (UI-CLASS-10/11, FE-05/09)', () => {
     expect(result).toMatchObject({ complete: true, canLeaveSafely: true, leaveWarning: null, missing: [] });
   });
 
+  it('needs a partial choice after local input loss even when every produced chunk was acknowledged', () => {
+    const result = assessProcessing({ session: session(), manifests: [manifest()], localStopPending: false,
+      localPendingChunks: 0, interruptedEpochs: 1, tasks: [] });
+    expect(result.complete).toBe(false);
+    expect(result.missing).toContain('音频输入中断，原音可能不完整');
+    expect(result.items.find(item => item.key === 'input')?.tone).toBe('warning');
+  });
+
   it('local-only audio blocks a safe leave and is never folded into a complete state', () => {
     const result = assessProcessing({ session: session(), manifests: [manifest()], localStopPending: false, localPendingChunks: 2, tasks: [] });
     expect(result.complete).toBe(false);
