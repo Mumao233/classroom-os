@@ -94,13 +94,10 @@ def test_password_clipboard_is_local_and_expires_only_its_own_copy(tmp_path, _po
     probe = r"""
 public static class ClipboardProbe
 {
-    [DllImport("user32.dll")] static extern IntPtr CreateWindowStationW(
-        [MarshalAs(UnmanagedType.LPWStr)] string name, uint flags, uint access, IntPtr security);
-    [DllImport("user32.dll")] static extern bool SetProcessWindowStation(IntPtr station);
     [DllImport("user32.dll")] static extern IntPtr GetProcessWindowStation();
-    [DllImport("user32.dll")] static extern IntPtr CreateDesktopW(
-        [MarshalAs(UnmanagedType.LPWStr)] string name, IntPtr device, IntPtr mode, uint flags, uint access, IntPtr security);
-    [DllImport("user32.dll")] static extern bool SetThreadDesktop(IntPtr desktop);
+    [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("user32.dll")] static extern bool GetUserObjectInformationW(
+        IntPtr station, int index, [Out] byte[] flags, uint size, out uint length);
     [DllImport("user32.dll", SetLastError=true)] static extern int CountClipboardFormats();
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern uint RegisterClipboardFormat(string name);
     [DllImport("user32.dll")] static extern bool IsClipboardFormatAvailable(uint format);
@@ -132,53 +129,45 @@ public static class ClipboardProbe
 
     public static void Run()
     {
-        // CWF_CREATE_ONLY prevents reusing any station. All handles belong
-        // to this disposable process and are released when the child exits.
-        const uint maximumAllowed = 0x02000000;
-        Console.WriteLine("create-station");
-        var station = CreateWindowStationW(Guid.NewGuid().ToString("N"), 1, maximumAllowed, IntPtr.Zero);
-        Check(station != IntPtr.Zero);
-        Console.WriteLine("set-station");
-        Check(SetProcessWindowStation(station));
-        Console.WriteLine("create-desktop");
-        var desktop = CreateDesktopW("Default", IntPtr.Zero, IntPtr.Zero, 0, maximumAllowed, IntPtr.Zero);
-        Check(desktop != IntPtr.Zero);
-        string phase = "attach-desktop";
-        var worker = new System.Threading.Thread(() => {
-            try {
-                Check(SetThreadDesktop(desktop) && GetProcessWindowStation() == station);
-                phase = "private-empty";
-                Check(Empty());
-                phase = "copy";
-                using var owner = new Form();
-                using var first = new PasswordClipboard(owner);
-                string Sample() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32))[..43];
-                var value = Sample();
-                Check(!first.Copy(value[..32]) && Empty());
-                Check(first.Copy(value));
-                phase = "privacy-flags";
-                CheckCopy(owner, value);
-                phase = "replacement";
-                using (var second = new PasswordClipboard(owner)) {
-                    var replacement = Sample();
-                    Check(second.Copy(replacement) && first.ClearIfOwned());
-                    CheckCopy(owner, replacement);
-                }
-                Check(Empty());
-                phase = "expiry";
-                var elapsed = System.Diagnostics.Stopwatch.StartNew();
-                Check(first.Copy(value));
-                while (!Empty() && elapsed.Elapsed.TotalSeconds < 36) {
-                    Application.DoEvents();
-                    System.Threading.Thread.Sleep(50);
-                }
-                Check(Empty() && elapsed.Elapsed.TotalSeconds >= 29.5);
-                phase = "passed";
-            } catch { /* Only the fixed phase name may leave the worker. */ }
-        });
-        worker.SetApartmentState(System.Threading.ApartmentState.STA);
-        worker.Start();
-        worker.Join();
+        // VMware Tools runs this job on the non-interactive service station.
+        // Refuse the console, an interactive station, or any existing contents.
+        Console.WriteLine("station");
+        var flags = new byte[12];
+        Check(System.Diagnostics.Process.GetCurrentProcess().SessionId == 0
+              && WTSGetActiveConsoleSessionId() != 0 && !Environment.UserInteractive
+              && GetUserObjectInformationW(GetProcessWindowStation(), 1, flags, 12, out var size)
+              && size == 12 && BitConverter.ToUInt32(flags, 8) == 0);
+        Console.WriteLine("private-empty");
+        Check(OpenClipboard(IntPtr.Zero));
+        try { Check(Empty()); }
+        finally { Check(CloseClipboard()); }
+        string phase = "copy";
+        try {
+            using var owner = new Form();
+            using var first = new PasswordClipboard(owner);
+            string Sample() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32))[..43];
+            var value = Sample();
+            Check(!first.Copy(value[..32]) && Empty());
+            Check(first.Copy(value));
+            phase = "privacy-flags";
+            CheckCopy(owner, value);
+            phase = "replacement";
+            using (var second = new PasswordClipboard(owner)) {
+                var replacement = Sample();
+                Check(second.Copy(replacement) && first.ClearIfOwned());
+                CheckCopy(owner, replacement);
+            }
+            Check(Empty());
+            phase = "expiry";
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            Check(first.Copy(value));
+            while (!Empty() && elapsed.Elapsed.TotalSeconds < 36) {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(50);
+            }
+            Check(Empty() && elapsed.Elapsed.TotalSeconds >= 29.5);
+            phase = "passed";
+        } catch { /* Only the fixed phase name may leave this process. */ }
         Console.WriteLine(phase);
     }
 }
@@ -188,7 +177,7 @@ public static class ClipboardProbe
     process = subprocess.run([str(_powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-STA',
                               '-File', str(script)], capture_output=True, timeout=65)
     assert process.returncode == 0 and process.stdout.splitlines() == [
-        b'create-station', b'set-station', b'create-desktop', b'passed',
+        b'station', b'private-empty', b'passed',
     ], process.stdout
 
 
