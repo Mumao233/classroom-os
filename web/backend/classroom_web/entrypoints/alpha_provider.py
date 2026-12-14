@@ -7,15 +7,18 @@ from uuid import UUID
 
 import httpx
 
+from .alpha_endpoint import DEFAULT_MODELS, valid_key, valid_model, valid_url
+
 
 SOCKET = '/run/classroom-cloud.sock'
-ASR_MODELS = ('fun-asr-realtime', 'fun-asr-realtime-2026-02-28')
-CHAT_MODELS = ('qwen-plus', 'qwen-flash')
+ASR_MODELS = DEFAULT_MODELS['asr']
+CHAT_MODELS = DEFAULT_MODELS['ai']
 MAX_REQUEST = 65_536
 MAX_RESPONSE = 131_072
 TIMEOUT = {'start': 3, 'push': 12, 'finish': 11, 'abort': 3, 'ask': 30}
-_FIELDS = {'start': {'stream_id', 'model', 'key'}, 'push': {'stream_id', 'pcm'},
-           'finish': {'stream_id'}, 'abort': {'stream_id'}, 'ask': {'model', 'key', 'question', 'context'}}
+_FIELDS = {'start': {'stream_id', 'model', 'key', 'api_url'}, 'push': {'stream_id', 'pcm'},
+           'finish': {'stream_id'}, 'abort': {'stream_id'},
+           'ask': {'model', 'key', 'api_url', 'question', 'context'}}
 
 
 class ProviderError(RuntimeError):
@@ -61,9 +64,9 @@ def validate(action, data):
         stream_id = data['stream_id']
         require(type(stream_id) is str and str(UUID(stream_id)) == stream_id)
     if 'key' in data:
-        key = data['key']
-        require(type(key) is str and 16 <= len(key) <= 512 and re.fullmatch(r'sk-(?!sp-)[a-zA-Z0-9._-]{13,509}', key))
-        require(data['model'] in (ASR_MODELS if action == 'start' else CHAT_MODELS))
+        key, url = data['key'], data['api_url']
+        require(valid_url('asr' if action == 'start' else 'ai', url) and valid_key(key, url)
+                and valid_model(data['model']) and key not in data['model'])
     if action == 'ask':
         check_text(data['question'], 512)
         check_text(data['context'], 4000, empty=True)
@@ -98,11 +101,12 @@ def check_result(action, result):
     return result
 
 
-async def exchange(transport, url, data, headers):
+async def exchange(transport, url, data, headers, *, server_hostname=None):
     """One bounded POST. Never decompress, redirect, replay or log the body."""
     async with httpx.AsyncClient(transport=transport, follow_redirects=False, trust_env=False,
                                  timeout=httpx.Timeout(25, connect=4, write=5)) as http:
-        async with http.stream('POST', url, content=encode(data), headers={
+        extensions = {'sni_hostname': server_hostname} if server_hostname else {}
+        async with http.stream('POST', url, content=encode(data), extensions=extensions, headers={
                 'Content-Type': 'application/json', 'Accept-Encoding': 'identity', **headers}) as response:
             require(response.status_code == 200 and response.headers.get('content-encoding', 'identity') == 'identity')
             require(response.headers.get('content-type', '').split(';', 1)[0].strip().lower() == 'application/json')
@@ -130,8 +134,8 @@ class ProviderClient:
             pass
         raise ProviderError()
 
-    async def start(self, stream_id: str, model: str, key: str) -> None:
-        await self._call('start', stream_id=stream_id, model=model, key=key)
+    async def start(self, stream_id: str, model: str, key: str, *, api_url: str) -> None:
+        await self._call('start', stream_id=stream_id, model=model, key=key, api_url=api_url)
 
     async def push(self, stream_id: str, pcm: bytes) -> dict:
         require(type(pcm) is bytes and 0 < len(pcm) <= 32_000 and len(pcm) % 2 == 0)
@@ -143,5 +147,5 @@ class ProviderClient:
     async def abort(self, stream_id: str) -> None:
         await self._call('abort', stream_id=stream_id)
 
-    async def ask(self, model: str, key: str, question: str, context: str) -> dict:
-        return await self._call('ask', model=model, key=key, question=question, context=context)
+    async def ask(self, model: str, key: str, question: str, context: str, *, api_url: str) -> dict:
+        return await self._call('ask', model=model, key=key, question=question, context=context, api_url=api_url)

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ApiClientError } from '../../api/client';
-import { cloudModels, validCloudKey, type AlphaCloudClient, type CloudChange, type CloudKind, type CloudModel, type CloudStatus } from '../../api/alpha-cloud';
+import { cloudDefaults, cloudHost, customPrice, validCloudKey, validCloudModel,
+  type AlphaCloudClient, type CloudChange, type CloudKind, type CloudModel, type CloudStatus } from '../../api/alpha-cloud';
 import { useAlphaCloudClient } from '../../capture/LocalRecordingPanel';
 import { useAppData } from '../../features/data';
 import { Dialog } from '../../ui';
@@ -9,13 +10,22 @@ import { AdminPage } from './AdminShell';
 import styles from '../pages.module.css';
 
 const services = {
-  asr: { name: '实时转写', endpoint: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference' },
-  ai: { name: 'AI 问答', endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions' },
+  asr: {
+    name: '实时转写',
+    protocol: 'WSS · 兼容百炼 Fun-ASR 实时协议，接收 16 kHz 单声道 PCM 并返回计费秒数。',
+    pricing: '按秒收费，每秒不超过 ¥0.00033',
+  },
+  ai: {
+    name: 'AI 问答',
+    protocol: 'HTTPS · 兼容 OpenAI Chat Completions，非流式返回回答与 usage 用量。',
+    pricing: '按 Token 收费，每百万输入不超过 ¥4.80、每百万输出不超过 ¥48',
+  },
 };
+const actionName = (kind: CloudKind, action: string) => action + (kind === 'ai' ? ' ' : '') + services[kind].name;
 type Action = { kind: CloudKind; disable: boolean };
 
 export function AdminApi() {
-  return <AdminPage title="API 设置" detail="阿里云百炼 · 北京区。配置对所有内测账号生效。">
+  return <AdminPage title="API 设置" detail="两项服务独立配置，对所有内测账号生效。">
     <AuthorizedSettings/>
   </AdminPage>;
 }
@@ -79,7 +89,7 @@ function Settings({ api }: { api: AlphaCloudClient }) {
 
   return <>
     <div className={styles.spread}>
-      <span className={styles.small}>密钥由服务器加密保存，不回显。保存时不会调用百炼，实际使用可能产生费用。</span>
+      <span className={styles.small}>密钥由服务器加密保存，不回显。保存不会调用外部服务，实际使用可能产生费用。</span>
       <button type="button" className={styles.buttonSecondary} disabled={!status && !error}
         onClick={() => { setError(''); setMessage(''); setStatus(null); setRefresh(value => value + 1); }}>重新读取配置</button>
     </div>
@@ -88,7 +98,7 @@ function Settings({ api }: { api: AlphaCloudClient }) {
     {status && <div className={styles.lowerGrid}>
       {(['asr', 'ai'] as const).map(kind => {
         const item = status[kind];
-        const { name, endpoint } = services[kind];
+        const { name, protocol } = services[kind];
         return <section key={kind} aria-label={name} className={styles.panel}>
           <div className={styles.sectionHead}>
             <h2>{name}</h2>
@@ -96,13 +106,14 @@ function Settings({ api }: { api: AlphaCloudClient }) {
           </div>
           <div className={styles.stack}>
             <div className={styles.wrap}><strong>{item.model}</strong> <span className={styles.hint}>版本 {item.revision}</span></div>
-            <div className={styles.wrap}><span className={styles.hint}>固定接口</span><br/><code className={styles.small}>{endpoint}</code></div>
-            <span className={styles.hint}>可选模型 {cloudModels[kind].join('、')}</span>
+            <div className={styles.wrap}><span className={styles.hint}>API URL</span><br/><code className={styles.small}>{item.api_url ?? '无法读取完整地址，请重新验证管理员身份。'}</code></div>
+            <span className={styles.hint}>{protocol}</span>
             <div className={styles.row}>
-              <button type="button" className={styles.button} onClick={() => setAction({ kind, disable: false })}>
-                {item.configured ? '替换' : '配置'}{name}密钥
+              <button type="button" className={styles.button} disabled={!item.api_url} onClick={() => setAction({ kind, disable: false })}>
+                {actionName(kind, item.configured ? '修改' : '配置')}
               </button>
-              {item.configured && <button type="button" className={styles.buttonDanger} onClick={() => setAction({ kind, disable: true })}>禁用{name}</button>}
+              {item.configured && <button type="button" className={styles.buttonDanger} disabled={!item.api_url}
+                onClick={() => setAction({ kind, disable: true })}>{actionName(kind, '禁用')}</button>}
             </div>
           </div>
         </section>;
@@ -117,13 +128,27 @@ function Settings({ api }: { api: AlphaCloudClient }) {
 function ChangeDialog({ kind, disable, current, close, save }: Action & {
   current: CloudModel; close: () => void; save: (change: CloudChange) => void;
 }) {
+  const [url, setUrl] = useState(current.api_url ?? '');
   const [model, setModel] = useState(current.model);
+  const [priced, setPriced] = useState(false);
   const [error, setError] = useState('');
   const secret = useRef<HTMLInputElement>(null);
   const password = useRef<HTMLInputElement>(null);
   const code = useRef<HTMLInputElement>(null);
-  const name = services[kind].name;
-  const keyHint = '请粘贴北京区通用 API Key。以 sk- 开头，长度 16–512 位，仅限英文字母、数字、点、下划线和连字符，不支持 sk-sp-。';
+  const { name, protocol, pricing } = services[kind];
+  const defaults = cloudDefaults[kind];
+  const host = cloudHost(kind, url);
+  const needsPrice = !disable && customPrice(kind, url, model);
+  const keyHint = host === 'dashscope.aliyuncs.com'
+    ? '请粘贴百炼北京区通用 API Key。以 sk- 开头，长度 16–512 位，不支持 sk-sp-。'
+    : '请输入 16–512 位的 API Key，省略 Bearer 前缀和空格。';
+  function edit(nextUrl: string, nextModel: string) {
+    for (const ref of [secret, password, code]) if (ref.current) ref.current.value = '';
+    setUrl(nextUrl);
+    setModel(nextModel);
+    setPriced(false);
+    setError('');
+  }
   useLayoutEffect(() => {
     const clear = () => {
       for (const ref of [secret, password, code]) if (ref.current) ref.current.value = '';
@@ -133,39 +158,66 @@ function ChangeDialog({ kind, disable, current, close, save }: Action & {
   }, []);
   function submit() {
     const key = disable ? null : secret.current!.value;
-    if (key !== null && !validCloudKey(key)) { setError(keyHint); return; }
+    if (!host) { setError('请填写与协议匹配的完整公网地址，使用小写域名和路径，勿带端口、密钥、查询参数或片段。'); return; }
+    if (!validCloudModel(model)) { setError('模型名称应为 1–128 位，以字母或数字开头，支持 . _ : / - 符号。'); return; }
+    if (key !== null && !validCloudKey(key, host)) { setError(keyHint); return; }
+    if (key !== null && (url.includes(key) || model.includes(key))) { setError('请从接口地址和模型名称中移除密钥。'); return; }
+    if (needsPrice && !priced) { setError('请先核对服务商的计费方式和用量上报。'); return; }
     if (!password.current?.value || !code.current || !/^[0-9]{6}$/.test(code.current.value)) {
       setError('请填写当前密码和验证器中的 6 位验证码。');
       return;
     }
-    const change = { kind, model, revision: current.revision, key, password: password.current.value, mfa_code: code.current.value };
+    const change = { kind, model, api_url: url, price_confirmed: needsPrice && priced,
+      revision: current.revision, key, password: password.current.value, mfa_code: code.current.value };
     password.current.value = '';
     code.current.value = '';
     if (secret.current) secret.current.value = '';
     save(change);
   }
   return <Dialog open onOpenChange={open => { if (!open) close(); }}
-    title={disable ? '禁用' + name + '？' : (current.configured ? '替换' : '配置') + name + '密钥'}
+    title={disable ? actionName(kind, '禁用') + '？' : actionName(kind, current.configured ? '修改' : '配置')}
     description={disable ? '将移除本站保存的密钥，所有账号都无法再发起' + name + '。恢复时需重新输入密钥。'
-      : '请选择北京区模型并输入新密钥。每次更改都需要重新验证管理员身份。'}>
+      : '请先核对服务商和模型，再填该服务的密钥。修改地址或模型会清空已填凭据。'}>
     <div className={styles.stack}>
       {!disable && <>
         <div className={styles.field}>
-          <label htmlFor="cloud-model">模型</label>
-          <select id="cloud-model" value={model} onChange={event => setModel(event.target.value)}>
-            {cloudModels[kind].map(value => <option key={value} value={value}>{value}</option>)}
-          </select>
+          <label htmlFor="cloud-url">API URL</label>
+          <input id="cloud-url" type="text" inputMode="url" value={url} placeholder={defaults.url}
+            autoComplete="off" autoCapitalize="none" spellCheck={false} aria-describedby="cloud-protocol"
+            onChange={event => edit(event.target.value, model)}/>
+          <span className={styles.hint} id="cloud-protocol">{protocol} 请填完整请求地址，勿附密钥或查询参数。</span>
         </div>
+        <div className={styles.field}>
+          <label htmlFor="cloud-model">模型名称</label>
+          <input id="cloud-model" value={model} placeholder={defaults.models[0]} autoComplete="off" autoCapitalize="none"
+            spellCheck={false} onChange={event => edit(url, event.target.value)}/>
+        </div>
+        <div className={styles.wrap}>
+          <span className={styles.hint}>百炼北京区示例</span>
+          <br/><code className={styles.small}>{defaults.url}</code>
+          <div className={styles.spread}>
+            <span className={styles.hint}>{defaults.models.join('、')}</span>
+            <button type="button" className={styles.buttonGhost} onClick={() => edit(defaults.url, defaults.models[0])}>恢复百炼默认值</button>
+          </div>
+        </div>
+        {needsPrice && <label className={styles.small}>
+          <input id="cloud-price" type="checkbox" checked={priced} onChange={event => { setPriced(event.target.checked); setError(''); }}/>
+          我已核实该模型{pricing}，无其他费用，且接口按上述协议上报用量。
+        </label>}
         <div className={styles.field}>
           <label htmlFor="cloud-secret">新的 API Key</label>
           <input id="cloud-secret" ref={secret} type="password" autoComplete="off" autoCapitalize="none" spellCheck={false}
+            aria-describedby="cloud-destination"
             data-1p-ignore="true" data-lpignore="true" onPaste={event => {
-              if (!validCloudKey(event.clipboardData.getData('text/plain'))) {
+              if (!host || !validCloudKey(event.clipboardData.getData('text/plain'), host)) {
                 event.preventDefault();
                 event.currentTarget.value = '';
-                setError(keyHint);
+                setError(host ? keyHint : '请先核对 API URL。');
               } else setError('');
             }}/>
+          <span id="cloud-destination" className={styles.wrap + ' ' + styles.hint}>
+            {host ? <>使用时将向 <strong>{host}</strong> 发送此密钥。请使用该服务商提供的专用密钥。</> : '请先核对 API URL。'}
+          </span>
         </div>
       </>}
       <div className={styles.field}>
@@ -179,7 +231,7 @@ function ChangeDialog({ kind, disable, current, close, save }: Action & {
       {error && <p className={styles.error} role="alert">{error}</p>}
       <div className={styles.row}>
         <button type="button" className={disable ? styles.buttonDanger : styles.button} onClick={submit}>
-          {disable ? '确认禁用' + name : '验证并保存'}
+          {disable ? actionName(kind, '确认禁用') : '验证并保存'}
         </button>
         <button type="button" className={styles.buttonSecondary} onClick={close}>取消</button>
       </div>

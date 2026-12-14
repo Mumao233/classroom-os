@@ -1,51 +1,58 @@
 /* Aurora: primitive values -> semantic roles -> component defaults. */
 :root {
-  font-family: Inter, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
   font-size: 16px;
   line-height: 1.6;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
-  --primitive-day-canvas: #f6f8fe;
+  --primitive-day-canvas: #f5f6fa;
   --primitive-day-surface: #ffffff;
-  --primitive-night-canvas: #0b1121;
-  --primitive-night-surface: #162038;
+  --primitive-night-canvas: #101114;
+  --primitive-night-surface: #1c1e23;
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
   --space-6: 24px; --space-8: 32px;
-  --radius-small: 8px; --radius-control: 12px; --radius-card: 12px;
-  --radius-hero: 16px; --radius-dialog: 22px;
+  --radius-small: 8px; --radius-control: 12px; --radius-card: 18px;
+  --radius-hero: 24px; --radius-dialog: 24px;
   --motion-control: 150ms; --motion-panel: 220ms;
   --z-nav: 20; --z-toolbar: 30; --z-popover: 40; --z-modal: 50; --z-critical: 60;
   color-scheme: light;
   --color-canvas: var(--primitive-day-canvas);
   --color-surface: var(--primitive-day-surface);
-  --color-surface-secondary: #eef1fc;
-  --color-glass: rgba(255, 255, 255, .88);
-  --color-card: rgba(255, 255, 255, .94);
-  --color-text: #16233b;
-  --color-text-secondary: #526079;
-  --color-primary: #4256d6;
+  --color-surface-secondary: #edeef3;
+  --color-glass: rgba(255, 255, 255, .78);
+  --color-card: rgba(255, 255, 255, .92);
+  --color-text: #131417;
+  --color-text-secondary: #565c68;
+  --color-primary: #065fda;
   --color-on-primary: #fff;
-  --color-cyan: #1686ad;
-  --color-border: #dae2f1;
-  --color-control-border: #8490ab;
-  --color-focus: #304bd0;
+  --color-cyan: #007594;
+  --color-border: #dfe2e9;
+  --color-control-border: #848995;
+  --color-focus: #005acf;
   --color-success: #13714c;
   --color-warning: #815400;
   --color-danger: #a52c46;
   --color-recording: #b42e53;
   --color-offline: #61578d;
-  --color-info: #3552ac;
-  --color-status-bg: #eef1fc;
-  --shadow-panel: 0 12px 36px rgba(36, 51, 91, .07);
+  --color-info: #0058bf;
+  --color-status-bg: #eff1f5;
+  --color-selected: #e6f0ff;
+  --canvas-light: radial-gradient(ellipse 62rem 25rem at 94% -3rem, #d8e9ff, transparent 78%);
+  --brand-blue: radial-gradient(ellipse 90% 83% at 40% 104%, #006bff 16%, #1688ff 72%, transparent 77%), linear-gradient(160deg, #b6d9ff, #519fff);
+  --control-fill: linear-gradient(180deg, #fff, #f7f8fb);
+  --shadow-control: inset 0 1px 0 #fff, 0 1px 2px rgb(22 29 48 / .04), 0 4px 10px rgb(22 29 48 / .06);
+  --shadow-panel: inset 0 1px 0 #fff, 0 2px 5px rgb(22 29 48 / .025), 0 12px 32px rgb(22 29 48 / .055);
+  --shadow-dialog: 0 16px 60px rgb(18 24 38 / .22);
+  --color-scrim: rgb(28 32 42 / .33);
   --button-height: 44px;
   /* Aurora navigation glass, web approximation. Primitive values feed semantic
      surface roles; the nav component consumes them without fixing a theme. */
-  --nav-desktop-line: rgba(68, 93, 158, .28);
-  --nav-desktop-fill: rgba(228, 235, 252, .80);
-  --nav-desktop-inner: rgba(255, 255, 255, .57);
+  --nav-desktop-line: rgba(72, 84, 108, .15);
+  --nav-desktop-fill: rgba(236, 240, 247, .78);
+  --nav-desktop-inner: rgba(255, 255, 255, .8);
   --nav-desktop-top: rgba(255, 255, 255, .85);
-  --nav-desktop-shadow: 0 13px 32px rgba(50, 68, 115, .13), inset 0 1px rgba(255, 255, 255, .96);
-  --nav-glass-fill: rgba(219, 226, 236, .71);
+  --nav-desktop-shadow: var(--shadow-panel);
+  --nav-glass-fill: rgba(241, 245, 251, .78);
   --nav-glass-edge: rgba(255, 255, 255, .80);
   --nav-glass-top: rgba(255, 255, 255, .92);
   --nav-glass-inset: rgba(255, 255, 255, .8);
@@ -59,38 +66,43 @@
   --nav-selection-border: rgba(255, 255, 255, .95);
   --nav-selection-ring: rgba(255, 255, 255, .15);
   --nav-selection-light: rgba(255, 255, 255, .6);
-  --nav-item: #384960;
-  --nav-item-selected: #273aa6;
+  --nav-item: #363b45;
+  --nav-item-selected: var(--color-primary);
 }
 :root[data-theme="night"] {
   color-scheme: dark;
   --color-canvas: var(--primitive-night-canvas);
   --color-surface: var(--primitive-night-surface);
-  --color-surface-secondary: #25334d;
-  --color-glass: rgba(22, 32, 56, .88);
-  --color-card: rgba(22, 32, 56, .94);
-  --color-text: #eef2ff;
-  --color-text-secondary: #b7c3dc;
-  --color-primary: #adb9ff;
-  --color-on-primary: #10182b;
+  --color-surface-secondary: #282b32;
+  --color-glass: rgba(30, 33, 39, .86);
+  --color-card: rgba(29, 31, 36, .95);
+  --color-text: #f5f6fa;
+  --color-text-secondary: #b9bec9;
+  --color-primary: #86bdff;
+  --color-on-primary: #081329;
   --color-cyan: #50c6da;
-  --color-border: #35425c;
+  --color-border: #393c45;
   --color-control-border: #8390ad;
-  --color-focus: #c8d1ff;
+  --color-focus: #9dccff;
   --color-success: #85e2b5;
   --color-warning: #ffd48a;
   --color-danger: #ffb1bf;
   --color-recording: #ff9db3;
   --color-offline: #d6c6ff;
-  --color-info: #b9c7ff;
-  --color-status-bg: #25334d;
-  --shadow-panel: 0 16px 40px rgba(0, 0, 0, .18);
-  --nav-desktop-line: rgba(188, 206, 255, .30);
-  --nav-desktop-fill: rgba(22, 35, 72, .76);
-  --nav-desktop-inner: rgba(198, 214, 255, .12);
-  --nav-desktop-top: rgba(220, 231, 255, .19);
-  --nav-desktop-shadow: 0 13px 32px rgba(2, 6, 18, .32), inset 0 1px rgba(236, 242, 255, .14);
-  --nav-glass-fill: rgba(20, 31, 52, .76);
+  --color-info: #9dccff;
+  --color-status-bg: #292c33;
+  --color-selected: #1b3454;
+  --canvas-light: radial-gradient(ellipse 62rem 25rem at 94% -3rem, #182b46, transparent 78%);
+  --control-fill: linear-gradient(180deg, #30343d, #25282e);
+  --shadow-control: inset 0 1px 0 rgb(255 255 255 / .08), 0 4px 12px rgb(0 0 0 / .18);
+  --shadow-panel: inset 0 1px 0 rgb(255 255 255 / .04), 0 12px 32px rgb(0 0 0 / .18);
+  --shadow-dialog: 0 20px 64px rgb(0 0 0 / .44);
+  --color-scrim: rgb(0 0 0 / .52);
+  --nav-desktop-line: rgba(202, 214, 232, .17);
+  --nav-desktop-fill: rgba(34, 38, 46, .8);
+  --nav-desktop-inner: rgba(197, 215, 242, .1);
+  --nav-desktop-top: rgba(220, 231, 255, .13);
+  --nav-glass-fill: rgba(27, 31, 39, .82);
   --nav-glass-edge: rgba(145, 168, 219, .32);
   --nav-glass-top: rgba(159, 179, 230, .28);
   --nav-glass-inset: rgba(163, 184, 235, .23);
@@ -105,7 +117,7 @@
   --nav-selection-ring: rgba(166, 186, 238, .10);
   --nav-selection-light: rgba(177, 194, 245, .28);
   --nav-item: #bdc9df;
-  --nav-item-selected: #eef3ff;
+  --nav-item-selected: #e0edff;
 }
 *, *::before, *::after { box-sizing: border-box; }
 html { min-width: 0; background: var(--color-canvas); }
@@ -118,12 +130,26 @@ a { color: inherit; }
 ::selection { background: var(--color-primary); color: var(--color-on-primary); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: .01ms !important; }
-  :root { --color-glass: var(--color-surface); --color-card: var(--color-surface); }
+  :root, :root[data-theme] { --color-glass: var(--color-surface); --color-card: var(--color-surface); }
+}
+:root[data-effects="reduced"] {
+  --color-glass: var(--color-surface); --color-card: var(--color-surface);
+  --canvas-light: none; --control-fill: var(--color-surface);
+  --shadow-control: none; --shadow-panel: none; --shadow-dialog: none;
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root, :root[data-theme] { --color-glass: var(--color-surface); --color-card: var(--color-surface); }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root, :root[data-theme] {
+    --color-glass: var(--color-surface); --color-card: var(--color-surface);
+    --canvas-light: none; --control-fill: var(--color-surface);
+  }
 }
 @media (forced-colors: active) {
-  :root { --color-glass: Canvas; --color-card: Canvas; --shadow-panel: none; }
-}
-:root[data-effects="reduced"] { --color-glass: var(--color-surface); --color-card: var(--color-surface); --shadow-panel: none; }
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  :root { --color-glass: var(--color-surface); --color-card: var(--color-surface); }
+  :root, :root[data-theme] {
+    --color-glass: Canvas; --color-card: Canvas;
+    --canvas-light: none; --control-fill: Canvas; --brand-blue: Highlight;
+    --shadow-control: none; --shadow-panel: none; --shadow-dialog: none;
+  }
 }

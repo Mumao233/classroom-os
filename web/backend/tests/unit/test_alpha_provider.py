@@ -1,16 +1,26 @@
 """Private transport tests. No UDS, provider DNS, credentials, audio device or external calls."""
 import asyncio
 import json
+import socket
 from uuid import uuid4
 
 import httpx
 import pytest
 
-from classroom_web.entrypoints import alpha_provider as rpc, alpha_provider_cloud as cloud
+from classroom_web.entrypoints import alpha_endpoint as endpoint, alpha_provider as rpc, alpha_provider_cloud as cloud
 
 
 KEY = 'sk-synthetic.123_ABC-test'
 _ORIGINAL_DIAL = cloud._dial
+ASR = endpoint.DEFAULT_URLS['asr']
+CHAT = endpoint.DEFAULT_URLS['ai']
+ADDRESS = '8.8.8.8'  # numeric stand-in only, both transports are intercepted below
+
+
+def address_record(ip):
+    address = (ip, 443, 0, 0) if ':' in ip else (ip, 443)
+    family = socket.AF_INET6 if ':' in ip else socket.AF_INET
+    return family, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', address
 
 
 class Peer:
@@ -60,12 +70,17 @@ def provider(monkeypatch):
     service = cloud.ProviderService()
     peers = []
 
-    async def connect(key):
-        assert key == KEY
+    async def resolve(host):
+        assert host == 'dashscope.aliyuncs.com'
+        return [address_record(ADDRESS)]
+
+    async def connect(key, api_url):
+        assert key == KEY and api_url == ASR
         peers.append(Peer())
         return peers[-1]
 
     monkeypatch.setattr(rpc, '_local', lambda: httpx.ASGITransport(app=service, client=None))
+    monkeypatch.setattr(cloud, '_resolve', resolve)
     monkeypatch.setattr(cloud, '_dial', connect)
     monkeypatch.setattr(cloud, '_https', lambda: pytest.fail('Unexpected provider call'))
     return rpc.ProviderClient(), service, peers
@@ -77,9 +92,9 @@ def test_lazy_start_ordered_audio_and_terminal_drain(provider, model):
 
     async def run():
         sid = str(uuid4())
-        await client.start(sid, model, KEY)
+        await client.start(sid, model, KEY, api_url=ASR)
         with pytest.raises(rpc.ProviderError):
-            await client.start(str(uuid4()), model, KEY)
+            await client.start(str(uuid4()), model, KEY, api_url=ASR)
         for invalid in (b'', bytes(1), bytes(32_002)):
             with pytest.raises(rpc.ProviderError):
                 await client.push(sid, invalid)
@@ -108,12 +123,12 @@ def test_abort_expiry_and_unconfirmed_usage(provider):
 
     async def run():
         sid = str(uuid4())
-        await client.start(sid, rpc.ASR_MODELS[0], KEY)
+        await client.start(sid, rpc.ASR_MODELS[0], KEY, api_url=ASR)
         assert (await client.finish(sid))['duration_seconds'] is None
         assert not peers
         for expired in ('end', 'deadline'):
             sid = str(uuid4())
-            await client.start(sid, rpc.ASR_MODELS[0], KEY)
+            await client.start(sid, rpc.ASR_MODELS[0], KEY, api_url=ASR)
             setattr(service.stream, expired, 0)
             if expired == 'end':
                 service.stream.touch()
@@ -121,12 +136,12 @@ def test_abort_expiry_and_unconfirmed_usage(provider):
                 await client.push(sid, bytes(3200))
         assert not peers
         sid = str(uuid4())
-        await client.start(sid, rpc.ASR_MODELS[0], KEY)
+        await client.start(sid, rpc.ASR_MODELS[0], KEY, api_url=ASR)
         await client.push(sid, bytes(3200))
         peers[-1].seconds = None
         assert (await client.finish(sid))['duration_seconds'] is None
         sid = str(uuid4())
-        await client.start(sid, rpc.ASR_MODELS[0], KEY)
+        await client.start(sid, rpc.ASR_MODELS[0], KEY, api_url=ASR)
         await client.push(sid, bytes(3200))
         await client.abort(str(uuid4()))
         assert not peers[-1].closed
@@ -144,7 +159,7 @@ def test_stream_failure_is_terminal(provider, failure):
 
     async def run():
         sid = str(uuid4())
-        await client.start(sid, rpc.ASR_MODELS[0], KEY)
+        await client.start(sid, rpc.ASR_MODELS[0], KEY, api_url=ASR)
         await client.push(sid, bytes(3200))
         peer, = peers
         if failure == 'foreign':
@@ -173,7 +188,7 @@ def test_abort_cancels_a_dial_without_sending_audio(provider, monkeypatch):
         entered = asyncio.Event()
         cancelled = asyncio.Event()
 
-        async def dial(key):
+        async def dial(key, api_url):
             entered.set()
             try:
                 await asyncio.Future()
@@ -182,7 +197,7 @@ def test_abort_cancels_a_dial_without_sending_audio(provider, monkeypatch):
 
         monkeypatch.setattr(cloud, '_dial', dial)
         sid = str(uuid4())
-        await client.start(sid, rpc.ASR_MODELS[0], KEY)
+        await client.start(sid, rpc.ASR_MODELS[0], KEY, api_url=ASR)
         sending = asyncio.create_task(client.push(sid, bytes(3200)))
         await asyncio.wait_for(entered.wait(), 2)
         await client.abort(sid)
@@ -198,12 +213,12 @@ def test_interrupted_rpc_aborts_the_stream_and_never_resends(provider, monkeypat
 
     async def run():
         sid = str(uuid4())
-        await client.start(sid, rpc.ASR_MODELS[1], KEY)
+        await client.start(sid, rpc.ASR_MODELS[1], KEY, api_url=ASR)
         dialed = asyncio.Event()
         peer = Peer()
         peer.send = stalled
 
-        async def dial(key):
+        async def dial(key, api_url):
             dialed.set()
             return peer
 
@@ -250,13 +265,14 @@ def test_fixed_wss_handshake_never_follows_redirects(provider, monkeypatch):
 
     async def run():
         sid = str(uuid4())
-        await client.start(sid, rpc.ASR_MODELS[0], KEY)
+        await client.start(sid, rpc.ASR_MODELS[0], KEY, api_url=ASR)
         await client.push(sid, bytes(3200))
         await client.abort(sid)
 
     asyncio.run(run())
     (url, options), = seen
     assert url == 'wss://dashscope.aliyuncs.com/api-ws/v1/inference'
+    assert options['host'] == ADDRESS and options['port'] == 443 and options['server_hostname'] == 'dashscope.aliyuncs.com'
     assert options['ssl'].check_hostname and options['proxy'] is None and options['compression'] is None
     assert options['additional_headers'] == {'Authorization': 'Bearer ' + KEY}
 
@@ -273,10 +289,11 @@ def test_chat_is_nonreasoning_single_request_with_exact_meter(provider, monkeypa
             usage=dict(prompt_tokens=22, completion_tokens=5, total_tokens=27)))
 
     monkeypatch.setattr(cloud, '_https', lambda: httpx.MockTransport(handler))
-    output = asyncio.run(client.ask(model, KEY, '为什么', '材料'))
+    output = asyncio.run(client.ask(model, KEY, '为什么', '材料', api_url=CHAT))
     assert output == dict(answer='答复', input_tokens=22, output_tokens=5) and not peers
     request, = sent
-    assert str(request.url) == 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
+    assert str(request.url) == f'https://{ADDRESS}/compatible-mode/v1/chat/completions'
+    assert request.headers['host'] == request.extensions['sni_hostname'] == 'dashscope.aliyuncs.com'
     assert request.headers['authorization'] == 'Bearer ' + KEY
     body = json.loads(request.content)
     assert body['model'] == model and body['max_tokens'] == 1024 and 'tools' not in body
@@ -305,7 +322,7 @@ def test_chat_rejects_untrusted_evidence_without_diagnostics_or_retry(provider, 
 
     monkeypatch.setattr(cloud, '_https', lambda: httpx.MockTransport(handler))
     with pytest.raises(rpc.ProviderError) as result:
-        asyncio.run(client.ask('qwen-plus', KEY, '问', ''))
+        asyncio.run(client.ask('qwen-plus', KEY, '问', '', api_url=CHAT))
     assert len(seen) == 1 and KEY not in repr(result.value) and result.value.__context__ is None
 
 
@@ -315,13 +332,136 @@ def test_invalid_parameters_never_dial(provider):
     async def run():
         for key in (' ' + KEY, KEY + '\n', KEY + '\\', KEY + ' ', 'x' * 513, 'x' * 15, 'sk-sp-deniedcredential', 'sk-unsupported+/=~'):
             with pytest.raises(rpc.ProviderError):
-                await client.start(str(uuid4()), 'fun-asr-realtime', key)
+                await client.start(str(uuid4()), 'fun-asr-realtime', key, api_url=ASR)
         with pytest.raises(rpc.ProviderError):
-            await client.start(str(uuid4()), 'fun-asr', KEY)
-        for model, question, context in (('other', 'q', ''), ('qwen-flash', 'q' * 513, ''),
+            await client.start(str(uuid4()), 'fun asr', KEY, api_url=ASR)
+        for model, question, context in (('bad\nmodel', 'q', ''), ('qwen-flash', 'q' * 513, ''),
                                          ('qwen-flash', 'q', 'c' * 4001)):
             with pytest.raises(rpc.ProviderError):
-                await client.ask(model, KEY, question, context)
+                await client.ask(model, KEY, question, context, api_url=CHAT)
         assert not peers
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('invalid', [
+    'http://api.example.com/v1', 'wss://api.example.com/v1', 'https://LOCALHOST/v1',
+    'https://internal/v1', 'https://api.local/v1', 'https://metadata.google.internal/v1',
+    'https://alias.home.arpa/api', 'https://127.0.0.1/api', 'https://[::1]/v1',
+    'https://127.1/api', 'https://0x7f000001/api', 'https://api.example.com./v1',
+    'https://domain.com:443/v1', 'https://user@domain.com/v1', 'https://domain.com',
+    'https://domain.com/', 'https://domain.com/./v1', 'https://domain.com/p/../v1',
+    'https://domain.com/%2e%2e/v1', 'https://domain.com/v1/?query', 'https://domain.com/v1#fragment',
+    'https://domain.com/v1\n', 'https://api.-invalid.com/v1', 'https://domain.com\\@api.example.com/v1',
+    'https://domain.com//other', 'https://api.example.com/' + 'z' * 500, 'https://api..example.com/v1',
+    'https://' + 'a' * 64 + '.com/v1', 'https://api.example.com/递交', None, {},
+])
+def test_invalid_url_cannot_cross_private_rpc(invalid):
+    assert not endpoint.valid_url('ai', invalid)
+    with pytest.raises(rpc.ProviderError):
+        rpc.validate('ask', dict(model='other', key=KEY, api_url=invalid, question='q', context=''))
+
+
+def test_model_and_key_are_not_sent_as_public_parameters():
+    other = 'https://api.example.com:8443/v1'
+    assert not endpoint.valid_url('ai', other)
+    other = 'https://api.example.com/v1'
+    assert endpoint.valid_url('ai', other) and endpoint.valid_url('asr', ASR)
+    assert endpoint.valid_model('Vendor/model-v2.1:fast_1')
+    for bad in (None, {}, 'x' * 129, 'a?b', 'a\n', '.foo', 'a bar', 'a\\b'):
+        assert not endpoint.valid_model(bad)
+    assert endpoint.valid_key('a' * 16, other) and endpoint.valid_key('~+/-._' * 85 + '==', other)
+    assert not endpoint.valid_key('a' * 16, CHAT)
+    for bad in ('a' * 15, 'a' * 513, 'a' * 16 + '===', KEY + '\t', KEY + '\n', KEY + '@', KEY + '=c'):
+        assert not endpoint.valid_key(bad, other)
+    with pytest.raises(rpc.ProviderError):
+        rpc.validate('ask', dict(model=KEY, key=KEY, api_url=other, question='q', context=''))
+    with pytest.raises(rpc.ProviderError):
+        rpc.validate('ask', dict(model='m', key=KEY, api_url=other + '/' + KEY, question='q', context=''))
+    with pytest.raises(rpc.ProviderError):
+        rpc.validate('start', dict(stream_id=str(uuid4()), model='m', key=KEY))
+
+
+@pytest.mark.parametrize('hidden', [
+    '0.0.0.0', '10.12.0.1', '127.0.0.1', '100.100.100.200', '168.63.129.16', '169.254.169.254',
+    '172.16.10.1', '192.168.1.1', '192.0.2.1', '198.18.0.1', '224.0.0.1', '240.1.2.3',
+    '::', '::1', '::ffff:127.0.0.1', 'fd00:ec2::254', 'fe80::1', 'ff02::2', '2001:db8::1',
+    '64:ff9b::a9fe:a9fe', '2002:7f00:1::1',
+])
+def test_mixed_dns_answers_rejected_before_either_connection(provider, monkeypatch, hidden):
+    client, _, peers = provider
+    resolutions = []
+
+    async def resolve(host):
+        resolutions.append(host)
+        return [address_record(ADDRESS), address_record(hidden)]
+
+    monkeypatch.setattr(cloud, '_resolve', resolve)
+    monkeypatch.setattr(cloud, '_dial', _ORIGINAL_DIAL)
+    monkeypatch.setattr(cloud, '_SingleDial', lambda *a, **kw: pytest.fail('Unsafe connection'))
+
+    async def run():
+        sid = str(uuid4())
+        await client.start(sid, 'asr-renamed', KEY, api_url=ASR)
+        assert resolutions == []
+        with pytest.raises(rpc.ProviderError):
+            await client.push(sid, bytes(3200))
+        with pytest.raises(rpc.ProviderError):
+            await client.ask('chat-renamed', KEY, 'q', '', api_url=CHAT)
+        assert resolutions == ['dashscope.aliyuncs.com'] * 2 and not peers
+
+    asyncio.run(run())
+
+
+def test_custom_endpoints_use_pinned_ip_and_original_authority(provider, monkeypatch):
+    client, _, _ = provider
+    urls = {'asr': 'wss://voice.example.com/ws/recognize', 'ai': 'https://chat.example.com/v2/chat/completions'}
+    key = 'demo~provider.Token+01/02=='
+    resolved, sent, dials = [], [], []
+    peer = Peer()
+
+    async def resolve(host):
+        resolved.append(host)
+        # A second lookup for a name must not happen during one call.
+        if resolved.count(host) != 1:
+            return [address_record('10.0.0.1')]
+        return [address_record('2606:4700:4700::1111'), address_record(ADDRESS)]
+
+    async def dial(url, **options):
+        dials.append((url, options))
+        return peer
+
+    def handler(request):
+        sent.append(request)
+        return httpx.Response(200, json=dict(
+            choices=[dict(message=dict(role='assistant', content='custom'), finish_reason='stop')],
+            usage=dict(prompt_tokens=12, completion_tokens=2, total_tokens=14)))
+
+    monkeypatch.setattr(cloud, '_resolve', resolve)
+    monkeypatch.setattr(cloud, '_dial', _ORIGINAL_DIAL)
+    monkeypatch.setattr(cloud, '_SingleDial', dial)
+    monkeypatch.setattr(cloud, '_https', lambda: httpx.MockTransport(handler))
+
+    async def run():
+        sid = str(uuid4())
+        await client.start(sid, 'Speech/vendor:v2', key, api_url=urls['asr'])
+        assert not resolved
+        await client.push(sid, b'\x01\x02')
+        await client.finish(sid)
+        assert peer.model == 'Speech/vendor:v2'
+        response = await client.ask('Vendor/gpt:1', key, 'q', 'context', api_url=urls['ai'])
+        assert response == dict(answer='custom', input_tokens=12, output_tokens=2)
+
+    asyncio.run(run())
+    assert resolved == ['voice.example.com', 'chat.example.com']
+    (url, opts), = dials
+    assert url == urls['asr'] and opts['host'] == ADDRESS and opts['server_hostname'] == 'voice.example.com'
+    assert opts['ssl'].check_hostname and opts['proxy'] is None and opts['additional_headers']['Authorization'] == 'Bearer ' + key
+    request, = sent
+    assert str(request.url) == f'https://{ADDRESS}/v2/chat/completions'
+    assert request.extensions['sni_hostname'] == request.headers['host'] == 'chat.example.com'
+    assert request.headers['authorization'] == 'Bearer ' + key
+    body = json.loads(request.content)
+    assert body['model'] == 'Vendor/gpt:1' and body['max_tokens'] == 1024 and body['stream'] is False
+    assert set(body) == {'model', 'messages', 'stream', 'max_tokens'}
+    assert key.encode() not in request.content

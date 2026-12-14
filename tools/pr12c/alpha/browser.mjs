@@ -148,7 +148,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     const snap = async name => {
       await page.evaluate(() => document.fonts.ready.then(() => true));
       check(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
-      await page.screenshot({ path: join(output, 'alpha-' + name + '.png'), fullPage: true,
+      await page.screenshot({ path: join(output, 'alpha-' + name + '.png'), fullPage: true, animations: 'disabled',
         mask: [page.getByText(first.login, { exact: true })] });
     };
     const login = async (account, password) => {
@@ -210,6 +210,8 @@ export async function exercise({ browser, origin, accounts, output }) {
     await page.locator('#course-name').fill('金融学基础');
     await button('创建课程').click();
     await page.waitForURL('**/courses/*/overview');
+    await page.waitForLoadState('networkidle');
+    await snap('course');
     done();
     step('classroom');
     await go('/classrooms');
@@ -221,7 +223,42 @@ export async function exercise({ browser, origin, accounts, output }) {
     check(/^[a-f0-9-]{36}$/.test(classId));
     await visible(button('开始录音'));
     check(await button('开始录音').evaluate(node => node.getBoundingClientRect().top < 450));
+    await page.waitForLoadState('networkidle');
+    const workspace = page.getByTestId('classroom-studio');
+    const pane = name => workspace.getByRole('heading', { name, exact: true });
+    for (const name of ['课堂原文', '意群笔记', '随堂问答']) await visible(pane(name));
     await snap('classroom');
+    await button('本节术语').click();
+    await visible(page.getByRole('link', { name: '编辑术语词表' }));
+    await page.keyboard.press('Escape');
+    await button('专注模式').click();
+    check(!await button('本节课件').isVisible());
+    await button('退出专注').click();
+    await button('随手记').click();
+    await page.locator('#note-title').fill('保留的随手记标题');
+    await page.locator('#note-body').fill('收起后草稿应保留。');
+    await button('关闭随手记').click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await visible(pane('课堂原文'));
+    await snap('studio-mobile');
+    await button('意群笔记').click();
+    await visible(pane('意群笔记'));
+    await button('问答').click();
+    await field('提问内容').fill('保留未发出的问题');
+    await snap('chat-mobile');
+    await button('原文').click();
+    await button('问答').click();
+    check(await field('提问内容').inputValue() === '保留未发出的问题');
+    await field('提问内容').fill('');
+    await button('原文').click();
+    await page.setViewportSize({ width: 320, height: 710 });
+    await snap('studio-compact');
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await button('随手记').click();
+    check(await page.locator('#note-body').inputValue() === '收起后草稿应保留。');
+    await button('关闭随手记').click();
+    await button('结束课堂').click();
+    await button('留在课堂').click();
     done();
     step('student-api-unconfigured');
     const cloudCalls = () => report.calls.filter(([, path]) => path.startsWith('/alpha-cloud/'));
@@ -249,6 +286,12 @@ export async function exercise({ browser, origin, accounts, output }) {
       step('recorder-running');
       await visible(button('暂停'));
       await page.waitForFunction(() => document.querySelector('[aria-label="已录时长"]')?.textContent !== '00:00');
+      await page.setViewportSize({ width: 390, height: 844 });
+      await button('问答').click();
+      await visible(button('暂停'));
+      await button('原文').click();
+      await page.setViewportSize({ width: 1440, height: 940 });
+      check(await page.evaluate(() => window.captureStats.filter(e => e === 'request').length === 1));
       step('recorder-stop');
       await button('停止录音').click();
       const download = page.getByRole('link', { name: '下载 WAV' });
@@ -278,7 +321,9 @@ export async function exercise({ browser, origin, accounts, output }) {
     }
 
     step('note');
-    await page.getByRole('link', { name: '课堂笔记', exact: true }).click();
+    await page.getByRole('link', { name: '本课复习', exact: true }).click();
+    check(await page.locator('#note-title').inputValue() === '保留的随手记标题');
+    check(await page.locator('#note-body').inputValue() === '收起后草稿应保留。');
     const title = '复利和现值';
     const body = '复利计算会把上一期的利息计入下一期本金。';
     await page.locator('#note-title').fill(title);
@@ -322,6 +367,8 @@ export async function exercise({ browser, origin, accounts, output }) {
     step('settings');
     await nav('设置').click();
     await page.waitForURL('**/settings/appearance');
+    await page.waitForLoadState('networkidle');
+    await snap('settings');
     await go('/account/security');
     await visible(button('查看登录会话'));
     await button('查看登录会话').click();
@@ -582,7 +629,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     const readsBeforeDenial = cloudCalls().length;
     await go('/admin/api');
     await visible(page.getByTestId('admin-denied'));
-    check(!await page.locator('#cloud-secret').count() && !await button('配置实时转写密钥').count());
+    check(!await page.locator('#cloud-secret').count() && !await button('配置实时转写').count());
     check(cloudCalls().length === readsBeforeDenial);
     check(!report.calls.some(([, path]) => path.startsWith('/admin/')));
     done();
@@ -728,14 +775,24 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(questions.getByText('未配置', { exact: true }));
     await visible(transcription.getByText('wss://dashscope.aliyuncs.com/api-ws/v1/inference', { exact: true }));
     await visible(questions.getByText('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', { exact: true }));
-    await button('配置AI 问答密钥').click();
-    check((await field('模型').locator('option').allTextContents()).join() === 'qwen-plus,qwen-flash');
+    await button('配置 AI 问答').click();
+    check(await field('模型名称').inputValue() === 'qwen-plus');
+    await snap('api-settings');
+    await field('API URL').fill('https://chat.example.org/v1/chat/completions');
+    await field('模型名称').fill('org/assist-v2');
+    await field('新的 API Key').fill('mock-' + randomBytes(22).toString('hex'));
+    await field('API URL').fill('https://chat.example.org/v2/chat/completions');
+    check(await field('新的 API Key').inputValue() === '');
+    await button('恢复百炼默认值').click();
+    check(await field('模型名称').inputValue() === 'qwen-plus');
+    check(await field('API URL').inputValue() === 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions');
     await button('取消').click();
     check(writes('/alpha-cloud/configuration') === 0);
     done();
 
     step('admin-api-save');
-    const model = 'fun-asr-realtime-2026-02-28';
+    const model = 'org/custom-asr:2';
+    const customUrl = 'wss://voice.example.org/api-ws/v1/inference';
     const synthetic = 'sk-vm._-' + randomBytes(32).toString('hex');
     const operations = new Set();
     const submitCloud = async (disable, revision) => {
@@ -754,11 +811,13 @@ export async function exercise({ browser, origin, accounts, output }) {
       check(!!await request.headerValue('X-CSRF-Token'));
       const data = request.postDataJSON();
       check(data.kind === 'asr' && data.model === model && data.revision === revision
+        && data.api_url === customUrl && data.price_confirmed === !disable
         && data.key === (disable ? null : synthetic) && data.password === adminPassword && data.mfa_code === code);
       const saved = await receipt.json();
       check(Object.keys(saved).sort().join() === 'ai,asr');
-      for (const item of [saved.ai, saved.asr]) check(Object.keys(item).sort().join() === 'configured,model,revision');
+      for (const item of [saved.ai, saved.asr]) check(Object.keys(item).sort().join() === 'api_url,configured,host,model,revision');
       check(saved.asr.configured === !disable && saved.asr.revision === revision + 1 && saved.asr.model === model
+        && saved.asr.host === 'voice.example.org' && saved.asr.api_url === customUrl
         && !saved.ai.configured && saved.ai.revision === 0 && saved.ai.model === 'qwen-plus');
       await visible(transcription.getByText(disable ? '已禁用' : '已配置', { exact: true }));
       check(!await page.locator('#cloud-secret').count() && !((await page.content()).includes(synthetic)));
@@ -766,9 +825,10 @@ export async function exercise({ browser, origin, accounts, output }) {
       await visible(transcription.getByText('版本 ' + (revision + 1), { exact: true }));
       await visible(transcription.getByText(disable ? '已禁用' : '已配置', { exact: true }));
     };
-    await button('配置实时转写密钥').click();
-    check((await field('模型').locator('option').allTextContents()).join() === 'fun-asr-realtime,' + model);
-    await field('模型').selectOption(model);
+    await button('配置实时转写').click();
+    await field('API URL').fill(customUrl);
+    await field('模型名称').fill(model);
+    await page.locator('#cloud-price').check();
     const secret = field('新的 API Key');
     check(await secret.evaluate(input => input.type === 'password' && input.autocomplete === 'off'
       && input.form === null && input.value === ''));
@@ -779,7 +839,8 @@ export async function exercise({ browser, origin, accounts, output }) {
     await submitCloud(false, 0);
     done();
     step('admin-api-disable');
-    await button('替换实时转写密钥').click();
+    await button('修改实时转写').click();
+    check(await field('API URL').inputValue() === customUrl && await field('模型名称').inputValue() === model);
     check(await secret.inputValue() === '' && await field('管理员当前密码').inputValue() === '');
     await button('取消').click();
     await button('禁用实时转写').click();

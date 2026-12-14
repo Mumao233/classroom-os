@@ -1,0 +1,784 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Classroom OS Web Alpha 内测云端字幕与问答",
+    "version": "2.0.0",
+    "description": "alpha-cloud-v2 为主契约 0.7.0 的独立扩展，沿用同源会话和原路径。所有响应禁止缓存，所有请求禁止查询参数。v1 授权无法用于 v2。"
+  },
+  "security": [
+    {
+      "Session": [],
+      "TabCSRF": []
+    }
+  ],
+  "paths": {
+    "/api/web/v1/alpha-cloud/status": {
+      "get": {
+        "operationId": "getAlphaCloudStatus",
+        "summary": "查看服务配置状态，不返回密钥",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Status" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        },
+        "description": "返回两个服务的当前主机、模型、版本和配置状态。只有通过 TOTP 的管理员可读取完整 API URL。已配置仅表示保存了凭据。"
+      }
+    },
+    "/api/web/v1/alpha-cloud/configuration": {
+      "post": {
+        "operationId": "configureAlphaCloud",
+        "summary": "管理员复核密码和动态验证码后配置或禁用一项服务",
+        "parameters": [
+          { "$ref": "#/components/parameters/Origin" },
+          { "$ref": "#/components/parameters/FetchSite" },
+          { "$ref": "#/components/parameters/Operation" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Configuration" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Status" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        },
+        "description": "每次仅变更一个服务。必须用当前密码与 TOTP 重新验证。保存不连接上游，也不沿用任何已存密钥。"
+      }
+    },
+    "/api/web/v1/alpha-cloud/open": {
+      "post": {
+        "operationId": "openAlphaCloudStream",
+        "summary": "登记一条经本人确认的实时字幕流",
+        "parameters": [
+          { "$ref": "#/components/parameters/Origin" },
+          { "$ref": "#/components/parameters/FetchSite" },
+          { "$ref": "#/components/parameters/Operation" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Open" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Opened" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        },
+        "description": "仅在用户明确确认本次课堂、接收主机、模型和发送范围后提交。当前配置的主机、模型或修订号有变化时必须重新核对和确认，禁止自动重发。"
+      }
+    },
+    "/api/web/v1/alpha-cloud/streams/{stream_id}/frames/{sequence}": {
+      "post": {
+        "operationId": "appendAlphaCloudFrame",
+        "summary": "按序提交一帧音频，不可重发",
+        "parameters": [
+          { "$ref": "#/components/parameters/Origin" },
+          { "$ref": "#/components/parameters/FetchSite" },
+          { "$ref": "#/components/parameters/Operation" },
+          { "$ref": "#/components/parameters/Stream" },
+          { "$ref": "#/components/parameters/Sequence" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "minLength": 2,
+                "maxLength": 32000,
+                "x-byte-multiple": 2,
+                "description": "单声道 16 kHz signed PCM16LE 原始字节。长度为偶数，2 至 32000 字节。无容器头和 Base64。"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Delta" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        }
+      }
+    },
+    "/api/web/v1/alpha-cloud/streams/{stream_id}/finish": {
+      "post": {
+        "operationId": "finishAlphaCloudStream",
+        "summary": "结束送音并等待剩余字幕",
+        "parameters": [
+          { "$ref": "#/components/parameters/Origin" },
+          { "$ref": "#/components/parameters/FetchSite" },
+          { "$ref": "#/components/parameters/Operation" },
+          { "$ref": "#/components/parameters/Stream" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Empty" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Delta" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        }
+      }
+    },
+    "/api/web/v1/alpha-cloud/streams/{stream_id}/abort": {
+      "post": {
+        "operationId": "abortAlphaCloudStream",
+        "summary": "停止并丢弃在途字幕",
+        "parameters": [
+          { "$ref": "#/components/parameters/Origin" },
+          { "$ref": "#/components/parameters/FetchSite" },
+          { "$ref": "#/components/parameters/Operation" },
+          { "$ref": "#/components/parameters/Stream" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Empty" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Aborted" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        }
+      }
+    },
+    "/api/web/v1/alpha-cloud/ask": {
+      "post": {
+        "operationId": "askAlphaCloud",
+        "summary": "逐次确认后提交问题和所选文字",
+        "parameters": [
+          { "$ref": "#/components/parameters/Origin" },
+          { "$ref": "#/components/parameters/FetchSite" },
+          { "$ref": "#/components/parameters/Operation" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Ask" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Answer" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Failure" }
+        },
+        "description": "仅在用户明确确认本次课堂、接收主机、模型和发送范围后提交。当前配置的主机、模型或修订号有变化时必须重新核对和确认，禁止自动重发。"
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "Session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-classroom_session"
+      },
+      "TabCSRF": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-CSRF-Token"
+      }
+    },
+    "parameters": {
+      "Origin": {
+        "name": "Origin",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uri"
+        },
+        "description": "当前站点的精确 HTTPS Origin。"
+      },
+      "FetchSite": {
+        "name": "Sec-Fetch-Site",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "enum": [
+            "same-origin"
+          ]
+        }
+      },
+      "Operation": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "description": "本次提交的唯一 UUID。不能据此重发帧或重复扣费。"
+      },
+      "Stream": {
+        "name": "stream_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "Sequence": {
+        "name": "sequence",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740990
+        },
+        "description": "每条流从 0 连续递增，每次只提交一帧。"
+      }
+    },
+    "responses": {
+      "Failure": {
+        "description": "沿用现有 failure() 信封。收到不确定结果不得自动重发，即使 retryable 为 true。",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Failure" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Model": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$",
+        "minLength": 1,
+        "maxLength": 128,
+        "examples": [
+          "fun-asr-realtime",
+          "qwen-plus",
+          "org/assist-v2"
+        ]
+      },
+      "Host": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 253,
+        "pattern": "^(?=.{1,253}(?:/|$))(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+(?!(?:localhost|local|internal|localdomain|lan|home|corp|invalid|test|onion|arpa)(?:/|$))[a-z]{2,63}$",
+        "description": "实际接收服务的主机名，必须与服务端当前配置完全一致。",
+        "examples": [
+          "dashscope.aliyuncs.com"
+        ]
+      },
+      "ASRUrl": {
+        "type": "string",
+        "format": "uri",
+        "maxLength": 512,
+        "pattern": "^wss://(?=.{1,253}(?:/|$))(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+(?!(?:localhost|local|internal|localdomain|lan|home|corp|invalid|test|onion|arpa)(?:/|$))[a-z]{2,63}(?:/(?!\\.{1,2}(?:/|$))[A-Za-z0-9._~:-]+)+$",
+        "examples": [
+          "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+          "wss://voice.example.org/api-ws/v1/inference"
+        ],
+        "description": "兼容百炼 Fun-ASR 的实时识别 WebSocket 接口。"
+      },
+      "AIUrl": {
+        "type": "string",
+        "format": "uri",
+        "maxLength": 512,
+        "pattern": "^https://(?=.{1,253}(?:/|$))(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+(?!(?:localhost|local|internal|localdomain|lan|home|corp|invalid|test|onion|arpa)(?:/|$))[a-z]{2,63}(?:/(?!\\.{1,2}(?:/|$))[A-Za-z0-9._~:-]+)+$",
+        "examples": [
+          "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+          "https://chat.example.org/v1/chat/completions"
+        ],
+        "description": "兼容 OpenAI Chat Completions 的非流式问答接口，须返回 usage。"
+      },
+      "Status": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "asr",
+          "ai"
+        ],
+        "properties": {
+          "asr": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "configured",
+              "model",
+              "revision",
+              "host",
+              "api_url"
+            ],
+            "properties": {
+              "configured": {
+                "type": "boolean",
+                "description": "只表示保存了凭据，不保证上游可用。"
+              },
+              "model": { "$ref": "#/components/schemas/Model" },
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740990
+              },
+              "host": { "$ref": "#/components/schemas/Host" },
+              "api_url": {
+                "oneOf": [
+                  { "$ref": "#/components/schemas/ASRUrl" },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "仅通过 TOTP 的管理员取得完整 URL，学生固定为 null。"
+              }
+            }
+          },
+          "ai": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "configured",
+              "model",
+              "revision",
+              "host",
+              "api_url"
+            ],
+            "properties": {
+              "configured": {
+                "type": "boolean",
+                "description": "只表示保存了凭据，不保证上游可用。"
+              },
+              "model": { "$ref": "#/components/schemas/Model" },
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740990
+              },
+              "host": { "$ref": "#/components/schemas/Host" },
+              "api_url": {
+                "oneOf": [
+                  { "$ref": "#/components/schemas/AIUrl" },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "仅通过 TOTP 的管理员取得完整 URL，学生固定为 null。"
+              }
+            }
+          }
+        }
+      },
+      "Configuration": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "model",
+          "revision",
+          "api_url",
+          "key",
+          "password",
+          "mfa_code",
+          "price_confirmed"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "asr",
+              "ai"
+            ]
+          },
+          "model": { "$ref": "#/components/schemas/Model" },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740990
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 16,
+            "maxLength": 512,
+            "pattern": "^[A-Za-z0-9._~+/-]+={0,2}$",
+            "writeOnly": true,
+            "description": "每次启用或更新都要重新输入目标服务的完整密钥，省略 Bearer 前缀。不得在 URL 或模型名中使用密钥。明确传 null 禁用该项。"
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "minLength": 1,
+            "maxLength": 1024,
+            "writeOnly": true
+          },
+          "mfa_code": {
+            "type": "string",
+            "pattern": "^[0-9]{6}$",
+            "writeOnly": true
+          },
+          "api_url": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 512,
+            "description": "使用相应协议的完整公网请求地址，不能只填站点根地址。不得包含凭据、端口、查询参数或片段。"
+          },
+          "price_confirmed": {
+            "type": "boolean",
+            "description": "启用非百炼原组合时必须为 true。管理员须核实计量协议、单价上限与无其他费用。"
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "asr"
+              },
+              "api_url": { "$ref": "#/components/schemas/ASRUrl" }
+            }
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "ai"
+              },
+              "api_url": { "$ref": "#/components/schemas/AIUrl" }
+            }
+          }
+        ],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "api_url": {
+                  "pattern": "^(?:wss|https)://dashscope\\.aliyuncs\\.com/"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "key": {
+                  "pattern": "^sk-(?!sp-)[A-Za-z0-9._-]{13,509}$"
+                }
+              }
+            }
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "key": {
+                    "type": "null"
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "price_confirmed": {
+                    "const": true
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "asr"
+                  },
+                  "model": {
+                    "enum": [
+                      "fun-asr-realtime",
+                      "fun-asr-realtime-2026-02-28"
+                    ]
+                  },
+                  "api_url": {
+                    "const": "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "ai"
+                  },
+                  "model": {
+                    "enum": [
+                      "qwen-plus",
+                      "qwen-flash"
+                    ]
+                  },
+                  "api_url": {
+                    "const": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "Open": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "class_session_id",
+          "confirmed",
+          "consent",
+          "revision",
+          "model",
+          "host"
+        ],
+        "properties": {
+          "class_session_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "confirmed": {
+            "const": true
+          },
+          "consent": {
+            "const": "alpha-cloud-v2"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740990
+          },
+          "model": { "$ref": "#/components/schemas/Model" },
+          "host": { "$ref": "#/components/schemas/Host" }
+        }
+      },
+      "Opened": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stream_id"
+        ],
+        "properties": {
+          "stream_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "Empty": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {}
+      },
+      "Delta": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "partial",
+          "finals"
+        ],
+        "properties": {
+          "partial": {
+            "type": "string",
+            "maxLength": 8192,
+            "description": "未定稿预览，每次替换。"
+          },
+          "finals": {
+            "type": "array",
+            "maxItems": 128,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 8192
+            },
+            "description": "当前回执新确认的句子，按顺序追加一次。"
+          }
+        }
+      },
+      "Aborted": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "accepted"
+        ],
+        "properties": {
+          "accepted": {
+            "const": true
+          }
+        }
+      },
+      "Ask": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "class_session_id",
+          "confirmed",
+          "consent",
+          "revision",
+          "model",
+          "question",
+          "context",
+          "host"
+        ],
+        "properties": {
+          "class_session_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "confirmed": {
+            "const": true
+          },
+          "consent": {
+            "const": "alpha-cloud-v2"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740990
+          },
+          "model": { "$ref": "#/components/schemas/Model" },
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "\\S"
+          },
+          "context": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "host": { "$ref": "#/components/schemas/Host" }
+        }
+      },
+      "Answer": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "answer"
+        ],
+        "properties": {
+          "answer": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384
+          }
+        }
+      },
+      "Failure": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "message",
+              "request_id",
+              "retryable",
+              "retry_after_seconds",
+              "current_revision",
+              "conflict_id",
+              "task_id"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "request_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "retry_after_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "current_revision": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "conflict_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              },
+              "task_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

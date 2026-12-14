@@ -1,9 +1,10 @@
 """Cloud provider admission in the disposable VMware Alpha database, no provider I/O."""
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 import pickle
-from secrets import token_urlsafe
+from secrets import token_bytes, token_urlsafe
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -14,12 +15,16 @@ import sqlalchemy as sa
 from classroom_web.domain.auth import AuthRejected, BrowserContext
 from classroom_web.entrypoints import alpha_beta
 from classroom_web.entrypoints.alpha_cloud_store import CloudStore
+from classroom_web.entrypoints.alpha_endpoint import DEFAULT_URLS
 from classroom_web.entrypoints.runtime_config import ConfigurationError
 from classroom_web.entrypoints.text_beta_install import admit_text
+from classroom_web.infrastructure.auth_crypto import digest
 from conftest import ROOT
 from test_alpha_beta import (_activate, _admin_login, _client, _config, _isolated, _read, _student,
                              _write_note)
 from test_alpha_management import _protected_state, _totp
+
+BEIJING = 'dashscope.aliyuncs.com'
 
 
 def _install(db, database, urls, mode):
@@ -123,15 +128,18 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
                 assert response.status_code == 200
                 return response.json()
 
-            assert store.status(student) == store.status(manager) == {
-                'asr': {'model': 'fun-asr-realtime', 'revision': 0, 'configured': False},
-                'ai': {'model': 'qwen-plus', 'revision': 0, 'configured': False}}
+            for account in (student, manager):
+                assert store.status(account) == {
+                    kind: dict(model=model, revision=0, configured=False, host=BEIJING,
+                               api_url=DEFAULT_URLS[kind] if account is manager else None)
+                    for kind, model in [('asr', 'fun-asr-realtime'), ('ai', 'qwen-plus')]}
             with pytest.raises(AuthRejected, match='FORBIDDEN'):
                 store.status(replace(student, csrf=manager.csrf))
             key = 'sk-._-' + 'a' * 506
             op = str(uuid4())
             args = dict(kind='asr', model='fun-asr-realtime-2026-02-28', key=key, revision=0,
-                        password=admin['password'], operation_id=op, mfa_code='000000')
+                        password=admin['password'], operation_id=op, mfa_code='000000',
+                        api_url=DEFAULT_URLS['asr'], price_confirmed=False)
             with pytest.raises(AuthRejected, match='FORBIDDEN'):
                 store.configure(student, **args)
             for bad in ('sk-' + 'a'*12, key+'a', 'sk-sp-'+'b'*28, 'Bearer '+key[:24], 'LTAI'+'x'*20,
@@ -142,12 +150,14 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
             with pytest.raises(AuthRejected, match='UNAUTHENTICATED'):
                 store.configure(manager, **dict(args, password='incorrect'))
             saved = store.configure(manager, **args)
-            assert saved['asr'] == dict(model=args['model'], configured=True, revision=1)
+            assert saved['asr'] == dict(model=args['model'], configured=True, revision=1,
+                                        host=BEIJING, api_url=DEFAULT_URLS['asr'])
             assert key not in str(saved)
             with pytest.raises(AuthRejected, match='UNAUTHENTICATED'):
                 store.configure(manager, **dict(args, revision=1, operation_id=str(uuid4())))
 
             def configure(**changes):
+                changes.setdefault('api_url', DEFAULT_URLS[changes.get('kind', 'asr')])
                 return store.configure(manager, **dict(args, operation_id=str(uuid4()),
                                                        mfa_code=_totp(database, admin, actor)) | changes)
 
@@ -164,7 +174,7 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
 
             def begin(kind='asr', user=student, ev=None, **kwargs):
                 params = dict(classroom_id=room, operation_id=ev or str(uuid4()), kind=kind,
-                              revision=1, model=args['model'] if kind == 'asr' else 'qwen-plus')
+                              revision=1, host=BEIJING, model=args['model'] if kind == 'asr' else 'qwen-plus')
                 return store.begin(user, **(params | kwargs))
 
             with pytest.raises(AuthRejected, match='FORBIDDEN'):
@@ -257,7 +267,8 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
             assert store.finish(interrupted) == 'unknown'
             current = begin()
             disabled = configure(revision=1, key=None)
-            assert disabled['asr'] == dict(model=args['model'], configured=False, revision=2)
+            assert disabled['asr'] == dict(model=args['model'], configured=False, revision=2,
+                                           host=BEIJING, api_url=DEFAULT_URLS['asr'])
             with pytest.raises(AuthRejected, match='SERVICE_DISABLED'):
                 store.advance(student, current, 1000)
             assert store.finish(current) == 'unknown'
@@ -312,3 +323,127 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
             with pytest.raises(AuthRejected, match='BUDGET_EXCEEDED'):
                 ask()
             assert _protected_state(database) == before
+
+
+def test_cloud_legacy_credentials_and_provider_revision_binding(pg, tmp_path):
+    with _isolated(pg) as (database, beta, urls):
+        config = _config(tmp_path, beta, urls)
+        admin = dict(beta.accounts[0], password=token_urlsafe(24))
+        with database.admin.begin() as db:
+            db.execute(sa.text("""UPDATE public.users SET security_epoch=security_epoch+1,
+                password_hash=:phc WHERE role='admin'"""), {'phc': beta.crypto.hash(admin['password'])})
+        with _site(config, tmp_path) as (client, store):
+            _, csrf = _activate(client, beta.accounts[1])
+            student = _ctx(client, csrf)
+            room = _write_note(client, csrf)[2].split('/')[-1]
+            client.cookies.clear()
+            csrf = _admin_login(client, database, admin, pending=False)
+            manager = _ctx(client, csrf)
+            actor = _read(client, '/me', csrf).json()['id']
+            token = digest('session', student.session)
+            original = 'sk-original-' + token_urlsafe(24)
+
+            # Reproduce the #69 table, unnamed constraint and original envelope
+            # independently of the new AAD builder. Only the disposable DB is used.
+            with database.admin.begin() as db:
+                db.exec_driver_sql("""ALTER TABLE alpha_cloud.credentials
+                    DROP COLUMN api_url, DROP COLUMN envelope_version, DROP COLUMN legacy_mode""")
+                db.exec_driver_sql("""ALTER TABLE alpha_cloud.credentials ADD CHECK (
+                    (kind='ai' AND model IN ('qwen-plus','qwen-flash')) OR
+                    (kind='asr' AND model IN ('fun-asr-realtime','fun-asr-realtime-2026-02-28')))""")
+                for kind, model in [('ai', 'qwen-plus'), ('asr', 'fun-asr-realtime')]:
+                    nonce = token_bytes(12)
+                    aad = f'classroom/alpha-cloud/v1/cn-beijing/{kind}/{model}/3'.encode('ascii')
+                    sealed = b64encode(nonce + store._cipher.encrypt(nonce, original.encode('ascii'), aad))
+                    db.execute(sa.text("""UPDATE alpha_cloud.credentials SET revision=3,sealed=:sealed
+                        WHERE kind=:kind"""), dict(kind=kind, sealed=sealed.decode('ascii')))
+                before = db.execute(sa.text("SELECT kind,sealed,revision FROM alpha_cloud.credentials ORDER BY kind")).all()
+                for _ in range(2):
+                    _install(db, database, urls, 'upgrade')
+                assert db.execute(sa.text(
+                    "SELECT kind,sealed,revision FROM alpha_cloud.credentials ORDER BY kind")).all() == before
+
+            def open_service(kind, model, revision, host=BEIJING):
+                return store.begin(student, kind=kind, model=model, revision=revision,
+                                   host=host, operation_id=str(uuid4()), classroom_id=room)
+
+            def configure(kind, model, revision, url, key, confirmed=True):
+                return store.configure(manager, kind=kind, model=model, api_url=url, key=key,
+                                       price_confirmed=confirmed, password=admin['password'], revision=revision,
+                                       mfa_code=_totp(database, admin, actor), operation_id=str(uuid4()))
+
+            old_ai = open_service('ai', 'qwen-plus', 3)
+            assert old_ai.key == original and old_ai.api_url == DEFAULT_URLS['ai']
+            assert store.finish(old_ai, cost_microyuan=21) == 'settled'
+            old_stream = open_service('asr', 'fun-asr-realtime', 3)
+            assert old_stream.key == original and old_stream.api_url == DEFAULT_URLS['asr']
+            with database.admin.begin() as db:
+                with pytest.raises(sa.exc.DBAPIError, match='must drain'), db.begin_nested():
+                    _install(db, database, urls, 'legacy')
+
+            voice = 'wss://voice.example.com/api-ws/v1/inference'
+            model = 'organisation/stream-en:2.1'
+            fresh = 'provider.1_-' + token_urlsafe(22)
+            with pytest.raises(AuthRejected, match='VALIDATION_FAILED'):
+                configure('asr', model, 3, voice, fresh, confirmed=False)
+            custom = configure('asr', model, 3, voice, fresh)
+            assert custom['asr'] == dict(model=model, host='voice.example.com', revision=4,
+                                         api_url=voice, configured=True)
+            assert store.status(student)['asr'] == (custom['asr'] | {'api_url': None})
+            assert fresh not in str(custom) and original not in str(custom)
+            with pytest.raises(AuthRejected, match='REVISION_CONFLICT'):
+                store.advance(student, old_stream, 16000)
+            assert store.finish(old_stream) == 'unknown'
+            with pytest.raises(AuthRejected, match='REVISION_CONFLICT'):
+                open_service('asr', model, 4)  # wrong consent host, same model and revision
+            current = open_service('asr', model, 4, 'voice.example.com')
+            assert (current.key, current.api_url) == (fresh, voice)
+            store.advance(student, current, 16000)
+            assert store.finish(current, seconds=1) == 'settled'
+
+            # #69 sees the old chat key, but cannot begin a request for the v2
+            # credential even if it supplies the actual model and revision.
+            with database.admin.begin() as db:
+                _install(db, database, urls, 'legacy')
+                _install(db, database, urls, 'legacy')
+            legacy = store._call('status', token_hash=token)
+            assert legacy['asr'] == dict(model='fun-asr-realtime', revision=4, configured=False)
+            assert legacy['ai']['configured'] and legacy['ai']['model'] == 'qwen-plus'
+            with pytest.raises(AuthRejected, match='SERVICE_DISABLED'):
+                store._call('begin', token_hash=token, op=str(uuid4()), classroom=room, kind='asr',
+                            model=model, revision=4, capability='a'*64)
+            legacy_op = str(uuid4())
+            old_reply = store._call('begin', token_hash=token, op=legacy_op, classroom=room, kind='ai',
+                                    model='qwen-plus', revision=3, capability='b'*64)
+            assert old_reply['sealed'] == before[0].sealed
+            assert store._call('finish', op=legacy_op, capability='b'*64, usage=10)['state'] == 'settled'
+            with database.admin.begin() as db:
+                _install(db, database, urls, 'upgrade')
+            assert store.status(manager) == custom
+            assert _state(database, old_stream.id) == ('unknown', 0, 120, 39600)
+            assert _state(database, old_ai.id) == ('settled', 0, 1, 21)
+
+            # Reusing a cheap model name on another origin must still reserve
+            # the higher custom tariff, including after a path-only change.
+            endpoint = 'https://gateway.example.com/v1/chat/completions'
+            saved = configure('ai', 'qwen-flash', 3, endpoint, fresh)
+            assert saved['asr'] == custom['asr']
+            chat = open_service('ai', 'qwen-flash', 4, 'gateway.example.com')
+            assert (chat.api_url, chat.key) == (endpoint, fresh)
+            assert _state(database, chat.id) == ('active', 0, 1, 5082317)
+            replacement = 'new_' + token_urlsafe(24)
+            configure('ai', 'qwen-flash', 4, endpoint + '/different', replacement)
+            with pytest.raises(AuthRejected, match='REVISION_CONFLICT'):
+                store.recheck(student, chat)
+            assert store.finish(chat) == 'unknown'
+            with pytest.raises(AuthRejected, match='REVISION_CONFLICT'):
+                open_service('ai', 'qwen-flash', 4, 'gateway.example.com')
+            latest = open_service('ai', 'qwen-flash', 5, 'gateway.example.com')
+            assert (latest.api_url, latest.key) == (endpoint + '/different', replacement)
+            assert store.finish(latest, cost_microyuan=42) == 'settled'
+            with database.admin.begin() as db:
+                db.execute(sa.text("UPDATE alpha_cloud.credentials SET api_url=:url WHERE kind='ai'"),
+                           dict(url=endpoint))
+            # Even direct metadata tampering cannot transfer a v2 envelope.
+            with pytest.raises(AuthRejected, match='SERVICE_DISABLED'):
+                open_service('ai', 'qwen-flash', 5, 'gateway.example.com')

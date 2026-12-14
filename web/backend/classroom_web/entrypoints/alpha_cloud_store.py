@@ -1,4 +1,4 @@
-"""PR-12c. Synchronous admission boundary for the two Beijing providers.
+"""PR-12c. Synchronous admission boundary for the two cloud protocols.
 
 Only a *committed* begin may be used for one upstream request. For live PCM
 advance must commit before each write. Neither protocol accepts a retry.
@@ -7,6 +7,7 @@ from base64 import b64decode, b64encode
 import json
 import re
 from secrets import token_bytes
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
@@ -17,12 +18,10 @@ import sqlalchemy as sa
 
 from ..domain.auth import AuthRejected
 from ..infrastructure.auth_crypto import digest, random_token, scalar_password
+from .alpha_endpoint import DEFAULT_MODELS, DEFAULT_URLS, valid_key, valid_model, valid_url
 from .runtime_config import ConfigurationError
 
 
-_MODELS = {'ai': ('qwen-plus', 'qwen-flash'),
-           'asr': ('fun-asr-realtime', 'fun-asr-realtime-2026-02-28')}
-_TOKEN = re.compile(r'sk-(?!sp-)[a-zA-Z0-9._-]{13,509}')
 _ERRORS = {'FORBIDDEN': 403, 'REAUTH_REQUIRED': 403, 'VALIDATION_FAILED': 422,
            'REVISION_CONFLICT': 409, 'IDEMPOTENCY_MISMATCH': 409, 'TASK_CONFLICT': 409,
            'QUOTA_EXCEEDED': 429, 'BUDGET_EXCEEDED': 429, 'SERVICE_DISABLED': 503}
@@ -79,21 +78,25 @@ def _uuid(value):
 
 
 def _validate(kind, model, revision):
-    if (type(kind) is not str or model not in _MODELS.get(kind, ())
+    if (type(kind) is not str or kind not in DEFAULT_URLS or not valid_model(model)
             or type(revision) is not int or not 0 <= revision < 9007199254740991):
         raise AuthRejected('VALIDATION_FAILED', 422)
 
 
-def _aad(kind, model, revision):
-    return f'classroom/alpha-cloud/v1/cn-beijing/{kind}/{model}/{revision}'.encode('ascii')
+def _aad(kind, model, revision, api_url=None):
+    if api_url is None:
+        return f'classroom/alpha-cloud/v1/cn-beijing/{kind}/{model}/{revision}'.encode('ascii')
+    return json.dumps(['classroom/alpha-cloud/v2', kind, model, revision, api_url],
+                      separators=(',', ':')).encode('ascii')
 
 
 class _Permit:
     # Deliberately no dataclass, mapping, pickle or repr of the credential.
-    __slots__ = ('id', 'kind', 'model', 'revision', 'key', '_capability', '_gate')
+    __slots__ = ('id', 'kind', 'model', 'revision', 'api_url', 'key', '_capability', '_gate')
 
-    def __init__(self, op, kind, model, revision, key, capability, gate):
+    def __init__(self, op, kind, model, revision, api_url, key, capability, gate):
         self.id, self.kind, self.model, self.revision = op, kind, model, revision
+        self.api_url = api_url
         self.key, self._capability = key, capability
         self._gate = gate
 
@@ -136,20 +139,33 @@ class CloudStore:
         return cloud_call(self._gateway, action, **params)
 
     @staticmethod
-    def _public(result):
-        return {k: {name: result[k][name] for name in ('configured', 'model', 'revision')} for k in _MODELS}
+    def _public(result, *, admin):
+        output = {}
+        for kind in DEFAULT_URLS:
+            item = result[kind]
+            url = item['api_url']
+            if not valid_url(kind, url) or not valid_model(item['model']):
+                raise AuthRejected('SERVICE_DISABLED', 503)
+            output[kind] = dict(configured=item['configured'], model=item['model'], revision=item['revision'],
+                                host=urlsplit(url).hostname, api_url=url if admin else None)
+        return output
 
     def status(self, ctx):
-        self._auth.require_csrf(ctx, 'session')
-        return self._public(self._call('status', token_hash=digest('session', ctx.session)))
+        session = self._auth.require_csrf(ctx, 'session')
+        return self._public(self._call('status', token_hash=digest('session', ctx.session)),
+                            admin=session['role'] == 'admin' and session['mfa_level'] == 'totp')
 
-    def configure(self, ctx, *, kind, model, key, password, mfa_code, revision, operation_id):
+    def configure(self, ctx, *, kind, model, api_url, key, password, mfa_code, revision, operation_id,
+                  price_confirmed):
         auth = self._auth
         session = auth.require_csrf(ctx, 'session')
         if session['role'] != 'admin' or session['mfa_level'] != 'totp':
             raise AuthRejected('FORBIDDEN', 403)
         _validate(kind, model, revision)
-        if (key is not None and (type(key) is not str or not _TOKEN.fullmatch(key))
+        if (not valid_url(kind, api_url) or type(price_confirmed) is not bool
+                or key is not None and (not valid_key(key, api_url) or key in model or key in api_url
+                                        or not price_confirmed and (api_url != DEFAULT_URLS[kind]
+                                                                    or model not in DEFAULT_MODELS[kind]))
                 or type(mfa_code) is not str or not re.fullmatch('[0-9]{6}', mfa_code)):
             raise AuthRejected('VALIDATION_FAILED', 422)
         scalar_password(password, 1)
@@ -161,27 +177,39 @@ class CloudStore:
         sealed = None
         if key is not None:
             nonce = token_bytes(12)
-            body = self._cipher.encrypt(nonce, key.encode('ascii'), _aad(kind, model, revision + 1))
+            body = self._cipher.encrypt(nonce, key.encode('ascii'), _aad(kind, model, revision + 1, api_url))
             sealed = b64encode(nonce + body).decode('ascii')
-        params = dict(token_hash=token, op=op, kind=kind, model=model, revision=revision, sealed=sealed)
+        params = dict(token_hash=token, op=op, kind=kind, model=model, revision=revision, sealed=sealed,
+                      api_url=api_url, price_confirmed=price_confirmed)
         binding = auth.crypto.commitment('operation', dict(purpose='alphaCloudConfigure', **params))
         with auth.failure_budget(('mfa_fail', row['owner_id'])):
             proof, _ = auth._attest(row, 'reauth', binding=binding, code=mfa_code)
-        return self._public(self._call('configure', **params, proof_hash=proof, commitment=binding))
+        return self._public(self._call('configure', **params, proof_hash=proof, commitment=binding), admin=True)
 
-    def begin(self, ctx, *, kind, classroom_id, operation_id, revision, model):
+    def begin(self, ctx, *, kind, classroom_id, operation_id, revision, model, host):
         self._auth.require_csrf(ctx, 'session')
         _validate(kind, model, revision)
+        if type(host) is not str or not 1 <= len(host) <= 253 or not re.fullmatch('[a-z0-9.-]+', host):
+            raise AuthRejected('VALIDATION_FAILED', 422)
         op, cap = _uuid(operation_id), random_token()
         result = self._call('begin', token_hash=digest('session', ctx.session), kind=kind,
-                            classroom=_uuid(classroom_id), op=op, revision=revision, model=model,
+                            classroom=_uuid(classroom_id), op=op, revision=revision, model=model, host=host,
                             capability=digest('alpha-cloud', cap))
         try:
             sealed = b64decode(result['sealed'], validate=True)
-            raw = self._cipher.decrypt(sealed[:12], sealed[12:], _aad(kind, model, revision))
+            url, version = result['api_url'], result['envelope_version']
+            if not valid_url(kind, url) or urlsplit(url).hostname != host:
+                raise ValueError()
+            if version == 1 and url == DEFAULT_URLS[kind] and model in DEFAULT_MODELS[kind]:
+                aad = _aad(kind, model, revision)
+            elif version == 2:
+                aad = _aad(kind, model, revision, url)
+            else:
+                raise ValueError()
+            raw = self._cipher.decrypt(sealed[:12], sealed[12:], aad)
             key = raw.decode('ascii')
-            if _TOKEN.fullmatch(key):
-                return _Permit(op, kind, model, revision, key, cap, result['gate'])
+            if valid_key(key, url) and key not in model and key not in url:
+                return _Permit(op, kind, model, revision, url, key, cap, result['gate'])
         except (ValueError, TypeError, KeyError, InvalidTag):
             pass
         self._call('finish', op=op, capability=digest('alpha-cloud', cap))
