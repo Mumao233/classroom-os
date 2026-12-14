@@ -95,7 +95,7 @@ export function NoteTitle({ doc }: { doc: Doc }) {
   });
   const title = editor.draft?.value ?? doc.title;
   return editor.visible ? <div className={styles.noteEdit}>
-    <label className={pages.field}>笔记标题<input value={title} maxLength={200} disabled={editor.locked}
+    <label className={pages.field}>笔记标题<input aria-label="笔记标题" value={title} maxLength={200} disabled={editor.locked}
       onChange={event => editor.edit(event.target.value)} /></label>
     {editor.actions('保存标题', !!title.trim())}
   </div> : <div className={pages.row}>
@@ -170,7 +170,7 @@ export function ClassroomMark({ mark }: { mark: Mark }) {
     </div>
     {mark.note && <div className={pages.wrap}>{mark.note}</div>}
     {editor.visible && <>
-      <label className={pages.field}>标记备注<textarea maxLength={2000} value={value.note ?? mark.note} disabled={editor.locked}
+      <label className={pages.field}>标记备注<textarea aria-label="标记备注" maxLength={2000} value={value.note ?? mark.note} disabled={editor.locked}
         onChange={event => editor.edit({ ...value, note: event.target.value })} /></label>
       <label className={pages.row}><input type="checkbox" checked={value.understood ?? mark.understood} disabled={editor.locked}
         onChange={event => editor.edit({ ...value, understood: event.target.checked })} />已理解此标记</label>

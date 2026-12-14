@@ -73,7 +73,7 @@ export function RecoveryPanel({ client, session, offline, online, recordingRevis
   const [message, setMessage] = useState('');
 
   const load = useCallback(async (): Promise<Listing> => {
-    const local = (await listLeftovers(owner, device)).filter(value =>
+    const local = (await listLeftovers(owner, device, undefined, localDraftsOnly)).filter(value =>
       value.deviceId !== device && (!localDraftsOnly || value.scope === 'drafts'));
     if (localDraftsOnly && !local.length) return { entries: [], orphans: [], disabled: false };
     let keys: RecoverableKey[] = [], disabled = false;
@@ -86,7 +86,7 @@ export function RecoveryPanel({ client, session, offline, online, recordingRevis
       .map(key => ({ key, local: local.find(value => value.keyId === key.key_id && value.deviceId === key.source_device_id && value.scope === key.scope) ?? null }))
       .filter(({ key, local }) => local || (!localDraftsOnly && (key.scope !== 'recording_recovery' || key.reported_pending !== 0)));
     return { disabled, entries,
-      orphans: local.filter(value => value.scope === 'drafts' && !entries.some(entry => entry.local === value)) };
+      orphans: local.filter(value => value.items > 0 && value.scope === 'drafts' && !entries.some(entry => entry.local === value)) };
   }, [client, owner, device, localDraftsOnly]);
   useEffect(() => {
     if (!online) return;
@@ -189,6 +189,7 @@ export function RecoveryPanel({ client, session, offline, online, recordingRevis
           <div>
             <strong>{key.source_device_name}</strong> · {label}{local && ` · 本浏览器 ${local.items} 条`}
             <p>登录于 {date(key.superseded_at)} 结束。{date(key.destroy_at)} 之后无法再恢复。</p>
+            {local?.items === 0 && <p>本浏览器已没有待提交的草稿。核对保存结果后，请打开并选择“完成”。</p>}
             {key.requires_new_login && <p>需要先退出并重新登录一次，才能取回。</p>}
             {!local && <p>内容不在这个浏览器里。请在当时使用的浏览器登录后处理；如果不再需要，可以在这里放弃。</p>}
             {local && key.scope === 'recording_recovery' && <p>请在“待上传录音”中单独验证，补传或导出片段。</p>}

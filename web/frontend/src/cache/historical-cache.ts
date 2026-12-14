@@ -24,7 +24,7 @@ const leftoverDevice = (namespace: string, ownerId: string): string | null => {
  * Drafts and recordings that earlier devices of `ownerId` left here. Each complete sign-in is a new device, so its
  * predecessor's partition stays on disk, encrypted. Other accounts' partitions are neither counted nor mentioned.
  */
-export async function listLeftovers(ownerId: string, currentDeviceId: string, databaseName = DATABASE_NAME): Promise<Leftover[]> {
+export async function listLeftovers(ownerId: string, currentDeviceId: string, databaseName = DATABASE_NAME, includeCompleted = false): Promise<Leftover[]> {
   const records = await cacheTransaction<CacheMetadata[]>(databaseName, 'readonly', (tx, done) => {
     const request = accountMetadata(tx, ownerId);
     request.onsuccess = () => done(request.result as CacheMetadata[]);
@@ -44,6 +44,21 @@ export async function listLeftovers(ownerId: string, currentDeviceId: string, da
     entry.lastUsedAt = Math.max(entry.lastUsedAt, accessedAt);
     found.set(id, entry);
   }
+  // Acknowledged ciphertext may be gone before the user explicitly resolves
+  // the key. Keep only a same-browser completion marker, never plaintext.
+  if (includeCompleted) {
+    const ids = await cacheTransaction<IDBValidKey[]>(databaseName, 'readonly', (tx, done) => {
+      const request = tx.objectStore('namespaces').getAllKeys(IDBKeyRange.bound(
+        ['draft-finish-v1', ownerId], ['draft-finish-v1', ownerId, []]));
+      request.onsuccess = () => done(request.result);
+    });
+    for (const id of ids) {
+      if (!Array.isArray(id) || id.length !== 4 || id[1] !== ownerId || id[2] === currentDeviceId
+        || typeof id[2] !== 'string' || typeof id[3] !== 'string') continue;
+      const slot = JSON.stringify([id[2], id[3], 'drafts']);
+      if (!found.has(slot)) found.set(slot, { deviceId: id[2], keyId: id[3], scope: 'drafts', items: 0, lastUsedAt: 0 });
+    }
+  }
   return [...found.values()].sort((a, b) => b.lastUsedAt - a.lastUsedAt);
 }
 
@@ -52,6 +67,7 @@ export async function removeLeftover(ownerId: string, currentDeviceId: string, l
   if (leftover.deviceId === currentDeviceId) throw new CacheError('INVALID_INPUT');
   const namespace = namespaceOf({ ownerId, deviceId: leftover.deviceId, sessionId: '' });
   await cacheTransaction<void>(databaseName, 'readwrite', (tx, done) => {
+    if (leftover.scope === 'drafts') tx.objectStore('namespaces').delete(['draft-finish-v1', ownerId, leftover.deviceId, leftover.keyId]);
     const request = tx.objectStore('metadata').index('namespace').getAll(namespace);
     request.onsuccess = () => {
       for (const record of request.result as CacheMetadata[]) {
@@ -72,9 +88,11 @@ export class HistoricalCache extends TrustedCache {
   private readonly unsubscribe: () => void;
   private session: S['SessionContext'] | null = null;
   private recovered = false;
+  private readonly recoveryDatabase: string;
 
   constructor(private readonly auth: AuthClient, private readonly source: RecoverableKey, options: CacheOptions = {}) {
     super({ ...options, recordingEnabled: source.scope === 'recording_recovery' && options.recordingEnabled === true });
+    this.recoveryDatabase = options.databaseName ?? DATABASE_NAME;
     this.unsubscribe = auth.subscribeSession(session => {
       const same = session && this.session && session.session_id === this.session.session_id
         && session.user.id === this.session.user.id && session.device_id === this.session.device_id;
@@ -104,6 +122,14 @@ export class HistoricalCache extends TrustedCache {
       grant.expires_at = onLocalClock(grant.expires_at, this.auth.serverClockOffset?.() ?? null);
       return grant;
     }, this.source.capture_epoch_id);
+    const session = this.session;
+    if (session && scope === 'drafts' && this.source.scope === 'drafts') {
+      const id = ['draft-finish-v1', session.user.id, this.source.source_device_id, this.source.key_id];
+      await cacheTransaction<void>(this.recoveryDatabase, 'readwrite', (tx, done) => {
+        tx.objectStore('namespaces').put({ id, generation: 0 });
+        done();
+      });
+    }
   }
 
   /** Proves the recovery to the server without opening anything here, for a key whose content is not in this browser. */

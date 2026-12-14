@@ -240,10 +240,14 @@ def policy(db, upgrade):
             # deployment may be made recoverable at initial cutover.
             require(db.execute("""SELECT NOT EXISTS (
                 SELECT FROM public.cache_keys k WHERE k.destroyed_at IS NULL AND (
-                    k.purpose NOT IN ('draft','learning') OR k.destroy_at<=clock_timestamp()
+                    k.purpose NOT IN ('draft','learning')
                     OR NOT EXISTS (SELECT FROM public.auth_sessions s
                          WHERE (s.owner_id,s.device_id)=(k.owner_id,k.device_id)))
             )""").fetchone() == (True,))
+            # A rollback can outlast a deadline with the timer inactive.
+            # Retire only envelopes already due, preserving their audit rows.
+            db.execute("""UPDATE public.cache_keys SET wrapped_dek=NULL,destroyed_at=clock_timestamp()
+                WHERE destroyed_at IS NULL AND destroy_at<=statement_timestamp()""")
             db.execute("SET LOCAL classroom.offline = 'history'")
         else:
             db.execute("SET LOCAL classroom.offline = 'history-rollback'")

@@ -116,6 +116,9 @@ export async function exercise({ browser, origin, accounts, output }) {
         const path = url.pathname.slice(api.length).replace(/[\da-f-]{36}/g, ':id');
         const status = response.status();
         report.calls.push([response.request().method(), path, status]);
+        // A draft that was created offline has no operation receipt yet.
+        if (status === 404 && path === '/operations/:id' && report.stage === 'draft-recovery-submit'
+          && response.request().method() === 'GET') return;
         if (!response.ok() && !(status === 401 && path === '/auth/session')
           && !(status === 404 && path === '/review-documents/:id' && report.stage.endsWith('-isolation'))) {
           report.errors.push('API response ' + status + ' on ' + path);
@@ -407,13 +410,19 @@ export async function exercise({ browser, origin, accounts, output }) {
     const [push] = await Promise.all([posted('/sync/operations'), historyPanel.getByRole('button', { name: '提交全部' }).click()]);
     check(push.ok() && push.request().postDataJSON().operations.length === 1);
     await visible(historyPanel.getByText(/1 条已提交/));
+    await go('/account/security');
+    await visible(historyPanel.getByText(/已没有待提交的草稿/));
+    await historyPanel.getByLabel('取回内容用的当前密码').fill(password);
+    await historyPanel.getByLabel('我确认处理自己之前登录留下的内容').check();
+    await openDraft.click();
+    await visible(historyPanel.getByRole('button', { name: '完成', exact: true }));
     const [resolution] = await Promise.all([posted('/me/cache-recovery/' + grant.key_id + '/resolve'),
       historyPanel.getByRole('button', { name: '完成', exact: true }).click()]);
     check(resolution.ok() && (await resolution.json()).outcome === 'synced');
     await visible(page.getByText('已处理完毕，本浏览器里的旧内容已清除。', { exact: true }));
     await go(note);
     await visible(page.getByText(edited, { exact: true }).first());
-    check(writes('/sync/operations') === synced + 1 && writes('/me/cache-recover') === 1);
+    check(writes('/sync/operations') === synced + 1 && writes('/me/cache-recover') === 2);
     check(!await page.getByText(/上次登录在这个浏览器里留下/).count());
     done();
     step('note-version-mark');
