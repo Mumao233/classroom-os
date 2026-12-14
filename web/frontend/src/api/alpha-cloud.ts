@@ -1,38 +1,62 @@
 import { ApiClientError } from './client';
 
-export type CloudModel = { configured: boolean; model: string; revision: number };
+export type CloudModel = { configured: boolean; model: string; revision: number; host: string; api_url: string | null };
 export type CaptionBatch = { partial: string; finals: string[] };
 export type CloudOffer = { classId: string; config: CloudModel; confirmed: true };
-export const cloudModels = {
-  asr: ['fun-asr-realtime', 'fun-asr-realtime-2026-02-28'],
-  ai: ['qwen-plus', 'qwen-flash'],
+export const cloudDefaults = {
+  asr: { url: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference', models: ['fun-asr-realtime', 'fun-asr-realtime-2026-02-28'] },
+  ai: { url: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', models: ['qwen-plus', 'qwen-flash'] },
 };
-export type CloudKind = keyof typeof cloudModels;
+export type CloudKind = keyof typeof cloudDefaults;
 export type CloudStatus = Record<CloudKind, CloudModel>;
 export type CloudChange = {
-  kind: CloudKind; model: string; revision: number;
+  kind: CloudKind; model: string; revision: number; api_url: string; price_confirmed: boolean;
   key: string | null; password: string; mfa_code: string;
 };
-export const validCloudKey = (value: string) => /^sk-(?!sp-)[a-zA-Z0-9._-]{13,509}$/.test(value);
+const privateSuffixes = new Set(['localhost', 'local', 'internal', 'localdomain', 'lan', 'home', 'corp', 'invalid', 'test', 'onion', 'arpa']);
+function validHost(host: string) {
+  if (typeof host !== 'string' || host.length > 253) return false;
+  const labels = host.split('.');
+  const suffix = labels[labels.length - 1];
+  return labels.length > 1 && /^[a-z]{2,63}$/.test(suffix) && !privateSuffixes.has(suffix)
+    && labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+}
+// Parse the literal spelling. URL() would silently normalise dot segments and explicit ports.
+export function cloudHost(kind: CloudKind, url: string): string | null {
+  if (typeof url !== 'string' || url.length > 512) return null;
+  const match = /^(wss|https):\/\/([a-z0-9.-]+)\/([A-Za-z0-9._~:/-]+)$/.exec(url);
+  if (!match || match[1] !== (kind === 'asr' ? 'wss' : 'https') || !validHost(match[2])
+    || match[3].split('/').some(part => !part || part === '.' || part === '..')) return null;
+  return match[2];
+}
+export const validCloudModel = (value: string) => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(value);
+export const customPrice = (kind: CloudKind, url: string, model: string) =>
+  url !== cloudDefaults[kind].url || !cloudDefaults[kind].models.includes(model);
+export function validCloudKey(value: string, host: string) {
+  if (typeof value !== 'string' || value.length < 16 || value.length > 512) return false;
+  return host === 'dashscope.aliyuncs.com' ? /^sk-(?!sp-)[a-zA-Z0-9._-]{13,509}$/.test(value)
+    : /^[A-Za-z0-9._~+/-]+={0,2}$/.test(value);
+}
 type PCM = Uint8Array<ArrayBuffer>;
 const prefix = '/api/web/v1/alpha-cloud';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const invalid = (): never => { throw new ApiClientError('invalid_response'); };
 
 function validSelection(kind: CloudKind, model: string, revision: number) {
-  return (kind === 'asr' || kind === 'ai') && cloudModels[kind].includes(model)
+  return (kind === 'asr' || kind === 'ai') && validCloudModel(model)
     && Number.isSafeInteger(revision) && revision >= 0 && revision < Number.MAX_SAFE_INTEGER;
 }
 function model(kind: CloudKind, value: CloudModel): CloudModel {
-  if (typeof value?.configured !== 'boolean' || !validSelection(kind, value.model, value.revision)) invalid();
-  return { configured: value.configured, model: value.model, revision: value.revision };
+  if (typeof value?.configured !== 'boolean' || !validSelection(kind, value.model, value.revision)
+    || !validHost(value.host) || (value.api_url !== null && cloudHost(kind, value.api_url) !== value.host)) invalid();
+  return { configured: value.configured, model: value.model, revision: value.revision, host: value.host, api_url: value.api_url };
 }
 function status(value: CloudStatus): CloudStatus {
   return { asr: model('asr', value?.asr), ai: model('ai', value?.ai) };
 }
 function offer(kind: CloudKind, { classId, config, confirmed }: CloudOffer) {
   if (confirmed !== true || !uuid.test(classId) || !model(kind, config).configured) invalid();
-  return { class_session_id: classId, confirmed: true, model: config.model, revision: config.revision, consent: 'alpha-cloud-v1' };
+  return { class_session_id: classId, confirmed: true, host: config.host, model: config.model, revision: config.revision, consent: 'alpha-cloud-v2' };
 }
 function batch(value: CaptionBatch): CaptionBatch {
   if (typeof value?.partial !== 'string' || !Array.isArray(value.finals)
@@ -87,15 +111,19 @@ export function createAlphaCloudClient(token: () => string | null, transport: ty
     async status(signal: AbortSignal) {
       return status(await request<CloudStatus>('/status', undefined, 10_000, signal));
     },
-    async configure({ kind, model, revision, key, password, mfa_code }: CloudChange, signal: AbortSignal) {
-      if (!validSelection(kind, model, revision) || (key !== null && (typeof key !== 'string' || !validCloudKey(key)))
+    async configure({ kind, model, revision, api_url, price_confirmed, key, password, mfa_code }: CloudChange, signal: AbortSignal) {
+      const host = cloudHost(kind, api_url);
+      if (!host || !validSelection(kind, model, revision)
+        || price_confirmed !== (key !== null && customPrice(kind, api_url, model))
+        || (key !== null && (!validCloudKey(key, host) || api_url.includes(key) || model.includes(key)))
         || typeof password !== 'string' || !password || [...password].length > 1024
         || typeof mfa_code !== 'string' || !/^[0-9]{6}$/.test(mfa_code)) invalid();
       const updated = status(await request<CloudStatus>('/configuration', {
-        kind, model, revision, key, password, mfa_code,
+        kind, model, revision, api_url, price_confirmed, key, password, mfa_code,
       }, 15_000, signal));
       const saved = updated[kind];
-      if (saved.revision !== revision + 1 || saved.model !== model || saved.configured !== (key !== null)) invalid();
+      if (saved.revision !== revision + 1 || saved.model !== model || saved.api_url !== api_url
+        || saved.configured !== (key !== null)) invalid();
       return updated;
     },
     async open(input: CloudOffer, signal: AbortSignal) {

@@ -14,10 +14,10 @@ const FAILED = '未能开启麦克风，请检查浏览器授权和输入设备�
 type Phase = 'idle' | 'permission' | 'recording' | 'finishing' | 'paused' | 'stopped';
 type View = {
   classId: string | null; phase: Phase; bytes: number; url: string | null; message: string;
-  captions: string[]; partial: string; cloud: CaptionStatus | null; cloudError: string;
+  captions: string[]; partial: string; cloud: CaptionStatus | null; cloudError: string; cloudTarget: string;
 };
 const empty = (): View => ({ classId: null, phase: 'idle', bytes: 0, url: null, message: '',
-  captions: [], partial: '', cloud: null, cloudError: '' });
+  captions: [], partial: '', cloud: null, cloudError: '', cloudTarget: '' });
 type Input = {
   controller: AbortController;
   handle?: Awaited<ReturnType<CaptureSource>>;
@@ -100,7 +100,8 @@ export function createLocalRecorder() {
     const current: Input = { controller: new AbortController(), lastFrame: performance.now(), full: false };
     input = current;
     if (view.url) URL.revokeObjectURL(view.url);
-    publish({ classId, phase: 'permission', url: null, message: '', cloud: null, cloudError: '', partial: '' });
+    publish({ classId, phase: 'permission', url: null, message: '', cloud: null, cloudError: '', partial: '',
+      cloudTarget: cloud ? cloud.offer.config.host + ' · ' + cloud.offer.config.model : '' });
     if (cloud) {
       const active = createCaptionStream(cloud, () => owns() && document.visibilityState === 'visible', update => {
         if (stream !== active) return;

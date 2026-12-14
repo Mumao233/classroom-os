@@ -15,13 +15,15 @@ from starlette.responses import JSONResponse
 from ..domain.auth import AuthRejected
 from ..infrastructure.auth_crypto import digest
 from .alpha_cloud_store import CloudStore, _uuid
+from .alpha_endpoint import DEFAULT_MODELS, DEFAULT_URLS
 from .alpha_provider import ProviderClient, ProviderError, check_text
 from .http import PREFIX, failure, request_context, strict_json
 
 
 BASE = PREFIX + '/alpha-cloud/'
-_OFFER = {'class_session_id', 'confirmed', 'consent', 'model', 'revision'}
-_FIELDS = {'configuration': {'kind', 'model', 'key', 'revision', 'password', 'mfa_code'},
+_OFFER = {'class_session_id', 'confirmed', 'consent', 'model', 'host', 'revision'}
+_FIELDS = {'configuration': {'kind', 'model', 'api_url', 'key', 'revision', 'password', 'mfa_code',
+                             'price_confirmed'},
            'ask': _OFFER | {'context', 'question'}, 'open': _OFFER, 'finish': set(), 'abort': set()}
 
 
@@ -50,7 +52,7 @@ async def _body(request, action):
     if type(data) is not dict or data.keys() != _FIELDS[action]:
         _invalid()
     if action in ('ask', 'open'):
-        if data['confirmed'] is not True or data['consent'] != 'alpha-cloud-v1':
+        if data['confirmed'] is not True or data['consent'] != 'alpha-cloud-v2':
             _invalid()
         if action == 'ask':
             try:
@@ -61,14 +63,16 @@ async def _body(request, action):
     return data
 
 
-def _charge(model, result):
+def _charge(model, result, api_url):
     # Beijing non-thinking tiers, in hundredths of a microyuan per token.
     # Round up once. No free-credit assumptions, no refund for a missing meter.
     count = result['input_tokens']
     tier = 0 if count <= 128000 else 1 if count <= 256000 else 2
     rates = {'qwen-plus': ((80, 200), (240, 2000), (480, 4800)),
              'qwen-flash': ((15, 150), (60, 600), (120, 1200))}
-    prompt, generated = rates[model][tier]
+    # A custom route cannot claim the Beijing discount by using a familiar name.
+    prompt, generated = (rates[model][tier] if api_url == DEFAULT_URLS['ai'] and model in DEFAULT_MODELS['ai']
+                         else (480, 4800))
     return (count * prompt + result['output_tokens'] * generated + 99) // 100
 
 
@@ -119,7 +123,7 @@ class _Live:
         stream = _Stream(permit, digest('session', ctx.session))
         self.current = stream
         try:
-            await self.provider.start(stream.id, permit.model, permit.key)
+            await self.provider.start(stream.id, permit.model, permit.key, api_url=permit.api_url)
             permit.key = None
             self.arm(stream)
             return {'stream_id': stream.id}
@@ -196,13 +200,14 @@ def mount_cloud(app, config, auth, gateway, admission):
         try:
             permit = await run_in_threadpool(store.begin, ctx, kind=kind, operation_id=operation,
                                             classroom_id=data['class_session_id'], model=data['model'],
-                                            revision=data['revision'])
+                                            revision=data['revision'], host=data['host'])
             if kind == 'asr':
                 return await live.open(ctx, permit)
             cost = None
             try:
-                reply = await provider.ask(permit.model, permit.key, data['question'], data['context'])
-                cost = _charge(permit.model, reply)
+                reply = await provider.ask(permit.model, permit.key, data['question'], data['context'],
+                                           api_url=permit.api_url)
+                cost = _charge(permit.model, reply, permit.api_url)
                 await run_in_threadpool(store.recheck, ctx, permit)
                 return {'answer': reply['answer']}
             finally:

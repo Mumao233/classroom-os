@@ -1,6 +1,8 @@
 -- Install after manage.sql under the site's maintenance lock. Rollback:
 -- SET LOCAL classroom.alpha_cloud = 'rollback'; then run this same script.
 -- Keep ciphertext, one-use operation ids and ALL committed exposure on rollback.
+-- To run the #69 HTTP worker again, use 'legacy' instead. It may use only
+-- original Beijing envelopes. Re-apply 'upgrade' for the configurable worker.
 DO $install$
 DECLARE
   direction text := coalesce(nullif(current_setting('classroom.alpha_cloud',true),''),'upgrade');
@@ -8,8 +10,9 @@ DECLARE
   runtime oid := 'classroom_web_runtime'::regrole;
   gateway oid := 'classroom_text_gateway'::regrole;
   ns oid := to_regnamespace('alpha_cloud');
+  migrating boolean;
 BEGIN
-  IF current_database()<>'classroom_text' OR direction NOT IN ('upgrade','rollback')
+  IF current_database()<>'classroom_text' OR direction NOT IN ('upgrade','rollback','legacy')
      OR public.classroom_web_schema_revision() IS DISTINCT FROM '0029_admin_seat'
      OR (SELECT count(*) FROM pg_roles WHERE oid IN (writer,runtime) AND NOT rolcanlogin
          AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))<>2
@@ -87,6 +90,42 @@ BEGIN
     REVOKE ALL ON ALL TABLES IN SCHEMA alpha_cloud FROM PUBLIC;
   END IF;
 
+  -- Serialize the migration with credential changes and admissions. An active
+  -- stream must first drain. Never reset pending exposure to make a switch fit.
+  LOCK TABLE alpha_cloud.credentials, alpha_cloud.requests IN ACCESS EXCLUSIVE MODE;
+  migrating := NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='alpha_cloud.credentials'::regclass
+      AND attname='envelope_version' AND NOT attisdropped);
+  IF EXISTS (SELECT FROM alpha_cloud.requests WHERE state='active'
+             AND last_seen>clock_timestamp()-interval '90 seconds') THEN
+    RAISE EXCEPTION 'cloud requests must drain before provider upgrade';
+  END IF;
+  IF migrating THEN
+    -- The original unnamed cross-column check was created by #69. Preserve
+    -- every nonce, ciphertext and revision while binding v1 to its sole origin.
+    ALTER TABLE alpha_cloud.credentials
+      DROP CONSTRAINT credentials_check,
+      ADD COLUMN api_url text,
+      ADD COLUMN envelope_version smallint NOT NULL DEFAULT 1,
+      ADD COLUMN legacy_mode boolean NOT NULL DEFAULT false;
+    UPDATE alpha_cloud.credentials SET api_url=CASE kind
+      WHEN 'ai' THEN 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
+      WHEN 'asr' THEN 'wss://dashscope.aliyuncs.com/api-ws/v1/inference' END;
+    ALTER TABLE alpha_cloud.credentials
+      ALTER COLUMN api_url SET NOT NULL,
+      ADD CONSTRAINT cloud_endpoint CHECK (
+        kind IN ('asr','ai') AND length(api_url)<=512
+        AND model COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$'
+        AND split_part(api_url,'/',1)=CASE kind WHEN 'ai' THEN 'https:' ELSE 'wss:' END
+        AND envelope_version IN (1,2)),
+      ADD CONSTRAINT cloud_v1_origin CHECK (envelope_version<>1 OR
+        (kind='ai' AND model IN ('qwen-plus','qwen-flash')
+         AND api_url='https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions') OR
+        (kind='asr' AND model IN ('fun-asr-realtime','fun-asr-realtime-2026-02-28')
+         AND api_url='wss://dashscope.aliyuncs.com/api-ws/v1/inference'));
+  END IF;
+  UPDATE alpha_cloud.credentials SET legacy_mode=(direction='legacy')
+    WHERE legacy_mode IS DISTINCT FROM (direction='legacy');
+
   -- Resolve the authenticated owner's live classroom and individual limits as
   -- the existing RLS role. No billing or classroom grant is added to the writer.
   EXECUTE $ddl$
@@ -150,6 +189,9 @@ BEGIN
       personal numeric;
       daily numeric;
       final_state text := 'unknown';
+      destination text := p->>'api_url';
+      hostname text;
+      preset boolean;
     BEGIN
       IF action IS NULL OR action NOT IN ('status','configure','begin','advance','recheck','finish','quota','usage')
          OR (action NOT IN ('status','quota','usage') AND op IS NULL) THEN
@@ -252,9 +294,37 @@ BEGIN
         END IF;
         UPDATE public.auth_challenges SET consumed_at=clock_timestamp() WHERE id=proof.id;
         SELECT * INTO cred FROM alpha_cloud.credentials WHERE kind=service FOR UPDATE;
-        IF NOT FOUND OR p->>'model' IS NULL OR NOT p ? 'sealed'
-           OR (service='ai' AND p->>'model' NOT IN ('qwen-plus','qwen-flash'))
-           OR (service='asr' AND p->>'model' NOT IN ('fun-asr-realtime','fun-asr-realtime-2026-02-28')) THEN
+        IF NOT FOUND OR jsonb_typeof(p->'model') IS DISTINCT FROM 'string'
+           OR (p->>'model') COLLATE "C" !~ '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$'
+           OR NOT p ? 'sealed' OR jsonb_typeof(p->'sealed') NOT IN ('string','null') THEN
+          RETURN jsonb_build_object('error','VALIDATION_FAILED');
+        END IF;
+        IF cred.legacy_mode THEN
+          -- A downgrade cannot attach the v2 key to the old hardcoded host
+          -- or discard it by overwriting a configuration #69 cannot see.
+          IF cred.envelope_version<>1 OR p ? 'api_url' OR p ? 'price_confirmed' THEN
+            RETURN jsonb_build_object('error','SERVICE_DISABLED');
+          END IF;
+          destination := cred.api_url;
+        ELSIF jsonb_typeof(p->'api_url') IS DISTINCT FROM 'string'
+            OR jsonb_typeof(p->'price_confirmed') IS DISTINCT FROM 'boolean' THEN
+          RETURN jsonb_build_object('error','VALIDATION_FAILED');
+        END IF;
+        hostname := split_part(destination,'/',3);
+        IF length(destination)>512 OR length(hostname)>253
+           OR split_part(destination,'/',1)<>(CASE service WHEN 'ai' THEN 'https:' ELSE 'wss:' END)
+           OR destination COLLATE "C" !~ '^(wss|https)://[a-z0-9.-]+/[A-Za-z0-9._~:-]+(/[A-Za-z0-9._~:-]+)*$'
+           OR destination ~ '/[.]{1,2}(/|$)'
+           OR hostname COLLATE "C" !~ '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]{2,63}$'
+           OR hostname ~ '[.](localhost|local|internal|localdomain|lan|home|corp|invalid|test|onion|arpa)$' THEN
+          RETURN jsonb_build_object('error','VALIDATION_FAILED');
+        END IF;
+        preset := (service='ai' AND destination='https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
+                   AND p->>'model' IN ('qwen-plus','qwen-flash'))
+               OR (service='asr' AND destination='wss://dashscope.aliyuncs.com/api-ws/v1/inference'
+                   AND p->>'model' IN ('fun-asr-realtime','fun-asr-realtime-2026-02-28'));
+        IF NOT preset AND (cred.legacy_mode OR (p->>'sealed' IS NOT NULL
+                            AND p->'price_confirmed' IS DISTINCT FROM 'true'::jsonb)) THEN
           RETURN jsonb_build_object('error','VALIDATION_FAILED');
         END IF;
         IF EXISTS (SELECT FROM alpha_cloud.changes WHERE operation_id=op) THEN
@@ -267,20 +337,28 @@ BEGIN
           VALUES(op,actor,service,p->>'model',cred.revision+1,p->>'sealed' IS NOT NULL)
           ON CONFLICT(operation_id) DO NOTHING;
         IF NOT FOUND THEN RETURN jsonb_build_object('error','IDEMPOTENCY_MISMATCH'); END IF;
-        UPDATE alpha_cloud.credentials SET revision=revision+1,model=p->>'model',sealed=p->>'sealed'
+        UPDATE alpha_cloud.credentials SET revision=revision+1,model=p->>'model',sealed=p->>'sealed',
+          api_url=destination,envelope_version=CASE WHEN cred.legacy_mode THEN 1 ELSE 2 END
           WHERE kind=service;
       END IF;
       IF action IN ('status','configure') THEN
-        SELECT jsonb_object_agg(kind,jsonb_build_object('model',model,'revision',revision,
-             'configured',sealed IS NOT NULL)) INTO answer FROM alpha_cloud.credentials;
+        SELECT jsonb_object_agg(kind,CASE WHEN legacy_mode AND envelope_version<>1 THEN
+               jsonb_build_object('model',CASE kind WHEN 'ai' THEN 'qwen-plus' ELSE 'fun-asr-realtime' END,
+                                  'revision',revision,'configured',false)
+             ELSE jsonb_build_object('model',model,'revision',revision,'configured',sealed IS NOT NULL,
+                                     'api_url',api_url) END) INTO answer FROM alpha_cloud.credentials;
         RETURN answer;
       END IF;
       IF token IS NULL OR token !~ '^[0-9a-f]{64}$' THEN
         RETURN jsonb_build_object('error','VALIDATION_FAILED');
       END IF;
       SELECT * INTO cred FROM alpha_cloud.credentials WHERE kind=service FOR SHARE;
-      IF NOT FOUND OR cred.sealed IS NULL THEN RETURN jsonb_build_object('error','SERVICE_DISABLED'); END IF;
-      IF cred.model IS DISTINCT FROM p->>'model' OR cred.revision IS DISTINCT FROM (p->>'revision')::bigint THEN
+      IF NOT FOUND OR cred.sealed IS NULL OR (cred.legacy_mode AND cred.envelope_version<>1) THEN
+        RETURN jsonb_build_object('error','SERVICE_DISABLED');
+      END IF;
+      IF cred.model IS DISTINCT FROM p->>'model' OR cred.revision IS DISTINCT FROM (p->>'revision')::bigint
+         OR (action='begin' AND NOT cred.legacy_mode
+             AND split_part(cred.api_url,'/',3) IS DISTINCT FROM p->>'host') THEN
         RETURN jsonb_build_object('error','REVISION_CONFLICT');
       END IF;
       IF action IN ('advance','recheck') THEN
@@ -341,7 +419,10 @@ BEGIN
         risk := amount*330;
       ELSE
         amount := 1;
-        risk := CASE cred.model WHEN 'qwen-plus' THEN 5082317 ELSE 1270580 END;
+        -- A familiar model name at another service is not a Beijing tariff.
+        risk := CASE WHEN cred.model='qwen-flash' AND
+          cred.api_url='https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
+          THEN 1270580 ELSE 5082317 END;
       END IF;
       SELECT coalesce(sum(risk_microyuan),0),
              coalesce(sum(risk_microyuan) FILTER (WHERE kind=service),0),
@@ -371,7 +452,8 @@ BEGIN
           cred.revision,token,month_at,day_at,now_at,now_at,'active',0,amount,risk)
         ON CONFLICT DO NOTHING;
       IF NOT FOUND THEN RETURN jsonb_build_object('error','TASK_CONFLICT'); END IF;
-      RETURN jsonb_build_object('sealed',cred.sealed,'gate',budget->>'gate');
+      RETURN jsonb_build_object('sealed',cred.sealed,'gate',budget->>'gate',
+                                'api_url',cred.api_url,'envelope_version',cred.envelope_version);
     END $access$
   $ddl$;
   ALTER FUNCTION alpha_cloud.access(jsonb) OWNER TO classroom_web_session_writer;

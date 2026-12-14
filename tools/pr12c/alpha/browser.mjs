@@ -582,7 +582,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     const readsBeforeDenial = cloudCalls().length;
     await go('/admin/api');
     await visible(page.getByTestId('admin-denied'));
-    check(!await page.locator('#cloud-secret').count() && !await button('配置实时转写密钥').count());
+    check(!await page.locator('#cloud-secret').count() && !await button('配置实时转写').count());
     check(cloudCalls().length === readsBeforeDenial);
     check(!report.calls.some(([, path]) => path.startsWith('/admin/')));
     done();
@@ -728,14 +728,23 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(questions.getByText('未配置', { exact: true }));
     await visible(transcription.getByText('wss://dashscope.aliyuncs.com/api-ws/v1/inference', { exact: true }));
     await visible(questions.getByText('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', { exact: true }));
-    await button('配置AI 问答密钥').click();
-    check((await field('模型').locator('option').allTextContents()).join() === 'qwen-plus,qwen-flash');
+    await button('配置 AI 问答').click();
+    check(await field('模型名称').inputValue() === 'qwen-plus');
+    await field('API URL').fill('https://chat.example.org/v1/chat/completions');
+    await field('模型名称').fill('org/assist-v2');
+    await field('新的 API Key').fill('mock-' + randomBytes(22).toString('hex'));
+    await field('API URL').fill('https://chat.example.org/v2/chat/completions');
+    check(await field('新的 API Key').inputValue() === '');
+    await button('恢复百炼默认值').click();
+    check(await field('模型名称').inputValue() === 'qwen-plus');
+    check(await field('API URL').inputValue() === 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions');
     await button('取消').click();
     check(writes('/alpha-cloud/configuration') === 0);
     done();
 
     step('admin-api-save');
-    const model = 'fun-asr-realtime-2026-02-28';
+    const model = 'org/custom-asr:2';
+    const customUrl = 'wss://voice.example.org/api-ws/v1/inference';
     const synthetic = 'sk-vm._-' + randomBytes(32).toString('hex');
     const operations = new Set();
     const submitCloud = async (disable, revision) => {
@@ -754,11 +763,13 @@ export async function exercise({ browser, origin, accounts, output }) {
       check(!!await request.headerValue('X-CSRF-Token'));
       const data = request.postDataJSON();
       check(data.kind === 'asr' && data.model === model && data.revision === revision
+        && data.api_url === customUrl && data.price_confirmed === !disable
         && data.key === (disable ? null : synthetic) && data.password === adminPassword && data.mfa_code === code);
       const saved = await receipt.json();
       check(Object.keys(saved).sort().join() === 'ai,asr');
-      for (const item of [saved.ai, saved.asr]) check(Object.keys(item).sort().join() === 'configured,model,revision');
+      for (const item of [saved.ai, saved.asr]) check(Object.keys(item).sort().join() === 'api_url,configured,host,model,revision');
       check(saved.asr.configured === !disable && saved.asr.revision === revision + 1 && saved.asr.model === model
+        && saved.asr.host === 'voice.example.org' && saved.asr.api_url === customUrl
         && !saved.ai.configured && saved.ai.revision === 0 && saved.ai.model === 'qwen-plus');
       await visible(transcription.getByText(disable ? '已禁用' : '已配置', { exact: true }));
       check(!await page.locator('#cloud-secret').count() && !((await page.content()).includes(synthetic)));
@@ -766,9 +777,10 @@ export async function exercise({ browser, origin, accounts, output }) {
       await visible(transcription.getByText('版本 ' + (revision + 1), { exact: true }));
       await visible(transcription.getByText(disable ? '已禁用' : '已配置', { exact: true }));
     };
-    await button('配置实时转写密钥').click();
-    check((await field('模型').locator('option').allTextContents()).join() === 'fun-asr-realtime,' + model);
-    await field('模型').selectOption(model);
+    await button('配置实时转写').click();
+    await field('API URL').fill(customUrl);
+    await field('模型名称').fill(model);
+    await page.locator('#cloud-price').check();
     const secret = field('新的 API Key');
     check(await secret.evaluate(input => input.type === 'password' && input.autocomplete === 'off'
       && input.form === null && input.value === ''));
@@ -779,7 +791,8 @@ export async function exercise({ browser, origin, accounts, output }) {
     await submitCloud(false, 0);
     done();
     step('admin-api-disable');
-    await button('替换实时转写密钥').click();
+    await button('修改实时转写').click();
+    check(await field('API URL').inputValue() === customUrl && await field('模型名称').inputValue() === model);
     check(await secret.inputValue() === '' && await field('管理员当前密码').inputValue() === '');
     await button('取消').click();
     await button('禁用实时转写').click();

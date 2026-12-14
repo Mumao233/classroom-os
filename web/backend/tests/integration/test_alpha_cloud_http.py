@@ -8,6 +8,7 @@ from httpx import Cookies
 import sqlalchemy as sa
 
 from classroom_web.entrypoints import alpha_beta
+from classroom_web.entrypoints.alpha_endpoint import DEFAULT_URLS
 from classroom_web.entrypoints.alpha_provider import ProviderClient, ProviderError
 from classroom_web.entrypoints.http import PREFIX
 from test_alpha_beta import (_activate, _admin_login, _client, _config, _isolated, _post,
@@ -52,7 +53,8 @@ def test_cloud_invited_http(pg, tmp_path):
             empty = _read(client, status, csrf)
             assert empty.status_code == 200 and 'no-store' in empty.headers['cache-control']
             assert all(value['configured'] is False for value in empty.json().values())
-            common = dict(class_session_id=room, confirmed=True, consent='alpha-cloud-v1')
+            common = dict(class_session_id=room, confirmed=True, consent='alpha-cloud-v2',
+                          host='dashscope.aliyuncs.com')
             ask = dict(common, question='如何计息？', context='仅本次选中的句子', model='qwen-plus', revision=1)
             live = dict(common, model='fun-asr-realtime', revision=1)
             for path, data in (('/ask', ask), ('/open', live)):
@@ -62,14 +64,17 @@ def test_cloud_invited_http(pg, tmp_path):
             second = Cookies(client.cookies)
             client.cookies.clear()
             admin_token = _admin_login(client, database, admin, pending=False)
+            admin_cookies = Cookies(client.cookies)
             actor = _read(client, '/me', admin_token).json()['id']
             secret = 'sk-test._-' + token_urlsafe(24)
             for kind, model in (('ai', ask['model']), ('asr', live['model'])):
                 change = dict(kind=kind, model=model, revision=0, password=admin['password'],
+                              api_url=DEFAULT_URLS[kind], price_confirmed=False,
                               key=secret, mfa_code=_totp(database, admin, actor))
                 saved = _post(client, ROOT + '/configuration', admin_token, change)
                 assert saved.status_code == 200 and 'no-store' in saved.headers['cache-control']
-                assert saved.json()[kind] == dict(model=model, revision=1, configured=True)
+                assert saved.json()[kind] == dict(model=model, revision=1, configured=True,
+                                                  api_url=DEFAULT_URLS[kind], host=common['host'])
                 assert secret not in saved.text and admin['password'] not in saved.text
             # An administrator cannot spend against a student's classroom.
             for path, data in (('/ask', ask), ('/open', live)):
@@ -77,14 +82,17 @@ def test_cloud_invited_http(pg, tmp_path):
             _switch(client, first)
             assert _post(client, ROOT + '/configuration', csrf, change).status_code == 403
             current = _read(client, status, csrf)
-            assert current.json() == saved.json() and secret not in current.text
+            assert current.json() == {k: dict(v, api_url=None) for k, v in saved.json().items()}
+            assert secret not in current.text
             with patch('classroom_web.entrypoints.alpha_cloud_http._body', new_callable=AsyncMock) as read:
                 assert _post(client, ROOT + '/ask', second_token, ask).status_code == 403
                 read.assert_not_awaited()
             assert _post(client, ROOT + '/ask', csrf, ask, Origin='https://other.example.org').status_code == 403
             for path, data in (('/ask', ask), ('/open', live)):
-                for bad in (dict(confirmed=False), dict(consent='obsolete')):
+                for bad in (dict(confirmed=False), dict(consent='alpha-cloud-v1'),
+                            dict(api_url='https://elsewhere.example.org/v1')):
                     assert _post(client, ROOT + path, csrf, data | bad).status_code in (403, 422)
+                assert _post(client, ROOT + path, csrf, dict(data, host='elsewhere.example.org')).status_code == 409
                 assert _post(client, ROOT + path, csrf, dict(data, revision=0)).status_code == 409
             for bad in (dict(question='问'*513), dict(context='文'*4001)):
                 assert _post(client, ROOT + '/ask', csrf, ask | bad).status_code == 422
@@ -97,6 +105,7 @@ def test_cloud_invited_http(pg, tmp_path):
             response = submit('/ask', ask, question_id)
             assert response.status_code == 200 and response.json() == {'answer': '复利计息。'}
             args = _arguments(provider, 'ask')
+            assert args['api_url'] == DEFAULT_URLS['ai']
             assert args['key'] == secret and args['model'] == ask['model']
             assert args['question'] == ask['question'] and args['context'] == ask['context']
             assert _state(database, question_id) == ('settled', 0, 1, 152)
@@ -132,6 +141,7 @@ def test_cloud_invited_http(pg, tmp_path):
                 reply = frame(stream, number)
                 assert reply.status_code == 200 and reply.json() == dict(partial='复利', finals=[])
             assert _arguments(provider, 'start')['key'] == secret
+            assert _arguments(provider, 'start')['api_url'] == DEFAULT_URLS['asr']
             assert _arguments(provider, 'push')['pcm'] == pcm
             end = _post(client, stream + '/finish', csrf, {})
             assert end.status_code == 200 and end.json() == dict(partial='', finals=['复利计息。'])
@@ -146,3 +156,37 @@ def test_cloud_invited_http(pg, tmp_path):
             assert frame(stream, 2).status_code in (404, 409)
             assert provider.push.await_count == 3
             assert _post(client, stream + '/abort', csrf, {}).status_code in (200, 404, 409)
+
+            # Replacing only the destination invalidates old consent even when model names match.
+            _switch(client, admin_cookies)
+            custom = {'ai': 'https://chat.example.org/v1/chat/completions',
+                      'asr': 'wss://voice.example.org/dashscope/inference'}
+            keys = {kind: 'vm.' + token_urlsafe(22) for kind in custom}
+            for kind, model in (('ai', 'qwen-plus'), ('asr', 'classroom/voice:2')):
+                data = dict(kind=kind, model=model, revision=1, api_url=custom[kind], price_confirmed=True,
+                            key=keys[kind], password=admin['password'], mfa_code=_totp(database, admin, actor))
+                for bad in (dict(price_confirmed=False), dict(key=''), dict(api_url='http://127.0.0.1/local')):
+                    assert _post(client, ROOT + '/configuration', admin_token, data | bad).status_code == 422
+                updated = _post(client, ROOT + '/configuration', admin_token, data)
+                assert updated.status_code == 200 and keys[kind] not in updated.text
+                assert updated.json()[kind]['api_url'] == custom[kind]
+            assert provider.ask.await_count == 2 and provider.start.await_count == 2
+            _switch(client, first)
+            info = _read(client, status, csrf)
+            assert info.json()['ai']['host'] == 'chat.example.org' and '/v1/chat' not in info.text
+            assert info.json()['asr']['host'] == 'voice.example.org' and '/dashscope/' not in info.text
+            for old, path in ((ask, '/ask'), (live, '/open')):
+                assert submit(path, old, str(uuid4())).status_code == 409
+            assert provider.ask.await_count == 2 and provider.start.await_count == 2
+            provider.ask.side_effect = None
+            custom_id = str(uuid4())
+            answer = submit('/ask', dict(ask, revision=2, host='chat.example.org'), custom_id)
+            assert answer.status_code == 200
+            args = _arguments(provider, 'ask')
+            assert args['key'] == keys['ai'] and args['api_url'] == custom['ai']
+            assert _state(database, custom_id) == ('settled', 0, 1, 1234)
+            live = dict(live, model='classroom/voice:2', revision=2, host='voice.example.org')
+            stream = open_stream(str(uuid4()))
+            args = _arguments(provider, 'start')
+            assert args['key'] == keys['asr'] and args['api_url'] == custom['asr']
+            assert _post(client, stream + '/abort', csrf, {}).status_code == 200

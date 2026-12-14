@@ -7,7 +7,7 @@ import styles from './LocalRecordingPanel.module.css';
 type Props = { api: AlphaCloudClient; recorder: Recorder; classId: string; title: string; disabled: boolean };
 type Preview = { mode: 'asr'; config: CloudModel } | { mode: 'ai'; config: CloudModel; question: string; context: string };
 const labels = { connecting: '正在连接', streaming: '正在转写', finishing: '正在接收尾句', finished: '转写已结束', interrupted: '转写已中断' };
-const disclosure = '由阿里云百炼北京区处理，可能保存输入并产生费用。请勿发送敏感信息。';
+const disclosure = '服务商可能保存输入并收取费用。请勿发送敏感信息。';
 const noLines: string[] = [];
 const visible = () => document.visibilityState === 'visible';
 
@@ -38,6 +38,7 @@ export function AlphaCloudPanel({ api, recorder, classId, title, disabled }: Pro
   const [question, setQuestion] = useState('');
   const [context, setContext] = useState('');
   const [answer, setAnswer] = useState('');
+  const [askTarget, setAskTarget] = useState('');
   const [preview, setPreview] = useState<Preview | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState<'ai' | 'asr' | 'asking' | null>(null);
@@ -100,6 +101,7 @@ export function AlphaCloudPanel({ api, recorder, classId, title, disabled }: Pro
   const ask = (input: Extract<Preview, { mode: 'ai' }>) => run('asking', async signal => {
     setPreview(null);
     setAnswer('');
+    setAskTarget(input.config.host + ' · ' + input.config.model);
     const result = await api.ask({ classId, config: input.config, confirmed: true }, input.question, input.context, signal);
     if (signal.aborted || !visible()) return;
     setAnswer(result);
@@ -126,10 +128,10 @@ export function AlphaCloudPanel({ api, recorder, classId, title, disabled }: Pro
         </Button>}
         {activeCloud && <Button variant="danger" onClick={recorder.stopSending}>停止发送音频</Button>}
       </div>
-      {!cloud && <p>{canStart ? '单独授权后，才会将接下来录到的声音发送至百炼北京区。' :
+      {!cloud && <p>{canStart ? '先核对接收方和模型，授权后只发送接下来录到的声音。' :
         here && view.phase === 'recording' ? '当前仅录音。请先暂停，再选择继续录音并转写。' :
         view.phase === 'permission' ? '请在浏览器中核对麦克风权限。' : '请先下载并清除原课堂中的录音，再开始新的一段。'}</p>}
-      {activeCloud && <p>本次声音将发送至阿里云百炼北京区。可随时停止发送，本机录音将独立保留。</p>}
+      {activeCloud && <p className={styles.wrap}>本次转写由 {view.cloudTarget} 处理。可随时停止发送，本机录音将独立保留。</p>}
       {cloud === 'streaming' && !lines.length && !partial && <p role="status">等待第一句字幕…</p>}
       {here && view.cloudError && <p role="alert">{view.cloudError} {view.phase === 'recording' ? '本机录音仍在继续。' : '已录声音仍可在本机核对。'}</p>}
       {problem?.mode === 'asr' && <p role="alert">{problem.text}</p>}
@@ -155,7 +157,8 @@ export function AlphaCloudPanel({ api, recorder, classId, title, disabled }: Pro
     <section className={styles.panel} aria-label="AI 问答">
       <div className={styles.row}><h2 className={styles.heading}>AI 问答</h2>
         <span className={styles.meta}>按次确认</span></div>
-      <p>只发送本次问题和你选中的文字。不会自动附带课堂内容、录音或历史问答。</p>
+      <p className={styles.wrap}>{busy === 'asking' ? '本次提问由 ' + askTarget + ' 处理。' :
+        '只发送本次问题和你选中的文字。不会自动附带课堂内容、录音或历史问答。'}</p>
       <label className={styles.field}>提问内容
         <textarea rows={2} value={question} maxLength={512} placeholder="这节课有哪些关键结论？"
           disabled={!!busy} onChange={event => setQuestion(event.target.value)} />
@@ -172,11 +175,11 @@ export function AlphaCloudPanel({ api, recorder, classId, title, disabled }: Pro
       </div>
       {problem?.mode === 'ai' && <p role="alert">{problem.text}</p>}
       {answer && <div className={styles.answer} role="status"><strong>本次回答</strong>
-        <div>{answer}</div><p>AI 可能出错。回答仅本页显示，请核对后复制保存。</p></div>}
+        <div>{answer}</div><p>{askTarget} · AI 可能出错。回答仅本页显示，请核对后复制保存。</p></div>}
     </section>
     {preview?.mode === 'asr' && canStart && !disabled && <Dialog open title="本次云端实时转写"
       description={'准备在「' + title + '」录音并转写。仅发送本次开麦后的声音。'} onOpenChange={open => { if (!open) pause(); }}>
-      <p className={styles.wrap}>转写模型为 {preview.config.model}。{disclosure}</p>
+      <p className={styles.wrap}>接收方为 <strong>{preview.config.host}</strong>，转写模型为 {preview.config.model}。{disclosure}</p>
       <p>音频经本站实时转发，本站不保存原音。WAV 和字幕暂存在本页，刷新前请先下载。暂停后继续转写需要再次同意。</p>
       <label className={styles.check}><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)}/>
         我已获发言者许可，同意本次实时转写</label>
@@ -190,14 +193,15 @@ export function AlphaCloudPanel({ api, recorder, classId, title, disabled }: Pro
       </div>
     </Dialog>}
     {preview?.mode === 'ai' && !disabled && <Dialog open title="核对本次提问" onOpenChange={open => { if (!open) pause(); }}
-      description={'模型为 ' + preview.config.model + '。' + disclosure}>
+      description="确认后会发送下方问题和补充材料。">
+      <p className={styles.wrap}>接收方为 <strong>{preview.config.host}</strong>，问答模型为 {preview.config.model}。{disclosure}</p>
       <div className={styles.review}>
         <strong>问题</strong><p>{preview.question}</p>
         <strong>补充材料</strong><p>{preview.context || '未附加'}</p>
       </div>
       <div className={styles.actions}>
         <Button variant="ghost" onClick={pause}>取消</Button>
-        <Button disabled={!!busy} onClick={() => void ask(preview)}>确认发送给百炼</Button>
+        <Button disabled={!!busy} onClick={() => void ask(preview)}>确认发送</Button>
       </div>
     </Dialog>}
   </>;

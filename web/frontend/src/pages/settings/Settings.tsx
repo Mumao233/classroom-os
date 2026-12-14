@@ -42,7 +42,7 @@ export function Settings({ theme, setTheme, effects, setEffects }: { theme: Them
         {section === 'storage' && (ALPHA_BETA ? <section className={styles.panel}><h2>数据与缓存</h2><p>只在自己的设备上启用。请打开账号与安全，查看设备并信任当前设备，再分别解锁草稿或学习缓存。断网时最多继续使用 30 分钟，重新联网后请再次解锁，核对待提交的修改。录音不在此缓存中。</p><Link className={styles.buttonSecondary} to="/account/security">管理离线使用</Link></section> : <NotYet title="数据与缓存" pr="PR-08a" text="学习缓存、未同步草稿和待上传音频将分三类显示字节数、最早风险和清理影响。可信设备加密缓存尚未启用，本设备当前不保存任何私人学习缓存。" />)}
         {section === 'data' && (ALPHA_BETA ? <NoteTransfer /> : <><DataExport /><NotYet title="导入课堂包" pr="PR-12a" text="课堂包导入由服务端任务执行，尚未在本页开放。不会在浏览器中执行包内内容。" /></>)}
         {section === 'privacy' && (ALPHA_BETA ? <section className={styles.panel}><h2>删除与隐私</h2><p>课程和学期可归档，保留课堂与笔记。永久删除暂未开放。</p>
-          <p>本机录音默认不上传。每次同意实时转写后，本站将本次麦克风音频转发至阿里云百炼北京区，不在服务器保存原音。AI 问答仅在确认后发送问题和所选文字。百炼可能保存输入，请先获得许可并避免发送敏感信息。</p>
+          <p>本机录音默认不上传。每次同意实时转写后，本站只转发接下来录到的声音，不在服务器保存原音。AI 问答仅在确认后发送问题和所选文字。两项服务可由不同服务商提供，服务商可能保存输入。请先获得许可，每次核对接收方和模型，避免发送敏感信息。</p>
           <Link className={styles.buttonSecondary} to="/courses">管理课程</Link></section> : <NotYet title="删除与隐私" pr="PR-11b" text="账号删除需先查看服务端计算的影响范围并重新验证身份，尚未在本页开放。课程与学期的删除在课程页中进行。" />)}
         {section === 'about' && <About />}
       </div>
