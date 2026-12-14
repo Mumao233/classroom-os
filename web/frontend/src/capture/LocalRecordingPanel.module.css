@@ -65,3 +65,67 @@
 .answer { padding: .9rem 1rem; border-radius: var(--radius-control); background: var(--color-surface-secondary); }
 .answer div { margin: .5rem 0; }
 .review p { padding: .5rem .75rem; border-radius: var(--radius-small); background: var(--color-surface-secondary); }
+.columns { grid-column: 1 / -1; grid-row: 3; min-height: 0; min-width: 0; }
+.console {
+  grid-column: 2; grid-row: 2; align-self: center; justify-self: end;
+  min-width: 0; max-width: min(48vw, 550px); margin-right: 10px;
+}
+.console p, .info p {
+  font-size: .8rem; color: var(--color-text-secondary);
+  line-height: 1.5; margin: 6px 0 0 16px; overflow-wrap: anywhere;
+}
+.console p[role="status"] { color: var(--color-warning); }
+.pill, .clock, .meter, .pill button, .cloudButtons, .playback {
+  display: flex; align-items: center; justify-content: center; gap: 9px;
+}
+.pill {
+  flex-wrap: wrap; padding: 8px 10px 8px 18px; border-radius: 27px;
+  border: 1px solid var(--color-glass); backdrop-filter: blur(22px);
+  background: linear-gradient(124deg, color-mix(in srgb, var(--color-surface) 94%,transparent), var(--color-glass));
+  box-shadow: 0 8px 23px #2f50841a, inset 0 1px #ffffff70;
+}
+.clock { font-size: 1rem; font-variant-numeric: tabular-nums; gap: 10px; margin-right: 5px; }
+.clock i { width: 10px; height: 10px; border-radius: 50%; background: var(--color-text-secondary); box-shadow: 0 0 0 4px var(--color-surface); }
+.console[data-phase="recording"] .clock { color: var(--color-danger); }
+.console[data-phase="recording"] .clock i { background: #f33649; box-shadow: 0 0 0 4px var(--color-surface), 0 0 12px #ff0c4066; }
+.cloudButtons:empty { display: none; }
+.pill button, .info button {
+  gap: 5px; border-radius: 999px; min-width: 36px; height: auto; min-height: 36px;
+  border: 1px solid var(--color-border); padding: 6px 12px; cursor: pointer;
+  font: inherit; font-weight: 560; font-size: .85rem; white-space: nowrap;
+  color: var(--color-text); background: var(--color-surface);
+  box-shadow: 0 3px 10px #22385b0d;
+  transition: box-shadow .18s, transform .18s, background .18s;
+}
+.pill button:hover:not(:disabled) { box-shadow: 0 4px 13px #0a3a921f; transform: translateY(-1px); }
+.pill button:disabled { opacity: .5; cursor: not-allowed; }
+.pill button[data-cloud-action="start"] {
+  background: linear-gradient(145deg, color-mix(in srgb,var(--color-primary) 92%,white), var(--color-primary));
+  color: var(--color-on-primary); padding-inline: 15px;
+}
+.pill button[data-cloud-action="stop"] { color: var(--color-danger); }
+.pill button[title] { padding: 5px; }
+.pill button[popovertarget] { background: transparent; border-color: transparent; box-shadow: none; }
+.meter { width: clamp(86px, 9vw, 168px); gap: 3px; height: 24px; }
+.meter i { flex: 1; height: 3px; border-radius: 3px; background: var(--color-primary); transition: height .16s ease-out; }
+.playback { margin: 6px auto 0; flex-wrap: wrap; justify-content: flex-end; }
+.playback audio { height: 38px; width: min(200px, 100%); flex: 1 1 150px; }
+.playback .actions { gap: 4px; }
+.playback button, .playback .download { padding: 5px 9px; min-height: 34px; font-size: .82rem; }
+.info { max-width: min(90vw,390px); color: var(--color-text); padding: 22px; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 19px; box-shadow: var(--shadow-panel); }
+.info p { margin: 12px 0; font-size: .95rem; }
+@media (max-width: 820px) {
+  .console { grid-row: 3; grid-column: 1; margin: 0; width: 100%; max-width: none; }
+  .console p { font-size: .73rem; text-align: center; margin: 5px 0 0; }
+  .columns { grid-row: 4; }
+  .pill { padding: 5px 6px; gap: 5px; border-radius: 21px; }
+  .clock { font-size: .86rem; margin: 0 3px; }
+  .pill button, .pill button[data-cloud-action="start"] { font-size: .79rem; padding: 6px 9px; }
+  .playback { gap: 3px; }
+  .meter { width: 62px; gap: 1px; }
+}
+@media (max-width: 374px) {
+  .pill button[title] { min-width: 30px; padding: 4px; }
+  .pill button, .pill button[data-cloud-action="start"] { font-size: .74rem; padding: 5px 7px; }
+  .clock { font-size: .8rem; }
+}

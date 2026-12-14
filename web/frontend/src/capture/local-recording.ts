@@ -14,10 +14,23 @@ const FAILED = '未能开启麦克风，请检查浏览器授权和输入设备�
 type Phase = 'idle' | 'permission' | 'recording' | 'finishing' | 'paused' | 'stopped';
 type View = {
   classId: string | null; phase: Phase; bytes: number; url: string | null; message: string;
-  captions: string[]; partial: string; cloud: CaptionStatus | null; cloudError: string; cloudTarget: string;
+  captions: string[]; captionTimes: number[]; waveform: number[];
+  partial: string; cloud: CaptionStatus | null; cloudError: string; cloudTarget: string;
 };
 const empty = (): View => ({ classId: null, phase: 'idle', bytes: 0, url: null, message: '',
-  captions: [], partial: '', cloud: null, cloudError: '', cloudTarget: '' });
+  captions: [], captionTimes: [], waveform: [], partial: '', cloud: null, cloudError: '', cloudTarget: '' });
+
+/** Downsample the current PCM16 frame for display. Never retain its samples. */
+function envelope(bytes: Uint8Array, length: number) {
+  const pcm = new DataView(bytes.buffer, bytes.byteOffset, length);
+  return Array.from({ length: 24 }, (_, bar) => {
+    const from = Math.floor(bar * length / 48);
+    const to = Math.floor((bar + 1) * length / 48);
+    let energy = 0;
+    for (let i = from; i < to; i++) energy += (pcm.getInt16(2 * i, true) / 32768) ** 2;
+    return Math.min(1, 5 * Math.sqrt(energy / Math.max(1, to - from)));
+  });
+}
 type Input = {
   controller: AbortController;
   handle?: Awaited<ReturnType<CaptureSource>>;
@@ -90,7 +103,7 @@ export function createLocalRecorder() {
     else stream?.finish();
     input = undefined;
     const phase = !view.bytes ? 'idle' : stop || current.full ? 'stopped' : 'paused';
-    publish({ phase, message: current.full ? FULL : message || (view.bytes ? '' : '没有录到声音。') });
+    publish({ phase, waveform: [], message: current.full ? FULL : message || (view.bytes ? '' : '没有录到声音。') });
     preview();
   };
   const start = async (classId: string, click: Event, cloud?: CloudStart) => {
@@ -116,6 +129,8 @@ export function createLocalRecorder() {
         if (status === 'finished' || status === 'interrupted') stream = undefined;
         publish({ cloud: status, cloudError: update.reason ?? '',
           partial: status === 'interrupted' ? '' : batch?.partial ?? view.partial,
+          // Receipt offsets in the local WAV, never vendor word timings or wall time.
+          captionTimes: batch?.finals.length ? view.captionTimes.concat(batch.finals.map(() => view.bytes / BYTES_PER_SECOND)) : view.captionTimes,
           captions: batch?.finals.length ? view.captions.concat(batch.finals) : view.captions });
       });
       stream = active;
@@ -137,7 +152,7 @@ export function createLocalRecorder() {
           try { stream?.append(bytes.subarray(0, length)); }
           catch { stream?.abort(); }
           current.lastFrame = performance.now();
-          publish({ bytes: view.bytes + length });
+          publish({ bytes: view.bytes + length, waveform: envelope(bytes, length) });
           if (view.bytes >= LIMIT || parts.length >= MAX_PARTS) {
             current.full = true;
             // stop() drains this append. Never await it from inside the writer.

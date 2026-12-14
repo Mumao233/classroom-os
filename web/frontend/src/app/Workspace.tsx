@@ -338,9 +338,10 @@ function Frame({ session, security, noticeToken, onVerify, offline, localActive,
       label: unconfirmed.key ? '前往课后处理核对' : '返回课堂核对' } : null;
   const liveTarget = bound?.active ? `/classrooms/${bound.classId}/live` : '/classrooms';
   const name = (me.data?.nickname ?? session.user.nickname) || session.user.email;
-  return <div className={ALPHA_BETA ? `${styles.app} ${styles.invited}` : styles.app}>
+  const studio = ALPHA_BETA && !foreign && /^\/classrooms\/[^/]+\/live\/?$/.test(pathname);
+  return <div className={ALPHA_BETA ? `${styles.app} ${styles.invited}` : styles.app} style={studio ? { paddingBottom: 0 } : undefined}>
     <SkipLink/>
-    <ShellHeader nav={nav} liveTarget={liveTarget} account={{ to: ACCOUNT_PATH, label: '账号与安全', initial: [...name][0]?.toUpperCase() ?? '·' }}/>
+    {!studio && <ShellHeader nav={nav} liveTarget={liveTarget} account={{ to: ACCOUNT_PATH, label: '账号与安全', initial: [...name][0]?.toUpperCase() ?? '·' }}/>}
     {foreign ? <main id="main-content" className={styles.page}><p role="status">正在核对当前账号…</p></main>
       : <DialogCapture.Provider value={{ stop, warning: warning ? `${warning.text}请先保存当前工作，关闭对话框后${warning.label}。` : undefined }}>
         <PageBoundary path={pathname}><ShellRoutes appearance={appearance} noticeToken={noticeToken} extra={<Route path={ACCOUNT_PATH} element={security}/>}/></PageBoundary>
@@ -350,7 +351,7 @@ function Frame({ session, security, noticeToken, onVerify, offline, localActive,
     {offline && !foreign && (!ALPHA_BETA || localDraftRecovery) && <LeftoverNotice session={session} accountPath={ACCOUNT_PATH} className={styles.panel} localDraftsOnly={ALPHA_BETA}/>}
     {bound?.active && !foreign && <CaptureBar bound={bound}/>}
     {!foreign && <ShellSearchPalette open={palette.open} onClose={palette.close} onStopCapture={stop}/>}
-    <ShellMobileNav nav={nav} liveTarget={liveTarget}/>
+    {!studio && <ShellMobileNav nav={nav} liveTarget={liveTarget}/>}
   </div>;
 }
 

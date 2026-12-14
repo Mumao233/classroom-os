@@ -1,14 +1,22 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
+import { Notes, Transcript } from './StudioReading';
+import { StudioChat, type Turn } from './StudioChat';
+import { attach, emptyQuote, groupCaptions, type Passage } from './studio-segments';
+import s from './Studio.module.css';
 import { cloudError, type AlphaCloudClient, type CloudModel } from '../api/alpha-cloud';
 import { Button, Dialog, StatusBadge } from '../ui';
 import type { Recorder } from './local-recording';
 import styles from './LocalRecordingPanel.module.css';
 
-type Props = { api: AlphaCloudClient; recorder: Recorder; classId: string; title: string; disabled: boolean };
-type Preview = { mode: 'asr'; config: CloudModel } | { mode: 'ai'; config: CloudModel; question: string; context: string };
+type Props = { api: AlphaCloudClient; recorder: Recorder; classId: string; title: string; disabled: boolean; controlsTarget?: HTMLElement | null };
+type Preview = { mode: 'asr'; config: CloudModel } | { mode: 'ai'; config: CloudModel; question: string; context: string; sources: Passage[] };
 const labels = { connecting: '正在连接', streaming: '正在转写', finishing: '正在接收尾句', finished: '转写已结束', interrupted: '转写已中断' };
 const disclosure = '服务商可能保存输入并收取费用。请勿发送敏感信息。';
 const noLines: string[] = [];
+const noTimes: number[] = [];
+const panels = { transcript: '原文', notes: '意群笔记', chat: '问答' } as const;
+type Panel = keyof typeof panels;
 const visible = () => document.visibilityState === 'visible';
 
 function download(lines: string[], partial: string) {
@@ -22,22 +30,36 @@ function download(lines: string[], partial: string) {
 }
 
 /** No network work on mount, while editing, or when a caption is selected. */
-export function AlphaCloudPanel({ api, recorder, classId, title, disabled }: Props) {
-  const view = useSyncExternalStore(recorder.subscribe, recorder.snapshot);
+export function AlphaCloudPanel(props: Props) {
+  const view = useSyncExternalStore(props.recorder.subscribe, props.recorder.snapshot);
+  const here = view.classId === props.classId;
+  // Discard local references, quotes and pending authorizations on clear. Starting
+  // a recording should not reset an existing question or a typed draft.
+  const wasHere = useRef(here);
+  const [epoch, reset] = useState(0);
+  useLayoutEffect(() => {
+    if (wasHere.current && !here) reset(value => value + 1);
+    wasHere.current = here;
+  }, [here]);
+  return <Workspace {...props} key={props.classId + '/' + epoch} view={view}/>;
+}
+
+function Workspace({ api, recorder, classId, title, disabled, controlsTarget, view }:
+  Props & { view: ReturnType<Recorder['snapshot']> }) {
   const here = view.classId === classId;
   const cloud = here ? view.cloud : null;
   const lines = here ? view.captions : noLines;
+  const times = here ? view.captionTimes : noTimes;
   const partial = here ? view.partial : '';
-  const [shown, setShown] = useState(12);
-  const list = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
-  useLayoutEffect(() => {
-    if (follow.current && list.current) list.current.scrollTop = list.current.scrollHeight;
-    if (!lines.length) follow.current = true;
-  }, [lines, partial]);
+  const [panel, setPanel] = useState<Panel>('transcript');
+  const [selected, setSelected] = useState<Passage | null>(null);
+  const groups = useMemo(() => groupCaptions(lines, times), [lines, times]);
+  const current = selected ? groups.find(g => g.first <= selected.first && selected.first <= g.last) : groups.at(-1);
+  const show = useCallback((range: Passage) => { setSelected({ ...range }); setPanel('transcript'); }, []);
   const [question, setQuestion] = useState('');
-  const [context, setContext] = useState('');
-  const [answer, setAnswer] = useState('');
+  const [quote, setQuote] = useState(emptyQuote);
+  const [expanded, setExpanded] = useState(false);
+  const [turns, setTurns] = useState<Turn[]>([]);
   const [askTarget, setAskTarget] = useState('');
   const [preview, setPreview] = useState<Preview | null>(null);
   const [confirmed, setConfirmed] = useState(false);
@@ -96,87 +118,75 @@ export function AlphaCloudPanel({ api, recorder, classId, title, disabled }: Pro
       return;
     }
     setConfirmed(false);
-    setPreview(mode === 'asr' ? { mode, config } : { mode, config, question: question.trim(), context });
+    setPreview(mode === 'asr' ? { mode, config } : { mode, config, question: question.trim(), context: quote.text, sources: quote.sources });
   });
   const ask = (input: Extract<Preview, { mode: 'ai' }>) => run('asking', async signal => {
     setPreview(null);
-    setAnswer('');
-    setAskTarget(input.config.host + ' · ' + input.config.model);
+    const target = input.config.host + ' · ' + input.config.model;
+    setAskTarget(target);
     const result = await api.ask({ classId, config: input.config, confirmed: true }, input.question, input.context, signal);
     if (signal.aborted || !visible()) return;
-    setAnswer(result);
-    setContext('');
+    setTurns(previous => [...previous, { question: input.question, answer: result, target, sources: input.sources }]);
+    setQuote(emptyQuote);
+    setExpanded(false);
     setQuestion('');
   });
-  const add = (line: string) => {
-    const text = context ? context + '\n' + line : line;
-    if (text.length > 4000) {
+  const add = (range: Passage) => {
+    if (busy || disabled) return;
+    const next = attach(quote, lines, range);
+    setPanel('chat');
+    setExpanded(true);
+    if (!next) {
       setProblem({ mode: 'ai', text: '加入后会超过 4000 字，请先缩短补充材料。' });
       return;
     }
-    setContext(text);
+    setQuote(next);
     setProblem(null);
   };
   const activeCloud = cloud === 'connecting' || cloud === 'streaming' || cloud === 'finishing';
+  const controls = <>
+    {canStart && <Button data-cloud-action="start" variant="secondary" disabled={disabled || !!busy}
+      onClick={() => { setPanel('transcript'); void review('asr'); }}>
+      {busy === 'asr' ? '核对中…' : view.phase === 'paused' ? '继续录音并转写' : '录音并实时转写'}
+    </Button>}
+    {activeCloud && <Button data-cloud-action="stop" variant="danger" onClick={recorder.stopSending}>停止发送音频</Button>}
+  </>;
+  const message = <div className={s.message}>
+    {cloud && <StatusBadge tone={activeCloud ? 'info' : 'neutral'}>{labels[cloud]}</StatusBadge>}
+    {!cloud && <p>{canStart ? '核对接收方和模型后，授权发送接下来录到的声音。' :
+      here && view.phase === 'recording' ? '当前仅录音。请先暂停，再选择继续录音并转写。' :
+      view.phase === 'permission' ? '请在浏览器中核对麦克风权限。' :
+      here ? '请下载字幕和录音，清除暂存后可重新开始。' : '请先下载并清除原课堂中的录音，再开始新的一段。'}</p>}
+    {activeCloud && <p>本次转写由 {view.cloudTarget} 处理。可随时停止发送，本机录音将独立保留。</p>}
+    {cloud === 'streaming' && !lines.length && !partial && <p role="status">等待第一句字幕…</p>}
+    {here && view.cloudError && <p role="alert">{view.cloudError} {view.phase === 'recording' ? '本机录音仍在继续。' : '已录声音仍可在本机核对。'}</p>}
+    {problem?.mode === 'asr' && <p role="alert">{problem.text}</p>}
+    {!!lines.length && <p>时间按收到定稿时的录音进度估算。</p>}
+    {!!(lines.length || partial) && !activeCloud && <p>仅本页暂存，刷新或清除录音后丢失。</p>}
+  </div>;
+  const shared = { lines, times, selected, current, show, attach: add, busy: disabled || !!busy };
   return <>
-    <section className={styles.panel} aria-label="实时字幕">
-      <div className={styles.row}>
-        <h2 className={styles.heading}>实时字幕</h2>
-        {cloud && <StatusBadge tone={activeCloud ? 'info' : 'neutral'}>{labels[cloud]}</StatusBadge>}
-        {canStart && <Button variant="secondary" disabled={disabled || !!busy} onClick={() => void review('asr')}>
-          {busy === 'asr' ? '核对中…' : view.phase === 'paused' ? '继续录音并转写' : '录音并实时转写'}
-        </Button>}
-        {activeCloud && <Button variant="danger" onClick={recorder.stopSending}>停止发送音频</Button>}
+    {controlsTarget && createPortal(controls, controlsTarget)}
+    <div className={s.studio}>
+      <div className={s.tabs} role="group" aria-label="切换课堂内容">
+        {(Object.keys(panels) as Panel[]).map(tab => <button type="button" key={tab} aria-pressed={tab === panel}
+          onClick={() => setPanel(tab)}>{panels[tab]}</button>)}
       </div>
-      {!cloud && <p>{canStart ? '先核对接收方和模型，授权后只发送接下来录到的声音。' :
-        here && view.phase === 'recording' ? '当前仅录音。请先暂停，再选择继续录音并转写。' :
-        view.phase === 'permission' ? '请在浏览器中核对麦克风权限。' : '请先下载并清除原课堂中的录音，再开始新的一段。'}</p>}
-      {activeCloud && <p className={styles.wrap}>本次转写由 {view.cloudTarget} 处理。可随时停止发送，本机录音将独立保留。</p>}
-      {cloud === 'streaming' && !lines.length && !partial && <p role="status">等待第一句字幕…</p>}
-      {here && view.cloudError && <p role="alert">{view.cloudError} {view.phase === 'recording' ? '本机录音仍在继续。' : '已录声音仍可在本机核对。'}</p>}
-      {problem?.mode === 'asr' && <p role="alert">{problem.text}</p>}
-      {!!(lines.length || partial) && <>
-        <div className={styles.captionList} aria-label="本次字幕" role="region" tabIndex={0} ref={list}
-          onScroll={({ currentTarget: el }) => { follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 16; }}>
-          {lines.length > shown && <Button variant="ghost" onClick={() => { follow.current = false; setShown(count => count + 30); }}>显示更早的字幕</Button>}
-          {lines.slice(-shown).map((line, i) => <div key={Math.max(0, lines.length - shown) + i} className={styles.caption}>
-            <span>{line}</span>
-            <button type="button" disabled={!!busy} onClick={() => add(line)}>加入提问</button>
-          </div>)}
-          {partial && <div className={styles.partial}>暂定 · {partial}</div>}
-        </div>
-        <div className={styles.actions}>
-          <Button variant="secondary" onClick={() => {
+      <div className={s.columns} data-panel={panel}>
+        <Transcript {...shared} visible={panel === 'transcript'} partial={partial} message={message}
+          controls={controlsTarget ? null : <div className={s.controls}>{controls}</div>}
+          returnLive={() => setSelected(null)} download={() => {
             try { download(lines, partial); }
             catch { setProblem({ mode: 'asr', text: '无法下载，请选中需要的字幕并复制。' }); }
-          }}>下载字幕</Button>
-          <p>仅本页暂存，刷新或清除录音后丢失。</p>
-        </div>
-      </>}
-    </section>
-    <section className={styles.panel} aria-label="AI 问答">
-      <div className={styles.row}><h2 className={styles.heading}>AI 问答</h2>
-        <span className={styles.meta}>按次确认</span></div>
-      <p className={styles.wrap}>{busy === 'asking' ? '本次提问由 ' + askTarget + ' 处理。' :
-        '只发送本次问题和你选中的文字。不会自动附带课堂内容、录音或历史问答。'}</p>
-      <label className={styles.field}>提问内容
-        <textarea rows={2} value={question} maxLength={512} placeholder="这节课有哪些关键结论？"
-          disabled={!!busy} onChange={event => setQuestion(event.target.value)} />
-      </label>
-      <label className={styles.field}>补充材料（可选）
-        <textarea rows={3} value={context} maxLength={4000} placeholder="从字幕中选择，或粘贴需要解释的文字"
-          disabled={!!busy} onChange={event => setContext(event.target.value)} />
-      </label>
-      <div className={styles.row}>
-        <span className={styles.meta}>问题 {question.length}/512 · 材料 {context.length}/4000</span>
-        <Button disabled={disabled || !!busy || !question.trim()} onClick={() => void review('ai')}>
-          {busy === 'ai' ? '核对中…' : busy === 'asking' ? '正在回答…' : '核对发送内容'}
-        </Button>
+          }}/>
+        <Notes {...shared} groups={groups} visible={panel === 'notes'}/>
+        <StudioChat visible={panel === 'chat'} current={current} times={times} elapsed={here ? view.bytes / 32000 : 0}
+          attach={add} show={show} question={question} edit={setQuestion} quote={quote} expanded={expanded}
+          expand={setExpanded} change={text => setQuote({ text, sources: [] })} turns={turns}
+          target={busy === 'asking' ? askTarget : ''} busy={shared.busy}
+          problem={problem?.mode === 'ai' ? problem.text : undefined} review={() => void review('ai')}/>
       </div>
-      {problem?.mode === 'ai' && <p role="alert">{problem.text}</p>}
-      {answer && <div className={styles.answer} role="status"><strong>本次回答</strong>
-        <div>{answer}</div><p>{askTarget} · AI 可能出错。回答仅本页显示，请核对后复制保存。</p></div>}
-    </section>
+    </div>
     {preview?.mode === 'asr' && canStart && !disabled && <Dialog open title="本次云端实时转写"
       description={'准备在「' + title + '」录音并转写。仅发送本次开麦后的声音。'} onOpenChange={open => { if (!open) pause(); }}>
       <p className={styles.wrap}>接收方为 <strong>{preview.config.host}</strong>，转写模型为 {preview.config.model}。{disclosure}</p>
