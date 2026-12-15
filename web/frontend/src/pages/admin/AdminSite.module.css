@@ -1,0 +1,10 @@
+.body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.body h2, .body p { margin: 0; }
+.body > div + div { border-top: var(--hairline); padding-top: 20px; }
+.summary { display: flex; flex-wrap: wrap; gap: 12px 32px; padding: 16px; background: var(--color-surface-secondary); border-radius: var(--radius-control); font-variant-numeric: tabular-nums; }
+.editor { display: grid; gap: 12px; min-width: 0; }
+.history { color: var(--color-text-secondary); font-size: .875rem; }
+.history summary { cursor: pointer; }
+@media (min-width: 901px) {
+  .body > div { max-width: 58rem; }
+}

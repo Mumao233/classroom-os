@@ -1,5 +1,6 @@
 import { createContext, useContext, useId, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
+import { IconX } from '@tabler/icons-react';
 import styles from './Aurora.module.css';
 
 type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
@@ -59,7 +60,7 @@ export function Dialog({ open, onOpenChange, title, description, children, onSto
         }}>
         <DialogPrimitive.Title>{title}</DialogPrimitive.Title>
         <DialogPrimitive.Description>{description}</DialogPrimitive.Description>
-        <DialogPrimitive.Close asChild><IconButton className={styles.close} aria-label="关闭">×</IconButton></DialogPrimitive.Close>
+        <DialogPrimitive.Close asChild><IconButton className={styles.close} aria-label="关闭"><IconX size={19} aria-hidden="true" /></IconButton></DialogPrimitive.Close>
         {stop && <div className={styles.dialogCritical}><Button variant="danger" onClick={() => { stop(); contentRef.current?.focus(); }}>
           {onStopCapture ? '停止模拟课堂' : '停止本页采集'}
         </Button></div>}

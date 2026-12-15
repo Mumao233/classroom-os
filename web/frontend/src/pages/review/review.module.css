@@ -1,6 +1,8 @@
 /* PR-10b review pages. Semantic tokens only. */
-.page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; padding: 20px var(--page-gutter) 120px; width: 100%; max-width: 1440px; margin: 0 auto; }
-@media (max-width: 767px) { .page { padding-block: 12px 90px; } }
+.page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; padding: var(--page-top) var(--page-gutter) 120px; width: 100%; max-width: 1440px; margin: 0 auto; }
+/* Match the heading-to-content distance on pages without a grid gap. */
+.page > :first-child { --heading-space: 4px; }
+@media (max-width: 767px) { .page { padding-bottom: 90px; } }
 .readerLayout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; align-items: start; }
 .readerLayout[data-sources='open'] { grid-template-columns: minmax(0, 1fr) minmax(260px, 360px); }
 @container (max-width: 900px) { .readerLayout[data-sources='open'] { grid-template-columns: minmax(0, 1fr); } }

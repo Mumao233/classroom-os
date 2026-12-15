@@ -142,6 +142,9 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
         const url = new URL(req.url());
         // The fixture may store a synthetic credential, never open a provider stream or ask a model.
         const unexpectedCloud = url.pathname.startsWith(api + '/alpha-cloud/') &&
+          !(report.stage === 'admin-site' && !url.search &&
+            ((req.method() === 'GET' && url.pathname === api + '/alpha-cloud/settings')
+              || (req.method() === 'POST' && url.pathname === api + '/alpha-cloud/publish'))) &&
           !(req.method() === 'GET' && url.pathname === api + '/alpha-cloud/usage'
             && report.stage === 'admin-usage' && /^\?month=\d{4}-\d\d$/.test(url.search)) &&
           !(!url.search && ((req.method() === 'GET' && url.pathname === api + '/alpha-cloud/status')
@@ -265,8 +268,24 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
     done();
 
     step('verified-email-registration');
+    await button('帮助中心').click();
+    await visible(page.getByTestId('help-reader'));
+    await button('常见问题').click();
+    await field('搜索帮助').fill('录音');
+    await visible(page.getByTestId('help-reader').locator('details[open]').first());
+    await snap('help-login');
+    await button('返回').click();
     await button('注册账号').click();
     await visible(field('邮箱验证码'));
+    for (const title of ['用户协议', '隐私协议']) {
+      const acceptance = field('我已阅读并同意《' + title + '》');
+      check(!await acceptance.isChecked() && await acceptance.evaluate(input => input.required));
+      await button(title).click();
+      await visible(page.getByRole('dialog', { name: title }));
+      await snap(title === '用户协议' ? 'terms' : 'privacy');
+      await button('返回').click();
+      check(!await acceptance.isChecked());
+    }
     await checkFiling(page);
     await snap('registration');
     await page.setViewportSize({ width: 390, height: 900 });
@@ -281,7 +300,9 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
     await field('邮箱验证码').fill(await readFile(inbox, 'ascii'));
     await field('设置密码').fill(chosen);
     await field('确认密码').fill(chosen);
-    await field('我已阅读并同意隐私告知').check();
+    await field('我已阅读并同意《隐私协议》').check();
+    check(!await field('我已阅读并同意《用户协议》').isChecked());
+    await field('我已阅读并同意《用户协议》').check();
     await button('完成注册').click();
     await visible(page.getByText(/邮箱验证完成/));
     check(await field('密码').inputValue() === '');
@@ -292,6 +313,9 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
     await go('/admin/usage');
     await visible(page.getByTestId('admin-denied'));
     check(!report.calls.some(([, path]) => path === '/alpha-cloud/usage'));
+    await go('/admin/site');
+    await visible(page.getByTestId('admin-denied'));
+    check(!report.calls.some(([, path]) => path === '/alpha-cloud/settings'));
     page = await fresh();
     await page.goto('/');
     await visible(field('邮箱'));
@@ -1205,6 +1229,42 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
     check(!await secret.count());
     await submitCloud(true, 1);
     check(writes('/alpha-cloud/configuration') === 2);
+    done();
+    step('admin-site');
+    await go('/admin/site');
+    await visible(field('全站累计发信上限'));
+    await snap('admin-site');
+    await field('重发间隔（秒）').fill('0');
+    check(await button('保存设置').isDisabled());
+    await field('重发间隔（秒）').fill('60');
+    await page.setViewportSize({ width: 390, height: 900 });
+    await snap('admin-site-mobile');
+    await button('云服务').click();
+    await visible(field('实时转写（元）'));
+    await page.setViewportSize({ width: 320, height: 760 });
+    await snap('admin-cloud-mobile');
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await button('帮助内容').click();
+    await button('常见问题').click();
+    await field('问题 1').fill('浏览器验证问题');
+    await button('预览').click();
+    await page.getByTestId('help-reader').getByRole('button', { name: '常见问题' }).click();
+    await visible(page.getByText('浏览器验证问题', { exact: true }));
+    await button('返回编辑').click();
+    await button('发布帮助').click();
+    await button('取消').click();
+    check(writes('/alpha-cloud/publish') === 0);
+    await button('发布帮助').click();
+    await field('当前密码').fill(adminPassword);
+    await delay(30_500 - Date.now() % 30_000);
+    await field('验证器中的 6 位验证码').fill(totp(admin.totp));
+    const [publication] = await Promise.all([posted('/alpha-cloud/publish'), button('验证并保存').click()]);
+    check(publication.status() === 200 && writes('/alpha-cloud/publish') === 1);
+    await visible(page.getByText('帮助内容已发布。'));
+    await go('/settings/help');
+    await button('常见问题').click();
+    await visible(page.getByText('浏览器验证问题', { exact: true }));
+    await snap('help-questions');
     adminPassword = undefined;
     done();
     check(report.errors.length === 0);

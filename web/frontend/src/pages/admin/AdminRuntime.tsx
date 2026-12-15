@@ -32,7 +32,7 @@ function AlphaServices() {
         : <label className={styles.choice}><input type="checkbox" checked={status === 'open'} disabled/>
           <span><strong>开放邮箱注册</strong><br/><span className={styles.hint}>开放时学生可通过邮箱验证码注册，关闭后已有账号仍可登录。</span></span>
         </label>}
-      <p className={`${styles.small} ${styles.muted}`}>实时转写和 AI 问答的配置状态请在 <Link to="/admin/api">API 设置</Link> 查看。个人不设使用额度，云服务仍受站点费用保护。</p>
+      <p className={`${styles.small} ${styles.muted}`}>在 <Link to="/admin/site">站点设置</Link> 调整注册、发信和云服务保护，在 <Link to="/admin/api">API 设置</Link> 配置服务商。个人不设使用额度，云服务仍受站点费用保护。</p>
     </div>}
   </section>;
 }

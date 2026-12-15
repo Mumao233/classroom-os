@@ -11,6 +11,18 @@ export const cloudDefaults = {
 };
 export type CloudKind = keyof typeof cloudDefaults;
 export type CloudStatus = Record<CloudKind, CloudModel>;
+export type HelpContent = Record<'guide' | 'faq', { title: string; body: string }[]>;
+export type SiteLimits = {
+  enabled: boolean; email_day: number; ip_hour: number; site_day: number; site_total: number;
+  cooldown_seconds: number; expires_in: number; max_attempts: number; verify_ip: number; verify_total: number;
+  cloud_month: number; asr_month: number; ai_month: number; asr_minutes: number; ai_requests: number;
+  asr_enabled: boolean; ai_enabled: boolean;
+};
+export type SiteSection = 'mail' | 'cloud' | 'help';
+export type SiteSettings = SiteLimits & {
+  revision: number; sent_total: number; sent_day: number; help_content: HelpContent | null;
+  recent: { revision: number; section: SiteSection; saved_at: string }[];
+};
 export type ProviderUsage = {
   day: string; user_id: string; email: string | null; kind: CloudKind; model: string;
   requests: number; reported: number; missing: number; pending: number;
@@ -142,7 +154,7 @@ export function createAlphaCloudClient(token: () => string | null, transport: ty
         void response.body?.cancel().catch(() => undefined);
         // Configuration also checks the operator's password. A refusal there
         // needs a session check, never a replay of the settings or credentials.
-        if (response.status === 403 || (response.status === 401 && path === '/configuration')) session?.verify();
+        if (response.status === 403 || (response.status === 401 && (path === '/configuration' || path === '/publish'))) session?.verify();
         else if (response.status === 401) session?.ended();
         throw new ApiClientError('http', response.status);
       }
@@ -166,6 +178,15 @@ export function createAlphaCloudClient(token: () => string | null, transport: ty
   return {
     async status(signal: AbortSignal) {
       return status(await request<CloudStatus>('/status', undefined, 10_000, signal));
+    },
+    async settings(signal: AbortSignal) {
+      return request<SiteSettings>('/settings', undefined, 10_000, signal);
+    },
+    async publish(change: { revision: number; section: SiteSection; values: Partial<SiteLimits> | HelpContent;
+      password: string; mfa_code: string }, signal: AbortSignal) {
+      const saved = await request<SiteSettings>('/publish', change, 20_000, signal);
+      if (saved?.revision !== change.revision + 1) invalid();
+      return saved;
     },
     async usage(month: string, signal: AbortSignal) {
       if (!/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(month)) invalid();

@@ -117,6 +117,7 @@ export function ShellRoutes({ appearance, noticeToken, reviewNotice, extra }: { 
     <Route path="/admin/usage" element={<AdminScreen section="usage"/>}/>
     <Route path="/admin/runtime" element={<AdminScreen section="runtime"/>}/>
     {ALPHA_BETA && <Route path="/admin/api" element={<AdminScreen section="api"/>}/>}
+    {ALPHA_BETA && <Route path="/admin/site" element={<AdminScreen section="site"/>}/>}
     <Route path="/tasks" element={ALPHA_BETA ? <TaskHistory/> : <Placeholder title="待处理" detail="查看需要关注的任务。"/>}/>
     <Route path="/notifications" element={<NotificationsRoute refreshToken={noticeToken}/>}/>
     <Route path="/search" element={<SearchRoute/>}/>

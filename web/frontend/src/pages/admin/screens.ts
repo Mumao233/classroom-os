@@ -1,5 +1,6 @@
 import { ALPHA_BETA } from '../../app/access';
 import { AdminApi } from './AdminApi';
+import { AdminSite } from './AdminSite';
 import { AdminInvites } from './AdminInvites';
 import { AdminRuntime } from './AdminRuntime';
 import { AdminUsage } from './AdminUsage';
@@ -13,4 +14,5 @@ export const screens = {
   usage: AdminUsage,
   runtime: AdminRuntime,
   api: ALPHA_BETA ? AdminApi : null,
+  site: ALPHA_BETA ? AdminSite : null,
 };

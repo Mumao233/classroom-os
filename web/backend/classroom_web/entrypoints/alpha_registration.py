@@ -23,12 +23,23 @@ from .http import PREFIX, request_context, strict_json
 
 
 BASE = PREFIX + '/alpha-registration/'
-PRIVACY = 'alpha-privacy-v1'
-_FIELDS = {'code': {'email'}, 'register': {'email', 'password', 'code', 'privacy_accepted', 'privacy_version'}}
+PRIVACY = 'alpha-privacy-v2'
+TERMS = 'alpha-terms-v1'
+_VERSIONS = {'privacy_version': PRIVACY, 'terms_version': TERMS}
+_FIELDS = {'code': {'email'}, 'register': {'email', 'password', 'code', 'privacy_accepted',
+                                         'terms_accepted', *_VERSIONS}}
 _HEADERS = {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}
 _HTTP = {'INVALID_CODE': 400, 'FORBIDDEN': 403, 'VALIDATION_FAILED': 422,
          'RATE_LIMITED': 429, 'SERVICE_DISABLED': 503}
-_DISABLED = {'enabled': False, 'privacy_version': PRIVACY}
+_DISABLED = {'enabled': False, **_VERSIONS, 'cooldown_seconds': 60, 'expires_in': 600}
+
+
+def _timing(values):
+    cooldown, expiry = values.get('cooldown_seconds'), values.get('expires_in')
+    if (type(cooldown) is not int or not 30 <= cooldown <= 600
+            or type(expiry) is not int or not 60 <= expiry <= 600):
+        raise AuthRejected('SERVICE_DISABLED', 503)
+    return {'cooldown_seconds': cooldown, 'expires_in': expiry}
 
 
 def _invalid():
@@ -133,19 +144,21 @@ def _handle(auth, gateway, admission, mailer, ctx, action, operation, data):
                 break
         else:
             raise AuthRejected('SERVICE_DISABLED', 503)
+        timing = _timing(reservation)
         # Delivery failure (including an ambiguous timeout) leaves a charged
         # rate-limit slot and an unusable pending challenge. Never auto-send again.
         if mailer.send_verification(address, code) is False:
             raise AuthRejected('SERVICE_DISABLED', 503)
         _call(gateway, 'delivered', **scope)
-        return {'accepted': True, 'cooldown_seconds': 60, 'expires_in': 600}
+        return {'accepted': True, **timing}
 
-    if (data['privacy_accepted'] is not True or data['privacy_version'] != PRIVACY
+    if (data['privacy_accepted'] is not True or data['terms_accepted'] is not True
+            or any(data[key] != version for key, version in _VERSIONS.items())
             or type(data['code']) is not str or not re.fullmatch(r'[0-9]{6}', data['code'])):
         _invalid()
     password = scalar_password(data['password'], 6)
-    scope.update(proof=proof(data['code']), request_key=commit('alpha-registration-submit-v1', [
-        operation, ctx.preauth, address, data['code'], password, PRIVACY]))
+    scope.update(proof=proof(data['code']), request_key=commit('alpha-registration-submit-v2', [
+        operation, ctx.preauth, address, data['code'], password, PRIVACY, TERMS]))
     # Guessing does not take the shared password hashing slots from sign-in.
     checked = _call(gateway, 'verify', **scope)
     approval = auth.password_policy.validate(password, 'student')
@@ -154,7 +167,7 @@ def _handle(auth, gateway, admission, mailer, ctx, action, operation, data):
     # Inside this transaction the DB locks and verifies the same admission
     # used for verification. A close/reopen during hashing cannot be missed.
     answer = _call(gateway, 'activate', **scope, challenge=checked['challenge'], email=address,
-                   phc=phc, privacy_accepted=True, privacy_version=PRIVACY,
+                   phc=phc, privacy_accepted=True, terms_accepted=True, **_VERSIONS,
                    before_commit=lambda: auth.password_policy.current(approval))
     if answer.get('accepted') is not True:
         raise AuthRejected('SERVICE_DISABLED', 503)
@@ -174,10 +187,18 @@ def mount_registration(app, config, auth, gateway, admission, *, mailer=None):
                         or headers.getlist('host') != [host] or headers.get('origin') not in (None, config.origin)
                         or headers.get('sec-fetch-site') not in (None, 'same-origin', 'none')):
                     raise AuthRejected('FORBIDDEN', 403)
+                if action == 'help':
+                    if not await run_in_threadpool(lambda: admission.ready) or slots.locked():
+                        raise AuthRejected('SERVICE_DISABLED', 503)
+                    async with slots:
+                        payload = await run_in_threadpool(_call, gateway, 'help')
+                        return JSONResponse({'content': payload['content']}, headers=_HEADERS)
                 if action == 'status':
-                    enabled = (mailer is not None and await run_in_threadpool(lambda: admission.ready)
-                               and (await run_in_threadpool(_call, gateway, 'status')).get('enabled') is True)
-                    return JSONResponse({'enabled': enabled, 'privacy_version': PRIVACY}, headers=_HEADERS)
+                    if mailer is None or not await run_in_threadpool(lambda: admission.ready):
+                        return JSONResponse(_DISABLED, headers=_HEADERS)
+                    state = await run_in_threadpool(_call, gateway, 'status')
+                    return JSONResponse({'enabled': state.get('enabled') is True, **_VERSIONS, **_timing(state)},
+                                        headers=_HEADERS)
                 if headers.get('origin') != config.origin or headers.get('sec-fetch-site') != 'same-origin':
                     raise AuthRejected('FORBIDDEN', 403)
                 if slots.locked():
@@ -197,5 +218,5 @@ def mount_registration(app, config, auth, gateway, admission, *, mailer=None):
             return JSONResponse({'code': code}, status_code=_HTTP[code], headers=_HEADERS)
         return respond
 
-    for action in ('status', 'code', 'register'):
-        app.add_route(BASE + action, endpoint(action), methods=['GET' if action == 'status' else 'POST'])
+    for action in ('status', 'help', 'code', 'register'):
+        app.add_route(BASE + action, endpoint(action), methods=['GET' if action in ('status', 'help') else 'POST'])

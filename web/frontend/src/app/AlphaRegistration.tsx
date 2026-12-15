@@ -1,21 +1,59 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { AuthError, type AuthClient } from '../api/auth-client';
-import { Button, Input } from '../ui';
+import { Button, Dialog, Input } from '../ui';
+import { HelpButton } from './HelpCenter';
+import { agreements } from './registrationAgreements';
 import signIn from '../text/text.module.css';
 import styles from './AuthWorkbench.module.css';
 
-const version = 'alpha-privacy-v1';
+const privacyVersion = agreements.privacy.version;
+const termsVersion = agreements.terms.version;
 const prefix = '/alpha-registration';
 
-export function RegistrationPrivacy() {
-  return <details className={styles.privacy}>
-    <summary>隐私告知</summary>
-    <p><strong>邮箱验证</strong> 邮箱用于注册、登录和账号安全管理。点击发送后，本站委托阿里云邮件推送向该邮箱发送验证码。验证码仅用于本次注册，10 分钟内有效。</p>
-    <p><strong>防止滥用</strong> 本站用邮箱和来源 IP 的摘要限制发送和验证次数。发码记录保留 24 小时，验证尝试记录保留 10 分钟，到期后分别在下一次发码或验证时清理。</p>
-    <p><strong>保存与管理</strong> 账号使用期间，本站保存账号资料、密码哈希、同意记录和你保存的课程、课堂与笔记。管理员可以查看账号状态和用量统计。归档不会删除内容。</p>
-    <p><strong>录音与 AI</strong> 注册不会开麦或发送课堂材料。云端转写和问答需要另行确认，接收方和模型以每次确认页为准。本站不保存原音，服务商可能保存发送给它的内容。</p>
-    <p><strong>你的选择</strong> 可在登录后的设置中查看和修改个人资料。需要删除个人数据或撤回同意，请在「问题反馈」选择「其他」并说明申请范围。提交申请不会立即删除数据，请勿附上密码、验证码或密钥。</p>
-  </details>;
+type Agreement = keyof typeof agreements;
+const kinds = ['terms', 'privacy'] as const;
+
+// Opening or closing a document never checks a box or submits the surrounding form.
+function AgreementButton({ kind, inline = false }: { kind: Agreement; inline?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const { title, version, sections } = agreements[kind];
+  return <>
+    <Button variant="ghost" className={styles.agreementButton} aria-label={title} aria-haspopup="dialog"
+      onClick={() => setOpen(true)}>{inline ? '《' + title + '》' : title}</Button>
+    {open && <Dialog open onOpenChange={setOpen} title={title} description={'课间 · ' + version}>
+      <article className={styles.agreementText}>
+        {sections.map(([heading, body]) => <section key={heading}><h3>{heading}</h3><p>{body}</p></section>)}
+      </article>
+      <Button variant="secondary" onClick={() => setOpen(false)}>返回</Button>
+    </Dialog>}
+  </>;
+}
+
+export function RegistrationPrivacy({ help = false }: { help?: boolean }) {
+  return <div className={styles.agreementLinks}>
+    {kinds.map(kind => <AgreementButton kind={kind} key={kind} />)}
+    {help && <HelpButton/>}
+  </div>;
+}
+
+function AgreementChecks({ disabled }: { disabled: boolean }) {
+  return <div className={styles.agreementChecks}>
+    {kinds.map(kind => <div className={styles.agreementRow} key={kind}>
+      <label>
+        <input type="checkbox" name={kind} autoComplete="off" required disabled={disabled}
+          aria-label={'我已阅读并同意《' + agreements[kind].title + '》'} />
+        我已阅读并同意
+      </label>
+      <AgreementButton kind={kind} inline />
+    </div>)}
+  </div>;
+}
+
+type CodeTiming = { cooldown_seconds: number; expires_in: number };
+function validTiming(data: Partial<CodeTiming>): data is CodeTiming {
+  const { cooldown_seconds: wait, expires_in: expiry } = data;
+  return typeof wait === 'number' && Number.isInteger(wait) && wait >= 30 && wait <= 600
+    && typeof expiry === 'number' && Number.isInteger(expiry) && expiry >= 60 && expiry <= 600;
 }
 
 // A public feature check must never clear the login form's pre-authentication cookie or CSRF token.
@@ -30,8 +68,10 @@ export function useRegistrationStatus() {
     }).then(async response => {
       if (response.status !== 200) throw new Error();
       const data = await response.json();
-      if (data?.privacy_version !== version || typeof data.enabled !== 'boolean') throw new Error();
-      if (active) setState(data.enabled ? 'open' : 'closed');
+      const enabled = data?.enabled;
+      if (data?.privacy_version !== privacyVersion || data.terms_version !== termsVersion
+        || typeof enabled !== 'boolean' || !validTiming(data)) throw new Error();
+      if (active) setState(enabled ? 'open' : 'closed');
     }).catch(() => { if (active) setState('unavailable'); }).finally(() => window.clearTimeout(timer));
     return () => { active = false; window.clearTimeout(timer); controller.abort(); };
   }, []);
@@ -40,10 +80,13 @@ export function useRegistrationStatus() {
 
 export function RegistrationAccess({ disabled, start }: { disabled: boolean; start: () => void }) {
   const state = useRegistrationStatus();
-  return <div className={styles.entry}>
-    {state === 'open' ? <><span>还没有账号？</span><Button variant="ghost" disabled={disabled} onClick={start}>注册账号</Button></>
-      : state === 'closed' ? '暂未开放新账号注册，已有账号可照常登录。'
-      : state === 'unavailable' ? '暂时无法确认注册状态，已有账号可照常登录。' : null}
+  return <div>
+    <div className={styles.entry}>
+      {state === 'open' ? <><span>还没有账号？</span><Button variant="ghost" disabled={disabled} onClick={start}>注册账号</Button></>
+        : state === 'closed' ? '暂未开放新账号注册，已有账号可照常登录。'
+        : state === 'unavailable' ? '暂时无法确认注册状态，已有账号可照常登录。' : null}
+    </div>
+    <RegistrationPrivacy help/>
   </div>;
 }
 
@@ -84,7 +127,10 @@ export function AlphaRegistration({ client, initialEmail, resendAt, setResendAt,
     const clear = () => {
       pending.current?.abort();
       pending.current = null;
-      if (form.current) for (const name of ['verification', 'password', 'repeat']) field(name).value = '';
+      if (form.current) {
+        for (const name of ['verification', 'password', 'repeat']) field(name).value = '';
+        for (const kind of kinds) field(kind).checked = false;
+      }
     };
     const leave = () => { clear(); setBusy(null); setNotice(''); };
     window.addEventListener('pagehide', leave);
@@ -104,24 +150,26 @@ export function AlphaRegistration({ client, initialEmail, resendAt, setResendAt,
       if (!/^[0-9]{6}$/.test(code)) { setError('请填写邮件中的 6 位数字验证码。'); return; }
       if ([...password].length < 6 || [...password].length > 1024) { setError('密码长度应为 6 至 1024 个字符。'); return; }
       if (password !== field('repeat').value) { setError('两次输入的密码不一致。'); return; }
-      if (!field('privacy').checked) { setError('请先阅读并同意隐私告知。'); return; }
-      body = { email: address, code, password, privacy_accepted: true, privacy_version: version };
+      if (!kinds.every(kind => field(kind).checked)) { setError('请先阅读并同意《用户协议》和《隐私协议》。'); return; }
+      body = { email: address, code, password, privacy_accepted: true, privacy_version: privacyVersion,
+        terms_accepted: true, terms_version: termsVersion };
     }
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 20_000);
     pending.current = controller;
     setBusy(action);
-    const cooldown = () => { const time = Date.now(); setNow(time); setResendAt(time + 60_000); };
+    const cooldown = (seconds = 60) => { const time = Date.now(); setNow(time); setResendAt(time + seconds * 1000); };
     try {
-      const result = await client.request<{ accepted: boolean; cooldown_seconds?: number; expires_in?: number }>(
+      const result = await client.request<{ accepted: boolean } & Partial<CodeTiming>>(
         prefix + '/' + action, body, { signal: controller.signal });
       if (pending.current !== controller) return;
       if (result?.accepted !== true) throw new AuthError('RESULT_UNKNOWN');
       if (action === 'register') { back(address, true); return; }
-      if (result.cooldown_seconds !== 60 || result.expires_in !== 600) throw new AuthError('RESULT_UNKNOWN');
-      cooldown();
+      if (!validTiming(result)) throw new AuthError('RESULT_UNKNOWN');
+      cooldown(result.cooldown_seconds);
       field('verification').value = '';
-      setNotice('如该邮箱可用于注册，请查收 6 位验证码，有效期为 10 分钟。也请检查垃圾邮件。');
+      const period = result.expires_in % 60 === 0 ? result.expires_in / 60 + ' 分钟' : result.expires_in + ' 秒';
+      setNotice('如该邮箱可用于注册，请查收 6 位验证码，发出后 ' + period + ' 内有效。也请检查垃圾邮件。');
     } catch (reason) {
       if (pending.current !== controller) return;
       if (reason instanceof AuthError && (reason.code === 'AUTH_CONTEXT_EXPIRED' || [401, 403].includes(reason.status))) {
@@ -141,6 +189,7 @@ export function AlphaRegistration({ client, initialEmail, resendAt, setResendAt,
     <Input label="邮箱" name="email" type="email" autoComplete="username" required maxLength={254}
       value={email} disabled={!!busy} onChange={event => {
         setEmail(event.target.value); field('verification').value = ''; setNotice(''); setError('');
+        for (const kind of kinds) field(kind).checked = false;
       }}/>
     <div className={styles.verification}>
       <Input label="邮箱验证码" name="verification" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required disabled={!!busy}/>
@@ -151,8 +200,7 @@ export function AlphaRegistration({ client, initialEmail, resendAt, setResendAt,
     {notice && <p role="status">{notice}</p>}
     <Input label="设置密码" name="password" type="password" autoComplete="new-password" placeholder="至少 6 个字符" required minLength={6} maxLength={2048} disabled={!!busy}/>
     <Input label="确认密码" name="repeat" type="password" autoComplete="new-password" required minLength={6} maxLength={2048} disabled={!!busy}/>
-    <RegistrationPrivacy/>
-    <label className={styles.check}><input type="checkbox" name="privacy" required disabled={!!busy}/>我已阅读并同意隐私告知</label>
+    <AgreementChecks disabled={!!busy} />
     {error && <p role="alert" className={signIn.alert}>{error}</p>}
     <Button type="submit" disabled={!!busy}>{busy === 'register' ? '正在注册…' : '完成注册'}</Button>
     <Button variant="ghost" disabled={!!busy} onClick={() => back(email.trim(), false)}>返回登录</Button>

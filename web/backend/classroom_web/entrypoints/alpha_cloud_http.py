@@ -1,4 +1,4 @@
-"""Invitation-only, consent-bound live captions and single-turn questions.
+"""Consent-bound live captions, single-turn questions and site administration.
 
 One HTTP worker owns one live stream. Only a committed reservation reaches
 the private provider. A missing receipt never authorizes replay.
@@ -24,6 +24,7 @@ BASE = PREFIX + '/alpha-cloud/'
 _OFFER = {'class_session_id', 'confirmed', 'consent', 'model', 'host', 'revision'}
 _FIELDS = {'configuration': {'kind', 'model', 'api_url', 'key', 'revision', 'password', 'mfa_code',
                              'price_confirmed'},
+           'publish': {'section', 'values', 'revision', 'password', 'mfa_code'},
            'ask': _OFFER | {'context', 'question'}, 'open': _OFFER, 'finish': set(), 'abort': set()}
 
 
@@ -182,6 +183,8 @@ def mount_cloud(app, config, auth, gateway, admission):
             raise AuthRejected('FORBIDDEN', 403)
         if action == 'status':
             return await run_in_threadpool(store.status, ctx)
+        if action == 'settings':
+            return await run_in_threadpool(store.site_settings, ctx)
         if action == 'usage':
             if len(request.scope.get('query_string', b'')) > 256:
                 _invalid()
@@ -197,6 +200,8 @@ def mount_cloud(app, config, auth, gateway, admission):
             raise AuthRejected('SERVICE_DISABLED', 503)
         if action == 'configuration':
             return await run_in_threadpool(store.configure, ctx, operation_id=operation, **data)
+        if action == 'publish':
+            return await run_in_threadpool(store.publish, ctx, operation_id=operation, **data)
         if action in ('abort', 'finish', 'frames'):
             return await live.handle(ctx, action, request.path_params, data)
         kind = 'ai' if action == 'ask' else 'asr'
@@ -248,8 +253,8 @@ def mount_cloud(app, config, auth, gateway, admission):
                 return failure(AuthRejected('SERVICE_DISABLED', 503), str(uuid4()))
         return respond
 
-    for action in ('status', 'usage', 'configuration', 'open', 'ask', 'frames', 'finish', 'abort'):
+    for action in ('status', 'usage', 'settings', 'publish', 'configuration', 'open', 'ask', 'frames', 'finish', 'abort'):
         part = ('streams/{stream_id}/' if action in ('frames', 'finish', 'abort') else '') + action
         if action == 'frames':
             part += '/{sequence}'
-        app.add_route(BASE + part, endpoint(action), methods=['GET' if action in ('status', 'usage') else 'POST'])
+        app.add_route(BASE + part, endpoint(action), methods=['GET' if action in ('status', 'usage', 'settings') else 'POST'])

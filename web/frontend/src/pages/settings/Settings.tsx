@@ -9,6 +9,7 @@ import { DataExport } from './DataExport';
 import { NoteTransfer } from './NoteTransfer';
 import { ALPHA_BETA } from '../../app/access';
 import { RegistrationPrivacy } from '../../app/AlphaRegistration';
+import { HelpCenter } from '../../app/HelpCenter';
 import { Badge, DataSourceNote, Empty, Loading, OfflineBanner, PageHeading, QueryError } from '../common';
 import shell from '../../app/Shell.module.css';
 import styles from '../pages.module.css';
@@ -22,6 +23,7 @@ const sections = [
   { key: 'profile', label: '个人资料' }, { key: 'security', label: '账号安全与 MFA' }, { key: 'sessions', label: '设备会话' }, { key: 'trust', label: '可信设备' },
   { key: 'appearance', label: '主题与阅读' }, { key: 'ai', label: 'AI 使用偏好' }, { key: 'usage', label: ALPHA_BETA ? '个人用量' : '个人配额' }, { key: 'storage', label: '数据与缓存' },
   { key: 'data', label: '导入导出' }, { key: 'privacy', label: '删除与隐私' }, { key: 'about', label: '版本与反馈' },
+  ...(ALPHA_BETA ? [{ key: 'help', label: '帮助中心' }] : []),
 ] as const;
 
 export function Settings({ theme, setTheme, effects, setEffects }: { theme: Theme; setTheme: (value: Theme) => void; effects: Effects; setEffects: (value: Effects) => void }) {
@@ -50,6 +52,7 @@ export function Settings({ theme, setTheme, effects, setEffects }: { theme: Them
           <div className={styles.row}><Link className={styles.buttonSecondary} to="/courses">管理课程</Link>
             <Link className={styles.buttonSecondary} to="/feedback">提交隐私申请</Link></div></section> : <NotYet title="删除与隐私" pr="PR-11b" text="账号删除需先查看服务端计算的影响范围并重新验证身份，尚未在本页开放。课程与学期的删除在课程页中进行。" />)}
         {section === 'about' && <About />}
+        {section === 'help' && ALPHA_BETA && <section className={styles.panel}><HelpCenter/></section>}
       </div>
     </div>
   </main>;

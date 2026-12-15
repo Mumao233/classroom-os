@@ -204,6 +204,8 @@ BEGIN
       month_at timestamptz;
       budget jsonb;
       sample_count bigint := 0;
+      policy jsonb;
+      site_daily numeric;
       amount bigint;
       risk bigint;
       actual bigint;
@@ -220,8 +222,8 @@ BEGIN
       hostname text;
       preset boolean;
     BEGIN
-      IF action IS NULL OR action NOT IN ('status','configure','begin','advance','recheck','finish','quota','usage','meters')
-         OR (action NOT IN ('status','quota','usage','meters') AND op IS NULL) THEN
+      IF action IS NULL OR action NOT IN ('status','configure','begin','advance','recheck','finish','quota','usage','meters','settings','publish')
+         OR (action NOT IN ('status','quota','usage','meters','settings') AND op IS NULL) THEN
         RETURN jsonb_build_object('error','VALIDATION_FAILED');
       END IF;
       IF action='finish' THEN
@@ -282,7 +284,7 @@ BEGIN
           RETURN jsonb_build_object('error','FORBIDDEN');
         END IF;
       END IF;
-      IF action='configure' THEN
+      IF action IN ('configure','publish') THEN
         s := identity_api.lock_account(jsonb_build_object('token_hash',p->>'token_hash'));
       ELSE
         s := identity_api.validate_session(jsonb_build_object('token_hash',p->>'token_hash','touch',false));
@@ -373,7 +375,11 @@ BEGIN
         ) grouped;
         RETURN answer;
       END IF;
-      IF action='configure' THEN
+      IF action='settings' THEN
+        IF s->>'role'<>'admin' THEN RETURN jsonb_build_object('error','FORBIDDEN'); END IF;
+        RETURN alpha_registration.manage(p,actor);
+      END IF;
+      IF action IN ('configure','publish') THEN
         IF s->>'role'<>'admin' THEN RETURN jsonb_build_object('error','FORBIDDEN'); END IF;
         SELECT * INTO proof FROM public.auth_challenges WHERE token_hash=p->>'proof_hash'
           AND kind='verified' AND owner_id=actor FOR UPDATE;
@@ -384,6 +390,7 @@ BEGIN
           RETURN jsonb_build_object('error','REAUTH_REQUIRED');
         END IF;
         UPDATE public.auth_challenges SET consumed_at=clock_timestamp() WHERE id=proof.id;
+        IF action='publish' THEN RETURN alpha_registration.manage(p,actor); END IF;
         SELECT * INTO cred FROM alpha_cloud.credentials WHERE kind=service FOR UPDATE;
         IF NOT FOUND OR jsonb_typeof(p->'model') IS DISTINCT FROM 'string'
            OR (p->>'model') COLLATE "C" !~ '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$'
@@ -473,6 +480,14 @@ BEGIN
       -- Keep ledger writes serialized against the current PR-11a billing period.
       budget := alpha_cloud.limits(room,month_at,day_at);
       IF budget IS NULL THEN RETURN jsonb_build_object('error','FORBIDDEN'); END IF;
+      -- Cloud-only installations retain the original ceilings until the
+      -- registration schema is installed. Never bypass a missing policy there.
+      IF to_regnamespace('alpha_registration') IS NOT NULL THEN
+        policy := alpha_registration.manage('{"action":"guard"}'::jsonb,actor);
+        IF (policy->>(service||'_enabled'))::boolean IS DISTINCT FROM true THEN
+          RETURN jsonb_build_object('error','SERVICE_DISABLED');
+        END IF;
+      END IF;
       IF budget->>'gate' IS NULL OR (action IN ('advance','recheck')
           AND budget->>'gate' IS DISTINCT FROM p->>'gate') THEN
         RETURN jsonb_build_object('error','SERVICE_DISABLED');
@@ -519,8 +534,9 @@ BEGIN
       -- including unresolved and active work. Replace this stream's old hold
       -- with its cumulative hold rather than counting the same audio twice.
       SELECT coalesce(sum(risk_microyuan),0),
-             coalesce(sum(risk_microyuan) FILTER (WHERE kind=service),0)
-        INTO total,pool FROM alpha_cloud.requests
+             coalesce(sum(risk_microyuan) FILTER (WHERE kind=service),0),
+             coalesce(sum(units) FILTER (WHERE kind=service AND day_start=day_at),0)
+        INTO total,pool,site_daily FROM alpha_cloud.requests
         WHERE month_start=month_at AND operation_id<>op;
       IF cred.legacy_mode THEN
         SELECT coalesce(sum(units),0),coalesce(sum(units) FILTER (WHERE day_start=day_at),0)
@@ -533,10 +549,16 @@ BEGIN
           RETURN jsonb_build_object('error','QUOTA_EXCEEDED');
         END IF;
       END IF;
+      IF (service='asr' AND site_daily+amount>nullif((policy->>'asr_minutes')::bigint,0)*60)
+         OR (service='ai' AND site_daily+amount>nullif((policy->>'ai_requests')::bigint,0)) THEN
+        RETURN jsonb_build_object('error','QUOTA_EXCEEDED');
+      END IF;
       IF total+risk+(budget->>'risk')::numeric>
-            least(400000000,(budget->>'budget_microyuan')::numeric-(budget->>'safety_microyuan')::numeric)
+            least(400000000,(policy->>'cloud_month')::numeric*1000000,
+                  (budget->>'budget_microyuan')::numeric-(budget->>'safety_microyuan')::numeric)
          OR pool+risk+coalesce((budget->'pool_risk'->>service)::numeric,0)>
-            least((budget->'pools'->>service)::numeric,CASE service WHEN 'asr' THEN 160000000 ELSE 105000000 END)
+            least((budget->'pools'->>service)::numeric,(policy->>(service||'_month'))::numeric*1000000,
+                  CASE service WHEN 'asr' THEN 160000000 ELSE 105000000 END)
       THEN RETURN jsonb_build_object('error','BUDGET_EXCEEDED'); END IF;
       IF action='advance' THEN
         UPDATE alpha_cloud.requests SET units=amount,risk_microyuan=risk,samples=sample_count,

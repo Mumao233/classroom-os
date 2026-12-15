@@ -31,6 +31,10 @@ const student = { id: crypto.randomUUID(), revision: 1, created_at: at, updated_
 const session = { user: student, session_id: crypto.randomUUID(), device_id: crypto.randomUUID(), csrf_token: 's'.repeat(43) };
 const response = (flag: string, user = student) => Response.json({ ...session, user }, { headers: { 'X-Password-Change-Required': flag } });
 const empty = { items: [], next_cursor: null };
+const signupStatus = {
+  enabled: true, privacy_version: 'alpha-privacy-v2', terms_version: 'alpha-terms-v1',
+  cooldown_seconds: 60, expires_in: 600,
+};
 const open = () => render(createElement(AuthWorkbench, { workspace: (host: WorkspaceHost) => createElement(Workspace, host) }));
 
 beforeEach(() => {
@@ -52,7 +56,7 @@ it.each([false, null])('keeps login independent of closed or unavailable public 
   vi.stubGlobal('fetch', async (input: string) => {
     calls.push(input);
     if (input.endsWith('/auth/csrf')) return Response.json({ csrf_token: 'a'.repeat(43) });
-    if (enabled === false && input.endsWith('/alpha-registration/status')) return Response.json({ enabled, privacy_version: 'alpha-privacy-v1' });
+    if (enabled === false && input.endsWith('/alpha-registration/status')) return Response.json({ ...signupStatus, enabled });
     return Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 });
   });
   history.replaceState(null, '', '/reset-password#token=' + 'x'.repeat(43));
@@ -62,16 +66,36 @@ it.each([false, null])('keeps login independent of closed or unavailable public 
   await screen.findByText(enabled === false ? /暂未开放新账号注册/ : /暂时无法确认注册状态/);
   expect(screen.queryByRole('button', { name: '注册账号' })).toBeNull();
   expect((screen.getByRole('button', { name: '登录' }) as HTMLButtonElement).disabled).toBe(false);
+  for (const name of ['用户协议', '隐私协议']) {
+    fireEvent.click(screen.getByRole('button', { name }));
+    const document = await screen.findByRole('dialog', { name });
+    expect(document.textContent).toContain(name === '用户协议' ? '课堂录音与他人权益' : '你的选择与权利');
+    fireEvent.click(within(document).getByRole('button', { name: '返回' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  }
   expect(document.body.textContent).not.toMatch(/邀请|找回密码|忘记密码|恢复码/);
   expect(captureInput).toBeNull();
   expect(OFFLINE_ENABLED).toBe(true);
   expect(calls).toEqual(['/api/web/v1/auth/session', '/api/web/v1/auth/csrf', '/api/web/v1/alpha-registration/status']);
 });
 
-it('sends one email code, verifies consent and returns to a clean login after registration', async () => {
+it.each([{ terms_version: 'alpha-terms-v0' }, { privacy_version: 'alpha-privacy-v1' },
+  { cooldown_seconds: 0 }, { expires_in: 600.5 }])('keeps signup closed on an incompatible status (%o)', async edit => {
+  vi.stubGlobal('fetch', async (input: string) => {
+    if (input.endsWith('/auth/csrf')) return Response.json({ csrf_token: 'a'.repeat(43) });
+    if (input.endsWith('/alpha-registration/status')) return Response.json({ ...signupStatus, ...edit });
+    return Response.json({}, { status: 401 });
+  });
+  open();
+  await screen.findByText(/暂时无法确认注册状态/);
+  expect(screen.queryByRole('button', { name: '注册账号' })).toBeNull();
+  expect((screen.getByRole('button', { name: '登录' }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+it('sends one email code, verifies both agreements and returns to a clean login after registration', async () => {
   const writes: Array<{ path: string; body: unknown; headers: Headers }> = [];
   const csrf = 'c'.repeat(43);
-  const privacy_version = 'alpha-privacy-v1';
+  const { privacy_version, terms_version } = signupStatus;
   const email = 'signup@example.test';
   const password = 'mock-signup-873';
   let signedIn = false;
@@ -79,10 +103,10 @@ it('sends one email code, verifies consent and returns to a clean login after re
     const path = url.replace('/api/web/v1', '');
     if (path === '/auth/session') return signedIn ? response('0', { ...student, email }) : Response.json({}, { status: 401 });
     if (path === '/auth/csrf') return Response.json({ csrf_token: csrf });
-    if (path === '/alpha-registration/status') return Response.json({ enabled: true, privacy_version });
+    if (path === '/alpha-registration/status') return Response.json(signupStatus);
     if (path === '/me') return Response.json({ ...student, email });
     if (init.method === 'POST') writes.push({ path, body: JSON.parse(String(init.body)), headers: new Headers(init.headers) });
-    if (path === '/alpha-registration/code') return Response.json({ accepted: true, cooldown_seconds: 60, expires_in: 600 });
+    if (path === '/alpha-registration/code') return Response.json({ accepted: true, cooldown_seconds: 35, expires_in: 125 });
     if (path === '/alpha-registration/register') return Response.json({ accepted: true });
     if (path === '/auth/login') {
       signedIn = true;
@@ -99,20 +123,40 @@ it('sends one email code, verifies consent and returns to a clean login after re
   fireEvent.click(screen.getByRole('button', { name: '发送验证码' }));
   const cooldown = await screen.findByRole('button', { name: /秒后重发/ });
   expect((cooldown as HTMLButtonElement).disabled).toBe(true);
+  expect(cooldown.textContent).toMatch(/^3[45] 秒后重发/);
+  expect(screen.getByRole('status').textContent).toContain('125 秒');
   fireEvent.click(cooldown);
   fill('邮箱验证码', '301728');
   fill('设置密码', password);
   fill('确认密码', password);
+  const terms = screen.getByLabelText('我已阅读并同意《用户协议》') as HTMLInputElement;
+  const privacy = screen.getByLabelText('我已阅读并同意《隐私协议》') as HTMLInputElement;
+  expect([terms.checked, privacy.checked]).toEqual([false, false]);
+  fireEvent.click(screen.getByRole('button', { name: '隐私协议' }));
+  const dialog = await screen.findByRole('dialog', { name: '隐私协议' });
+  expect(dialog.textContent).toContain(privacy_version);
+  fireEvent.click(within(dialog).getByRole('button', { name: '返回' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect([terms.checked, privacy.checked]).toEqual([false, false]);
+  expect((screen.getByLabelText('邮箱验证码') as HTMLInputElement).value).toBe('301728');
   const submit = screen.getByRole('button', { name: '完成注册' });
   fireEvent.submit(submit.closest('form')!);
   expect(writes).toHaveLength(1);
   expect(screen.getByRole('alert').textContent).toContain('请先阅读并同意');
-  fireEvent.click(screen.getByLabelText('我已阅读并同意隐私告知'));
+  for (const checkbox of [terms, privacy]) {
+    fireEvent.click(checkbox);
+    fireEvent.submit(submit.closest('form')!);
+    expect(writes).toHaveLength(1);
+    fireEvent.click(checkbox);
+  }
+  fireEvent.click(terms);
+  fireEvent.click(privacy);
   fireEvent.click(submit);
   await screen.findByText(/邮箱验证完成。新账号请用刚设置的密码登录，已有账号仍使用原密码/);
   expect(writes.map(write => write.path)).toEqual(['/alpha-registration/code', '/alpha-registration/register']);
   expect(writes[0].body).toEqual({ email });
-  expect(writes[1].body).toEqual({ email, code: '301728', password, privacy_version, privacy_accepted: true });
+  expect(writes[1].body).toEqual({ email, code: '301728', password, privacy_version, privacy_accepted: true,
+    terms_version, terms_accepted: true });
   expect(new Set(writes.map(write => write.headers.get('Idempotency-Key'))).size).toBe(2);
   for (const { headers } of writes) {
     expect(headers.get('X-CSRF-Token')).toBe(csrf);
@@ -132,15 +176,20 @@ it('drops a code on an email change and does not disclose or retry registration 
   vi.stubGlobal('fetch', async (url: string) => {
     if (url.endsWith('/auth/session')) return Response.json({}, { status: 401 });
     if (url.endsWith('/auth/csrf')) return Response.json({ csrf_token: 'c'.repeat(43) });
-    if (url.endsWith('/alpha-registration/status')) return Response.json({ enabled: true, privacy_version: 'alpha-privacy-v1' });
+    if (url.endsWith('/alpha-registration/status')) return Response.json(signupStatus);
     sends++;
     return Response.json({ code: 'account-exists-private' }, { status: 429 });
   });
   open();
   fireEvent.click(await screen.findByRole('button', { name: '注册账号' }));
   fireEvent.change(screen.getByLabelText('邮箱验证码'), { target: { value: '334455' } });
+  const consents = screen.getAllByRole('checkbox') as HTMLInputElement[];
+  expect(consents).toHaveLength(2);
+  consents.forEach(box => fireEvent.click(box));
+  expect(consents.every(box => box.checked)).toBe(true);
   fireEvent.change(screen.getByLabelText('邮箱'), { target: { value: 'other@example.test' } });
   expect((screen.getByLabelText('邮箱验证码') as HTMLInputElement).value).toBe('');
+  expect(consents.some(box => box.checked)).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: '发送验证码' }));
   await screen.findByText(/操作过于频繁/);
   expect(document.body.textContent).not.toContain('account-exists-private');

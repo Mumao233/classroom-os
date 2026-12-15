@@ -1,0 +1,6 @@
+.entries { margin-bottom: 16px; min-width: 0; overflow-wrap: anywhere; }
+.entries details { border-bottom: var(--hairline); }
+.entries summary { padding: 14px 2px; font-weight: 600; line-height: 1.5; cursor: pointer; }
+.entries summary::marker { color: var(--color-primary); }
+.entries details[open] summary { color: var(--color-primary); }
+.entries p { margin: 0 0 18px; white-space: pre-wrap; line-height: 1.8; max-width: 46em; }
