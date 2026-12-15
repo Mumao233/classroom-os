@@ -144,9 +144,17 @@ def test_cloud_meter_upgrade_paging_and_cutback(pg, tmp_path):
                 assert all(row[field] is None for field in ('input_tokens', 'output_tokens', 'total_tokens', 'asr_seconds'))
             assert store.usage(manager, month='2025-02')['items'] == []
             with database.admin.begin() as db:
+                # Legacy V2 stored returned duration in units at successful settlement.
+                db.exec_driver_sql("""UPDATE alpha_cloud.requests
+                    SET samples=16000,units=2,risk_microyuan=660 WHERE kind='asr'""")
                 _install(db, database, urls, 'rollback')
                 _install(db, database, urls, 'upgrade')
             assert store.usage(manager, month='2025-03') == first
+            old = store.usage(manager, month='2025-03', cursor=first['next_cursor'])['items'][0]
+            assert (old['asr_seconds'], old['total_tokens'], old['reported'], old['missing']) == (2, None, 1, 0)
+            with database.admin.begin() as db:
+                db.exec_driver_sql("UPDATE alpha_cloud.requests SET state='unknown' WHERE kind='asr'")
+            assert store.usage(manager, month='2025-03', cursor=first['next_cursor']) == last
 
 
 def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):

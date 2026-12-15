@@ -944,10 +944,19 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
     step('admin-usage');
     await go('/admin/usage');
     await visible(page.getByTestId('provider-usage'));
-    await visible(page.getByText('这个月还没有调用记录', { exact: true }));
+    await visible(page.getByTestId('provider-usage-totals'));
     check(report.calls.some(([method, path, status]) =>
       method === 'GET' && path === '/alpha-cloud/usage' && status === 200));
+    const meter = page.getByTestId('provider-usage');
+    const total = async () => (await meter.locator('tfoot td').allTextContents()).join('|');
+    check(await total() === '64|23|87|5|2|1|0');
+    await meter.getByRole('combobox', { name: '汇总方式' }).selectOption('model');
+    check(await meter.locator('tbody tr').count() === 2);
     await snap('admin-usage');
+    await meter.getByRole('combobox', { name: '筛选模型' }).selectOption({ label: '转写 · sample-asr' });
+    check(await total() === '—|—|—|5|1|1|0');
+    await meter.getByRole('combobox', { name: '汇总方式' }).selectOption('day');
+    check(await meter.locator('tbody tr').count() === 1);
     await page.setViewportSize({ width: 390, height: 900 });
     await snap('admin-usage-mobile');
     await page.setViewportSize({ width: 1440, height: 940 });

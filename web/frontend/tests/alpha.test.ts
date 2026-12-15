@@ -730,6 +730,7 @@ it('keeps monthly provider meters separate from the cost ledger and groups all p
   history.replaceState(null, '', '/admin/usage');
   open();
   const ledger = await screen.findByTestId('admin-usage');
+  expect(ledger.closest('details')?.open).toBe(false);
   expect(ledger.textContent).toContain('已结算¥2.00');
   expect(ledger.textContent).toContain('处理中（预留）¥3.00');
   expect(ledger.textContent).toContain('结果未知¥4.00');

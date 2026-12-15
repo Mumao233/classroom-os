@@ -64,6 +64,22 @@ def test_alpha_site_browser(pg, tmp_path):
         with database.admin.begin() as db:
             signup.install(db, gateway=gateway)
             signup.set_enabled(db, True, gateway=gateway)
+            # Three synthetic ledger rows. The browser must distinguish a
+            # reported duration, a real token pair and a missing receipt.
+            db.exec_driver_sql("""INSERT INTO alpha_cloud.requests
+                (operation_id,owner_id,session_id,device_id,classroom_id,kind,model,revision,
+                 month_start,day_start,started_at,last_seen,state,samples,units,risk_microyuan,
+                 input_tokens,output_tokens,asr_seconds)
+                SELECT gen_random_uuid(),u.id,gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),
+                       x.kind,x.model,1,date_trunc('month',now(),'Asia/Shanghai'),
+                       date_trunc('day',now(),'Asia/Shanghai'),now(),now(),x.state,x.samples,x.units,
+                       x.risk,x.i,x.o,x.duration
+                  FROM public.users u CROSS JOIN (VALUES
+                    ('ai','sample-ai','settled',0,1,120,64,23,NULL),
+                    ('asr','sample-asr','settled',80000,5,1650,NULL,NULL,5),
+                    ('asr','sample-asr','unknown',16000,100,33000,NULL,NULL,NULL)
+                  ) x(kind,model,state,samples,units,risk,i,o,duration)
+                 WHERE u.role='admin'""")
         stack.callback(cleanup)
         app = workspace(config, tmp_path, stack, mailer=Mailbox())
 

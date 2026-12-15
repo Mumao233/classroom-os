@@ -311,14 +311,22 @@ BEGIN
         month_at := (report_month||'-01 00:00:00 Asia/Shanghai')::timestamptz;
         -- One row per operation in requests. Aggregate before joining the
         -- administrator's account labels. No question, recording or key leaves.
-        WITH grouped AS (
+        -- Prior V2 stored confirmed ASR duration in units only at settlement.
+        -- Ignore holds, unknowns, and rows without a consistent sample count.
+        WITH metered AS (
+          SELECT day_start,owner_id,kind,model,state,last_seen,input_tokens,output_tokens,
+                 coalesce(asr_seconds, CASE WHEN kind='asr' AND state='settled' AND samples>0
+                   AND units BETWEEN (samples+15999)/16000 AND 86400 AND risk_microyuan=units*330
+                   THEN units END) AS duration
+            FROM alpha_cloud.requests WHERE month_start=month_at
+        ), grouped AS (
           SELECT to_char(day_start AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD') AS day,
                  owner_id AS user_id,kind,model,count(*) AS requests,
-                 count(*) FILTER (WHERE input_tokens IS NOT NULL OR asr_seconds IS NOT NULL) AS reported,
+                 count(*) FILTER (WHERE input_tokens IS NOT NULL OR duration IS NOT NULL) AS reported,
                  count(*) FILTER (WHERE state='active' AND last_seen>now_at-interval '90 seconds') AS pending,
                  sum(input_tokens) AS input_tokens,sum(output_tokens) AS output_tokens,
-                 sum(input_tokens+output_tokens) AS total_tokens,sum(asr_seconds) AS asr_seconds
-            FROM alpha_cloud.requests WHERE month_start=month_at
+                 sum(input_tokens+output_tokens) AS total_tokens,sum(duration) AS asr_seconds
+            FROM metered
             GROUP BY day_start,owner_id,kind,model
         ), keyed AS (
           SELECT g.*,g.requests-g.reported-g.pending AS missing,

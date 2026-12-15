@@ -15,7 +15,7 @@ const levelTone = { normal: 'success', warning60: 'info', warning80: 'warning', 
 
 /** AUTH-07 usage page: the platform's monthly cost ledger in exact integer microyuan (11a). */
 export function AdminUsage() {
-  return <AdminPage title="用量" detail={ALPHA_BETA ? '按北京时间查看服务商实报的 Token、转写时长和站点费用。' : '按北京时间自然月查看平台费用、预留和结果未知的风险。'}><UsageBody /></AdminPage>;
+  return <AdminPage title="用量" detail={ALPHA_BETA ? '按北京时间查看服务商实报的 Token 和转写时长。' : '按北京时间自然月查看平台费用、预留和结果未知的风险。'}><UsageBody /></AdminPage>;
 }
 
 function UsageBody() {
@@ -28,9 +28,7 @@ function UsageBody() {
   const view = data ? usageView(data) : null;
   const selector = <div className={styles.field}><label htmlFor="usage-period">月份</label>
     <select id="usage-period" value={period} onChange={event => setPeriod(event.target.value)}>{months.map(month => <option key={month.date} value={month.date}>{month.label}</option>)}</select></div>;
-  return <>
-  {ALPHA_BETA && <TokenUsage key={accountKey + '/' + period} month={period.slice(0, 7)} selector={selector}/>}
-  <section className={styles.panel} aria-labelledby="admin-usage-title">
+  const ledger = <section className={styles.panel} aria-labelledby="admin-usage-title">
     <div className={styles.sectionHead}><h2 id="admin-usage-title">平台费用</h2>
       {!ALPHA_BETA && selector}
     </div>
@@ -63,5 +61,9 @@ function UsageBody() {
           ? <>请前往 <Link to="/admin/users">用户</Link> 页查看个人用量。</>
           : <>单个用户的用量请在 <Link to="/admin/users">用户</Link> 页查看其额度。</>}</p>
       </div>}
-  </section></>;
+  </section>;
+  return ALPHA_BETA ? <>
+    <TokenUsage key={accountKey + '/' + period} month={period.slice(0, 7)} selector={selector}/>
+    <details><summary>查看站点费用账本</summary>{ledger}</details>
+  </> : ledger;
 }
