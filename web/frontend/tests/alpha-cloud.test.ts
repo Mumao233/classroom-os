@@ -567,6 +567,25 @@ describe('Alpha cloud calls require a fresh user decision', () => {
 });
 
 describe('Alpha administrator settings', () => {
+  it('rejects mismatched totals, repeated pages and incomplete receipts without turning missing token counts into zero', async () => {
+    const month = '2026-12';
+    const row = { day: month + '-01', user_id: crypto.randomUUID(), email: null, kind: 'ai', model: 'model-a',
+      requests: 1, reported: 0, missing: 1, pending: 0, input_tokens: null, output_tokens: null, total_tokens: null, asr_seconds: null };
+    const signal = new AbortController().signal;
+    const page = { month, items: [row], next_cursor: null };
+    const valid = createAlphaCloudClient(() => 'tab', async () => Response.json(page));
+    await expect(valid.usage(month, signal)).resolves.toEqual([row]);
+    for (const bad of [
+      { ...page, month: '2026-11' }, { ...page, items: [{ ...row, total_tokens: 0 }] },
+      { ...page, items: [{ ...row, reported: 1, missing: 0, input_tokens: 8, output_tokens: 4, total_tokens: 20 }] },
+      { ...page, next_cursor: '20261201' + 'a'.repeat(64) },
+    ]) {
+      const send = vi.fn(async () => Response.json(bad));
+      const api = createAlphaCloudClient(() => 'tab', send);
+      await expect(api.usage(month, signal)).rejects.toMatchObject({ kind: 'invalid_response' });
+      expect(send).toHaveBeenCalledTimes(bad.next_cursor ? 2 : 1);
+    }
+  });
   const synthetic = 'sk-' + 'X._-'.repeat(5);
   const change: CloudChange = {
     kind: 'ai', model: 'qwen-flash', revision: 2, api_url: aiUrl, price_confirmed: false,

@@ -8,6 +8,7 @@ import { useBackgroundPreference } from '../../capture/background-preference';
 import { DataExport } from './DataExport';
 import { NoteTransfer } from './NoteTransfer';
 import { ALPHA_BETA } from '../../app/access';
+import { RegistrationPrivacy } from '../../app/AlphaRegistration';
 import { Badge, DataSourceNote, Empty, Loading, OfflineBanner, PageHeading, QueryError } from '../common';
 import shell from '../../app/Shell.module.css';
 import styles from '../pages.module.css';
@@ -45,7 +46,9 @@ export function Settings({ theme, setTheme, effects, setEffects }: { theme: Them
         {section === 'privacy' && ALPHA_BETA && <BackgroundRecording />}
         {section === 'privacy' && (ALPHA_BETA ? <section className={styles.panel}><h2>删除与隐私</h2><p>课程和学期可归档，保留课堂与笔记。永久删除暂未开放。</p>
           <p>本机录音默认不上传。每次同意实时转写后，本站只转发接下来录到的声音，不在服务器保存原音。AI 问答仅在确认后发送问题和所选文字。两项服务可由不同服务商提供，服务商可能保存输入。请先获得许可，每次核对接收方和模型，避免发送敏感信息。</p>
-          <Link className={styles.buttonSecondary} to="/courses">管理课程</Link></section> : <NotYet title="删除与隐私" pr="PR-11b" text="账号删除需先查看服务端计算的影响范围并重新验证身份，尚未在本页开放。课程与学期的删除在课程页中进行。" />)}
+          <RegistrationPrivacy/>
+          <div className={styles.row}><Link className={styles.buttonSecondary} to="/courses">管理课程</Link>
+            <Link className={styles.buttonSecondary} to="/feedback">提交隐私申请</Link></div></section> : <NotYet title="删除与隐私" pr="PR-11b" text="账号删除需先查看服务端计算的影响范围并重新验证身份，尚未在本页开放。课程与学期的删除在课程页中进行。" />)}
         {section === 'about' && <About />}
       </div>
     </div>
@@ -247,7 +250,7 @@ function Usage() {
   if (quota.isPending) return <Loading label={ALPHA_BETA ? '正在读取用量…' : '正在读取额度…'} />;
   const view = quota.data;
   if (ALPHA_BETA) return <section className={styles.panel} data-testid="quota"><h2>个人用量</h2>
-    <p className={`${styles.small} ${styles.muted}`}>本站只记录用量，不设使用额度。服务商仍可能收费，结果未知的请求需核对。</p>
+    <p className={`${styles.small} ${styles.muted}`}>个人不设使用额度，云服务仍受站点费用保护。结果未知的请求需要核对。</p>
     {view.buckets.length === 0 ? <Empty title="暂无用量记录" description="使用服务后，可在这里查看统计。" /> :
       <ul className={styles.list}>{view.buckets.map(bucket => {
         const [label, unit] = bucketLabels[bucket.kind];

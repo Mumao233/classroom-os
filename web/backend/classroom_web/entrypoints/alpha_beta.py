@@ -1,9 +1,10 @@
-"""PR-12c invitation-only Web Alpha on the existing isolated beta database.
+"""PR-12c Web Alpha on the existing isolated database.
 
 Business reads and edits use the same owners, sessions, receipts and admission
 as the previous release. Provider credentials require administrator reauthentication.
 The private bridge accepts only consent-bound, metered calls.
 """
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -19,6 +20,7 @@ from ..domain.auth import AuthRejected
 from ..domain.identity import AuthorizationDenied
 from ..infrastructure.billing_control import PgBillingAdminRepository
 from .alpha_cloud_http import mount_cloud
+from .alpha_registration import mount_registration
 from .alpha_cache import cache_service, check_scope
 from .http import PREFIX, create_app
 from .owner_http import guard_parameters
@@ -182,7 +184,7 @@ class _AlphaAdmin(CloudBillingAdmin):
         return super().user_quota(ctx, user_id)
 
 
-def workspace(config, state, stack):
+def workspace(config, state, stack, *, mailer=None):
     auth, admission, catalog = _services(config, state, stack, AlphaAuth, offline=True, draft_history=True)
     db = auth.database
     gateway = _AlphaGateway(config.database['gateway'])
@@ -200,12 +202,14 @@ def workspace(config, state, stack):
         sync=SyncBrowser(auth=auth, database=db, enabled=True), stream_drafts=True)
     _select_routes(app, _ROUTES)
     mount_cloud(app, config, auth, gateway, admission)
+    mount_registration(app, config, auth, gateway, admission, mailer=mailer)
     app.mount('/', FrontendFiles(config.frontend, config.build))
     app.add_middleware(SameOriginHeaders, origin=config.origin, microphone=True)
     return TextProxy(app)
 
 
 def build_alpha_beta(*, credentials: Path, state: Path, frontend: Path, contract: Path,
-                     passwords: Path, build: str, origin: str = ORIGIN):
+                     passwords: Path, build: str, origin: str = ORIGIN, mailer=None):
     """Factory for the Unix socket service with proxy headers and access logs disabled."""
-    return _build('alpha beta', workspace, _load_config, credentials, state, frontend, contract, passwords, build, origin)
+    return _build('alpha beta', partial(workspace, mailer=mailer), _load_config, credentials,
+                  state, frontend, contract, passwords, build, origin)

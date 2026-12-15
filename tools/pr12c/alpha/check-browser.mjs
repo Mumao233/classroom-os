@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 let input = '';
 for await (const data of process.stdin) input += data;
-const { origin, accounts, spki, output } = JSON.parse(input);
+const { origin, accounts, spki, output, inbox } = JSON.parse(input);
 input = '';
 if (!/^https:\/\/127\.0\.0\.1:\d{1,5}$/.test(origin) ||
     !/^[A-Za-z0-9+/]{43}=$/.test(spki) || accounts.length !== 11) throw new Error('guest only');
@@ -35,7 +35,7 @@ try {
     });
     return ctx;
   };
-  await exercise({ browser, origin, accounts, output, shell });
+  await exercise({ browser, origin, accounts, output, shell, inbox });
 } catch (e) {
   // Raw Playwright errors may include input values.
   const stack = String(e.stack ?? '').split('\n').filter(line => /^ +at .+browser\.mjs:\d+:\d+/.test(line));

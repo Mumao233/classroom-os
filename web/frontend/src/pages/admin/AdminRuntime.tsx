@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { ALPHA_BETA } from '../../app/access';
+import { useRegistrationStatus } from '../../app/AlphaRegistration';
 import { ApiClientError } from '../../api/client';
 import type { components } from '../../generated/openapi';
 import { healthLabel, healthWarnings, heartbeatAge, invitationRefs, operationLabel, reasonError, targetTypeLabel } from '../../domain/admin';
@@ -16,7 +17,24 @@ const healthTone = { healthy: 'success', degraded: 'warning', unavailable: 'dang
 
 /** AUTH-07 runtime page: health readings, platform switches (CAS + reason + reauth) and the audit trail. */
 export function AdminRuntime() {
-  return <AdminPage title="运行状态" detail={ALPHA_BETA ? '查看服务健康、注册状态和管理操作记录。' : '查看服务健康、平台开关和管理操作记录。'}><Health /><Switches /><Audit /></AdminPage>;
+  return <AdminPage title="运行状态" detail={ALPHA_BETA ? '查看服务健康、注册状态和管理操作记录。' : '查看服务健康、平台开关和管理操作记录。'}>
+    <Health />{ALPHA_BETA ? <AlphaServices/> : <Switches />}<Audit />
+  </AdminPage>;
+}
+
+// The legacy registration_enabled switch controls invitations, not public email verification.
+function AlphaServices() {
+  const status = useRegistrationStatus();
+  return <section className={styles.panel} aria-labelledby="admin-switches-title">
+    <h2 id="admin-switches-title">注册与云服务</h2>
+    {status === 'loading' ? <Loading label="正在读取注册状态…"/> : <div className={styles.stack} data-testid="admin-switches">
+      {status === 'unavailable' ? <p role="alert">暂时无法确认邮箱注册状态。</p>
+        : <label className={styles.choice}><input type="checkbox" checked={status === 'open'} disabled/>
+          <span><strong>开放邮箱注册</strong><br/><span className={styles.hint}>开放时学生可通过邮箱验证码注册，关闭后已有账号仍可登录。</span></span>
+        </label>}
+      <p className={`${styles.small} ${styles.muted}`}>实时转写和 AI 问答的配置状态请在 <Link to="/admin/api">API 设置</Link> 查看。个人不设使用额度，云服务仍受站点费用保护。</p>
+    </div>}
+  </section>;
 }
 
 function Health() {
@@ -92,20 +110,18 @@ function Switches() {
     setConfirming(open => open && { base: current, edits: intended(open) });
   };
   return <ReadOnlyWhile stale={switches.isError}><section className={styles.panel} aria-labelledby="admin-switches-title">
-    <h2 id="admin-switches-title">{ALPHA_BETA ? '注册与云服务' : '平台开关'}</h2>
+    <h2 id="admin-switches-title">平台开关</h2>
     {!shown ? (switches.isError ? <QueryError error={switches.error} retry={() => void switches.refetch()} /> : <Loading label="正在读取平台开关…" />) : <div className={styles.stack} data-testid="admin-switches">
       {switches.isError && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div>刷新失败：{describeError(switches.error)} 以下为上次读取的开关。</div></div>}
-      {switchFields.filter(field => !ALPHA_BETA || field.key === 'registration_enabled').map(field => <label key={field.key} className={styles.choice}>
+      {switchFields.map(field => <label key={field.key} className={styles.choice}>
         <input type="checkbox" checked={shown[field.key]} disabled={ALPHA_BETA || !online || !current} onChange={event => edit({ [field.key]: event.target.checked })} />
         <span><strong>{field.label}</strong><br /><span className={styles.hint}>{field.hint}</span></span>
       </label>)}
-      {ALPHA_BETA ? <p className={`${styles.small} ${styles.muted}`}>实时转写和 AI 问答的配置状态请在 <Link to="/admin/api">API 设置</Link> 查看。本站记录用量，不设使用额度。</p> : <>
-        <dl className={styles.dl}>
+      <dl className={styles.dl}>
           <dt>活跃用户阶段</dt><dd data-testid="active-user-stage">{shown.max_active_users} 人</dd>
           <dt>转写 / AI 汇总</dt><dd data-testid="switch-groups">转写{groupState(shown.asr_streaming_enabled, shown.asr_filetrans_enabled)} · AI {groupState(shown.ai_interaction_enabled, shown.ai_summary_enabled)}</dd>
-        </dl>
-        <p className={`${styles.small} ${styles.muted}`}>阶段切换（10 人 / 30 人）要等阶段切换规则确定后才开放。各服务还要同时满足收费总闸和额度预算才会接收新任务。</p>
-      </>}
+      </dl>
+      <p className={`${styles.small} ${styles.muted}`}>阶段切换（10 人 / 30 人）要等阶段切换规则确定后才开放。各服务还要同时满足收费总闸和额度预算才会接收新任务。</p>
       {rebased && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="switches-rebased"><div className={styles.stack}>
         <span>开关已被其他管理员更新（最新版本 {current?.revision}）。你的修改是按旧版本做的，保存前请按最新状态核对。</span>
         <div className={styles.row}><button type="button" className={styles.buttonSecondary} disabled={!online} onClick={rebase}>按最新状态保留我的修改</button></div>

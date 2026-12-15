@@ -99,6 +99,29 @@ BEGIN
              AND last_seen>clock_timestamp()-interval '90 seconds') THEN
     RAISE EXCEPTION 'cloud requests must drain before provider upgrade';
   END IF;
+  -- Additive, nullable fields let the preceding V2 worker run on cutback.
+  -- Never reconstruct a missing receipt from a reservation, fee or WAV length.
+  IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='alpha_cloud.requests'::regclass
+                 AND attname IN ('input_tokens','output_tokens','asr_seconds') AND NOT attisdropped) THEN
+    ALTER TABLE alpha_cloud.requests
+      ADD COLUMN input_tokens integer,
+      ADD COLUMN output_tokens integer,
+      ADD COLUMN asr_seconds integer,
+      ADD CONSTRAINT cloud_provider_meter CHECK (
+        (input_tokens IS NULL AND output_tokens IS NULL AND asr_seconds IS NULL) OR
+        (state='settled' AND (
+          (kind='ai' AND asr_seconds IS NULL AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL
+           AND input_tokens BETWEEN 1 AND 1048576 AND output_tokens BETWEEN 1 AND 1024) OR
+          (kind='asr' AND input_tokens IS NULL AND output_tokens IS NULL AND asr_seconds IS NOT NULL
+           AND asr_seconds BETWEEN 1 AND 86400 AND asr_seconds=units)
+        )));
+  ELSIF (SELECT count(*) FROM pg_attribute WHERE attrelid='alpha_cloud.requests'::regclass
+         AND attname IN ('input_tokens','output_tokens','asr_seconds') AND NOT attisdropped
+         AND atttypid='integer'::regtype AND NOT attnotnull AND NOT atthasdef)<>3
+        OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='alpha_cloud.requests'::regclass
+                       AND conname='cloud_provider_meter' AND contype='c' AND convalidated) THEN
+    RAISE EXCEPTION 'unrecognized provider receipt columns';
+  END IF;
   IF migrating THEN
     -- The original unnamed cross-column check was created by #69. Preserve
     -- every nonce, ciphertext and revision while binding v1 to its sole origin.
@@ -189,12 +212,16 @@ BEGIN
       personal numeric;
       daily numeric;
       final_state text := 'unknown';
+      receipt_input integer;
+      receipt_output integer;
+      report_month text;
+      after_key text;
       destination text := p->>'api_url';
       hostname text;
       preset boolean;
     BEGIN
-      IF action IS NULL OR action NOT IN ('status','configure','begin','advance','recheck','finish','quota','usage')
-         OR (action NOT IN ('status','quota','usage') AND op IS NULL) THEN
+      IF action IS NULL OR action NOT IN ('status','configure','begin','advance','recheck','finish','quota','usage','meters')
+         OR (action NOT IN ('status','quota','usage','meters') AND op IS NULL) THEN
         RETURN jsonb_build_object('error','VALIDATION_FAILED');
       END IF;
       IF action='finish' THEN
@@ -212,7 +239,7 @@ BEGIN
         actual := (p->>'usage')::bigint;
         IF actual BETWEEN 1 AND 9007199254740991 THEN
           IF req.kind='asr' THEN
-            IF req.samples>0 AND actual BETWEEN (req.samples+15999)/16000 AND req.units
+            IF req.samples>0 AND actual BETWEEN (req.samples+15999)/16000 AND least(req.units,86400)
                AND req.last_seen>clock_timestamp()-interval '90 seconds' THEN
               final_state := 'settled';
               amount := actual;
@@ -223,11 +250,26 @@ BEGIN
           ELSIF actual<=risk AND req.last_seen>clock_timestamp()-interval '90 seconds' THEN
             final_state := 'settled';
             risk := actual;
+            -- The V2 transport validates total = prompt + completion. Keep both
+            -- counters atomically with settlement. Older workers send cost only.
+            IF p->>'input_tokens' IS NOT NULL OR p->>'output_tokens' IS NOT NULL THEN
+              IF jsonb_typeof(p->'input_tokens')='number' AND jsonb_typeof(p->'output_tokens')='number'
+                 AND p->>'input_tokens' ~ '^[1-9][0-9]{0,6}$' AND p->>'output_tokens' ~ '^[1-9][0-9]{0,3}$'
+                 AND (p->>'input_tokens')::integer<=1048576 AND (p->>'output_tokens')::integer<=1024 THEN
+                receipt_input := (p->>'input_tokens')::integer;
+                receipt_output := (p->>'output_tokens')::integer;
+              ELSE
+                final_state := 'unknown';
+                risk := req.risk_microyuan;
+              END IF;
+            END IF;
           ELSE
             risk := greatest(risk,actual);
           END IF;
         END IF;
         UPDATE alpha_cloud.requests SET state=final_state,capability_hash=NULL,units=amount,
+          input_tokens=receipt_input,output_tokens=receipt_output,
+          asr_seconds=CASE WHEN req.kind='asr' AND final_state='settled' THEN actual END,
           risk_microyuan=risk,last_seen=clock_timestamp() WHERE operation_id=op;
         RETURN jsonb_build_object('state',final_state);
       END IF;
@@ -253,6 +295,55 @@ BEGIN
       PERFORM set_config('app.owner_id',actor::text,true);
       IF public.classroom_web_beta_password_pending() IS DISTINCT FROM false THEN
         RETURN jsonb_build_object('error','FORBIDDEN');
+      END IF;
+      IF action='meters' THEN
+        IF s->>'role' IS DISTINCT FROM 'admin' OR s->>'mfa_level' IS DISTINCT FROM 'totp' THEN
+          RETURN jsonb_build_object('error','FORBIDDEN');
+        END IF;
+        now_at := clock_timestamp();
+        report_month := coalesce(p->>'month',to_char(now_at AT TIME ZONE 'Asia/Shanghai','YYYY-MM'));
+        after_key := coalesce(p->>'cursor','');
+        IF report_month !~ '^[1-9][0-9]{3}-(0[1-9]|1[0-2])$'
+           OR (after_key<>'' AND (after_key !~ '^[0-9]{8}[0-9a-f]{64}$'
+               OR left(after_key,6)<>replace(report_month,'-',''))) THEN
+          RETURN jsonb_build_object('error','VALIDATION_FAILED');
+        END IF;
+        month_at := (report_month||'-01 00:00:00 Asia/Shanghai')::timestamptz;
+        -- One row per operation in requests. Aggregate before joining the
+        -- administrator's account labels. No question, recording or key leaves.
+        -- Prior V2 stored confirmed ASR duration in units only at settlement.
+        -- Ignore holds, unknowns, and rows without a consistent sample count.
+        WITH metered AS (
+          SELECT day_start,owner_id,kind,model,state,last_seen,input_tokens,output_tokens,
+                 coalesce(asr_seconds, CASE WHEN kind='asr' AND state='settled' AND samples>0
+                   AND units BETWEEN (samples+15999)/16000 AND 86400 AND risk_microyuan=units*330
+                   THEN units END) AS duration
+            FROM alpha_cloud.requests WHERE month_start=month_at
+        ), grouped AS (
+          SELECT to_char(day_start AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD') AS day,
+                 owner_id AS user_id,kind,model,count(*) AS requests,
+                 count(*) FILTER (WHERE input_tokens IS NOT NULL OR duration IS NOT NULL) AS reported,
+                 count(*) FILTER (WHERE state='active' AND last_seen>now_at-interval '90 seconds') AS pending,
+                 sum(input_tokens) AS input_tokens,sum(output_tokens) AS output_tokens,
+                 sum(input_tokens+output_tokens) AS total_tokens,sum(duration) AS asr_seconds
+            FROM metered
+            GROUP BY day_start,owner_id,kind,model
+        ), keyed AS (
+          SELECT g.*,g.requests-g.reported-g.pending AS missing,
+            (replace(g.day,'-','') || encode(sha256(convert_to(g.user_id::text||g.kind||g.model,'UTF8')),'hex'))
+              COLLATE "C" AS marker
+            FROM grouped g
+        ), page AS (
+          SELECT k.*,row_number() OVER (ORDER BY k.marker) AS rn
+            FROM keyed k WHERE k.marker>after_key ORDER BY k.marker LIMIT 65
+        )
+        SELECT jsonb_build_object('month',report_month,
+          'next_cursor',CASE WHEN count(*)>64 THEN max(page.marker) FILTER (WHERE page.rn=64) END,
+          'items',coalesce(jsonb_agg((to_jsonb(page)-'rn'-'marker')||jsonb_build_object('email',u.normalized_email)
+                           ORDER BY page.marker) FILTER (WHERE page.rn<=64),'[]'::jsonb))
+          INTO answer FROM page LEFT JOIN public.users u
+            ON u.id=page.user_id AND u.deleted_at IS NULL AND u.state<>'erased';
+        RETURN answer;
       END IF;
       IF action IN ('quota','usage') THEN
         IF (action='usage' OR recipient IS NOT NULL) AND s->>'role'<>'admin' THEN
@@ -424,28 +515,29 @@ BEGIN
           cred.api_url='https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
           THEN 1270580 ELSE 5082317 END;
       END IF;
-      -- The current invitation-only site meters usage without enforcing personal
-      -- quotas or spending ceilings. This is deployment policy, never a flag
-      -- supplied by callers. Keep the previous admission rules on a v1 cutback.
+      -- V2 has no per-user limits. Both versions enforce the shared budget,
+      -- including unresolved and active work. Replace this stream's old hold
+      -- with its cumulative hold rather than counting the same audio twice.
+      SELECT coalesce(sum(risk_microyuan),0),
+             coalesce(sum(risk_microyuan) FILTER (WHERE kind=service),0)
+        INTO total,pool FROM alpha_cloud.requests
+        WHERE month_start=month_at AND operation_id<>op;
       IF cred.legacy_mode THEN
-        SELECT coalesce(sum(risk_microyuan),0),
-               coalesce(sum(risk_microyuan) FILTER (WHERE kind=service),0),
-               coalesce(sum(units) FILTER (WHERE kind=service AND owner_id=actor),0),
-               coalesce(sum(units) FILTER (WHERE kind=service AND owner_id=actor AND day_start=day_at),0)
-          INTO total,pool,personal,daily FROM alpha_cloud.requests
-          WHERE month_start=month_at AND operation_id<>op;
+        SELECT coalesce(sum(units),0),coalesce(sum(units) FILTER (WHERE day_start=day_at),0)
+          INTO personal,daily FROM alpha_cloud.requests
+          WHERE month_start=month_at AND kind=service AND owner_id=actor AND operation_id<>op;
         IF (service='asr' AND (
               (personal+amount)*1000>coalesce((budget->'quotas'->>'asr_month_ms')::bigint,43200000)
               OR (daily+amount)*1000>coalesce((budget->'quotas'->>'asr_day_ms')::bigint,10800000)))
            OR (service='ai' AND personal+1>coalesce((budget->'quotas'->>'interactive_month_count')::bigint,20)) THEN
           RETURN jsonb_build_object('error','QUOTA_EXCEEDED');
         END IF;
-        IF total+risk+(budget->>'risk')::numeric>
-              least(400000000,(budget->>'budget_microyuan')::numeric-(budget->>'safety_microyuan')::numeric)
-           OR pool+risk+coalesce((budget->'pool_risk'->>service)::numeric,0)>
-              least((budget->'pools'->>service)::numeric,CASE service WHEN 'asr' THEN 160000000 ELSE 105000000 END)
-        THEN RETURN jsonb_build_object('error','BUDGET_EXCEEDED'); END IF;
       END IF;
+      IF total+risk+(budget->>'risk')::numeric>
+            least(400000000,(budget->>'budget_microyuan')::numeric-(budget->>'safety_microyuan')::numeric)
+         OR pool+risk+coalesce((budget->'pool_risk'->>service)::numeric,0)>
+            least((budget->'pools'->>service)::numeric,CASE service WHEN 'asr' THEN 160000000 ELSE 105000000 END)
+      THEN RETURN jsonb_build_object('error','BUDGET_EXCEEDED'); END IF;
       IF action='advance' THEN
         UPDATE alpha_cloud.requests SET units=amount,risk_microyuan=risk,samples=sample_count,
           last_seen=now_at WHERE operation_id=op;

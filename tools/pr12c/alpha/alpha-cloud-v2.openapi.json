@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Classroom OS Web Alpha 内测云端字幕与问答",
-    "version": "2.0.0",
-    "description": "alpha-cloud-v2 为主契约 0.7.0 的独立扩展，沿用同源会话和原路径。所有响应禁止缓存，所有请求禁止查询参数。v1 授权无法用于 v2。"
+    "version": "2.1.0",
+    "description": "alpha-cloud-v2 为主契约 0.7.0 的独立扩展，沿用同源会话和逐次授权。所有响应禁止缓存，仅 GET /usage 允许查询参数。v1 授权无法用于 v2。全站月度总额和分项费用池限制新申请及转写预留增加，超额返回 HTTP 429 BUDGET_EXCEEDED。"
   },
   "security": [
     {
@@ -28,6 +28,40 @@
           "default": { "$ref": "#/components/responses/Failure" }
         },
         "description": "返回两个服务的当前主机、模型、版本和配置状态。只有通过 TOTP 的管理员可读取完整 API URL。已配置仅表示保存了凭据。"
+      }
+    },
+    "/api/web/v1/alpha-cloud/usage": {
+      "get": {
+        "operationId": "getAlphaCloudUsage",
+        "summary": "管理员按月查看问答 Token 和转写秒数",
+        "description": "仅限已完成 TOTP 的管理员。只查询本站记录，不调用模型。查询字符串最多 256 字节，不接受额外或重复参数。日期按请求开始时的北京时间计算。分页读取期间数据仍可更新。",
+        "parameters": [
+          {
+            "name": "month",
+            "in": "query",
+            "description": "默认取北京时间当前月。继续翻页时沿用上页返回的 month。",
+            "schema": { "$ref": "#/components/schemas/UsageMonth" }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "首屏省略，后续原样传入同月上一页的非空 next_cursor。",
+            "schema": { "type": "string", "pattern": "^[0-9]{8}[0-9a-f]{64}$" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "每页最多 64 组。服务类型、模型、账号和日期相同的记录合并统计。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UsagePage" }
+              }
+            }
+          },
+          "403": { "$ref": "#/components/responses/Failure" },
+          "422": { "$ref": "#/components/responses/Failure" },
+          "default": { "$ref": "#/components/responses/Failure" }
+        }
       }
     },
     "/api/web/v1/alpha-cloud/configuration": {
@@ -344,6 +378,84 @@
           "https://chat.example.org/v1/chat/completions"
         ],
         "description": "兼容 OpenAI Chat Completions 的非流式问答接口，须返回 usage。"
+      },
+      "UsageMonth": {
+        "type": "string",
+        "pattern": "^[1-9][0-9]{3}-(0[1-9]|1[0-2])$",
+        "examples": ["2026-12"]
+      },
+      "UsagePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["month", "items", "next_cursor"],
+        "properties": {
+          "month": { "$ref": "#/components/schemas/UsageMonth" },
+          "items": {
+            "type": "array",
+            "maxItems": 64,
+            "items": { "$ref": "#/components/schemas/UsageRow" }
+          },
+          "next_cursor": {
+            "type": ["string", "null"],
+            "pattern": "^[0-9]{8}[0-9a-f]{64}$",
+            "description": "最后一页为 null。"
+          }
+        }
+      },
+      "UsageRow": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "requests = reported + pending + missing。仅合计已实报用量；缺失、历史未记录和不适用的数值以 null 表示，不从预留、金额或音频长度换算。",
+        "required": [
+          "day", "user_id", "email", "kind", "model", "requests", "reported", "pending", "missing",
+          "input_tokens", "output_tokens", "total_tokens", "asr_seconds"
+        ],
+        "properties": {
+          "day": { "type": "string", "format": "date" },
+          "user_id": { "type": "string", "format": "uuid" },
+          "email": { "type": ["string", "null"], "minLength": 1, "maxLength": 254 },
+          "kind": { "enum": ["asr", "ai"] },
+          "model": { "$ref": "#/components/schemas/Model" },
+          "requests": { "type": "integer", "minimum": 1 },
+          "reported": { "type": "integer", "minimum": 0, "description": "已取得可信用量的请求数。" },
+          "pending": { "type": "integer", "minimum": 0, "description": "仍活动且最近 90 秒内更新过的请求数。" },
+          "missing": { "type": "integer", "minimum": 0, "description": "无可用回执的请求数，含历史缺失和待核。" },
+          "input_tokens": { "type": ["integer", "null"], "minimum": 1 },
+          "output_tokens": { "type": ["integer", "null"], "minimum": 1 },
+          "total_tokens": { "type": ["integer", "null"], "minimum": 2, "description": "输入与输出 Token 之和。" },
+          "asr_seconds": { "type": ["integer", "null"], "minimum": 1 }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "reported": { "const": 0 },
+              "input_tokens": { "type": "null" },
+              "output_tokens": { "type": "null" },
+              "total_tokens": { "type": "null" },
+              "asr_seconds": { "type": "null" }
+            }
+          },
+          {
+            "properties": {
+              "kind": { "const": "ai" },
+              "reported": { "minimum": 1 },
+              "input_tokens": { "type": "integer" },
+              "output_tokens": { "type": "integer" },
+              "total_tokens": { "type": "integer" },
+              "asr_seconds": { "type": "null" }
+            }
+          },
+          {
+            "properties": {
+              "kind": { "const": "asr" },
+              "reported": { "minimum": 1 },
+              "input_tokens": { "type": "null" },
+              "output_tokens": { "type": "null" },
+              "total_tokens": { "type": "null" },
+              "asr_seconds": { "type": "integer" }
+            }
+          }
+        ]
       },
       "Status": {
         "type": "object",

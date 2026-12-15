@@ -27,6 +27,7 @@ SOCKET = '/run/classroom-text/http.sock'
 WEAK_DIGEST = '177ee5c98048e6249839eb9d6bb89c64584c8ce9cbe457c09687627d43c1ca47'
 ACTOR_SQL = "SELECT id FROM public.users WHERE role='admin' AND state='active'"
 sys.path.insert(0, str(ROOT / 'web/backend'))
+sys.path.insert(0, str(ROOT))
 
 
 def require(value):
@@ -261,9 +262,10 @@ def genesis():
 def admit():
     """External restore and backup evidence must be verified before invoking this operation."""
     from classroom_web.entrypoints.text_beta_install import admit_text
+    from tools.pr12c.text.recovery.backup import validate_accounts
 
     with operator() as db, db.begin():
-        require(db.scalar(sa.text("SELECT count(*)=11 FROM identity_control.beta_issuance")))
+        validate_accounts(db)
         require(db.scalar(sa.text("""SELECT NOT rolcanlogin AND rolpassword IS NULL FROM pg_authid
                                     WHERE rolname='classroom_beta_bootstrap'""")))
         admit_text(db)

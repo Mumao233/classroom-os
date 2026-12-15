@@ -1,0 +1,15 @@
+[Unit]
+Description=Private Classroom verification mail socket
+
+[Socket]
+ListenStream=/run/classroom-mail.sock
+SocketUser=root
+SocketGroup=classroom-text
+SocketMode=0660
+RemoveOnStop=yes
+Backlog=4
+TriggerLimitIntervalSec=60s
+TriggerLimitBurst=3
+
+[Install]
+WantedBy=sockets.target

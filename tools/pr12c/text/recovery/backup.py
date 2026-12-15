@@ -1,4 +1,4 @@
-"""One encrypted text-only backup. Root peer access to one local PostgreSQL 17."""
+"""One encrypted Classroom backup. Root peer access to one local PostgreSQL 17."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -33,14 +33,37 @@ CAP = 1024 * MiB
 RESERVE = 4096 * MiB
 
 
+def validate_accounts(db):
+    # One statement snapshot, even if a student registers while the backup runs.
+    # Only the original eleven accounts may lack a verified sign-up receipt.
+    current = db.scalar(sa.text("SELECT to_regnamespace('alpha_registration') IS NOT NULL"))
+    consents = ('alpha_registration.consents' if current else
+                '(SELECT NULL::uuid AS owner_id WHERE false)')
+    count = db.scalar(sa.text(f"""
+        SELECT count(*) FROM public.users u
+          LEFT JOIN identity_control.beta_issuance i ON i.user_id=u.id
+          LEFT JOIN {consents} c ON c.owner_id=u.id
+        HAVING count(*)=count(i.user_id)
+          AND count(*) FILTER (WHERE c.owner_id IS NULL)=11
+          AND count(*) FILTER (WHERE u.role='admin' AND c.owner_id IS NULL)=1
+          AND count(*) FILTER (WHERE u.role='student')=count(*)-1
+          AND bool_and(c.owner_id IS NULL OR (i.changed_at IS NOT NULL AND u.email_verified_at IS NOT NULL))
+          AND count(*)-1=(SELECT activated_count FROM public.identity_capacity
+                          WHERE id=1 AND max_active_users=10 AND NOT registration_enabled)
+          AND (SELECT count(*)=1 FROM public.mfa_credentials m JOIN public.users a ON a.id=m.owner_id
+               WHERE a.role='admin' AND m.state='active')
+    """))
+    require(count is not None and count >= 11)
+    return count
+
+
 def validate_database(db):
     require(db.scalar(sa.text(_VERIFIED)) is True)
+    validate_accounts(db)
     require(db.scalar(sa.text("""SELECT
         current_setting('server_version_num')::int BETWEEN 170000 AND 179999
         AND public.classroom_web_schema_revision()='0029_admin_seat' AND NOT pg_is_in_recovery()
         AND current_user=session_user AND NOT public.classroom_web_unsealed_account_append()
-        AND (SELECT count(*)=11 AND count(*) FILTER(WHERE role='admin')=1 FROM public.users)
-        AND (SELECT count(*)=11 FROM identity_control.beta_issuance)
         AND (SELECT consumed_at IS NOT NULL AND package_sha256 IS NOT NULL
              FROM identity_control.beta_bootstrap_authorization WHERE singleton)
         AND NOT EXISTS (SELECT FROM public.deletion_tombstones)

@@ -19,3 +19,12 @@
 .codes code { overflow-wrap: anywhere; font-size: .8rem; }
 .list { padding: 0; list-style: none; }
 .list li { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; justify-content: space-between; padding: .7rem 0; border-bottom: 1px solid var(--color-border); }
+.entry { min-height: var(--button-height); display: flex; align-items: center; justify-content: center; text-align: center; color: var(--color-text-secondary); font-size: .875rem; }
+.entry button { color: var(--color-primary); padding-inline: 8px; }
+form.signup { gap: 14px; }
+.verification { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px; }
+.verification button { padding-inline: 12px; }
+.privacy { font-size: .9rem; line-height: 1.6; color: var(--color-text-secondary); }
+.privacy summary { color: var(--color-primary); cursor: pointer; font-weight: 600; }
+.privacy p { padding-top: .5rem; }
+@media (max-width: 340px) { .verification { grid-template-columns: minmax(0, 1fr); } }

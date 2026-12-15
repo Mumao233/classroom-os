@@ -25,7 +25,7 @@ const actionName = (kind: CloudKind, action: string) => action + (kind === 'ai' 
 type Action = { kind: CloudKind; disable: boolean };
 
 export function AdminApi() {
-  return <AdminPage title="API 设置" detail="两项服务独立配置，对所有内测账号生效。">
+  return <AdminPage title="API 设置" detail="两项服务独立配置，对所有账号生效。">
     <AuthorizedSettings/>
   </AdminPage>;
 }

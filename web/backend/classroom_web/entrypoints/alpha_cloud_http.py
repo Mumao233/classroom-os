@@ -177,11 +177,18 @@ def mount_cloud(app, config, auth, gateway, admission):
     async def dispatch(request, action, ctx):
         nonlocal asking
         headers = request.headers
-        if (request.scope.get('query_string') or headers.get('origin') not in (None, config.origin)
+        if ((action != 'usage' and request.scope.get('query_string')) or headers.get('origin') not in (None, config.origin)
                 or headers.get('sec-fetch-site') not in (None, 'same-origin', 'none')):
             raise AuthRejected('FORBIDDEN', 403)
         if action == 'status':
             return await run_in_threadpool(store.status, ctx)
+        if action == 'usage':
+            if len(request.scope.get('query_string', b'')) > 256:
+                _invalid()
+            query = request.query_params
+            if set(query) - {'month', 'cursor'} or len(query.multi_items()) != len(query):
+                _invalid()
+            return await run_in_threadpool(store.usage, ctx, month=query.get('month'), cursor=query.get('cursor'))
         if headers.get('origin') != config.origin or headers.get('sec-fetch-site') != 'same-origin':
             raise AuthRejected('FORBIDDEN', 403)
         operation = _uuid(headers.get('idempotency-key'))
@@ -203,18 +210,20 @@ def mount_cloud(app, config, auth, gateway, admission):
                                             revision=data['revision'], host=data['host'])
             if kind == 'asr':
                 return await live.open(ctx, permit)
-            cost = None
+            cost = input_tokens = output_tokens = None
             try:
                 reply = await provider.ask(permit.model, permit.key, data['question'], data['context'],
                                            api_url=permit.api_url)
                 cost = _charge(permit.model, reply, permit.api_url)
+                input_tokens, output_tokens = reply['input_tokens'], reply['output_tokens']
                 await run_in_threadpool(store.recheck, ctx, permit)
                 response = {'answer': reply['answer']}
                 if 'reasoning_content' in reply:
                     response['reasoning_content'] = reply['reasoning_content']
                 return response
             finally:
-                await run_in_threadpool(store.finish, permit, cost_microyuan=cost)
+                await run_in_threadpool(store.finish, permit, cost_microyuan=cost,
+                                        input_tokens=input_tokens, output_tokens=output_tokens)
         finally:
             if kind == 'ai':
                 asking = False
@@ -239,8 +248,8 @@ def mount_cloud(app, config, auth, gateway, admission):
                 return failure(AuthRejected('SERVICE_DISABLED', 503), str(uuid4()))
         return respond
 
-    for action in ('status', 'configuration', 'open', 'ask', 'frames', 'finish', 'abort'):
+    for action in ('status', 'usage', 'configuration', 'open', 'ask', 'frames', 'finish', 'abort'):
         part = ('streams/{stream_id}/' if action in ('frames', 'finish', 'abort') else '') + action
         if action == 'frames':
             part += '/{sequence}'
-        app.add_route(BASE + part, endpoint(action), methods=['GET' if action == 'status' else 'POST'])
+        app.add_route(BASE + part, endpoint(action), methods=['GET' if action in ('status', 'usage') else 'POST'])
