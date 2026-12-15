@@ -92,6 +92,19 @@ it.each([{ terms_version: 'alpha-terms-v0' }, { privacy_version: 'alpha-privacy-
   expect((screen.getByRole('button', { name: '登录' }) as HTMLButtonElement).disabled).toBe(false);
 });
 
+it('keeps the last issued code usable after refreshing at the site send limit', async () => {
+  vi.stubGlobal('fetch', async (input: string) => {
+    if (input.endsWith('/auth/csrf')) return Response.json({ csrf_token: 'a'.repeat(43) });
+    if (input.endsWith('/alpha-registration/status')) return Response.json({ ...signupStatus, enabled: false, verify_only: true });
+    return Response.json({}, { status: 401 });
+  });
+  open();
+  fireEvent.click(await screen.findByRole('button', { name: '已有验证码' }));
+  expect(screen.queryByRole('button', { name: '发送验证码' })).toBeNull();
+  expect(screen.getByLabelText('邮箱验证码')).toBeTruthy();
+  expect(screen.getAllByRole('checkbox')).toHaveLength(2);
+});
+
 it('sends one email code, verifies both agreements and returns to a clean login after registration', async () => {
   const writes: Array<{ path: string; body: unknown; headers: Headers }> = [];
   const csrf = 'c'.repeat(43);

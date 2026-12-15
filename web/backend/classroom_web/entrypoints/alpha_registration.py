@@ -197,8 +197,10 @@ def mount_registration(app, config, auth, gateway, admission, *, mailer=None):
                     if mailer is None or not await run_in_threadpool(lambda: admission.ready):
                         return JSONResponse(_DISABLED, headers=_HEADERS)
                     state = await run_in_threadpool(_call, gateway, 'status')
-                    return JSONResponse({'enabled': state.get('enabled') is True, **_VERSIONS, **_timing(state)},
-                                        headers=_HEADERS)
+                    status = {'enabled': state.get('enabled') is True, **_VERSIONS, **_timing(state)}
+                    if state.get('enabled') is False and state.get('verification_allowed') is True:
+                        status['verify_only'] = True
+                    return JSONResponse(status, headers=_HEADERS)
                 if headers.get('origin') != config.origin or headers.get('sec-fetch-site') != 'same-origin':
                     raise AuthRejected('FORBIDDEN', 403)
                 if slots.locked():

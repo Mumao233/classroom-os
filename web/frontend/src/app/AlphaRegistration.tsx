@@ -58,7 +58,7 @@ function validTiming(data: Partial<CodeTiming>): data is CodeTiming {
 
 // A public feature check must never clear the login form's pre-authentication cookie or CSRF token.
 export function useRegistrationStatus() {
-  const [state, setState] = useState<'loading' | 'open' | 'closed' | 'unavailable'>('loading');
+  const [state, setState] = useState<'loading' | 'open' | 'verify' | 'closed' | 'unavailable'>('loading');
   useEffect(() => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 8000);
@@ -71,18 +71,19 @@ export function useRegistrationStatus() {
       const enabled = data?.enabled;
       if (data?.privacy_version !== privacyVersion || data.terms_version !== termsVersion
         || typeof enabled !== 'boolean' || !validTiming(data)) throw new Error();
-      if (active) setState(enabled ? 'open' : 'closed');
+      if (active) setState(enabled ? 'open' : data.verify_only === true ? 'verify' : 'closed');
     }).catch(() => { if (active) setState('unavailable'); }).finally(() => window.clearTimeout(timer));
     return () => { active = false; window.clearTimeout(timer); controller.abort(); };
   }, []);
   return state;
 }
 
-export function RegistrationAccess({ disabled, start }: { disabled: boolean; start: () => void }) {
+export function RegistrationAccess({ disabled, start }: { disabled: boolean; start: (verifyOnly: boolean) => void }) {
   const state = useRegistrationStatus();
   return <div>
     <div className={styles.entry}>
-      {state === 'open' ? <><span>还没有账号？</span><Button variant="ghost" disabled={disabled} onClick={start}>注册账号</Button></>
+      {state === 'open' ? <><span>还没有账号？</span><Button variant="ghost" disabled={disabled} onClick={() => start(false)}>注册账号</Button></>
+        : state === 'verify' ? <><span>暂时无法发送新验证码。</span><Button variant="ghost" disabled={disabled} onClick={() => start(true)}>已有验证码</Button></>
         : state === 'closed' ? '暂未开放新账号注册，已有账号可照常登录。'
         : state === 'unavailable' ? '暂时无法确认注册状态，已有账号可照常登录。' : null}
     </div>
@@ -91,6 +92,7 @@ export function RegistrationAccess({ disabled, start }: { disabled: boolean; sta
 }
 
 type Props = {
+  verifyOnly: boolean;
   client: AuthClient; initialEmail: string; resendAt: number; setResendAt: (time: number) => void;
   back: (email: string, completed: boolean) => void; expired: () => void;
 };
@@ -106,7 +108,7 @@ function failure(action: Action, error: unknown) {
     : '暂时无法确认注册结果。请先返回登录，使用刚设置的密码尝试登录。';
 }
 
-export function AlphaRegistration({ client, initialEmail, resendAt, setResendAt, back, expired }: Props) {
+export function AlphaRegistration({ client, initialEmail, resendAt, setResendAt, back, expired, verifyOnly }: Props) {
   const [email, setEmail] = useState(initialEmail);
   const [busy, setBusy] = useState<Action | null>(null);
   const [error, setError] = useState('');
@@ -138,7 +140,7 @@ export function AlphaRegistration({ client, initialEmail, resendAt, setResendAt,
   }, []);
 
   async function send(action: Action) {
-    if (pending.current || (action === 'code' && resendAt > Date.now())) return;
+    if (pending.current || (action === 'code' && (verifyOnly || resendAt > Date.now()))) return;
     if (!field('email').reportValidity()) return;
     const address = email.trim();
     let body: object = { email: address };
@@ -185,7 +187,7 @@ export function AlphaRegistration({ client, initialEmail, resendAt, setResendAt,
   const submit = (event: FormEvent) => { event.preventDefault(); void send('register'); };
   return <form method="post" ref={form} className={signIn.form + ' ' + styles.signup} onSubmit={submit}>
     <h2>注册课间</h2>
-    <p>通过邮箱验证创建学生账号。验证码由阿里云邮件推送发送。</p>
+    <p>{verifyOnly ? '暂时无法发送新验证码。请用已收到的有效验证码完成注册。' : '通过邮箱验证创建学生账号。验证码由阿里云邮件推送发送。'}</p>
     <Input label="邮箱" name="email" type="email" autoComplete="username" required maxLength={254}
       value={email} disabled={!!busy} onChange={event => {
         setEmail(event.target.value); field('verification').value = ''; setNotice(''); setError('');
@@ -193,9 +195,9 @@ export function AlphaRegistration({ client, initialEmail, resendAt, setResendAt,
       }}/>
     <div className={styles.verification}>
       <Input label="邮箱验证码" name="verification" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required disabled={!!busy}/>
-      <Button variant="secondary" disabled={!!busy || remaining > 0 || !email.trim()} onClick={() => void send('code')}>
+      {!verifyOnly && <Button variant="secondary" disabled={!!busy || remaining > 0 || !email.trim()} onClick={() => void send('code')}>
         {busy === 'code' ? '发送中…' : remaining ? remaining + ' 秒后重发' : resendAt ? '重新发送' : '发送验证码'}
-      </Button>
+      </Button>}
     </div>
     {notice && <p role="status">{notice}</p>}
     <Input label="设置密码" name="password" type="password" autoComplete="new-password" placeholder="至少 6 个字符" required minLength={6} maxLength={2048} disabled={!!busy}/>

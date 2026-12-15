@@ -29,6 +29,7 @@ function AlphaServices() {
     <h2 id="admin-switches-title">注册与云服务</h2>
     {status === 'loading' ? <Loading label="正在读取注册状态…"/> : <div className={styles.stack} data-testid="admin-switches">
       {status === 'unavailable' ? <p role="alert">暂时无法确认邮箱注册状态。</p>
+        : status === 'verify' ? <p>已达到发信上限。已有有效验证码的用户仍可完成注册。</p>
         : <label className={styles.choice}><input type="checkbox" checked={status === 'open'} disabled/>
           <span><strong>开放邮箱注册</strong><br/><span className={styles.hint}>开放时学生可通过邮箱验证码注册，关闭后已有账号仍可登录。</span></span>
         </label>}

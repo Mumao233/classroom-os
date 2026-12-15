@@ -126,7 +126,7 @@ BEGIN
     RETURN (SELECT jsonb_build_object('enabled',enabled AND sent_total<site_total
         AND (SELECT count(*) FROM alpha_registration.codes
              WHERE issued_at>statement_timestamp()-interval '24 hours')<site_day,
-        'cooldown_seconds',cooldown_seconds,'expires_in',expires_in)
+        'verification_allowed',enabled,'cooldown_seconds',cooldown_seconds,'expires_in',expires_in)
       FROM alpha_registration.settings WHERE singleton);
   ELSIF action='help' THEN
     RETURN (SELECT jsonb_build_object('content',help_content) FROM alpha_registration.settings WHERE singleton);

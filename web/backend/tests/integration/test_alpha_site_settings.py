@@ -163,7 +163,8 @@ def test_site_mail_close_reopen_and_preserve_delivery_history(pg, tmp_path):
         reply = _post(client, CODE, csrf, dict(email=second))
         assert reply.status_code == 200 and reply.json() == dict(accepted=True, **timing)
         assert [address for address, _ in mail.sent] == [first, second]
-        assert client.get(BASE + 'status').json()['enabled'] is False
+        limited = client.get(BASE + 'status').json()
+        assert limited['enabled'] is False and limited['verify_only'] is True
         code = mail.sent[-1][1]
         # A looser policy applies only to new challenges, not previously sent codes.
         state = editor.publish('mail', MAIL)
