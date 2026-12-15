@@ -10,6 +10,7 @@ import { describeError, isConflict, readableCache, ReadOnlyWhile, useAppData, us
 import { isDefinitiveRejection, useClassroomShell, useClassSession, useDraft, useTasks } from '../../features/classroom';
 import { useRevocationVersion } from '../../features/operations';
 import { ALPHA_BETA } from '../../app/access';
+import { LessonDialog } from '../../capture/LessonDialog';
 import { useReviewLibrary, useTranscriptSegments, useTranscriptVersions } from '../../features/review';
 import { DataSourceNote, Empty, Loading, OfflineBanner, QueryError } from '../common';
 import { docState } from './ReviewHub';
@@ -27,6 +28,7 @@ const answered = isDefinitiveRejection;
  */
 export function ClassReview() {
   const { classId = '' } = useParams();
+  const [organizing, setOrganizing] = useState('');
   const location = useLocation();
   const { revocation } = useAppData();
   useRevocationVersion();
@@ -55,7 +57,13 @@ export function ClassReview() {
     <DataSourceNote />
     {session.isError && <div className={`${pages.banner} ${pages.bannerWarning}`} role="status" data-testid="class-refresh-error">{describeError(session.error)} 以下为上次读取的内容，暂不能提交。</div>}
     <OfflineBanner scope="已加载的复习资料可以阅读；" />
-    <section className={pages.panel} aria-labelledby="class-docs"><h2 id="class-docs">本课资料</h2>
+    <section className={pages.panel} aria-labelledby="class-docs">
+      <div className={pages.spread}><h2 id="class-docs">本课资料</h2>
+        {ALPHA_BETA && <button className={pages.buttonSecondary} disabled={session.isError} type="button"
+          onClick={() => setOrganizing(classId)}>上传录音或生成笔记</button>}
+      </div>
+      {ALPHA_BETA && organizing === classId && <LessonDialog key={classId} mode="review" classId={classId}
+        title={data.title || '未命名课堂'} disabled={session.isError} close={() => setOrganizing('')} review={() => setOrganizing('')}/>}
       {documents.isError && !library ? <QueryError error={documents.error} retry={() => void documents.refetch()} /> : documents.isPending ? <Loading label="正在读取资料…" /> :
         entries.length === 0 ? <Empty title="这节课还没有复习资料" description="生成课堂总结或保存个人笔记后会出现在这里。" /> :
           <ul className={pages.list} data-testid="class-review-list">{entries.map(doc => <li key={doc.id} className={pages.listItem} data-document-id={doc.id}>

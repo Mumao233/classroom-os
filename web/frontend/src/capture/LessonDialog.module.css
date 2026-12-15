@@ -1,0 +1,13 @@
+.flow, .info, .pick { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.flow { font-size: var(--control-size); }
+.flow p, .pick span { color: var(--color-text-secondary); margin: 0; font-size: .875rem; }
+.flow label:has(input) { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+.flow input { margin: .25em 0 0; }
+.info, .pick { border: var(--hairline); border-radius: var(--radius-card); padding: 16px; gap: 8px; background: var(--color-surface-secondary); }
+.pick { justify-items: center; color: var(--color-primary); font: inherit; padding-block: 24px; background: linear-gradient(130deg, var(--color-selected), var(--color-surface)); }
+.pick:hover { border-color: var(--color-primary); }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.actions:empty { display: none; }
+.info progress { width: 100%; accent-color: var(--color-primary); }
+.info pre { white-space: pre-wrap; font: inherit; max-height: 11rem; overflow: auto; }
+.info summary { color: var(--color-primary); }
