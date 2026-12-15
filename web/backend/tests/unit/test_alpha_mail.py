@@ -17,7 +17,8 @@ def mail(monkeypatch):
 
 def test_template_and_single_destination(mail):
     recipient = 'new+student@example.org'
-    with patch.object(mail.smtplib, 'SMTP_SSL') as smtp, socket.socketpair() as (app, worker):
+    app, worker = socket.socketpair()
+    with app, worker, patch.object(mail.smtplib, 'SMTP_SSL') as smtp:
         client = smtp.return_value.__enter__.return_value
         client.login.return_value = (235, b'OK')
         client.send_message.return_value = {}
@@ -55,7 +56,8 @@ def test_unconfirmed_delivery_no_retries(mail):
     ['a@x.example', '1\n23456'], ['a' * 322, '000000'], {'a': 1, 'b': 2},
 ])
 def test_invalid_mail_closed(mail, payload):
-    with patch.object(mail.smtplib, 'SMTP_SSL') as smtp, socket.socketpair() as (app, worker):
+    app, worker = socket.socketpair()
+    with app, worker, patch.object(mail.smtplib, 'SMTP_SSL') as smtp:
         app.sendall(json.dumps(payload).encode())
         app.shutdown(socket.SHUT_WR)
         with pytest.raises(ValueError):
