@@ -68,6 +68,8 @@ export function ClassReview() {
   </main></ReadOnlyWhile>;
 }
 
+type NoteAttempt = { key: string; title: string; body: string; refusal?: string };
+
 export function NewNote({ classId }: { classId: string }) {
   const app = useAppData();
   const invalidate = useInvalidateAccount();
@@ -77,62 +79,94 @@ export function NewNote({ classId }: { classId: string }) {
   const titleError = titleProblem(title);
   const bodyError = useMemo(() => bodyProblem(body), [body]);
   const submitting = useRef(false);
-  // The same in-page draft can be opened in the classroom and the review
-  // library. An ambiguous write retains both identifiers across navigation.
+  // The two editors share this classroom's session-only draft. Keep sent
+  // snapshots separate from the editable fields until their outcomes are known.
   const intent = 'new-note-intent';
+  const [raw, write] = useDraft(classId, intent);
+  const attempts = useMemo<NoteAttempt[]>(() => raw ? JSON.parse(raw) : [], [raw]);
+  const current = attempts.find(item => item.title === title && item.body === body);
+  const store = (items: NoteAttempt[]) => {
+    const snapshot = items.length ? JSON.stringify(items) : '';
+    write(snapshot, snapshot ? 'new-note' : undefined);
+    return snapshot;
+  };
   const mutationKey = ['account', app.accountKey, 'new-note', classId];
   // React Query keeps a sent write alive across route changes. The other
   // editor can change the next draft but must not replay an in-flight write.
   const inFlight = useIsMutating({ mutationKey }) > 0;
   const create = useMutation({
-    mutationKey,
-    mutationFn: async () => {
-      if (app.revocation?.isClassRevoked(classId) || drafts.get(classId, 'new-note-title') !== title
+    mutationKey, retry: false, gcTime: 0,
+    mutationFn: async (retryKey?: string) => {
+      if (app.revocation?.isClassRevoked(classId) || drafts.get(classId, intent) !== raw
+        || drafts.get(classId, 'new-note-title') !== title
         || drafts.get(classId, 'new-note-body') !== body) throw new ApiClientError('stale');
-      const previous = drafts.get(classId, intent);
-      const key = previous || crypto.randomUUID();
-      drafts.set(classId, intent, key);
-      const payload: S['ReviewDocumentCreate'] = { class_session_id: classId, title, body_markdown: body, draft_id: key };
+      const previous = retryKey ? attempts.find(item => item.key === retryKey) : current;
+      if (retryKey && !previous) throw new ApiClientError('stale');
+      const replayKey = previous && !previous.refusal ? previous.key : undefined;
+      const key = replayKey ?? crypto.randomUUID();
+      const sent = { key, title: previous?.title ?? title, body: previous?.body ?? body };
+      const rest = attempts.filter(item => item !== previous);
+      const frozen = store([sent, ...rest]);
+      const owns = () => drafts.get(classId, intent) === frozen && !app.revocation?.isClassRevoked(classId);
+      const payload: S['ReviewDocumentCreate'] = { class_session_id: classId, title: sent.title, body_markdown: sent.body, draft_id: key };
       try {
         const result = await app.api.createPersonalNote(payload, key);
         if (!createdNoteId(result, classId)) throw new ApiClientError('invalid_response');
       }
       catch (error) {
         // A refusal of a replay does not settle the original attempt.
-        if (!previous && answered(error) && drafts.get(classId, intent) === key) drafts.set(classId, intent, '');
+        if (owns() && !replayKey && answered(error)) store([{ ...sent, refusal: describeError(error) }, ...rest]);
         throw error;
       }
-      // A later edit made from another route must survive this response.
-      if (drafts.get(classId, intent) === key) {
-        drafts.set(classId, intent, ''); setTitle(''); setBody('');
+      if (!owns()) return;
+      store(rest);
+      if (!retryKey && drafts.get(classId, 'new-note-title') === sent.title && drafts.get(classId, 'new-note-body') === sent.body) {
+        setTitle(''); setBody('');
       }
+      return retryKey ? '上一份笔记已保存。' : '笔记已保存。';
     },
     onSuccess: () => { void invalidate(); },
     onSettled: () => { submitting.current = false; },
   });
   const edit = (set: typeof setTitle, value: string) => {
-    drafts.set(classId, intent, ''); set(value, value ? 'new-note' : undefined); create.reset();
+    set(value, value ? 'new-note' : undefined); create.reset();
   };
   const saving = create.isPending || inFlight;
   const ready = app.online && !saving && !titleError && !bodyError && !!title.trim() && !!body.trim();
-  const uncertain = !!drafts.get(classId, intent) && !saving;
+  const uncertain = !!current && !current.refusal && !saving;
+  const submit = (retryKey?: string) => {
+    if (!app.online || saving || submitting.current || (!retryKey && !ready)) return;
+    submitting.current = true;
+    create.mutate(retryKey);
+  };
   return <form className={pages.form} style={{ maxWidth: 'none', marginTop: 14 }} onSubmit={event => {
     event.preventDefault();
-    if (!ready || submitting.current) return;
-    submitting.current = true;
-    create.mutate();
+    submit();
   }} aria-labelledby="new-note-heading">
     <h3 id="new-note-heading">新建个人笔记</h3>
     {inFlight && !create.isPending && <p className={pages.small} role="status">上次保存仍在处理。现在修改的内容会保留为新草稿。</p>}
-    {(title || body) && !saving && !uncertain && <p className={pages.small} role="status">尚未保存。切换页面时会保留这份草稿，刷新或退出后无法恢复。</p>}
+    {!saving && attempts.filter(item => item !== current).map(item => <div key={item.key} className={pages.banner + ' ' + pages.wrap}>
+      <p role="alert" className={pages.error}>{item.refusal ? '上一份笔记被拒绝，未保存。' + item.refusal
+        : '上一份笔记保存结果待核对，请先查看本课资料。'}刷新或退出会丢失这份副本。</p>
+      <details><summary>核对原稿 · {item.title}</summary>
+        <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{item.body}</pre>
+        <button type="button" className={pages.buttonSecondary} onClick={() => {
+          if (!submitting.current && drafts.get(classId, intent) === raw) store(attempts.filter(other => other !== item));
+        }}>已核对，清除这份副本</button>
+      </details>
+      <button type="button" className={pages.buttonSecondary} disabled={!app.online} onClick={() => submit(item.key)}>
+        {item.refusal ? '重新提交上一份笔记' : '用原请求重试上一份笔记'}
+      </button>
+    </div>)}
+    {(title || body) && !saving && !current && <p className={pages.small} role="status">尚未保存。切换页面时会保留这份草稿，刷新或退出后无法恢复。</p>}
     <fieldset disabled={create.isPending} className={pages.stack} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
     <div className={pages.field}><label htmlFor="note-title">标题</label><input id="note-title" value={title} autoComplete="off" aria-invalid={!!titleError} onChange={event => edit(setTitle, event.target.value)} /></div>
     <div className={pages.field}><label htmlFor="note-body">内容</label><textarea id="note-body" value={body} autoComplete="off" aria-invalid={!!bodyError} onChange={event => edit(setBody, event.target.value)} /></div>
     </fieldset>
     {(titleError || bodyError) && <p role="alert" className={pages.error}>{titleError || bodyError}</p>}
     {uncertain ? <p role="alert" className={pages.error}>保存结果待核对，请先查看本课资料。原样重试会沿用同一请求，改动后再保存可能生成重复笔记。刷新或退出会丢失重试记录。</p>
-      : create.isError && <p role="alert" className={pages.error}>{describeError(create.error)}</p>}
-    {create.isSuccess && <p role="status" className={pages.success}>笔记已保存。</p>}
+      : current?.refusal && !saving && <p role="alert" className={pages.error}>笔记被拒绝，未保存。{current.refusal}</p>}
+    {create.isSuccess && create.data && <p role="status" className={pages.success}>{create.data}</p>}
     <div><button type="submit" className={pages.button} disabled={!ready}>{saving ? '正在保存…' : uncertain ? '使用原请求重试' : '保存笔记'}</button></div>
   </form>;
 }

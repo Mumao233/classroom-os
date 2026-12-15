@@ -122,11 +122,14 @@ function Content(host: WorkspaceHost) {
     : captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client,
     api: () => apiRef.current, transport, openSource: captureInput.open, readClass, notice: captureInput.notice,
     recording: OFFLINE_ENABLED ? recording.authorize : undefined }) : createViewerClassroomShell(session.device_id));
-  useEffect(() => () => classroom.close(), [classroom]);
+  useEffect(() => () => { classroom.drafts.clear(); classroom.close(); }, [classroom]);
   useSyncExternalStore(classroom.subscribe, classroom.version, classroom.version);
   const [revocation] = useState(() => createRevocationLedger({ client: queryClient, accountKey, api, hooks: {
     boundClassId: () => classroom.capture.bound()?.classId ?? null,
-    onClassRevoked: classId => classroom.revoke(classId),
+    onClassRevoked: classId => {
+      classroom.drafts.clearClass(classId);
+      classroom.revoke(classId);
+    },
     // The class may have been deleted, but that is not confirmed: end the capture the normal way.
     onCaptureSuspended: classId => {
       const bound = classroom.capture.bound();

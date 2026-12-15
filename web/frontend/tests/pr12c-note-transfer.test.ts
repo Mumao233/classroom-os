@@ -234,6 +234,73 @@ describe('personal note drafts shared by classroom and review', () => {
     expect(second[0].body_markdown).toBe('修改后的正文');
   });
 
+  it.each(['lost', 'refused'] as const)('preserves both drafts after a %s save while editing on another page', async outcome => {
+    const f = setup('draft');
+    let fail!: (reason: unknown) => void;
+    f.api.createPersonalNote.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    edit('标题', '原稿');
+    edit('内容', text);
+    await click('保存笔记');
+    await waitFor(() => expect(f.api.createPersonalNote).toHaveBeenCalledOnce());
+    f.ui.unmount();
+    const other = f.mount();
+    edit('标题', '后续草稿');
+    edit('内容', '新正文');
+    await act(async () => {
+      fail(outcome === 'lost' ? new Error('simulated lost receipt') : new ApiClientError('http', 422));
+      await f.api.createPersonalNote.mock.results[0].value.catch(() => {});
+    });
+    const warning = outcome === 'lost' ? /上一份笔记保存结果待核对/ : /上一份笔记被拒绝/;
+    await screen.findByText(warning);
+    other.unmount();
+    f.mount();
+    await screen.findByText(warning);
+    expect(f.api.createPersonalNote).toHaveBeenCalledOnce();
+    expect(field('标题').value).toBe('后续草稿');
+    expect(field('内容').value).toBe('新正文');
+    await click(outcome === 'lost' ? '用原请求重试上一份笔记' : '重新提交上一份笔记');
+    await screen.findByText('上一份笔记已保存。');
+    const [first, replay] = f.api.createPersonalNote.mock.calls;
+    expect(replay[0].title).toBe(first[0].title);
+    expect(replay[0].body_markdown).toBe(first[0].body_markdown);
+    expect(replay[0].draft_id).toBe(replay[1]);
+    if (outcome === 'lost') expect(replay).toEqual(first);
+    else expect(replay[1]).not.toBe(first[1]);
+    expect(screen.queryByText(warning)).toBeNull();
+    expect(field('标题').value).toBe('后续草稿');
+    expect(field('内容').value).toBe('新正文');
+    expect(f.classroom.drafts.pendingEdits()).toBe(1);
+    await click('保存笔记');
+    await screen.findByText('笔记已保存。');
+    expect(f.api.createPersonalNote.mock.calls[2][0].body_markdown).toBe('新正文');
+    expect(f.classroom.drafts.pendingEdits()).toBe(0);
+  });
+
+  it('does not reinstate an outstanding note when a cleared session receives a late refusal', async () => {
+    const f = setup('draft');
+    let fail!: () => void;
+    f.api.createPersonalNote.mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject(new ApiClientError('http', 422));
+    }));
+    edit('标题', '原稿');
+    edit('内容', '旧正文');
+    await click('保存笔记');
+    await waitFor(() => expect(f.api.createPersonalNote).toHaveBeenCalledOnce());
+    f.ui.unmount();
+    f.classroom.drafts.clear();
+    await act(async () => {
+      fail();
+      await f.api.createPersonalNote.mock.results[0].value.catch(() => {});
+    });
+    f.mount();
+    expect(f.classroom.drafts.get(room.id, 'new-note-intent')).toBe('');
+    expect(f.classroom.drafts.pendingEdits()).toBe(0);
+    expect(field('标题').value).toBe('');
+    expect(field('内容').value).toBe('');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(f.api.createPersonalNote).toHaveBeenCalledOnce();
+  });
+
   it('counts by code point and enforces the same limits on keyboard submission', async () => {
     const f = setup('draft');
     const title = '𠮷'.repeat(200);

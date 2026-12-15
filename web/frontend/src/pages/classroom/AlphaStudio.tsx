@@ -9,7 +9,7 @@ import { NewNote } from '../review/ClassReview';
 import { Wordmark } from '../../ui/Wordmark';
 import s from './AlphaStudio.module.css';
 
-type Props = { classId: string; courseId: string; courseName: string; title: string; disabled: boolean };
+type Props = { classId: string; courseId: string; courseName: string; title: string; disabled: boolean; retryRead?: () => void };
 
 function Drawer({ id, title, children }: { id: string; title: string; children: ReactNode }) {
   // Closing a popover leaves the editor, selection and in-flight save mounted.
@@ -39,7 +39,7 @@ function Switcher({ classId, courseId }: Pick<Props, 'classId' | 'courseId'>) {
   </>;
 }
 
-export function AlphaStudio({ classId, courseId, courseName, title, disabled }: Props) {
+export function AlphaStudio({ classId, courseId, courseName, title, disabled, retryRead }: Props) {
   const navigate = useNavigate();
   const recorder = useLocalRecorder();
   const [focus, setFocus] = useState(false);
@@ -105,7 +105,9 @@ export function AlphaStudio({ classId, courseId, courseName, title, disabled }: 
         {terms.slice(0, 2).map(({ term }, i) => <button key={i} className={s.tag} popoverTarget="studio-terms"><span>{term}</span></button>)}
         <Link to={edit} aria-label="编辑课程术语" title="编辑课程术语"><IconPlus size={17}/></Link>
       </div>
-      {disabled && <p role="status">当前只读，暂时不能录音、发送提问或保存笔记。</p>}
+      {disabled && <p role="status">当前只读，暂时不能录音、发送提问或保存笔记。
+        {retryRead && <button type="button" onClick={retryRead}>重新读取课堂</button>}
+      </p>}
     </header>
     <LocalRecordingPanel classId={classId} title={title} disabled={disabled}/>
     <Switcher classId={classId} courseId={courseId}/>

@@ -14,6 +14,8 @@ import { AppDataProvider, useQuestionLibrary, useQuestionsFor, type AppData } fr
 import { captureInput } from '../src/app/capture-source';
 import { OFFLINE_ENABLED } from '../src/app/OfflinePanel';
 import { CourseList } from '../src/pages/courses/CourseList';
+import { ClassroomLive } from '../src/pages/classroom/ClassroomLive';
+import { createViewerClassroomShell } from '../src/app/viewer-classroom';
 
 vi.hoisted(() => {
   vi.stubEnv('MODE', 'alpha');
@@ -280,6 +282,60 @@ it.each(['idle', 'recording', 'paused'] as const)('loads the invited studio with
   expect(paths).not.toContain('/class-sessions/' + id + '/slides');
   expect(paths).not.toContain('/me/preferences');
   expect(paths.some(path => path.includes('/transcript') || path.includes('/alpha-cloud/'))).toBe(false);
+});
+
+it('keeps the mounted studio read-only on a temporary refresh error, but drops it on denial', async () => {
+  const id = crypto.randomUUID(), course_id = crypto.randomUUID();
+  let status = 200;
+  const classSession = vi.fn(async () => {
+    if (status !== 200) throw new ApiClientError('http', status);
+    return { id, course_id, title: '回读课堂', deleted_at: null, capture_ended_at: null, flows: { capture: 'idle' } };
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const value = {
+    accountKey: 'test', online: true, classroom: createViewerClassroomShell('test'),
+    api: { classSession, course: async () => ({ id: course_id, name: '合成课程' }),
+      courses: async () => empty, classSessions: async () => empty, materials: async () => empty },
+  } as unknown as AppData;
+  const router = createMemoryRouter([{ path: '/:classId', element: createElement(ClassroomLive) }], { initialEntries: ['/' + id] });
+  const page = render(createElement(QueryClientProvider, { client }, createElement(AppDataProvider, {
+    value, children: createElement(RouterProvider, { router }),
+  })));
+  const refresh = async (code: number) => {
+    status = code;
+    await act(async () => { await client.invalidateQueries({ queryKey: ['account', 'test', 'class-session', id] }); });
+  };
+  try {
+    const original = await screen.findByTestId('classroom-studio');
+    fireEvent.click(screen.getByRole('button', { name: '专注模式' }));
+    for (const code of [429, 503]) {
+      await refresh(code);
+      const retry = await screen.findByRole('button', { name: '重新读取课堂' });
+      expect(screen.getByTestId('classroom-studio')).toBe(original);
+      expect(original.dataset.focus).toBe('true');
+      status = 200;
+      fireEvent.click(retry);
+      await waitFor(() => expect(screen.queryByText('重新读取课堂')).toBeNull());
+      expect(screen.getByTestId('classroom-studio')).toBe(original);
+    }
+    await refresh(403);
+    await screen.findByRole('link', { name: '返回课堂入口' });
+    expect(screen.queryByTestId('classroom-studio')).toBeNull();
+    expect(screen.queryByText('回读课堂')).toBeNull();
+  } finally { page.unmount(); router.dispose(); client.clear(); }
+});
+
+it('clears only the revoked classroom including pending note snapshots and empty edit markers', () => {
+  const { drafts } = createViewerClassroomShell('test');
+  drafts.set('AB', 'new-note-intent', 'sent', 'new-note');
+  drafts.set('AB', 'new-note-body', 'draft', 'new-note');
+  drafts.set('AB', 'new-note-body', '', 'new-note');
+  drafts.set('ABC', 'new-note-body', 'keep', 'new-note');
+  drafts.clearClass('ab');
+  expect(drafts.get('AB', 'new-note-intent')).toBe('');
+  expect(drafts.pendingEdits('ab')).toBe(0);
+  expect(drafts.get('ABC', 'new-note-body')).toBe('keep');
+  expect(drafts.pendingEdits()).toBe(1);
 });
 
 it.each(['deleted', 'mismatch'] as const)('keeps an unavailable classroom out of the studio (%s)', async reason => {

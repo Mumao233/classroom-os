@@ -6,6 +6,7 @@ import { ApiClientError } from '../../api/client';
 import { Dialog } from '../../ui';
 import { describeError, readableCache, useAppData, useCourse, useInvalidateAccount, useMeta, usePreferences, useQuota } from '../../features/data';
 import { useRevocationVersion } from '../../features/operations';
+import { isAuthoritativeDenial, isUnauthenticated } from '../../features/revocation';
 import { CONSENT_TEXT, commandCapture, reconcileCommand, startCapture, startUnconfirmed, stopCapture, textDigest, useClassSession, useClassroomShell, useMarks, useSlides, useTranscript, type BoundCapture, type CaptureConsent } from '../../features/classroom';
 import { buildTimeline, currentThoughtGroup, formatClock, preparationQuotaLines, transcriptionStopText } from '../../domain/classroom';
 import { useClassroomSync } from '../../features/classroom-sync';
@@ -52,7 +53,13 @@ function StudioClassroom() {
   useRevocationVersion();
   const revoked = revocation?.isClassRevoked(classId);
   const session = useClassSession(revoked ? '' : classId);
-  const data = readableCache(session);
+  // Do not unmount the current studio and lose local questions or bookmarks
+  // when a background refresh is throttled or the gateway is unavailable.
+  const error = session.error;
+  const temporary = error instanceof ApiClientError && error.kind === 'http'
+    && [408, 429, 500, 502, 503, 504].includes(error.status ?? 0)
+    && !isAuthoritativeDenial(error) && !isUnauthenticated(error);
+  const data = temporary ? session.data : readableCache(session);
   const available = !revoked && data?.id === classId && data.deleted_at === null;
   const course = useCourse(available ? data.course_id : '', available);
   if (!revoked && session.isPending) return <main id="main-content" className={styles.page}><p role="status" className={styles.muted}>正在读取课堂…</p></main>;
@@ -65,7 +72,8 @@ function StudioClassroom() {
   const info = readableCache(course);
   return <AlphaStudio key={classId} classId={classId} courseId={data.course_id}
     courseName={info?.id === data.course_id ? info.name : '课程'} title={data.title || '未命名课堂'}
-    disabled={!online || elsewhere || session.isError}/>;
+    disabled={!online || elsewhere || session.isError}
+    retryRead={online && session.isError ? () => { void session.refetch({ cancelRefetch: false }); } : undefined}/>;
 }
 
 function CaptureClassroom() {
