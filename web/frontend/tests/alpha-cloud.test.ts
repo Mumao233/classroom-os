@@ -110,6 +110,38 @@ const choose = async () => {
 };
 
 describe('Alpha cloud calls require a fresh user decision', () => {
+  it.each([true, false])('continues local sound but sends hidden frames only under this explicit grant (%s)', async allowed => {
+    let hidden = false;
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => hidden ? 'hidden' : 'visible');
+    const env = panel();
+    await click('录音并实时转写');
+    const extra = await screen.findByLabelText(/允许本次在后台继续向 dashscope.aliyuncs.com/);
+    expect((extra as HTMLInputElement).checked).toBe(false);
+    if (allowed) fireEvent.click(extra);
+    expect(button('允许本次开麦并转写').disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText('我已获发言者许可，同意本次实时转写'));
+    await click('允许本次开麦并转写');
+    const frames = () => env.calls.filter(call => call.url.startsWith(streamPath + '/frames/'));
+    const push = () => act(async () => { await env.inputs[0](new Uint8Array(32000)); });
+    await push();
+    await waitFor(() => expect(env.room.localRecorder.snapshot().cloud).toBe('streaming'));
+    const before = frames().length;
+    expect(before).toBeGreaterThan(0);
+    hidden = true;
+    fireEvent(document, new Event('visibilitychange'));
+    await push();
+    expect(env.room.localRecorder.snapshot().bytes).toBe(64000);
+    expect(frames().length > before).toBe(allowed);
+    fireEvent(window, new Event('offline'));
+    const stopped = frames().length;
+    hidden = false;
+    fireEvent(document, new Event('visibilitychange'));
+    await push();
+    expect(frames()).toHaveLength(stopped);
+    expect(env.calls.filter(call => call.url === prefix + '/open')).toHaveLength(1);
+    await click('停止录音');
+  });
+
   it.each([401, 403])('reports a refused status to the session host without opening a stream (%i)', async status => {
     const env = panel();
     env.send.mockResolvedValueOnce(Response.json({}, { status }));
@@ -531,8 +563,8 @@ describe('Alpha administrator settings', () => {
     expect(input('API URL').value).toBe(url);
     expect(screen.getByText(api_url).closest('#cloud-protocol')).toBeTruthy();
     const key = input('新的 API Key');
-    expect(paste(key, synthetic)).toBe(true);
-    fireEvent.input(key, { target: { value: synthetic } });
+    expect(paste(key, '  ' + synthetic + '\r\n')).toBe(false);
+    expect(key.value).toBe(synthetic);
     fireEvent.click(screen.getByRole('checkbox', { name: /我已核实/ }));
     proof();
     await click('验证并保存');
@@ -550,16 +582,16 @@ describe('Alpha administrator settings', () => {
     const key = input('新的 API Key'), url = input('API URL');
     for (const value of ['https://localhost', 'https://api.deepseek.com/anthropic']) {
       fireEvent.change(url, { target: { value } });
-      expect(paste(key, synthetic)).toBe(true);
-      fireEvent.input(key, { target: { value: synthetic } });
+      expect(paste(key, synthetic)).toBe(false);
+      expect(key.value).toBe(synthetic);
       await click('验证并保存');
       expect(url.getAttribute('aria-invalid')).toBe('true');
       expect(key.value).toBe(synthetic);
     }
     fireEvent.change(url, { target: { value: aiUrl } });
     expect(key.value).toBe('');
-    expect(paste(key, 'sk-')).toBe(true);
-    fireEvent.input(key, { target: { value: 'sk-' } });
+    expect(paste(key, 'sk-')).toBe(false);
+    expect(key.value).toBe('sk-');
     await click('验证并保存');
     expect(key.getAttribute('aria-invalid')).toBe('true');
     expect(key.value).toBe('sk-');
@@ -570,6 +602,61 @@ describe('Alpha administrator settings', () => {
     proof();
     await click('验证并保存');
     expect(screen.getByRole('alert').textContent).toContain('换行');
+    expect(env.calls).toHaveLength(1);
+  });
+
+  it('replaces only the selected characters on a keyboard paste and leaves inaccessible clipboard data to native paste', async () => {
+    const env = panel({ role: 'admin', mfa_enabled: true });
+    await screen.findByRole('button', { name: '修改实时转写' });
+    await click('修改实时转写');
+    const key = input('新的 API Key');
+    expect(paste(key, 'sk-aBC')).toBe(false);
+    key.setSelectionRange(3, 4);
+    expect(paste(key, '._-')).toBe(false);
+    expect(key.value).toBe('sk-._-BC');
+    expect(paste(key, '')).toBe(true);
+    expect(paste(key, 'x'.repeat(513))).toBe(false);
+    expect(key.value).toBe('sk-._-BC');
+    expect(env.calls).toHaveLength(1);
+  });
+
+  it('reads only on click, replaces the masked key without submitting, and handles clipboard denial', async () => {
+    const readText = vi.fn().mockResolvedValueOnce(synthetic + '\n').mockRejectedValueOnce(new Error('denied'));
+    vi.stubGlobal('navigator', Object.create(navigator, { clipboard: { value: { readText } } }));
+    const env = panel({ role: 'admin', mfa_enabled: true });
+    await screen.findByRole('button', { name: '修改 AI 问答' });
+    await click('修改 AI 问答');
+    const key = input('新的 API Key');
+    fireEvent.input(key, { target: { value: 'prior' } });
+    expect(readText).not.toHaveBeenCalled();
+    await click('粘贴 API Key');
+    expect(readText).toHaveBeenCalledOnce();
+    expect(key.value).toBe(synthetic);
+    expect(key.type).toBe('password');
+    expect(document.body.innerHTML).not.toContain(synthetic);
+    await click('粘贴 API Key');
+    expect(screen.getByRole('alert').textContent).toContain('无法读取剪贴板');
+    expect(key.value).toBe(synthetic);
+    expect(env.calls).toHaveLength(1);
+  });
+
+  it.each(['address', 'model', 'input', 'cancel', 'hide'])('discards a late clipboard read after %s', async reason => {
+    let resolve!: (value: string) => void;
+    const readText = () => new Promise<string>(done => { resolve = done; });
+    vi.stubGlobal('navigator', Object.create(navigator, { clipboard: { value: { readText } } }));
+    const env = panel({ role: 'admin', mfa_enabled: true });
+    await screen.findByRole('button', { name: '修改实时转写' });
+    await click('修改实时转写');
+    const key = input('新的 API Key');
+    await click('粘贴 API Key');
+    expect((button('验证并保存') as HTMLButtonElement).disabled).toBe(true);
+    if (reason === 'address') fireEvent.change(input('API URL'), { target: { value: 'wss://voice.example.org/ws' } });
+    if (reason === 'model') fireEvent.change(input('模型名称'), { target: { value: 'updated' } });
+    if (reason === 'input') fireEvent.input(key, { target: { value: 'newer' } });
+    if (reason === 'cancel') await click('取消');
+    if (reason === 'hide') fireEvent(window, new Event('pagehide'));
+    await act(async () => { resolve(synthetic); });
+    expect(key.value).toBe(reason === 'input' ? 'newer' : '');
     expect(env.calls).toHaveLength(1);
   });
 

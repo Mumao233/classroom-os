@@ -10,7 +10,7 @@ import { Button, Dialog, StatusBadge } from '../ui';
 import type { Recorder } from './local-recording';
 import styles from './LocalRecordingPanel.module.css';
 
-type Props = { api: AlphaCloudClient; recorder: Recorder; classId: string; title: string; disabled: boolean; controlsTarget?: HTMLElement | null };
+type Props = { api: AlphaCloudClient; recorder: Recorder; classId: string; title: string; disabled: boolean; controlsTarget?: HTMLElement | null; background?: boolean };
 type Preview = { mode: 'asr'; config: CloudModel } | { mode: 'ai'; config: CloudModel; question: string; context: string; sources: Passage[] };
 const labels = { connecting: '正在连接', streaming: '正在转写', finishing: '正在接收尾句', finished: '转写已结束', interrupted: '转写已中断' };
 const disclosure = '服务商可能保存输入并收取费用。请勿发送敏感信息。';
@@ -48,7 +48,7 @@ export function AlphaCloudPanel(props: Props) {
   return <Workspace {...props} key={props.classId + '/' + epoch} view={view}/>;
 }
 
-function Workspace({ api, recorder, classId, title, disabled, controlsTarget, view }:
+function Workspace({ api, recorder, classId, title, disabled, controlsTarget, view, background = false }:
   Props & { view: ReturnType<Recorder['snapshot']> }) {
   const here = view.classId === classId;
   const cloud = here ? view.cloud : null;
@@ -68,6 +68,11 @@ function Workspace({ api, recorder, classId, title, disabled, controlsTarget, vi
   const [askTarget, setAskTarget] = useState('');
   const [preview, setPreview] = useState<Preview | null>(null);
   const [confirmed, setConfirmed] = useState(false);
+  const [backgroundConfirmed, setBackgroundConfirmed] = useState(false);
+  useLayoutEffect(() => {
+    setBackgroundConfirmed(false);
+    setConfirmed(false);
+  }, [background]);
   const [busy, setBusy] = useState<'ai' | 'asr' | 'asking' | null>(null);
   const [problem, setProblem] = useState<{ mode: 'ai' | 'asr'; text: string } | null>(null);
   const active = useRef<AbortController | null>(null);
@@ -79,6 +84,7 @@ function Workspace({ api, recorder, classId, title, disabled, controlsTarget, vi
     request?.abort();
     setBusy(null);
     setConfirmed(false);
+    setBackgroundConfirmed(false);
     setPreview(null);
   };
   useLayoutEffect(() => {
@@ -124,6 +130,7 @@ function Workspace({ api, recorder, classId, title, disabled, controlsTarget, vi
       return;
     }
     setConfirmed(false);
+    setBackgroundConfirmed(false);
     setPreview(mode === 'asr' ? { mode, config } : { mode, config, question: question.trim(), context: quote.text, sources: quote.sources });
   });
   const ask = (input: Extract<Preview, { mode: 'ai' }>) => run('asking', async signal => {
@@ -197,14 +204,22 @@ function Workspace({ api, recorder, classId, title, disabled, controlsTarget, vi
       description={'准备在「' + title + '」录音并转写。仅发送本次开麦后的声音。'} onOpenChange={open => { if (!open) pause(); }}>
       <p className={styles.wrap}>接收方为 <strong>{preview.config.host}</strong>，转写模型为 {preview.config.model}。{disclosure}</p>
       <p>音频经本站实时转发，本站不保存原音。WAV 和字幕暂存在本页，刷新前请先下载。暂停后继续转写需要再次同意。</p>
+      <p>{background
+        ? '切换标签页、最小化或切换应用后仍会在本机录音。锁屏或系统挂起浏览器可能中断录音和转写。'
+        : '切到后台会停麦并停止发送，返回后不会自动恢复。'}</p>
       <label className={styles.check}><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)}/>
         我已获发言者许可，同意本次实时转写</label>
+      {background && <label className={styles.check}><input type="checkbox" checked={backgroundConfirmed}
+        onChange={event => setBackgroundConfirmed(event.target.checked)}/>
+        <span className={styles.wrap}>允许本次在后台继续向 {preview.config.host} 发送音频并转写，可能产生费用。不勾选时切到后台就停止发送。</span>
+      </label>}
       <div className={styles.actions}>
         <Button variant="ghost" onClick={pause}>取消</Button>
         <Button disabled={!confirmed} onClick={event => {
           if (!confirmed || !visible()) return;
-          setPreview(null); setConfirmed(false);
-          void recorder.start(classId, event.nativeEvent, { api, offer: { classId, config: preview.config, confirmed: true } });
+          setPreview(null); setConfirmed(false); setBackgroundConfirmed(false);
+          void recorder.start(classId, event.nativeEvent, { api, offer: { classId, config: preview.config, confirmed: true },
+            backgroundConfirmed: background && backgroundConfirmed }, background);
         }}>允许本次开麦并转写</Button>
       </div>
     </Dialog>}

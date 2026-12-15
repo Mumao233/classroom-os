@@ -4,6 +4,7 @@ import { useMutation } from '@tanstack/react-query';
 import type { components } from '../../generated/openapi';
 import { describeError, isConflict, useAppData, useDevices, useDeviceSessions, useInvalidateAccount, useMe, useMeta, usePreferences, useQuota } from '../../features/data';
 import { formatDateTime } from '../../domain/dashboard';
+import { useBackgroundPreference } from '../../capture/background-preference';
 import { DataExport } from './DataExport';
 import { NoteTransfer } from './NoteTransfer';
 import { ALPHA_BETA } from '../../app/access';
@@ -18,7 +19,7 @@ export type Effects = 'normal' | 'reduced';
 /** PRD p19 §5.5 sections, in the order of the frozen route table (02 §3). */
 const sections = [
   { key: 'profile', label: '个人资料' }, { key: 'security', label: '账号安全与 MFA' }, { key: 'sessions', label: '设备会话' }, { key: 'trust', label: '可信设备' },
-  { key: 'appearance', label: '主题与阅读' }, { key: 'ai', label: 'AI 使用偏好' }, { key: 'usage', label: '个人配额' }, { key: 'storage', label: '数据与缓存' },
+  { key: 'appearance', label: '主题与阅读' }, { key: 'ai', label: 'AI 使用偏好' }, { key: 'usage', label: ALPHA_BETA ? '个人用量' : '个人配额' }, { key: 'storage', label: '数据与缓存' },
   { key: 'data', label: '导入导出' }, { key: 'privacy', label: '删除与隐私' }, { key: 'about', label: '版本与反馈' },
 ] as const;
 
@@ -41,6 +42,7 @@ export function Settings({ theme, setTheme, effects, setEffects }: { theme: Them
         {section === 'usage' && <Usage />}
         {section === 'storage' && (ALPHA_BETA ? <section className={styles.panel}><h2>数据与缓存</h2><p>只在自己的设备上启用。请打开账号与安全，查看设备并信任当前设备，再分别解锁草稿或学习缓存。断网时最多继续使用 30 分钟，重新联网后请再次解锁，核对待提交的修改。录音不在此缓存中。</p><Link className={styles.buttonSecondary} to="/account/security">管理离线使用</Link></section> : <NotYet title="数据与缓存" pr="PR-08a" text="学习缓存、未同步草稿和待上传音频将分三类显示字节数、最早风险和清理影响。可信设备加密缓存尚未启用，本设备当前不保存任何私人学习缓存。" />)}
         {section === 'data' && (ALPHA_BETA ? <NoteTransfer /> : <><DataExport /><NotYet title="导入课堂包" pr="PR-12a" text="课堂包导入由服务端任务执行，尚未在本页开放。不会在浏览器中执行包内内容。" /></>)}
+        {section === 'privacy' && ALPHA_BETA && <BackgroundRecording />}
         {section === 'privacy' && (ALPHA_BETA ? <section className={styles.panel}><h2>删除与隐私</h2><p>课程和学期可归档，保留课堂与笔记。永久删除暂未开放。</p>
           <p>本机录音默认不上传。每次同意实时转写后，本站只转发接下来录到的声音，不在服务器保存原音。AI 问答仅在确认后发送问题和所选文字。两项服务可由不同服务商提供，服务商可能保存输入。请先获得许可，每次核对接收方和模型，避免发送敏感信息。</p>
           <Link className={styles.buttonSecondary} to="/courses">管理课程</Link></section> : <NotYet title="删除与隐私" pr="PR-11b" text="账号删除需先查看服务端计算的影响范围并重新验证身份，尚未在本页开放。课程与学期的删除在课程页中进行。" />)}
@@ -54,6 +56,22 @@ export function Settings({ theme, setTheme, effects, setEffects }: { theme: Them
 function AdminEntry() {
   const me = useMe();
   return me.data?.role === 'admin' && !me.isError ? <NavLink to="/admin/users">运营后台</NavLink> : null;
+}
+
+function BackgroundRecording() {
+  // Only the user id is stable across logins; never pass the session suffix to storage.
+  const { accountKey } = useAppData();
+  const { enabled, setEnabled, error } = useBackgroundPreference(accountKey.split(':')[0]);
+  return <section className={styles.panel} aria-labelledby="background-title">
+    <h2 id="background-title">录音</h2>
+    <label className={styles.choice}>
+      <input type="checkbox" checked={enabled} onChange={event => setEnabled(event.currentTarget.checked)}
+        aria-describedby="background-detail" />
+      <strong>允许后台录音</strong>
+    </label>
+    <p id="background-detail" className={styles.small}>仅对本浏览器的当前账号生效。每次由你授权并开始录音后，切换标签页或应用时才会继续录音。实时转写须另行确认。锁屏或系统限制可能中断录音。</p>
+    {error && <p className={styles.error} role="alert">{error}</p>}
+  </section>;
 }
 
 function NotYet({ title, pr, text }: { title: string; pr: string; text: string }) {
@@ -226,8 +244,21 @@ const amount = (value: number, unit: 'ms' | 'count') => unit === 'ms' ? `${Math.
 function Usage() {
   const quota = useQuota();
   if (quota.isError) return <QueryError error={quota.error} retry={() => void quota.refetch()} />;
-  if (quota.isPending) return <Loading label="正在读取额度…" />;
+  if (quota.isPending) return <Loading label={ALPHA_BETA ? '正在读取用量…' : '正在读取额度…'} />;
   const view = quota.data;
+  if (ALPHA_BETA) return <section className={styles.panel} data-testid="quota"><h2>个人用量</h2>
+    <p className={`${styles.small} ${styles.muted}`}>本站只记录用量，不设使用额度。服务商仍可能收费，结果未知的请求需核对。</p>
+    {view.buckets.length === 0 ? <Empty title="暂无用量记录" description="使用服务后，可在这里查看统计。" /> :
+      <ul className={styles.list}>{view.buckets.map(bucket => {
+        const [label, unit] = bucketLabels[bucket.kind];
+        const measured = (value: number) => unit === 'ms' ? `${value / 1000} 秒` : `${value} 次`;
+        return <li key={bucket.kind} className={styles.listItem}><div>
+          <strong>{label}</strong>
+          <p>已结算 {measured(bucket.settled)} · 处理中 {measured(bucket.reserved + bucket.submitted)} · 结果未知 {measured(bucket.unknown)}</p>
+          <p>周期 {formatDateTime(bucket.period_start)} – {formatDateTime(bucket.period_end)}</p>
+        </div></li>;
+      })}</ul>}
+  </section>;
   return <section className={styles.panel} data-testid="quota"><h2>个人配额</h2>
     <p className={`${styles.small} ${styles.muted}`}>平台状态：{billingLabels[view.platform_billing_state]} · 转写{view.asr_enabled ? '可用' : '暂停'} · AI {view.ai_enabled ? '可用' : '暂停'}。额度不足或暂停时，已有资料仍可阅读。</p>
     {view.buckets.length === 0 ? <Empty title="暂无额度信息" description="服务端没有返回额度桶。" /> :

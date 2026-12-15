@@ -5,6 +5,7 @@ import { describeError, useAppData, useInvalidateAccount } from '../../features/
 import { isDefinitiveRejection, textDigest, useClassQuestions, useClassroomShell, useDraft, useQuestion, useTasks } from '../../features/classroom';
 import { TASK_LABEL, TASK_STATE_LABEL, batchMembers, formatYuan, type TimedFinal } from '../../domain/classroom';
 import { Citations } from '../Citations';
+import { MathText } from '../../ui/MathText';
 import { PlanDialog } from './PlanDialog';
 import styles from './classroom.module.css';
 
@@ -123,7 +124,9 @@ function Explanation({ classId, questionId }: { classId: string; questionId: str
   return <li className={styles.listItem} data-testid="explanation"><div>
     {question.isPending ? <p role="status" className={styles.muted}>正在读取解释…</p>
       : question.isError ? <p className={styles.error} role="alert">{describeError(question.error)}</p>
-        : <><strong>{question.data.question}</strong><p className={styles.answer}>{question.data.answer_markdown}</p><Citations snapshotId={question.data.source_snapshot_id} aliases={question.data.cited_source_ids} /></>}
+        : <><strong><MathText text={question.data.question}/></strong>
+          <p className={styles.answer}><MathText text={question.data.answer_markdown ?? ''}/></p>
+          <Citations snapshotId={question.data.source_snapshot_id} aliases={question.data.cited_source_ids} /></>}
   </div></li>;
 }
 
@@ -175,9 +178,9 @@ export function QaPanel({ classId, disabled, disabledReason }: { classId: string
     {flow.submitted && <p className={styles.small} role="status">问题已提交，回答完成后显示在下方。</p>}
     {questions.isError ? <p className={styles.error} role="alert">{describeError(questions.error)}</p> : items.length === 0 ? <p className={`${styles.small} ${styles.muted}`}>本节课还没有问题。</p>
       : <ul className={styles.list} aria-label="本节课的问题">{items.map(item => <li key={item.id} className={styles.listItem} data-question-state={item.state}><div>
-        <strong>{item.question}</strong>
+        <strong><MathText text={item.question}/></strong>
         <p className={`${styles.small} ${item.state === 'unknown' ? styles.toneWarning : styles.muted}`}>{TASK_STATE_LABEL[item.state]}{item.understood ? ' · 已理解' : ''}</p>
-        {item.answer_markdown && <p className={styles.answer}>{item.answer_markdown}</p>}
+        {item.answer_markdown && <p className={styles.answer}><MathText text={item.answer_markdown}/></p>}
         <Citations snapshotId={item.source_snapshot_id} aliases={item.cited_source_ids} />
       </div></li>)}</ul>}
     <TaskList classId={classId} kinds={['ai_question']} emptyText="" />

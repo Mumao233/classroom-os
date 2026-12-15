@@ -190,7 +190,7 @@ export function cloudError(error: unknown) {
   switch (error instanceof ApiClientError ? error.status : undefined) {
     case 401: case 403: return '当前登录或授权已失效，请先核对账号。';
     case 409: return '服务忙或模型配置已变化，请稍后重新核对。';
-    case 429: return '已达可用额度或请求次数上限。';
+    case 429: return '请求过于频繁，请稍后再试。';
     case 502: case 503: return '云端服务暂不可用，请稍后查看或联系管理员。';
     default: return '未收到有效结果，调用可能已计费，不会自动重试。';
   }

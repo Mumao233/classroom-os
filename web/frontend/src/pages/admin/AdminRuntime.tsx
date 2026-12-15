@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router';
 import { ALPHA_BETA } from '../../app/access';
 import { ApiClientError } from '../../api/client';
 import type { components } from '../../generated/openapi';
@@ -15,7 +16,7 @@ const healthTone = { healthy: 'success', degraded: 'warning', unavailable: 'dang
 
 /** AUTH-07 runtime page: health readings, platform switches (CAS + reason + reauth) and the audit trail. */
 export function AdminRuntime() {
-  return <AdminPage title="运行状态" detail="查看服务健康、平台开关和管理操作记录。"><Health /><Switches /><Audit /></AdminPage>;
+  return <AdminPage title="运行状态" detail={ALPHA_BETA ? '查看服务健康、注册状态和管理操作记录。' : '查看服务健康、平台开关和管理操作记录。'}><Health /><Switches /><Audit /></AdminPage>;
 }
 
 function Health() {
@@ -91,18 +92,20 @@ function Switches() {
     setConfirming(open => open && { base: current, edits: intended(open) });
   };
   return <ReadOnlyWhile stale={switches.isError}><section className={styles.panel} aria-labelledby="admin-switches-title">
-    <h2 id="admin-switches-title">平台开关</h2>
+    <h2 id="admin-switches-title">{ALPHA_BETA ? '注册与云服务' : '平台开关'}</h2>
     {!shown ? (switches.isError ? <QueryError error={switches.error} retry={() => void switches.refetch()} /> : <Loading label="正在读取平台开关…" />) : <div className={styles.stack} data-testid="admin-switches">
       {switches.isError && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status"><div>刷新失败：{describeError(switches.error)} 以下为上次读取的开关。</div></div>}
-      {switchFields.map(field => <label key={field.key} className={styles.choice}>
+      {switchFields.filter(field => !ALPHA_BETA || field.key === 'registration_enabled').map(field => <label key={field.key} className={styles.choice}>
         <input type="checkbox" checked={shown[field.key]} disabled={ALPHA_BETA || !online || !current} onChange={event => edit({ [field.key]: event.target.checked })} />
         <span><strong>{field.label}</strong><br /><span className={styles.hint}>{field.hint}</span></span>
       </label>)}
-      <dl className={styles.dl}>
-        <dt>活跃用户阶段</dt><dd data-testid="active-user-stage">{shown.max_active_users} 人</dd>
-        <dt>转写 / AI 汇总</dt><dd data-testid="switch-groups">转写{groupState(shown.asr_streaming_enabled, shown.asr_filetrans_enabled)} · AI {groupState(shown.ai_interaction_enabled, shown.ai_summary_enabled)}</dd>
-      </dl>
-      <p className={`${styles.small} ${styles.muted}`}>阶段切换（10 人 / 30 人）要等阶段切换规则确定后才开放。各服务还要同时满足收费总闸和额度预算才会接收新任务。</p>
+      {ALPHA_BETA ? <p className={`${styles.small} ${styles.muted}`}>实时转写和 AI 问答的配置状态请在 <Link to="/admin/api">API 设置</Link> 查看。本站记录用量，不设使用额度。</p> : <>
+        <dl className={styles.dl}>
+          <dt>活跃用户阶段</dt><dd data-testid="active-user-stage">{shown.max_active_users} 人</dd>
+          <dt>转写 / AI 汇总</dt><dd data-testid="switch-groups">转写{groupState(shown.asr_streaming_enabled, shown.asr_filetrans_enabled)} · AI {groupState(shown.ai_interaction_enabled, shown.ai_summary_enabled)}</dd>
+        </dl>
+        <p className={`${styles.small} ${styles.muted}`}>阶段切换（10 人 / 30 人）要等阶段切换规则确定后才开放。各服务还要同时满足收费总闸和额度预算才会接收新任务。</p>
+      </>}
       {rebased && <div className={`${styles.banner} ${styles.bannerWarning}`} role="status" data-testid="switches-rebased"><div className={styles.stack}>
         <span>开关已被其他管理员更新（最新版本 {current?.revision}）。你的修改是按旧版本做的，保存前请按最新状态核对。</span>
         <div className={styles.row}><button type="button" className={styles.buttonSecondary} disabled={!online} onClick={rebase}>按最新状态保留我的修改</button></div>
@@ -160,7 +163,7 @@ function Audit() {
     <h2 id="admin-audit-title">管理操作记录</h2>
     <p className={`${styles.small} ${styles.muted}`}>记录操作人、对象和理由，不记录密码、验证码、邀请令牌或任何学习内容。</p>
     {audit.isPending ? <Loading label="正在读取操作记录…" /> : audit.isError && !items.length ? <QueryError error={audit.error} retry={() => void audit.refetch()} /> :
-      items.length === 0 ? <Empty title="还没有管理操作" description="停用账号、邀请、额度和开关的变更会记录在这里。" /> : <>
+      items.length === 0 ? <Empty title="还没有管理操作" description={ALPHA_BETA ? '停用或恢复学生账号的操作会记录在这里。' : '停用账号、邀请、额度和开关的变更会记录在这里。'} /> : <>
         {(audit.isError || audit.isFetchNextPageError) && <p role="alert" className={styles.error}>{describeAdminError(audit.error, describeError)}</p>}
         <div className={styles.tableWrap}><table className={styles.table} data-testid="admin-audit">
           <thead><tr><th>时间</th><th>操作</th><th>对象</th><th>理由</th><th>操作人</th></tr></thead>

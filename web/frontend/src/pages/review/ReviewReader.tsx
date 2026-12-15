@@ -13,6 +13,7 @@ import { coverageNotes } from '../../domain/classroom';
 import { describeError, isConflict, isTransportFailure, readableCache, ReadOnlyWhile, useAppData, useCourse, useInvalidateAccount, usePreferences } from '../../features/data';
 import { personalEditorAccess } from '../../features/revocation';
 import { Citations } from '../Citations';
+import { MathText } from '../../ui/MathText';
 import { isDefinitiveRejection, useClassSession, useClassroomShell, useDraft, useMarks, useSlides } from '../../features/classroom';
 import { useClassSegments, useReadingMemory, useReviewDocument, useReviewRevisions, useSourceSnapshot } from '../../features/review';
 import { DataSourceNote, OfflineBanner } from '../common';
@@ -224,7 +225,7 @@ function ReadingArea({ area, doc, revision, role, showSources, setShowSources, m
         </div>
       </div>
       {role === 'candidate' && <p className={`${pages.small} ${pages.warning}`} data-testid="candidate-warning">这是尚未采用的 AI 候选。阅读不会改变采用状态。</p>}
-      {sections.length > 1 && <nav aria-label="目录"><ul className={styles.toc}>{sections.map((section, index) => <li key={index}><a href={`#section-${index}`} onClick={event => { event.preventDefault(); reader.current?.querySelector(`#section-${index}`)?.scrollIntoView({ block: 'start' }); }}>{section.title}</a></li>)}</ul></nav>}
+      {sections.length > 1 && <nav aria-label="目录"><ul className={styles.toc}>{sections.map((section, index) => <li key={index}><a href={`#section-${index}`} onClick={event => { event.preventDefault(); reader.current?.querySelector(`#section-${index}`)?.scrollIntoView({ block: 'start' }); }}><MathText text={section.title}/></a></li>)}</ul></nav>}
       <RevisionBody doc={doc} revision={revision} reader={reader} fontSize={font} onScroll={onScroll} />
     </section>
     {showSources && <SourcePanel revision={revision} session={session} classId={doc.class_session_id} />}
@@ -238,10 +239,12 @@ function RevisionBody({ doc, revision, reader, fontSize, onScroll }: { doc: Doc;
   return <>
     <div ref={reader} className={styles.reader} style={fontSize ? { fontSize } : undefined} tabIndex={0} role="region" aria-label="正文" onScroll={onScroll} data-testid="reader">
       {sections.length > 0 ? sections.map((section, index) => <section key={index} id={`section-${index}`}>
-        <h2>{section.title}</h2><p>{section.body}</p>{section.supplement && <p className={pages.muted}>{section.supplement}</p>}
+        <h2><MathText text={section.title}/></h2>
+        <p><MathText text={section.body}/></p>
+        {section.supplement && <p className={pages.muted}><MathText text={section.supplement}/></p>}
         <SourceLabels revision={revision} ids={section.source_ids} missing={section.missing} />
       </section>) : <Markdown blocks={markdownBlocks(revision.body_markdown)} />}
-      {revision.personal_note && <p className={pages.muted}>备注：{revision.personal_note}</p>}
+      {revision.personal_note && <p className={pages.muted}>备注：<MathText text={revision.personal_note}/></p>}
     </div>
     {cards.length > 0 && <CardDeck doc={doc} revision={revision} cards={cards} />}
   </>;
@@ -268,8 +271,11 @@ function OfflineCopy({ copy }: { copy: OfflineReviewCopy }) {
 
 function Markdown({ blocks }: { blocks: Block[] }) {
   if (blocks.length === 0) return <p className={pages.muted}>（空白内容）</p>;
-  return <>{blocks.map((block, index) => block.type === 'heading' ? (block.level === 2 ? <h2 key={index}>{block.text}</h2> : <h3 key={index}>{block.text}</h3>)
-    : block.type === 'list' ? <ul key={index}>{block.items.map((item, i) => <li key={i}>{item}</li>)}</ul> : <p key={index}>{block.text}</p>)}</>;
+  return <>{blocks.map((block, index) => {
+    if (block.type === 'list') return <ul key={index}>{block.items.map((item, i) => <li key={i}><MathText text={item}/></li>)}</ul>;
+    const Tag = block.type === 'paragraph' ? 'p' : block.level === 2 ? 'h2' : 'h3';
+    return <Tag key={index}><MathText text={block.text}/></Tag>;
+  })}</>;
 }
 
 function SourceLabels({ revision, ids, missing }: { revision: Revision; ids: readonly string[]; missing: readonly string[] }) {
@@ -310,10 +316,13 @@ function CardDeck({ doc, revision, cards }: { doc: Doc; revision: Revision; card
   return <section className={pages.panel} aria-labelledby="cards-heading" data-testid="card-deck">
     <div className={pages.sectionHead}><h2 id="cards-heading">复习卡片</h2><span className={pages.small} aria-live="polite">第 {index + 1} / {cards.length} 张</span></div>
     <article className={styles.card} data-testid="review-card">
-      <p className={pages.small}><span className={styles.sourceTag}>{typeLabel[card.type]}</span>{card.title}</p>
-      <p className={styles.cardFront}>{card.front}</p>
-      {revealed ? <div className={styles.cardBack} data-testid="card-back"><p style={{ margin: 0 }}>{card.back}</p>{card.supplement && <p className={pages.muted}>{card.supplement}</p>}
-        {card.english && <p className={pages.small}>{card.english}{card.english_meaning ? ` · ${card.english_meaning}` : ''}</p>}</div>
+      <p className={pages.small}><span className={styles.sourceTag}>{typeLabel[card.type]}</span><MathText text={card.title}/></p>
+      <p className={styles.cardFront}><MathText text={card.front}/></p>
+      {revealed ? <div className={styles.cardBack} data-testid="card-back">
+        <p style={{ margin: 0 }}><MathText text={card.back}/></p>
+        {card.supplement && <p className={pages.muted}><MathText text={card.supplement}/></p>}
+        {card.english && <p className={pages.small}><MathText text={card.english}/>{card.english_meaning && <> · <MathText text={card.english_meaning}/></>}</p>}
+      </div>
         : <button type="button" className={pages.button} onClick={() => setRevealed(true)}>揭晓答案</button>}
       <SourceLabels key={position} revision={revision} ids={card.source_ids} missing={card.missing} />
     </article>

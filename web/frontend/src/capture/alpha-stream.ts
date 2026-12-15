@@ -2,12 +2,16 @@ import { cloudError, type AlphaCloudClient, type CaptionBatch, type CloudOffer }
 
 export type CaptionStatus = 'connecting' | 'streaming' | 'finishing' | 'finished' | 'interrupted';
 export type CaptionUpdate = { status: CaptionStatus; batch?: CaptionBatch; reason?: string };
-export type CloudStart = { api: AlphaCloudClient; offer: CloudOffer };
+export type CloudStart = { api: AlphaCloudClient; offer: CloudOffer; backgroundConfirmed?: boolean };
 const maxQueueBytes = 16 * 32_000;
 const interrupted = '实时转写已中断。尚未发送的声音不会补传。';
 
 /** Independent of WAV writes. One request in flight. No retry or reuse across microphone grants. */
-export function createCaptionStream({ api, offer }: CloudStart, available: () => boolean, notify: (update: CaptionUpdate) => void) {
+export function createCaptionStream(start: CloudStart, available: () => boolean, notify: (update: CaptionUpdate) => void) {
+  const { api } = start;
+  const offer = { ...start.offer, config: { ...start.offer.config } };
+  let background = start.backgroundConfirmed === true;
+  let connected = false;
   const controller = new AbortController();
   const queue: Uint8Array<ArrayBuffer>[] = [];
   let sending: Uint8Array<ArrayBuffer> | undefined;
@@ -30,7 +34,11 @@ export function createCaptionStream({ api, offer }: CloudStart, available: () =>
     if (id) void api.abort(id).catch(() => undefined);
     notify({ status: 'interrupted', reason });
   };
+  const hidden = () => {
+    if (!connected || !background) abort('页面已离开前台，实时转写已停止。未发送的声音不会补传。');
+  };
   const active = () => {
+    if (!done && document.visibilityState !== 'visible') hidden();
     if (!done && !available()) abort();
     return !done;
   };
@@ -42,6 +50,7 @@ export function createCaptionStream({ api, offer }: CloudStart, available: () =>
         id = await api.open(offer, controller.signal);
         if (done) { void api.abort(id).catch(() => undefined); return; }
         if (!active()) return;
+        connected = true;
         notify({ status: finishing ? 'finishing' : 'streaming' });
       }
       while (queue.length && active()) {
@@ -82,6 +91,11 @@ export function createCaptionStream({ api, offer }: CloudStart, available: () =>
       if (!sequence && !queue.length && !running) { done = true; notify({ status: 'finished' }); return; }
       notify({ status: 'finishing' });
       void pump();
+    },
+    hidden,
+    revokeBackground() {
+      background = false;
+      if (document.visibilityState !== 'visible') hidden();
     },
     abort,
   };

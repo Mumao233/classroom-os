@@ -11,22 +11,33 @@ const LIMIT = BYTES_PER_SECOND * 60 * 120;
 const MAX_PARTS = 8192;
 const FULL = '已达到本页暂存上限，录音已停止。请下载并核对文件。';
 const INTERRUPTED = '录音中断，之后的声音未录入。请检查已录片段。';
+const HIDDEN = '页面已离开前台，麦克风已关闭。';
+const GAP = '超过 10 秒未收到录音数据，录音可能有缺口。麦克风已关闭，请核对已录片段。';
+const visible = () => document.visibilityState === 'visible';
 const FAILED = '未能开启麦克风，请检查浏览器授权和输入设备。';
 type Phase = 'idle' | 'permission' | 'recording' | 'finishing' | 'paused' | 'stopped';
 type View = {
   classId: string | null; phase: Phase; bytes: number; url: string | null; message: string;
   captions: string[]; captionTimes: number[]; captionGroups: Passage[];
   partial: string; cloud: CaptionStatus | null; cloudError: string; cloudTarget: string;
+  background: boolean; cloudBackground: boolean;
 };
 const empty = (): View => ({ classId: null, phase: 'idle', bytes: 0, url: null, message: '',
+  background: false, cloudBackground: false,
   captions: [], captionTimes: [], captionGroups: [], partial: '', cloud: null, cloudError: '', cloudTarget: '' });
 type Input = {
   controller: AbortController;
   handle?: Awaited<ReturnType<CaptureSource>>;
   timer?: ReturnType<typeof setInterval>;
   lastFrame: number;
+  lastWallTime: number;
+  gap: boolean;
+  background: boolean;
   full: boolean;
 };
+// On some platforms the monotonic clock pauses during system sleep.
+const stalled = (current: Input) => performance.now() - current.lastFrame > 10_000 ||
+  Date.now() - current.lastWallTime > 10_000;
 
 /** One volatile WAV per workspace. Only a new, explicit cloud grant can forward new microphone frames. */
 export function createLocalRecorder() {
@@ -71,15 +82,19 @@ export function createLocalRecorder() {
     }
   };
   const finish = async (stop: boolean, message = '') => {
-    if (message) stream?.abort();
     const current = input;
+    if (current?.handle && stalled(current)) {
+      current.gap = true;
+      message = GAP;
+    }
+    if (message) stream?.abort();
     if (!current) {
       if (stop && view.phase === 'paused') publish({ phase: 'stopped' });
       return;
     }
     if (view.phase === 'finishing') return;
     clearInterval(current.timer);
-    publish({ phase: 'finishing' });
+    publish({ phase: 'finishing', background: false });
     // Abort even if the browser permission prompt has not yet been answered.
     // The existing adapter closes late grants and drains the last PCM frame.
     current.controller.abort();
@@ -88,6 +103,7 @@ export function createLocalRecorder() {
       if (current.handle?.failed() && !message) message = INTERRUPTED;
     } catch { message = '录音已停止，最后一小段可能不完整。请回放核对。'; }
     if (current !== input || !mayUse()) return;
+    if (current.gap) message = GAP;
     if (message) stream?.abort();
     else stream?.finish();
     input = undefined;
@@ -95,17 +111,27 @@ export function createLocalRecorder() {
     publish({ phase, message: current.full ? FULL : message || (view.bytes ? '' : '没有录到声音。') });
     preview();
   };
-  const start = async (classId: string, click: Event, cloud?: CloudStart) => {
-    if (!mayUse() || !classId || input || !['idle', 'paused'].includes(view.phase)
+  const hidden = () => {
+    if (!mayUse()) return;
+    stream?.hidden();
+    if (input && (!input.background || !input.handle)) void finish(false, HIDDEN);
+    else if (input && stalled(input)) void finish(false, GAP);
+  };
+  const start = async (classId: string, click: Event, cloud?: CloudStart, background = false) => {
+    if (!mayUse() || !visible() || !classId || input || !['idle', 'paused'].includes(view.phase)
       || (view.bytes && view.classId !== classId) || stream
       || (cloud && (cloud.offer.classId !== classId || !cloud.offer.confirmed || !cloud.offer.config.configured))) return;
-    const current: Input = { controller: new AbortController(), lastFrame: performance.now(), full: false };
+    const current: Input = { controller: new AbortController(), lastFrame: performance.now(), lastWallTime: Date.now(),
+      gap: false, background: background === true, full: false };
+    const cloudBackground = current.background && cloud?.backgroundConfirmed === true;
     input = current;
     if (view.url) URL.revokeObjectURL(view.url);
     publish({ classId, phase: 'permission', url: null, message: '', cloud: null, cloudError: '', partial: '',
+      background: current.background, cloudBackground,
       cloudTarget: cloud ? cloud.offer.config.host + ' · ' + cloud.offer.config.model : '' });
     if (cloud) {
-      const active = createCaptionStream(cloud, () => owns() && document.visibilityState === 'visible', update => {
+      const available = () => owns() && !current.gap && (current !== input || !stalled(current));
+      const active = createCaptionStream({ ...cloud, backgroundConfirmed: cloudBackground }, available, update => {
         if (stream !== active) return;
         const { status, batch } = update;
         const terminal = status === 'finished' || status === 'interrupted';
@@ -119,7 +145,8 @@ export function createLocalRecorder() {
           characters = next;
         }
         if (terminal) stream = undefined;
-        const change = { cloud: status, cloudError: update.reason ?? '', partial };
+        const change = { cloud: status, cloudError: update.reason ?? '', partial,
+          cloudBackground: !terminal && view.cloudBackground };
         if (!batch?.finals.length) {
           if (status !== view.cloud || partial !== view.partial || change.cloudError !== view.cloudError) publish(change);
           return;
@@ -136,11 +163,18 @@ export function createLocalRecorder() {
       // verifies a trusted click, active user gesture, visibility and TLS.
       allow(click);
       return () => {};
-    });
+    }, () => current === input && current.background && owns());
     try {
       const handle = await open(async bytes => {
         try {
-          if (current !== input || current.full || !mayUse()) return;
+          if (current !== input || current.full || current.gap || !mayUse()) return;
+          // A suspended page may receive queued audio before its watchdog fires.
+          // Never let that late frame reset the timer or enter a resumed request.
+          if (current.handle && stalled(current)) { void finish(false, GAP); return; }
+          if (!visible() && !current.controller.signal.aborted && (!current.background || !current.handle)) {
+            void finish(false, HIDDEN);
+            return;
+          }
           if (!bytes.length || bytes.length % 2 || bytes.length > BYTES_PER_SECOND) throw new Error('Invalid PCM');
           const length = Math.min(bytes.length, LIMIT - view.bytes);
           parts.push(new Blob([bytes.subarray(0, length)]));
@@ -148,6 +182,7 @@ export function createLocalRecorder() {
           try { stream?.append(bytes.subarray(0, length)); }
           catch { stream?.abort(); }
           current.lastFrame = performance.now();
+          current.lastWallTime = Date.now();
           publish({ bytes: view.bytes + length });
           if (view.bytes >= LIMIT || parts.length >= MAX_PARTS) {
             current.full = true;
@@ -157,9 +192,10 @@ export function createLocalRecorder() {
         } finally { bytes.fill(0); }
       }, {
         classId, captureEpochId: crypto.randomUUID(), fenceToken: revision, signal: current.controller.signal,
-        canOpen: () => current === input && owns() && view.phase === 'permission',
+        canOpen: () => current === input && owns() && visible() && view.phase === 'permission',
         interrupted: reason => {
-          if (current === input) void finish(false, reason === 'page' ? '页面已离开前台，麦克风已关闭。' : INTERRUPTED);
+          if (current === input) void finish(false, reason === 'page' ? HIDDEN :
+            reason === 'context' ? '系统中断了音频采集，录音可能有缺口。请核对已录片段。' : INTERRUPTED);
         },
       });
       if (current !== input || current.controller.signal.aborted || !mayUse()) {
@@ -167,19 +203,29 @@ export function createLocalRecorder() {
         return;
       }
       current.handle = handle;
+      if (!visible()) { await finish(false, HIDDEN); return; }
       current.lastFrame = performance.now();
+      current.lastWallTime = Date.now();
       publish({ phase: 'recording', cloud: stream ? 'connecting' : view.cloud });
       if (current.full) { void finish(true); return; }
       current.timer = setInterval(() => {
         if (current !== input || !mayUse()) return;
-        if (handle.failed() || performance.now() - current.lastFrame > 10_000) void finish(false, INTERRUPTED);
+        if (handle.failed() || stalled(current)) void finish(false, INTERRUPTED);
       }, 1000);
     } catch {
       if (current === input) await finish(false, FAILED);
     }
   };
   return {
-    start, finish, clear, preview,
+    start, finish, clear, preview, hidden,
+    setBackgroundAllowed(value: boolean) {
+      // A preference change can narrow a live grant, never expand or revive it.
+      if (value) return;
+      if (input) input.background = false;
+      stream?.revokeBackground();
+      if (view.background || view.cloudBackground) publish({ background: false, cloudBackground: false });
+      if (!visible() && input) void finish(false, HIDDEN);
+    },
     readLevel() {
       if (view.phase !== 'recording' || !input || input.controller.signal.aborted || !owns()) return 0;
       return input.handle?.readLevel?.() ?? 0;

@@ -50,11 +50,12 @@ function levelReader(audio: AudioContext, source: AudioNode, signal: AbortSignal
   };
 }
 
-export function createMicrophoneSource(prompt: Prompt): CaptureSource {
+export function createMicrophoneSource(prompt: Prompt, allowBackground?: () => boolean): CaptureSource {
   return async (append, scope) => {
     const lifetime = new AbortController();
     const { signal } = lifetime;
-    const visible = () => window.isSecureContext && window === window.top && document.visibilityState === 'visible';
+    const trustedPage = () => window.isSecureContext && window === window.top;
+    const visible = () => trustedPage() && document.visibilityState === 'visible';
     const canOpen = () => !signal.aborted && !scope.signal.aborted && scope.canOpen() && visible();
     if (!canOpen() || !navigator.mediaDevices?.getUserMedia || typeof AudioContext !== 'function'
       || !('audioWorklet' in AudioContext.prototype)) throw unavailable();
@@ -84,7 +85,11 @@ export function createMicrophoneSource(prompt: Prompt): CaptureSource {
     });
     scope.signal.addEventListener('abort', closeInput, { signal });
     window.addEventListener('pagehide', () => interrupt('page'), { signal });
-    document.addEventListener('visibilitychange', () => { if (!visible()) interrupt('page'); }, { signal });
+    // Background consent can only keep an already running graph alive. It
+    // never applies while waiting for permission, resume or worklet setup.
+    const canContinue = () => visible() || (activated && trustedPage() && document.visibilityState === 'hidden'
+      && allowBackground?.() === true);
+    document.addEventListener('visibilitychange', () => { if (!canContinue()) interrupt('page'); }, { signal });
 
     try {
       // Native permission requests may remain unanswered indefinitely. Release the
@@ -125,8 +130,17 @@ export function createMicrophoneSource(prompt: Prompt): CaptureSource {
       if (!canOpen() || audio.state !== 'running') throw unavailable();
       audio.addEventListener('statechange', () => { if (audio.state !== 'running') interrupt('context'); }, { signal });
       const node = audio.createMediaStreamSource(granted);
-      const worklet = await Promise.race([attachPcmWorklet(audio, node,
-        async bytes => { if (activated) await append(bytes); }), interrupted]);
+      const worklet = await Promise.race([attachPcmWorklet(audio, node, async bytes => {
+        if (!activated) { bytes.fill(0); return; }
+        if (!signal.aborted) {
+          // State events and timers may be queued behind a delayed PCM message.
+          if (!canContinue()) interrupt('page');
+          else if (audio.state !== 'running') interrupt('context');
+          else if (track.readyState !== 'live' || track.muted || !track.enabled) interrupt('track');
+          if (signal.aborted) { bytes.fill(0); return; }
+        }
+        await append(bytes);
+      }), interrupted]);
       if (!canOpen() || track.readyState !== 'live' || track.muted || !track.enabled || audio.state !== 'running') {
         closeInput(); await worklet.stop(); throw unavailable();
       }

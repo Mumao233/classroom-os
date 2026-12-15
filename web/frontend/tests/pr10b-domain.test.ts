@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { components } from '../src/generated/openapi';
+import { mathParts } from '../src/domain/math-text';
 import {
   alignTranscripts, audioState, filtersToParams, lineDiff, markdownBlocks, narrowFilters, parseFilters, parseReadingMemory, readingRevision, rememberReading,
   resolveSource, retranscribeErrors, revisionRole, revisionText, taskFirst, undecidedCandidates,
@@ -14,6 +15,51 @@ const rev = (n: number, kind: S['ReviewRevision']['kind'], created: string, body
 const segment = (n: number, start: number | null, end: number | null, text: string, revisionId = `73100000-0000-4000-8000-${String(n).padStart(12, '0')}`): S['TranscriptSegment'] => ({
   id: `73000000-0000-4000-8000-${String(n).padStart(12, '0')}`, revision: 1, created_at: 'x', updated_at: 'x', class_session_id: 'c', transcript_version_id: 'v', stream_id: null, segment_revision_id: revisionId,
   kind: 'machine', origin: 'live_asr', status: 'final', text, start_ms: start, end_ms: end, timestamp_source: 'capture_mapping', provider_request_id: null, source_chunk_ids: [], adopted_revision_id: null });
+
+describe('PR-10b formula boundaries', () => {
+  function formulas(text: string) {
+    const parts = mathParts(text);
+    expect(parts.map(part => part.source).join('')).toBe(text);
+    return parts.filter(part => part.formula !== undefined);
+  }
+
+  it('keeps delimiters in the fallback text and distinguishes inline and display math', () => {
+    expect(mathParts('若 \\(x\\) 则 $2x+1$。\n\\[a=b\\] 与 $$\n\\frac{1}{2}\n$$')).toEqual([
+      { source: '若 ' }, { source: '\\(x\\)', formula: 'x', display: false },
+      { source: ' 则 ' }, { source: '$2x+1$', formula: '2x+1', display: false },
+      { source: '。\n' }, { source: '\\[a=b\\]', formula: 'a=b', display: true },
+      { source: ' 与 ' }, { source: '$$\n\\frac{1}{2}\n$$', formula: '\n\\frac{1}{2}\n', display: true },
+    ]);
+  });
+
+  it('retains complete TeX environments, including nested ones, exactly once', () => {
+    const matrix = '\\begin{pmatrix}1&2\\\\3&4\\end{pmatrix}';
+    const aligned = '\\begin{aligned}A&=' + matrix + '\\\\B&=I\\end{aligned}';
+    const wrapped = '\\[' + aligned + '\\]';
+    expect(formulas(aligned + ' 以及 ' + wrapped)).toEqual([
+      { source: aligned, formula: aligned, display: true },
+      { source: wrapped, formula: aligned, display: true },
+    ]);
+    expect(formulas('\\begin{aligned}x\\end{cases}')).toEqual([]);
+  });
+
+  it('leaves code, prices, escaped delimiters and unfinished input alone', () => {
+    const code = ['`$x$`', '``a ` \\(y\\)``', '```tex', '$$z$$', '```'].join('\n');
+    expect(formulas(code + '\n$w$').map(part => part.formula)).toEqual(['w']);
+    expect(formulas('从 $5 到 $10，收益 $r$，另付 \\$20。$1 + 2$').map(part => part.formula)).toEqual(['r', '1 + 2']);
+    expect(formulas('USD $1.50–$3.50, $9.99 or $10')).toEqual([]);
+    expect(formulas('\\\\(x\\\\) \\$t\\$ 和 $x+\\$5$').map(part => part.formula)).toEqual(['x+\\$5']);
+    for (const text of ['', '$ x $', '$a\nb$', '\\(x', '\\[y', '$$z', '\\begin{aligned}z', '```\n$x$']) {
+      expect(formulas(text)).toEqual([]);
+    }
+  });
+
+  it('bounds renderer work while preserving the whole original text', () => {
+    expect(formulas('$$' + 'x'.repeat(4097) + '$$ $ok$').map(part => part.formula)).toEqual(['ok']);
+    expect(formulas('$x$ '.repeat(1000))).toHaveLength(64);
+    expect(formulas('\\('.repeat(10000))).toEqual([]);
+  });
+});
 
 describe('PR-10b revision roles', () => {
   const ai1 = rev(1, 'ai_candidate', '2026-10-27T08:00:00Z');

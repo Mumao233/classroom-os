@@ -134,6 +134,9 @@ function ChangeDialog({ kind, disable, current, close, save }: Action & {
   const [error, setError] = useState('');
   const [urlError, setUrlError] = useState('');
   const [keyError, setKeyError] = useState('');
+  const [pasteStatus, setPasteStatus] = useState('');
+  const [reading, setReading] = useState(false);
+  const pasteVersion = useRef(0);
   const address = useRef<HTMLInputElement>(null);
   const secret = useRef<HTMLInputElement>(null);
   const password = useRef<HTMLInputElement>(null);
@@ -146,7 +149,56 @@ function ChangeDialog({ kind, disable, current, close, save }: Action & {
   const keyHint = host === 'dashscope.aliyuncs.com'
     ? '请粘贴百炼北京区通用 API Key。以 sk- 开头，长度 16–512 位，不支持 sk-sp-。'
     : '请输入 16–512 位的 API Key，省略 Bearer 前缀和空格。';
+  function cancelPaste() {
+    pasteVersion.current++;
+    setReading(false);
+    setPasteStatus('');
+  }
+  function insertKey(input: HTMLInputElement, raw: string, replaceAll: boolean) {
+    cancelPaste();
+    const text = raw.trim();
+    if (!text) {
+      setKeyError('没有读到文字，请重新复制密钥。');
+      return;
+    }
+    if (/[\r\n\u2028\u2029]/.test(text)) {
+      setKeyError('粘贴内容包含换行，请只复制一行密钥。');
+      return;
+    }
+    // Keep the secret out of React state. Keyboard paste replaces just the
+    // selection. The explicit button pastes a complete replacement key.
+    const start = replaceAll ? 0 : input.selectionStart ?? 0;
+    const end = replaceAll ? input.value.length : input.selectionEnd ?? input.value.length;
+    if (input.value.length - (end - start) + text.length > 512) {
+      setKeyError('密钥最多 512 位，请只复制密钥本身。');
+      return;
+    }
+    input.setRangeText(text, start, end, 'end');
+    input.focus();
+    setKeyError('');
+    setError('');
+    setPasteStatus('已粘贴，尚未保存。');
+  }
+  async function pasteKey() {
+    const input = secret.current;
+    if (!input || reading) return;
+    const version = ++pasteVersion.current;
+    setKeyError('');
+    setPasteStatus('');
+    setReading(true);
+    try {
+      const text = await navigator.clipboard.readText();
+      if (pasteVersion.current === version && secret.current === input) insertKey(input, text, true);
+    } catch {
+      if (pasteVersion.current !== version || secret.current !== input) return;
+      setKeyError('无法读取剪贴板。请允许本站读取剪贴板，或在密钥框中右键或长按选择「粘贴」。');
+      input.focus();
+    } finally {
+      if (pasteVersion.current === version) setReading(false);
+    }
+  }
   function edit(nextUrl: string, nextModel: string) {
+    cancelPaste();
     for (const ref of [secret, password, code]) if (ref.current) ref.current.value = '';
     setUrl(nextUrl);
     setModel(nextModel);
@@ -157,10 +209,12 @@ function ChangeDialog({ kind, disable, current, close, save }: Action & {
   }
   useLayoutEffect(() => {
     const clear = () => {
+      pasteVersion.current++;
       for (const ref of [secret, password, code]) if (ref.current) ref.current.value = '';
     };
-    window.addEventListener('pagehide', clear);
-    return () => { window.removeEventListener('pagehide', clear); clear(); };
+    const hide = () => { clear(); setReading(false); setPasteStatus(''); };
+    window.addEventListener('pagehide', hide);
+    return () => { window.removeEventListener('pagehide', hide); clear(); };
   }, []);
   function submit() {
     const key = disable ? null : secret.current!.value;
@@ -232,19 +286,23 @@ function ChangeDialog({ kind, disable, current, close, save }: Action & {
           我已核实该模型{pricing}，无其他费用，且接口按上述协议上报用量。
         </label>}
         <div className={styles.field}>
-          <label htmlFor="cloud-secret">新的 API Key</label>
+          <div className={styles.spread}>
+            <label htmlFor="cloud-secret">新的 API Key</label>
+            <button type="button" className={styles.buttonSecondary} onClick={() => void pasteKey()} disabled={reading}>
+              {reading ? '正在读取…' : '粘贴 API Key'}
+            </button>
+          </div>
           <input id="cloud-secret" ref={secret} type="password" autoComplete="off" autoCapitalize="none" spellCheck={false}
             aria-invalid={!!keyError} aria-describedby={keyError ? 'cloud-key-error cloud-destination' : 'cloud-destination'}
-            onInput={() => { setKeyError(''); setError(''); }}
+            onInput={() => { cancelPaste(); setKeyError(''); setError(''); }}
             data-1p-ignore="true" data-lpignore="true" onPaste={event => {
-              // Password fields silently concatenate lines. Let the browser
-              // handle all single-line edits, including partial pastes.
-              if (/[\r\n]/.test(event.clipboardData.getData('text/plain'))) {
-                event.preventDefault();
-                setKeyError('粘贴内容包含换行，请只复制一行密钥。');
-              }
+              const text = event.clipboardData?.getData('text/plain');
+              if (!text) return; // Some password managers only implement native insertion.
+              event.preventDefault();
+              insertKey(event.currentTarget, text, false);
             }}/>
           {keyError && <span id="cloud-key-error" role="alert" className={styles.error}>{keyError}</span>}
+          <span className={styles.hint} role="status">{pasteStatus || '快捷键无反应时，请点「粘贴 API Key」并允许读取剪贴板。'}</span>
           <span id="cloud-destination" className={styles.wrap + ' ' + styles.hint}>
             {host ? <>使用时将向 <strong>{host}</strong> 发送此密钥。请使用该服务商提供的专用密钥。</> : '请先核对 API URL。'}
           </span>
@@ -260,7 +318,7 @@ function ChangeDialog({ kind, disable, current, close, save }: Action & {
       </div>
       {error && <p className={styles.error} role="alert">{error}</p>}
       <div className={styles.row}>
-        <button type="button" className={disable ? styles.buttonDanger : styles.button} onClick={submit}>
+        <button type="button" className={disable ? styles.buttonDanger : styles.button} disabled={reading} onClick={submit}>
           {disable ? actionName(kind, '确认禁用') : '验证并保存'}
         </button>
         <button type="button" className={styles.buttonSecondary} onClick={close}>取消</button>

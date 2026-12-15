@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { createElement } from 'react';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MathText } from '../src/ui/MathText';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAlphaCloudClient } from '../src/api/alpha-cloud';
 import { AlphaCloudPanel } from '../src/capture/AlphaCloudPanel';
@@ -8,6 +9,18 @@ import { createLocalRecorder } from '../src/capture/local-recording';
 import { groupCaptions } from '../src/capture/studio-segments';
 
 afterEach(() => { cleanup(); });
+
+it('typesets inline and displayed equations without interpreting HTML or accepting links', async () => {
+  const text = String.raw`增长率 \(g=\sqrt{x}\)，\[r=\frac{a}{b}\] <img src=x> $\href{https://example.org}{X}$ $\badcommand{x}$`;
+  const { container, rerender } = render(createElement(MathText, { text }));
+  await waitFor(() => expect(container.querySelectorAll('math msqrt, math mfrac')).toHaveLength(2));
+  expect(container.querySelector('img, a, [href], [src]')).toBeNull();
+  expect(container.textContent).toContain('<img src=x>');
+  expect(container.textContent).toContain('\\badcommand{x}');
+  rerender(createElement(MathText, { text: '普通文字' }));
+  expect(container.textContent).toBe('普通文字');
+  expect(container.querySelector('math')).toBeNull();
+});
 
 function mount() {
   const classId = crypto.randomUUID();

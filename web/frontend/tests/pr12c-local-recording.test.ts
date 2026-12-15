@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createViewerClassroomShell } from '../src/app/viewer-classroom';
 import { LocalRecordingHost, LocalRecordingPanel, createLocalRecordingRoom } from '../src/capture/LocalRecordingPanel';
 import { createMicrophoneSource } from '../src/capture/microphone-source';
+import type { CloudStart } from '../src/capture/alpha-stream';
 import type { CaptureSource, InputScope } from '../src/capture/session';
 
 // Device permission and PCM conversion have their own PR-12b adapter tests.
@@ -57,6 +58,122 @@ const click = async (name: string) => {
   await act(async () => { fireEvent.click(screen.getByRole('button', { name })); });
 };
 const allow = () => click('允许本次使用麦克风');
+
+function backgroundFixture() {
+  const f = setup();
+  const recorder = f.room.localRecorder;
+  const detach = recorder.attach(() => true);
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  const batch = { finals: [], partial: '' };
+  const api = {
+    open: vi.fn(async () => 'stream'), abort: vi.fn(async () => {}), frame: vi.fn(async () => batch),
+    finish: vi.fn(async () => batch), status: vi.fn(), ask: vi.fn(), configure: vi.fn(),
+  };
+  const cloud: CloudStart = { api, backgroundConfirmed: true, offer: { classId: 'a', confirmed: true,
+    config: { configured: true, model: 'synthetic', revision: 1, host: 'asr.example.org', api_url: null } } };
+  return { ...f, recorder, api, cloud, detach, visibility,
+    hide() { visibility.mockReturnValue('hidden'); recorder.hidden(); },
+    append() { return f.inputs[0].append(new Uint8Array(32000).fill(7)); } };
+}
+
+describe('PR-12c per-recording background consent', () => {
+  it('requires a visible start and cannot upgrade a foreground-only recording through settings', async () => {
+    const f = backgroundFixture();
+    try {
+      f.hide();
+      await f.recorder.start('a', new Event('click'), f.cloud, true);
+      expect(f.inputs).toHaveLength(0);
+      f.visibility.mockReturnValue('visible');
+      await f.recorder.start('a', new Event('click'), f.cloud);
+      f.recorder.setBackgroundAllowed(true);
+      expect(f.recorder.snapshot()).toMatchObject({ background: false, cloudBackground: false });
+      f.hide();
+      expect(f.inputs[0].scope.signal.aborted).toBe(true);
+      expect(f.api.open).not.toHaveBeenCalled();
+    } finally { f.detach(); }
+  });
+
+  it('discards a permission grant that spans a hide, even if visible again', async () => {
+    const f = backgroundFixture();
+    try {
+      let release!: () => void;
+      f.setPending(new Promise(resolve => { release = resolve; }));
+      const starting = f.recorder.start('a', new Event('click'), f.cloud, true);
+      f.hide();
+      f.visibility.mockReturnValue('visible');
+      release();
+      await starting;
+      expect(f.inputs[0].scope.signal.aborted).toBe(true);
+      expect(f.recorder.snapshot()).toMatchObject({ phase: 'idle', bytes: 0 });
+      expect(f.api.open).not.toHaveBeenCalled();
+    } finally { f.detach(); }
+  });
+
+  it.each(['before audio', 'pending open', 'local only'] as const)('never starts or restores cloud work after hiding at %s', async mode => {
+    const f = backgroundFixture();
+    try {
+      let release: (() => void) | undefined;
+      if (mode === 'pending open') f.api.open.mockImplementationOnce(() =>
+        new Promise<string>(resolve => { release = () => resolve('stream'); }));
+      if (mode === 'local only') delete f.cloud.backgroundConfirmed;
+      await f.recorder.start('a', new Event('click'), f.cloud, true);
+      f.cloud.backgroundConfirmed = true;
+      if (mode !== 'before audio') await f.append();
+      f.hide();
+      release?.();
+      await f.append();
+      f.visibility.mockReturnValue('visible');
+      await f.append();
+      expect(f.recorder.snapshot()).toMatchObject({ phase: 'recording', background: true,
+        cloud: 'interrupted', cloudBackground: false, bytes: mode === 'before audio' ? 64000 : 96000 });
+      expect(f.api.open).toHaveBeenCalledTimes(mode === 'before audio' ? 0 : 1);
+      expect(f.api.frame).toHaveBeenCalledTimes(mode === 'local only' ? 1 : 0);
+      expect(f.api.abort).toHaveBeenCalledTimes(mode === 'before audio' ? 0 : 1);
+    } finally { f.detach(); }
+  });
+
+  it('keeps only a confirmed live stream in the background and revokes it immediately', async () => {
+    const f = backgroundFixture();
+    try {
+      await f.recorder.start('a', new Event('click'), f.cloud, true);
+      f.cloud.offer.config.model = 'changed';
+      await f.append();
+      expect(f.api.open).toHaveBeenCalledWith(expect.objectContaining({ config: expect.objectContaining({ model: 'synthetic' }) }), expect.anything());
+      f.hide();
+      await f.append();
+      expect(f.recorder.snapshot()).toMatchObject({ phase: 'recording', bytes: 64000, cloud: 'streaming',
+        background: true, cloudBackground: true });
+      expect(f.api.frame).toHaveBeenCalledTimes(2);
+      f.recorder.setBackgroundAllowed(false);
+      expect(f.inputs[0].scope.signal.aborted).toBe(true);
+      f.visibility.mockReturnValue('visible');
+      f.recorder.setBackgroundAllowed(true);
+      expect(f.api.abort).toHaveBeenCalledOnce();
+      expect(f.api.open).toHaveBeenCalledOnce();
+      expect(f.api.frame).toHaveBeenCalledTimes(2);
+      expect(f.inputs).toHaveLength(1);
+    } finally { f.detach(); }
+  });
+
+  it('drops delayed audio after sleep even if the watchdog has not run yet', async () => {
+    const f = backgroundFixture();
+    try {
+      await f.recorder.start('a', new Event('click'), f.cloud, true);
+      await f.append();
+      f.hide();
+      const wall = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 20_000);
+      const delayed = new Uint8Array(32000).fill(9);
+      await f.inputs[0].append(delayed);
+      wall.mockRestore();
+      expect(delayed.every(byte => !byte)).toBe(true);
+      await vi.waitFor(() => expect(f.recorder.snapshot()).toMatchObject({
+        phase: 'paused', bytes: 32000, message: expect.stringContaining('缺口'), cloud: 'interrupted',
+      }));
+      expect(f.api.frame).toHaveBeenCalledOnce();
+      expect(f.api.abort).toHaveBeenCalledOnce();
+    } finally { f.detach(); }
+  });
+});
 
 describe('PR-12c signed-in local recording', () => {
   it('animates levels without changing the WAV, exit fingerprint or recorder subscribers and stops on pause and revoke', async () => {
