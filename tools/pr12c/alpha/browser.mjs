@@ -1241,6 +1241,11 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
     await snap('admin-site-mobile');
     await button('云服务').click();
     await visible(field('实时转写（元）'));
+    check(await button('保存设置').isDisabled() && await button('帮助内容').isEnabled());
+    await field('问答次数').fill('3');
+    check(await button('帮助内容').isDisabled());
+    await field('问答次数').fill('0');
+    check(await button('保存设置').isDisabled() && await button('帮助内容').isEnabled());
     await page.setViewportSize({ width: 320, height: 760 });
     await snap('admin-cloud-mobile');
     await page.setViewportSize({ width: 1440, height: 940 });
@@ -1249,7 +1254,7 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
     await field('问题 1').fill('浏览器验证问题');
     await button('预览').click();
     await page.getByTestId('help-reader').getByRole('button', { name: '常见问题' }).click();
-    await visible(page.getByText('浏览器验证问题', { exact: true }));
+    await visible(page.getByTestId('help-reader').getByText('浏览器验证问题', { exact: true }));
     await button('返回编辑').click();
     await button('发布帮助').click();
     await button('取消').click();

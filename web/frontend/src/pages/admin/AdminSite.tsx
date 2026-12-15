@@ -123,14 +123,22 @@ function Site({ api }: { api: AlphaCloudClient }) {
   }
 
   const edit = (key: Limit, value: number | boolean) => {
-    setLimits(prev => ({ ...prev, [key]: value })); setMessage('');
+    setLimits(prev => {
+      const next = { ...prev, [key]: value };
+      if (value === saved?.[key]) delete next[key];
+      return next;
+    });
+    setMessage('');
   };
   return <section className={styles.panel} data-testid="site-settings">
     <div className={styles.sectionHead}>
       <div className={styles.segmented} role="group" aria-label="站点设置分类">
         {(Object.keys(names) as SiteSection[]).map(key => <button key={key} type="button"
           disabled={!saved || busy || (!!dirty && key !== section)} aria-pressed={key === section}
-          onClick={() => { setSection(key); setMessage(''); setError(''); }}>{names[key]}</button>)}
+          onClick={() => {
+            if (key === section) return;
+            setLimits({}); setSection(key); setMessage(''); setError('');
+          }}>{names[key]}</button>)}
       </div>
       <button className={styles.buttonSecondary} disabled={busy} onClick={() => dirty ? setDialog('discard') : reloadSite()}>重新读取</button>
     </div>
