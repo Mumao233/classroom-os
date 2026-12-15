@@ -743,7 +743,10 @@ it('keeps monthly provider meters separate from the cost ledger and groups all p
   const table = screen.getByRole('table', { name: '按账号汇总' });
   expect(table.textContent).toContain('已清除账号');
   expect(table.textContent).toContain('未提供');
-  expect([...table.querySelectorAll('tfoot td')].map(cell => cell.textContent)).toEqual(['32', '13', '45', '32', '3', '3', '3']);
+  const totalCells = [...table.querySelectorAll('tfoot td')];
+  expect(totalCells.map(cell => cell.lastElementChild?.textContent)).toEqual(['32', '13', '45', '32', '3', '3', '3']);
+  expect(totalCells.map(cell => cell.querySelector('[aria-hidden="true"]')?.textContent)).toEqual(
+    [...table.querySelectorAll('thead th')].slice(1).map(cell => cell.textContent));
   const group = screen.getByRole('combobox', { name: '汇总方式' });
   fireEvent.change(group, { target: { value: 'model' } });
   expect(screen.getByRole('table', { name: '按模型汇总' }).textContent).toContain('转写 · voice-a');

@@ -53,6 +53,14 @@ function add(result: Totals, row: ProviderUsage) {
   }
 }
 const number = (value: bigint | null) => value === null ? '—' : value.toLocaleString('zh-CN');
+function UsageCells({ values }: { values: Totals }) {
+  return <>{fields.map((field, index) => (
+    <td key={field}>
+      <span aria-hidden="true" className={meter.mobileLabel}>{labels[index]}</span>
+      <span>{number(values[field])}</span>
+    </td>
+  ))}</>;
+}
 function keyFor(row: ProviderUsage, dimension: Dimension) {
   if (dimension === 'account') return row.user_id;
   if (dimension === 'model') return (row.kind === 'ai' ? '问答 · ' : '转写 · ') + row.model;
@@ -107,8 +115,8 @@ function UsageTable({ rows }: { rows: ProviderUsage[] }) {
         <table className={styles.table + ' ' + meter.table} aria-label={'按' + dimensions[group] + '汇总'}>
           <thead><tr><th scope="col">{dimensions[group]}</th>{labels.map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
           <tbody>{[...groups].sort(([a],[b]) => options[group].get(a)!.localeCompare(options[group].get(b)!, 'zh-CN')).map(([key, values]) =>
-            <tr key={key}><th scope="row">{options[group].get(key)}</th>{fields.map(field => <td key={field}>{number(values[field])}</td>)}</tr>)}</tbody>
-          <tfoot><tr><th scope="row">合计</th>{fields.map(field => <td key={field}>{number(summary[field])}</td>)}</tr></tfoot>
+            <tr key={key}><th scope="row">{options[group].get(key)}</th><UsageCells values={values} /></tr>)}</tbody>
+          <tfoot><tr><th scope="row">合计</th><UsageCells values={summary} /></tr></tfoot>
         </table>
       </div>
       <p className={styles.hint}>已实报、未提供和处理中按调用次数统计。未提供包括历史缺失与结果待核的请求。横线表示无实报值或该项不适用。</p>

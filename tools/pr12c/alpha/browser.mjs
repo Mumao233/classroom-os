@@ -948,7 +948,7 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
     check(report.calls.some(([method, path, status]) =>
       method === 'GET' && path === '/alpha-cloud/usage' && status === 200));
     const meter = page.getByTestId('provider-usage');
-    const total = async () => (await meter.locator('tfoot td').allTextContents()).join('|');
+    const total = async () => (await meter.locator('tfoot td > span:last-child').allTextContents()).join('|');
     check(await total() === '64|23|87|5|2|1|0');
     await meter.getByRole('combobox', { name: '汇总方式' }).selectOption('model');
     check(await meter.locator('tbody tr').count() === 2);
@@ -957,7 +957,15 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
     check(await total() === '—|—|—|5|1|1|0');
     await meter.getByRole('combobox', { name: '汇总方式' }).selectOption('day');
     check(await meter.locator('tbody tr').count() === 1);
+    const columns = (await meter.locator('thead th').allTextContents()).slice(1);
+    check(columns.length === 7 && !await meter.locator('td [aria-hidden="true"]:visible').count());
     await page.setViewportSize({ width: 390, height: 900 });
+    for (const part of ['tbody', 'tfoot']) {
+      const mobile = await meter.locator(part + ' td [aria-hidden="true"]:visible').allTextContents();
+      check(mobile.length === columns.length && mobile.every((text, i) => text === columns[i]));
+    }
+    check(await total() === '—|—|—|5|1|1|0');
+    check(await meter.evaluate(node => node.scrollWidth <= node.clientWidth));
     await snap('admin-usage-mobile');
     await page.setViewportSize({ width: 1440, height: 940 });
     await go('/admin/users');
