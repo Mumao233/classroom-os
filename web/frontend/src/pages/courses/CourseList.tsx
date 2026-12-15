@@ -67,25 +67,27 @@ export function CourseList() {
       {semesters.isError && !semesters.data ? <QueryError error={semesters.error} retry={() => void semesters.refetch()} /> : semesters.isPending ? <Loading label="正在读取学期…" /> :
         semesters.data.items.length === 0 ? <section className={styles.panel}><Empty title="先创建一个学期" description="课程按学期整理。可以创建当前学期，也可以补录历史学期。">{online && <Link className={styles.button} to="/semesters/new">创建第一个学期</Link>}</Empty></section> : <>
         <section className={styles.panel} aria-label="筛选与视图">
-          <div className={styles.toolbar}>
+          <div className={`${styles.toolbar} ${styles.courseFilters}`}>
             <div className={styles.field}><label htmlFor="course-semester">学期</label>
               <select id="course-semester" value={params.semester === 'all' ? 'all' : semesterId ?? ''} onChange={event => update({ semester: event.target.value })}>
                 {semesters.data.items.map(item => <option key={item.id} value={item.id}>{item.name}{item.archived ? '（已归档）' : ''}</option>)}
                 <option value="all">全部学期</option>
               </select></div>
-            <div className={styles.field}><label htmlFor="course-search">搜索课程</label>
+            <div className={`${styles.field} ${styles.courseSearch}`}><label htmlFor="course-search">搜索课程</label>
               <input id="course-search" type="search" value={query} aria-invalid={!!problem} aria-describedby={problem ? 'course-search-error' : undefined}
                 placeholder="课程名或英文名" onChange={event => setQuery(event.target.value)} />
-              {problem && <span id="course-search-error" className={styles.error} role="alert">{problem}</span>}
             </div>
-            <div className={styles.field}><label htmlFor="course-sort">排序</label>
+            <div className={`${styles.field} ${styles.courseSort}`}><label htmlFor="course-sort">排序</label>
               <select id="course-sort" value={params.sort} onChange={event => update({ sort: event.target.value === 'name' ? 'name' : 'recent' })}><option value="recent">最近上课</option><option value="name">名称</option></select></div>
-            <label className={styles.choice}><input type="checkbox" checked={archivedOnly} onChange={event => { setArchivedOnly(event.target.checked); update({ archived: event.target.checked }); }} /> 只看已归档</label>
-            <div className={styles.segmented} role="group" aria-label="视图">
-              <button type="button" aria-pressed={params.view === 'card'} onClick={() => update({ view: 'card' })}><IconLayoutGrid size={15} aria-hidden="true" /> 卡片</button>
-              <button type="button" aria-pressed={params.view === 'list'} onClick={() => update({ view: 'list' })}><IconList size={15} aria-hidden="true" /> 列表</button>
+            <div className={styles.row}>
+              <label className={styles.choice}><input type="checkbox" checked={archivedOnly} onChange={event => { setArchivedOnly(event.target.checked); update({ archived: event.target.checked }); }} /> 只看已归档</label>
+              <div className={styles.segmented} role="group" aria-label="视图">
+                <button type="button" aria-pressed={params.view === 'card'} onClick={() => update({ view: 'card' })}><IconLayoutGrid size={15} aria-hidden="true" /> 卡片</button>
+                <button type="button" aria-pressed={params.view === 'list'} onClick={() => update({ view: 'list' })}><IconList size={15} aria-hidden="true" /> 列表</button>
+              </div>
             </div>
           </div>
+          {problem && <p id="course-search-error" className={styles.error} role="alert">{problem}</p>}
           {currentSemester && <div className={styles.spread}><p className={`${styles.small} ${styles.muted}`}>{currentSemester.academic_year ? `${currentSemester.academic_year} 学年 · ` : ''}{currentSemester.starts_on && currentSemester.ends_on ? `${currentSemester.starts_on} 至 ${currentSemester.ends_on}` : '未设置起止日期'}</p>
             {online && <Link className={styles.buttonGhost} to={`/semesters/${currentSemester.id}/edit`}>编辑学期</Link>}</div>}
         </section>

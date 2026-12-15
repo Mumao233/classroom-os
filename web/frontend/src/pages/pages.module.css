@@ -80,7 +80,23 @@ p.muted[role="status"] { margin-block: 8px; font-size: .9375rem; overflow-wrap: 
 .field label, label.field, .fieldLegend { font-size: var(--control-size); font-weight: 600; }
 .field input, .field select, .field textarea { min-height: var(--button-height); width: 100%; max-width: 100%; min-width: 0; padding: var(--field-padding); border: 1px solid var(--color-control-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text); font: inherit; font-size: 1rem; font-weight: 400; box-sizing: border-box; }
 .field :is(input, select, textarea):focus { border-color: var(--color-focus); }
-.field :is(input, select, textarea):disabled { opacity: .7; background: var(--color-surface-secondary); }
+.field :is(input, select, textarea):disabled { opacity: .7; background-color: var(--color-surface-secondary); }
+/* Native menu buttons can ignore min-height and padding. Keep the native
+   picker, keyboard handling and the system arrow in forced colors. */
+@media not (forced-colors: active) {
+  .field select:not([multiple], [size]) {
+    -webkit-appearance: none;
+    appearance: none;
+    padding-inline-end: 2.5rem;
+    text-overflow: ellipsis;
+    background-image:
+      linear-gradient(45deg, transparent 40%, var(--color-text-secondary) 41% 62%, transparent 63%),
+      linear-gradient(-45deg, transparent 40%, var(--color-text-secondary) 41% 62%, transparent 63%);
+    background-size: .4rem .4rem;
+    background-position: right 1.25rem center, right .875rem center;
+    background-repeat: no-repeat;
+  }
+}
 .field input[type="range"] { accent-color: var(--color-primary); padding-inline: 0; }
 .field textarea { min-height: 120px; resize: vertical; }
 .field :is(input, select, textarea)[aria-invalid='true'] { border-color: var(--color-danger); }
@@ -107,6 +123,13 @@ p.muted[role="status"] { margin-block: 8px; font-size: .9375rem; overflow-wrap: 
 .choice input { margin-top: .3em; accent-color: var(--color-primary); }
 .choice:has(input:checked) { border-color: var(--color-primary); background: var(--color-selected); }
 .toolbar .choice { min-height: var(--button-height); padding: 8px 12px; font-size: .875rem; }
+/* Match the 38px segment plus its two 4px insets and borders. */
+.courseFilters { --button-height: 48px; gap: var(--space-3); }
+.courseFilters .field { flex: 1 1 12rem; }
+.courseFilters .courseSearch { flex: 2 1 14rem; }
+.courseFilters .courseSort { flex: 0 1 9rem; }
+.courseFilters .choice { align-items: center; }
+.courseFilters .choice input { margin: 0; }
 .meter { height: 8px; border-radius: 999px; background: var(--color-surface-secondary); overflow: hidden; }
 .meter span { display: block; height: 100%; background: var(--color-primary); }
 .compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 10px; }
@@ -148,12 +171,19 @@ p.muted[role="status"] { margin-block: 8px; font-size: .9375rem; overflow-wrap: 
   }
   .tabs:has(> .tab:nth-child(6)) .tab { min-height: var(--button-height); padding-inline: 4px; }
   .toolbar .field { flex: 1 1 100%; }
+  .courseFilters .row { width: 100%; justify-content: space-between; }
+  .courseFilters .choice { padding-inline: 8px; }
+  .courseFilters .segmented button { padding-inline: 6px; }
   .listItem { flex-wrap: wrap; }
   .listItem > div { flex: 1 1 10rem; }
   .table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .table tr { display: grid; padding: 8px 0; border-top: var(--hairline); }
   .table td { border: 0; padding: 2px 0; }
   .dl { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 350px) {
+  .courseFilters .row { gap: 6px; }
+  .courseFilters .choice, .courseFilters .segmented button { gap: 4px; padding-inline: 4px; }
 }
 @media (forced-colors: active) {
   .button, .buttonSecondary, .buttonGhost, .buttonDanger, .panel, .card, .settingsNav, .banner { border: 1px solid CanvasText; }
