@@ -112,7 +112,7 @@ function installWaveProbe() {
   return probe;
 }
 
-export async function exercise({ browser, origin, accounts, output }) {
+export async function exercise({ browser, origin, accounts, output, shell }) {
   check(typeof origin === 'string' && /^https:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(origin) && new URL(origin).origin === origin);
   check(Array.isArray(accounts));
   const [first, second] = accounts.filter(account => account.role === 'student');
@@ -994,10 +994,8 @@ export async function exercise({ browser, origin, accounts, output }) {
     const sampleKey = 'mock._-' + randomBytes(24).toString('hex');
     // Only Chromium's headless shell has a guaranteed non-platform clipboard.
     // Fail closed before the first shortcut if a different browser is used.
-    const devtools = await browser.newBrowserCDPSession();
-    const command = await devtools.send('Browser.getBrowserCommandLine');
-    await devtools.detach();
-    check(/(?:^|[\\/])(?:chrome-headless-shell|headless_shell)\.exe$/i.test(command.arguments[0]));
+    check(browser.version() === '156.0.8078.4' && shell === join(process.env.PLAYWRIGHT_BROWSERS_PATH,
+      'chromium_headless_shell-1248', 'chrome-headless-shell-win64', 'chrome-headless-shell.exe'));
     await keyInput.evaluate((node, value) => {
       const source = document.createElement('input');
       source.id = 'synthetic-copy-source';
