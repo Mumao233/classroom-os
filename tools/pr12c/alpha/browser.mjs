@@ -350,6 +350,46 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
     await page.waitForLoadState('networkidle');
     await snap('course');
     done();
+    step('course-filters');
+    await go('/courses');
+    await visible(page.getByTestId('course-cards'));
+    const filters = page.getByRole('region', { name: '筛选与视图' });
+    const term = filters.locator('#course-semester');
+    const order = filters.locator('#course-sort');
+    check(await term.locator('option:checked').innerText() === '2026 秋季');
+    const courseTheme = await page.locator('html').getAttribute('data-theme');
+    for (const [width, theme] of [[1440, 'night'], [390, 'night'], [320, 'day'], [768, 'day'], [1440, 'day']]) {
+      await page.setViewportSize({ width, height: 940 });
+      await page.emulateMedia({ colorScheme: theme === 'night' ? 'dark' : 'light' });
+      await page.waitForFunction(value => document.documentElement.dataset.theme === value, theme);
+      await page.evaluate(() => document.fonts.ready.then(() => true));
+      check(await filters.evaluate((panel, desktop) => {
+        const fields = [...panel.querySelectorAll('select, input[type="search"]')];
+        const controls = [...fields, panel.querySelector('input[type="checkbox"]').closest('label'), panel.querySelector('[role="group"]')];
+        const boxes = controls.map(el => el.getBoundingClientRect());
+        const aligned = ys => Math.max(...ys) - Math.min(...ys) <= 1;
+        return fields.length === 3 && boxes.every(box => box.height >= 44 && box.width > 0)
+          && aligned(boxes.map(box => box.height)) && panel.scrollWidth <= panel.clientWidth
+          && (!desktop || (aligned(boxes.map(box => box.y))
+            && aligned(fields.map(el => el.labels[0].getBoundingClientRect().y))))
+          && fields.filter(el => el.tagName === 'SELECT').every(el =>
+            getComputedStyle(el).appearance === 'none' && getComputedStyle(el).backgroundImage !== 'none');
+      }, width === 1440));
+      await snap('course-filters-' + theme + '-' + width);
+    }
+    await page.emulateMedia({ colorScheme: courseTheme === 'night' ? 'dark' : 'light', forcedColors: 'active' });
+    check(await order.evaluate(el => getComputedStyle(el).appearance !== 'none'));
+    await page.emulateMedia({ forcedColors: 'none' });
+    await filters.locator('#course-search').focus();
+    await page.keyboard.press('Tab');
+    check(await order.evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle !== 'none'));
+    await order.selectOption('name');
+    await page.waitForURL(url => url.searchParams.get('sort') === 'name');
+    await term.selectOption('all');
+    await page.waitForURL(url => url.searchParams.get('semester') === 'all' && url.searchParams.get('sort') === 'name');
+    await filters.getByRole('button', { name: '列表' }).click();
+    await visible(page.getByTestId('course-table').getByText('金融学基础'));
+    done();
     step('classroom');
     await go('/classrooms');
     await page.locator('#class-course').selectOption({ label: '金融学基础' });
