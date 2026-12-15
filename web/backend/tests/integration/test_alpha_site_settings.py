@@ -201,6 +201,8 @@ def test_site_cloud_guards_before_dispatch_keep_settled_and_unknown(pg, tmp_path
             assert reply.status_code == status and reply.json()['error']['code'] == code
 
         editor.publish('cloud', dict(CLOUD, ai_enabled=False, asr_enabled=False))
+        paused = _read(client, '/alpha-cloud/status', csrf).json()
+        assert not paused['asr']['configured'] and not paused['ai']['configured']
         denied('ask', ask, 503, 'SERVICE_DISABLED')
         denied('open', live, 503, 'SERVICE_DISABLED')
         editor.publish('cloud', dict(CLOUD, ai_requests=1, asr_minutes=1))
@@ -217,6 +219,8 @@ def test_site_cloud_guards_before_dispatch_keep_settled_and_unknown(pg, tmp_path
         lost = _post(client, '/alpha-cloud/ask', csrf, ask, **{'Idempotency-Key': unknown})
         assert lost.status_code in (502, 503)
         editor.publish('cloud', dict(CLOUD, ai_month=0))
+        partial = _read(client, '/alpha-cloud/status', csrf).json()
+        assert partial['asr']['configured'] and not partial['ai']['configured']
         denied('ask', ask, 429, 'BUDGET_EXCEEDED')
         editor.publish('cloud', dict(CLOUD, cloud_month=0))
         denied('open', live, 429, 'BUDGET_EXCEEDED')

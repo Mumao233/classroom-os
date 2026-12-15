@@ -134,8 +134,7 @@ function Site({ api }: { api: AlphaCloudClient }) {
       </div>
       <button className={styles.buttonSecondary} disabled={busy} onClick={() => dirty ? setDialog('discard') : reloadSite()}>重新读取</button>
     </div>
-    {error && <p role="alert" className={styles.error}>{error}</p>}
-    {message && <p role="status">{message}</p>}
+    {!saved && error && <p role="alert" className={styles.error}>{error}</p>}
     {!saved && !error && <p role="status">正在读取站点设置…</p>}
     {saved && <div className={styles.stack}>
       <fieldset className={ui.body} disabled={busy}>
@@ -162,7 +161,9 @@ function Site({ api }: { api: AlphaCloudClient }) {
           </div>)}
         {section === 'cloud' && <p className={styles.hint}>当前执行环境同时处理 1 路转写和 1 个问答请求。服务商单价、接口长度、麦克风授权和安全验证不随额度变化。</p>}
       </fieldset>
-      {invalid && <p role="alert" className={styles.error}>{section === 'help' ? '请填完整标题和正文，并将全部帮助内容控制在 47 KB 以内。' : '请在每项标明的范围内输入整数。'}</p>}
+      {error && <p role="alert" className={styles.error}>{error}</p>}
+      {message && <p role="status">{message}</p>}
+      {invalid && <p role="alert" className={styles.error}>{section === 'help' ? '请填完整标题和正文，去掉制表符等不可见字符，并将全部帮助内容控制在 47 KB 以内。' : '请在每项标明的范围内输入整数。'}</p>}
       <div className={styles.row}>
         <button type="button" className={styles.button} disabled={!dirty || busy || invalid || stale}
           onClick={() => setDialog('proof')}>{busy ? '保存中…' : section === 'help' ? '发布帮助' : '保存设置'}</button>

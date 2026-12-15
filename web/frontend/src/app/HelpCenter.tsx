@@ -18,11 +18,12 @@ export function HelpButton() {
 }
 
 export function validHelp(value: HelpContent) {
+  const readable = (v: string, max: number) =>
+    typeof v === 'string' && v.trim() && [...v].length <= max && !/[\p{C}\p{Z}]/u.test(v.replace(/[ \n\u3000]/gu, ''));
   return (['guide', 'faq'] as const).every(key => {
     const entries = value?.[key];
     return Array.isArray(entries) && entries.length > 0 && entries.length <= 16 && entries.every(entry =>
-      typeof entry?.title === 'string' && entry.title.trim() && [...entry.title].length <= 60 &&
-      typeof entry.body === 'string' && entry.body.trim() && [...entry.body].length <= 1500);
+      readable(entry?.title, 60) && readable(entry.body, 1500));
   }) && new TextEncoder().encode(JSON.stringify(value)).length <= 47000;
 }
 

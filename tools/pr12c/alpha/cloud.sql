@@ -440,10 +440,15 @@ BEGIN
           WHERE kind=service;
       END IF;
       IF action IN ('status','configure') THEN
+        IF s->>'role'='student' AND to_regnamespace('alpha_registration') IS NOT NULL THEN
+          policy := alpha_registration.manage('{"action":"guard"}'::jsonb,actor);
+        END IF;
         SELECT jsonb_object_agg(kind,CASE WHEN legacy_mode AND envelope_version<>1 THEN
                jsonb_build_object('model',CASE kind WHEN 'ai' THEN 'qwen-plus' ELSE 'fun-asr-realtime' END,
                                   'revision',revision,'configured',false)
-             ELSE jsonb_build_object('model',model,'revision',revision,'configured',sealed IS NOT NULL,
+             ELSE jsonb_build_object('model',model,'revision',revision,'configured',sealed IS NOT NULL AND
+                   (policy IS NULL OR ((policy->>(kind||'_enabled'))::boolean
+                    AND (policy->>'cloud_month')::integer>0 AND (policy->>(kind||'_month'))::integer>0)),
                                      'api_url',api_url) END) INTO answer FROM alpha_cloud.credentials;
         RETURN answer;
       END IF;

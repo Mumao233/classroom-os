@@ -98,7 +98,7 @@ BEGIN
   SELECT (to_jsonb(t)-'singleton') || jsonb_build_object('sent_day',
     (SELECT count(*) FROM alpha_registration.codes WHERE issued_at>clock_timestamp()-interval '24 hours'),
     'recent',(SELECT coalesce(jsonb_agg(row_to_json(h) ORDER BY revision DESC),'[]'::jsonb)
-      FROM (SELECT revision,section,saved_at FROM alpha_registration.revisions ORDER BY revision DESC LIMIT 5) h))
+      FROM (SELECT r.revision,r.section,r.saved_at FROM alpha_registration.revisions r ORDER BY r.revision DESC LIMIT 5) h))
     INTO STRICT result FROM alpha_registration.settings t WHERE singleton;
   RETURN result;
 END $manage$;

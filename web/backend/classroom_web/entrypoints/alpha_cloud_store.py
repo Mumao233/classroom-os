@@ -148,7 +148,7 @@ def _valid_settings(section, values):
                     if type(text) is not str or not text.strip() or len(text) > maximum or any(
                             not c.isprintable() and c not in ('\n', '\u3000') for c in text):
                         return False
-        return len(json.dumps(values, ensure_ascii=False).encode()) <= 48000
+        return len(json.dumps(values, ensure_ascii=False, separators=(',', ':')).encode()) <= 47000
     fields = _SITE_LIMITS.get(section)
     if not fields or values.keys() != fields.keys():
         return False
