@@ -1,5 +1,10 @@
 # Classroom OS repository instructions
 
+## Web 版本（2026-12-15）
+
+- 每个新 PR（含草稿、文档、测试和工具）在首次推送前按 [Web 版本规则](docs/WEB-VERSIONING.md) 递增一次。先更新目标分支引用，按改动执行 `python tools/web_version.py bump patch`、`minor` 或 `major`。沿用原工作包编号，在 PR 标题或说明中写明目标版本。由有权限的维护者统一处理版本文件，受限任务执行者保持原写入范围。
+- 同一 PR 修订不重复升级。推送及合并前按最新目标分支执行 `python tools/web_version.py check --head HEAD`（非 main 另传 `--base`）。如并行 PR 先合入，先更新基准、重新计算并验证。保留 Windows 版、接口契约、数据库与兼容构建标识各自的版本。版本变更不授予发布、部署或调用服务的权限。
+
 ## Repository and product lines
 
 - The canonical development repository is `J:\class-assistant\classroom-os`. The parent `J:\class-assistant` is the project container, not the Git root.

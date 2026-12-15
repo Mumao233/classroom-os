@@ -1,6 +1,6 @@
 # 课<img src="web/frontend/src/assets/jian.svg" width="34" height="34" alt="间" align="top"> · Classroom OS
 
-**Web 0.1.0**　[打开课间](https://class.mumao.cc/) · [使用指南与常见问题](https://class.mumao.cc/settings/help) · [版本记录](https://github.com/Mumao233/classroom-os/releases)
+**Web 源码 0.1.1**　[打开课间](https://class.mumao.cc/) · [使用指南与常见问题](https://class.mumao.cc/settings/help) · [最新发布](https://github.com/Mumao233/classroom-os/releases/latest) · [版本规则](docs/WEB-VERSIONING.md)
 
 课间把同一节课的录音转写、提问和笔记放在一起。上课时可以边听边看字幕，也可以只记几句话。课后再导入录音，保留一份转写原文和一份可修改的 AI 课堂笔记。
 
@@ -36,6 +36,8 @@
 登录页的「帮助中心」无需账号即可阅读。用户协议和隐私协议可在注册页面查看。
 
 ## 管理与开发
+
+每个新 PR 升一次 Web 源码版本，默认升补丁位。同一 PR 内的修复沿用原定版本。请在提交前运行 `python tools/web_version.py bump patch`，新增功能用 `minor`。合并前按[版本规则](docs/WEB-VERSIONING.md)复查。线上版本以正式发布记录为准。
 
 管理员通过 [API 设置](https://class.mumao.cc/admin/api) 分别配置实时转写与 AI 问答，通过 [站点设置](https://class.mumao.cc/admin/site) 管理注册、发信、站点用量限制和帮助内容。录音文件导入需要阿里云北京区实时转写服务。配置保存仅校验格式，实际服务取决于模型权限、用量和接口兼容性。
 
