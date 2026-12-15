@@ -1,4 +1,5 @@
 import type { components } from '../generated/openapi';
+import { mathParts } from './math-text';
 
 /**
  * PR-10b pure review logic: which revision a reader sees, how documents are grouped task-first,
@@ -194,27 +195,54 @@ export function formatMs(ms: number | null): string {
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
-/** Minimal, safe Markdown subset (headings, bullet lists, paragraphs); rendered as React text only. */
-export type Block = { type: 'heading'; level: 2 | 3; text: string } | { type: 'list'; items: string[] } | { type: 'paragraph'; text: string };
+/** Markdown is never interpreted as HTML. Fenced examples stay literal, including unfinished ones. */
+export type Block = { type: 'heading'; level: 2 | 3; text: string } | { type: 'list'; items: string[] }
+  | { type: 'paragraph'; text: string } | { type: 'code'; text: string };
 export function markdownBlocks(markdown: string): Block[] {
   const blocks: Block[] = [];
+  const lines = markdown.split('\n');
+  let start = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/s.exec(lines[i].trimEnd());
+    if (!fence || (fence[1][0] === '`' && fence[2].includes('`'))) continue;
+    markdownProse(lines.slice(start, i).join('\n'), blocks);
+    const first = i;
+    while (++i < lines.length) {
+      const end = /^ {0,3}(`{3,}|~{3,})$/.exec(lines[i].trimEnd());
+      if (end && end[1].startsWith(fence[1])) break;
+    }
+    start = i + 1;
+    blocks.push({ type: 'code', text: lines.slice(first, start).join('\n') });
+  }
+  markdownProse(lines.slice(start).join('\n'), blocks);
+  return blocks;
+}
+
+function markdownProse(text: string, blocks: Block[]) {
+  // Only prose newlines start a new Markdown line. Inside a complete formula
+  // they belong to TeX, even before a minus, an asterisk or a blank line.
+  const lines = [''];
+  for (const part of mathParts(text)) {
+    const pieces = part.formula ? [part.source] : part.source.split('\n');
+    lines[lines.length - 1] += pieces[0];
+    for (let i = 1; i < pieces.length; i++) lines.push(pieces[i]);
+  }
   let paragraph: string[] = []; let list: string[] = [];
   const flush = () => {
     if (paragraph.length) { blocks.push({ type: 'paragraph', text: paragraph.join(' ') }); paragraph = []; }
     if (list.length) { blocks.push({ type: 'list', items: list }); list = []; }
   };
-  for (const raw of markdown.split('\n')) {
+  for (const raw of lines) {
     const line = raw.trimEnd();
-    const heading = /^(#{1,3})\s+(.+)$/.exec(line);
+    const heading = /^(#{1,3})\s+(.+)$/s.exec(line);
     if (heading) { flush(); blocks.push({ type: 'heading', level: heading[1].length >= 3 ? 3 : 2, text: heading[2] }); continue; }
-    const item = /^\s*[-*]\s+(.+)$/.exec(line);
+    const item = /^\s*[-*]\s+(.+)$/s.exec(line);
     if (item) { if (paragraph.length) { blocks.push({ type: 'paragraph', text: paragraph.join(' ') }); paragraph = []; } list.push(item[1]); continue; }
     if (!line.trim()) { flush(); continue; }
     if (list.length) { blocks.push({ type: 'list', items: list }); list = []; }
     paragraph.push(line.trim());
   }
   flush();
-  return blocks;
 }
 
 /** Device-local reading memory: only document IDs and scroll offsets, never content (gap §3.5). */

@@ -29,8 +29,8 @@ export function AdminPage({ title, detail, children }: { title: string; detail: 
   else body = <>
     <nav className={styles.tabs} aria-label="运营后台分区">{tabs.map(tab => <NavLink key={tab.to} className={styles.tab} to={tab.to}>{tab.label}</NavLink>)}</nav>
     <div className={styles.stack}>
-      <p className={`${styles.small} ${styles.muted}`} data-testid="admin-boundary">后台只显示账号、额度和运行元数据，不提供查看学生课堂、笔记或录音的入口，也不能以其他用户身份登录。</p>
-      {ALPHA_BETA && <p className={styles.small}>停用或恢复学生账号、追加个人额度时需填写理由。上述操作和 API 设置都需要密码与动态验证码。邀请、平台开关与预算仅供查看。</p>}
+      <p className={`${styles.small} ${styles.muted}`} data-testid="admin-boundary">后台只显示账号、{ALPHA_BETA ? '用量' : '额度'}和运行元数据，不提供查看学生课堂、笔记或录音的入口，也不能以其他用户身份登录。</p>
+      {ALPHA_BETA && <p className={styles.small}>停用或恢复学生账号时需填写理由。上述操作和 API 设置都需要密码与动态验证码。邀请和用量仅供查看。</p>}
       <OfflineBanner scope="后台只读显示已加载的内容，管理操作已停用；" />
       {children}
     </div>

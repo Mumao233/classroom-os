@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { webcrypto } from 'node:crypto';
+import { createHash, webcrypto } from 'node:crypto';
 import { createElement } from 'react';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -12,6 +12,7 @@ import { ApiClientError, createApiClient } from '../src/api/client';
 import { createHttpAdminReauth } from '../src/features/admin';
 import { AppDataProvider, useQuestionLibrary, useQuestionsFor, type AppData } from '../src/features/data';
 import { captureInput } from '../src/app/capture-source';
+import { backgroundAllowed, useBackgroundPreference } from '../src/capture/background-preference';
 import { OFFLINE_ENABLED } from '../src/app/OfflinePanel';
 import { CourseList } from '../src/pages/courses/CourseList';
 import { ClassroomLive } from '../src/pages/classroom/ClassroomLive';
@@ -506,14 +507,143 @@ it.each(['users', 'invites', 'usage', 'runtime', 'api'])('keeps the account chec
   expect(paths.some(path => path.startsWith('/admin/') || path.startsWith('/alpha-cloud/'))).toBe(false);
 });
 
-it('limits invited account actions to eligible students and leaves admin quotas readable only', async () => {
+const backgroundKey = (id: string) => 'classroom-os.background.v1.' + createHash('sha256').update('background:v1:' + id).digest('hex');
+
+it('keeps the background switch local to a browser account and never starts recording or transcription', async () => {
+  const calls: string[] = [];
+  vi.stubGlobal('fetch', async (input: string) => {
+    const path = new URL(input, location.href).pathname.replace('/api/web/v1', '');
+    calls.push(path);
+    if (path === '/auth/session') return response('0');
+    if (path === '/me') return Response.json(student);
+    return Response.json(empty);
+  });
+  const getUserMedia = vi.fn();
+  const original = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
+  try {
+    history.replaceState(null, '', '/settings/privacy');
+    open();
+    const toggle = await screen.findByRole('checkbox', { name: '允许后台录音' }) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    expect(screen.getByText(/实时转写须另行确认/)).toBeDefined();
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(false);
+    expect(backgroundAllowed(student.id)).toBe(false);
+    expect(localStorage.getItem(backgroundKey(student.id))).toBe('0');
+    const saved = JSON.stringify(localStorage);
+    for (const value of [student.id, student.email, session.session_id, session.csrf_token]) expect(saved).not.toContain(value);
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(calls.some(path => path.startsWith('/alpha-cloud/') || path.includes('/capture/'))).toBe(false);
+  } finally {
+    if (original) Object.defineProperty(navigator, 'mediaDevices', original);
+    else Reflect.deleteProperty(navigator, 'mediaDevices');
+  }
+});
+
+it('respects persisted opt-outs on mount, account changes, local toggles and other tabs', () => {
+  const owner = crypto.randomUUID(), peer = crypto.randomUUID();
+  const key = backgroundKey(owner);
+  localStorage.setItem(key, '0');
+  const hook = renderHook((id: string) => useBackgroundPreference(id), { initialProps: owner });
+  expect(hook.result.current.enabled).toBe(false);
+  hook.rerender(peer);
+  expect(hook.result.current.enabled).toBe(true);
+  act(() => hook.result.current.setEnabled(false));
+  expect(localStorage.getItem(backgroundKey(peer))).toBe('0');
+  hook.rerender(owner);
+  const second = renderHook(() => useBackgroundPreference(owner));
+  act(() => hook.result.current.setEnabled(true));
+  expect(second.result.current.enabled).toBe(true);
+  expect(backgroundAllowed(peer)).toBe(false);
+  const enabled = localStorage.getItem(key);
+  expect(enabled).toMatch(/^1:[0-9a-f-]{36}$/);
+  act(() => {
+    localStorage.setItem(key, '0');
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue: '0', oldValue: enabled }));
+  });
+  expect(hook.result.current.enabled).toBe(false);
+  expect(second.result.current.enabled).toBe(false);
+  expect(backgroundAllowed(owner)).toBe(false);
+});
+
+it('fails closed for invalid or unavailable device preferences and a failed opt-out', () => {
+  const owner = crypto.randomUUID();
+  localStorage.setItem(backgroundKey(owner), 'malformed');
+  const { result } = renderHook(() => useBackgroundPreference(owner));
+  expect(result.current.enabled).toBe(false);
+  expect(result.current.error).not.toBe('');
+  act(() => result.current.setEnabled(true));
+  expect(result.current).toMatchObject({ enabled: true, error: '' });
+  const fail = () => { throw new DOMException('blocked', 'SecurityError'); };
+  const get = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(fail);
+  try { expect(backgroundAllowed(owner)).toBe(false); } finally { get.mockRestore(); }
+  const set = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(fail);
+  try { act(() => result.current.setEnabled(false)); } finally { set.mockRestore(); }
+  expect(result.current.enabled).toBe(false);
+  expect(result.current.error).toContain('保存失败');
+  expect(backgroundAllowed(owner)).toBe(false);
+  act(() => result.current.setEnabled(false));
+  expect(result.current).toMatchObject({ enabled: false, error: '' });
+});
+
+it('displays personal usage beyond legacy limits without reporting a billing pause', async () => {
+  vi.stubGlobal('fetch', async (input: string) => {
+    const path = new URL(input, location.href).pathname.replace('/api/web/v1', '');
+    if (path === '/auth/session') return response('0');
+    if (path === '/me') return Response.json(student);
+    if (path === '/me/quota') {
+      const period = { period_start: at, period_end: '2027-01-01T00:00:00Z', limit: 0, remaining: 0 };
+      return Response.json({ platform_billing_state: 'blocked100', asr_enabled: false, ai_enabled: false, buckets: [
+        { ...period, kind: 'interactive_month_count', settled: 24, reserved: 2, submitted: 1, unknown: 4 },
+        { ...period, kind: 'asr_month_ms', settled: 7000, reserved: 1000, submitted: 1000, unknown: 3000 },
+      ] });
+    }
+    return Response.json(empty);
+  });
+  history.replaceState(null, '', '/settings/usage');
+  open();
+  const usage = await screen.findByTestId('quota');
+  expect(screen.getByRole('link', { name: '个人用量' })).toBeDefined();
+  expect(usage.textContent).toContain('已结算 24 次 · 处理中 3 次 · 结果未知 4 次');
+  expect(usage.textContent).toContain('已结算 7 秒 · 处理中 2 秒 · 结果未知 3 秒');
+  expect(usage.textContent).toContain('不设使用额度');
+  expect(usage.textContent).not.toMatch(/剩余|上限|暂停|预算|配额/);
+});
+
+it('shows the cost ledger without applying old budget thresholds to cloud services', async () => {
+  const me = { ...student, id: crypto.randomUUID(), role: 'admin', mfa_enabled: true };
+  vi.stubGlobal('fetch', async (input: string) => {
+    const path = new URL(input, location.href).pathname.replace('/api/web/v1', '');
+    if (path === '/auth/session') return response('0', me);
+    if (path === '/me') return Response.json(me);
+    if (path === '/admin/usage') return Response.json({
+      period_start: at, period_end: '2027-01-01T00:00:00Z', price_version: 'multiple-or-unreconciled',
+      budget_microyuan: '0', safety_reserve_microyuan: '0', fixed_and_accrued_microyuan: '1000000',
+      settled_microyuan: '2000000', reserved_microyuan: '3000000', unknown_microyuan: '4000000', ledger_reconciled_at: null,
+    });
+    return Response.json(empty);
+  });
+  history.replaceState(null, '', '/admin/usage');
+  open();
+  const ledger = await screen.findByTestId('admin-usage');
+  expect(ledger.textContent).toContain('已结算¥2.00');
+  expect(ledger.textContent).toContain('处理中（预留）¥3.00');
+  expect(ledger.textContent).toContain('结果未知¥4.00');
+  expect(ledger.textContent).toContain('风险合计¥10.00');
+  expect(ledger.textContent).toContain('实际收费以服务商账单为准');
+  expect(ledger.textContent).not.toMatch(/新任务可用|预算|暂停|提醒线/);
+  expect(within(ledger).queryByRole('meter')).toBeNull();
+});
+
+it('limits invited account actions to eligible students and keeps all account usage read-only', async () => {
   const me = { ...student, id: crypto.randomUUID(), email: 'operator@example.test', role: 'admin', mfa_enabled: true };
   const peer = { ...me, id: crypto.randomUUID(), email: 'peer@example.test' };
   const disabled = { ...student, id: crypto.randomUUID(), email: 'disabled@example.test', status: 'disabled' };
   const pending = { ...student, id: crypto.randomUUID(), email: 'pending@example.test', status: 'pending' };
   const members = [me, peer, student, disabled, pending];
   const writes: string[] = [];
-  const buckets = [{ kind: 'summary_month_count', period_start: at, limit: 8, settled: 0, reserved: 0, submitted: 0, unknown: 0, remaining: 8 }];
+  const buckets = [{ kind: 'summary_month_count', period_start: at, limit: 8, settled: 9, reserved: 2, submitted: 1, unknown: 4, remaining: 0 }];
   vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
     const path = new URL(input, location.href).pathname.replace('/api/web/v1', '');
     if (init.method !== 'GET' && path.startsWith('/admin/')) writes.push(path);
@@ -527,19 +657,19 @@ it('limits invited account actions to eligible students and leaves admin quotas 
   open();
   await screen.findByTestId('admin-users');
   const row = (id: string) => within(screen.getByTestId('admin-user-' + id));
-  for (const user of [me, peer]) {
-    expect(row(user.id).queryByRole('button', { name: /停用|恢复/ })).toBeNull();
-    fireEvent.click(row(user.id).getByRole('button', { name: /额度/ }));
+  for (const user of [me, peer, student]) {
+    if (user !== student) expect(row(user.id).queryByRole('button', { name: /停用|恢复/ })).toBeNull();
+    fireEvent.click(row(user.id).getByRole('button', { name: `查看 ${user.email} 的用量` }));
     const bucket = await screen.findByTestId('admin-bucket-summary_month_count');
+    expect(within(bucket).getAllByRole('cell').slice(2).map(cell => cell.textContent)).toEqual(['9 次', '3 次', '4 次']);
     expect(within(bucket).queryByRole('button', { name: /追加/ })).toBeNull();
+    expect(screen.getByTestId('admin-quota').textContent).not.toMatch(/剩余|上限|追加|暂停/);
     fireEvent.click(screen.getByRole('button', { name: '收起' }));
   }
   expect(row(pending.id).queryByRole('button')).toBeNull();
   expect(row(disabled.id).getByRole('button', { name: '恢复' })).toBeDefined();
-  expect(row(disabled.id).queryByRole('button', { name: /额度/ })).toBeNull();
+  expect(row(disabled.id).queryByRole('button', { name: /用量|额度/ })).toBeNull();
   expect(row(student.id).getByRole('button', { name: '停用' })).toBeDefined();
-  fireEvent.click(row(student.id).getByRole('button', { name: /额度/ }));
-  await screen.findByRole('button', { name: /^追加总结/ });
   expect(writes).toEqual([]);
 });
 

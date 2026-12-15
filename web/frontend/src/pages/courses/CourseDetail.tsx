@@ -9,6 +9,7 @@ import { exceedsLimit, invalidText } from '../../domain/text-limits';
 import { formatDateTime, formatDuration, recentSessions } from '../../domain/dashboard';
 import { describeError, isConflict, readableCache, ReadOnlyWhile, useAppData, useClassSessions, useCourse, useCourses, useInvalidateAccount, useMaterials, useQuestionsFor, useSemesters } from '../../features/data';
 import { Dialog } from '../../ui';
+import { MathText } from '../../ui/MathText';
 import { Badge, CourseGlyph, coverClass, DataSourceNote, Empty, FlowSummaryView, Loading, OfflineBanner, PageHeading, QueryError } from '../common';
 import { DeleteDialog } from './DeleteDialog';
 import { useReviewLibrary } from '../../features/review';
@@ -114,7 +115,7 @@ function Overview({ course }: { course: S['Course'] }) {
       </section>
       <section className={styles.panel} aria-labelledby="ov-questions"><h3 id="ov-questions">未解决的疑问</h3>
         {questions.pending ? <Loading label="正在读取疑问…" /> : open.length === 0 ? !incomplete && <Empty title="没有未解决的疑问" description={`统计范围：本课程最近 ${recent.length} 节课堂。`} /> :
-          <ul className={styles.list}>{open.map(item => <li key={item.id} className={styles.listItem}><div><strong>{item.question}</strong><p>{sessionTitle.get(item.class_session_id)}</p></div><Link to={`/classrooms/${item.class_session_id}/review`}>定位</Link></li>)}</ul>}
+          <ul className={styles.list}>{open.map(item => <li key={item.id} className={styles.listItem}><div><strong><MathText text={item.question}/></strong><p>{sessionTitle.get(item.class_session_id)}</p></div><Link to={`/classrooms/${item.class_session_id}/review`}>定位</Link></li>)}</ul>}
         {incomplete && <p className={`${styles.small} ${styles.warning}`}>部分疑问暂时无法读取。</p>}
       </section>
     </div>

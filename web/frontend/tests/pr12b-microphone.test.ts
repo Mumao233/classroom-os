@@ -9,7 +9,7 @@ import { flowItems } from '../src/domain/flows';
 vi.mock('../src/capture/worklet', () => ({ attachPcmWorklet: vi.fn() }));
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.resetAllMocks(); });
 
-function fixture() {
+function fixture(allowBackground?: () => boolean) {
   const host = Object.assign(new EventTarget(), { isSecureContext: true, top: null as EventTarget | null });
   host.top = host;
   const page = Object.assign(new EventTarget(), { visibilityState: 'visible' });
@@ -49,7 +49,7 @@ function fixture() {
     decline = reject;
     return dismiss;
   });
-  const open = createMicrophoneSource(prompt);
+  const open = createMicrophoneSource(prompt, allowBackground);
   const append = vi.fn<Parameters<typeof open>[0]>().mockResolvedValue(undefined);
   return { host, page, activation, track, stream, getUserMedia, close, stop, epoch, scope, event, open, prompt, dismiss, append,
     source, analyser, click: () => allow(event), decline: () => decline() };
@@ -251,6 +251,60 @@ describe('PR-12b isolated microphone adapter with synthetic devices', () => {
     await source.stop();
     f.page.visibilityState = 'visible';
     f.page.dispatchEvent(new Event('visibilitychange'));
+    expect(f.getUserMedia).toHaveBeenCalledOnce();
+  });
+
+  it('keeps only an opted-in running graph alive while hidden and still shuts down on pagehide', async () => {
+    const f = fixture(() => true);
+    const input = f.open(f.append, f.scope);
+    f.click();
+    const handle = await input;
+    f.page.visibilityState = 'hidden';
+    f.page.dispatchEvent(new Event('visibilitychange'));
+    expect(handle.readLevel?.()).toBe(0);
+    const [audio, , write] = vi.mocked(attachPcmWorklet).mock.calls[0];
+    await write(new Uint8Array([5, 6]));
+    expect(f.append).toHaveBeenCalledWith(new Uint8Array([5, 6]));
+    expect(f.track.stop).not.toHaveBeenCalled();
+    f.host.dispatchEvent(new Event('pagehide'));
+    expect(f.track.stop).toHaveBeenCalledOnce();
+    expect(handle.failed()).toBe(true);
+    await handle.stop();
+    expect(audio.close).toHaveBeenCalledOnce();
+    expect(f.getUserMedia).toHaveBeenCalledOnce();
+  });
+
+  it('rejects a late permission grant when hidden even with background consent', async () => {
+    const f = fixture(() => true);
+    let grant!: (stream: MediaStream) => void;
+    f.getUserMedia.mockImplementation(() => new Promise(resolve => { grant = resolve; }));
+    const input = f.open(f.append, f.scope);
+    f.click();
+    f.page.visibilityState = 'hidden';
+    f.page.dispatchEvent(new Event('visibilitychange'));
+    await expect(input).rejects.toMatchObject({ code: 'MICROPHONE_UNAVAILABLE' });
+    grant(f.stream);
+    await Promise.resolve();
+    expect(f.track.stop).toHaveBeenCalledOnce();
+    expect(attachPcmWorklet).not.toHaveBeenCalled();
+  });
+
+  it('interrupts a suspended audio context before accepting a delayed frame, without auto-resume', async () => {
+    const f = fixture(() => true);
+    const interrupted = vi.fn();
+    const input = f.open(f.append, { ...f.scope, interrupted });
+    f.click();
+    const handle = await input;
+    const [audio, , write] = vi.mocked(attachPcmWorklet).mock.calls[0];
+    f.page.visibilityState = 'hidden';
+    Object.assign(audio, { state: 'suspended' });
+    await write(new Uint8Array([5, 6]));
+    expect(interrupted).toHaveBeenCalledWith('context');
+    expect(f.append).not.toHaveBeenCalledWith(new Uint8Array([5, 6]));
+    f.page.visibilityState = 'visible';
+    f.page.dispatchEvent(new Event('visibilitychange'));
+    await handle.stop();
+    expect(f.track.stop).toHaveBeenCalledOnce();
     expect(f.getUserMedia).toHaveBeenCalledOnce();
   });
 

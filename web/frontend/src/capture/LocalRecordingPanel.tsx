@@ -6,6 +6,7 @@ import type { AuthClient } from '../api/auth-client';
 import { createAlphaCloudClient, type AlphaCloudClient, type CloudSessionEvents } from '../api/alpha-cloud';
 import { ALPHA_BETA } from '../app/access';
 import { AlphaCloudPanel } from './AlphaCloudPanel';
+import { backgroundGrant, useBackgroundPreference, watchBackgroundRevocation } from './background-preference';
 import type { components } from '../generated/openapi';
 import { Button, Dialog } from '../ui';
 import type { Recorder, RecordingRoom } from './local-recording';
@@ -14,6 +15,7 @@ import styles from './LocalRecordingPanel.module.css';
 export { createLocalRecordingRoom } from './local-recording';
 
 const Recording = createContext<Recorder | null>(null);
+const Background = createContext(false);
 export const useLocalRecorder = () => useContext(Recording);
 const Cloud = createContext<AlphaCloudClient | null>(null);
 export const useAlphaCloudClient = () => useContext(Cloud);
@@ -27,6 +29,10 @@ export function LocalRecordingHost({ room, client, session, children, locked = f
   // SessionWorkspace is keyed by identity. Re-verification updates the session
   // object in place without ending the recording of that same identity.
   const [identity] = useState(session);
+  const { enabled } = useBackgroundPreference(identity.user.id);
+  useLayoutEffect(() => {
+    localRecorder.setBackgroundAllowed(enabled);
+  }, [enabled, localRecorder]);
   const [api] = useState(() => ALPHA_BETA ? createAlphaCloudClient(() =>
     client.holds(identity) && client.csrf === identity.csrf_token ? identity.csrf_token : null, fetch, sessionEvents) : null);
   const { pathname } = useLocation();
@@ -38,15 +44,20 @@ export function LocalRecordingHost({ room, client, session, children, locked = f
   }, [locked, localRecorder, view.classId]);
   useLayoutEffect(() => {
     const owns = () => client.holds(identity);
-    const detach = localRecorder.attach(owns);
+    const detach = localRecorder.attach(owns, () => backgroundGrant(identity.user.id));
+    const unwatch = watchBackgroundRevocation(identity.user.id, () => localRecorder.setBackgroundAllowed(false));
     const off = client.subscribeSession(() => { if (!owns()) localRecorder.clear(); });
     // A document restored by Back must not contain the preceding login's audio.
     window.addEventListener('pagehide', localRecorder.clear);
     window.addEventListener('offline', localRecorder.stopSending);
-    const hidden = () => { if (document.visibilityState !== 'visible') localRecorder.stopSending(); };
+    const hidden = () => {
+      if (document.visibilityState === 'visible') return;
+      localRecorder.hidden();
+    };
     document.addEventListener('visibilitychange', hidden);
     return () => {
       off();
+      unwatch();
       window.removeEventListener('pagehide', localRecorder.clear);
       window.removeEventListener('offline', localRecorder.stopSending);
       document.removeEventListener('visibilitychange', hidden);
@@ -57,7 +68,9 @@ export function LocalRecordingHost({ room, client, session, children, locked = f
     {target && view.bytes > 0 && pathname !== target && <aside className={styles.notice} role="status">
       录音仅暂存在此标签页，刷新或退出后无法恢复。<Link to={target}>回原课堂下载</Link>
     </aside>}
-    <Cloud.Provider value={locked ? null : api}>{children}</Cloud.Provider>
+    <Cloud.Provider value={locked ? null : api}>
+      <Background.Provider value={enabled}>{children}</Background.Provider>
+    </Cloud.Provider>
   </Recording.Provider>;
 }
 
@@ -93,12 +106,13 @@ function Playback({ url }: { url: string }) {
 export function LocalRecordingPanel({ classId, title, disabled }: { classId: string; title: string; disabled: boolean }) {
   const recorder = useContext(Recording);
   const api = useAlphaCloudClient();
+  const background = useContext(Background);
   const [target, setTarget] = useState<HTMLDivElement | null>(null);
   if (!recorder) return null;
   return <>
     <Controls key={classId} recorder={recorder} classId={classId} title={title} disabled={disabled} setTarget={setTarget}/>
     {api && <div className={styles.columns}><AlphaCloudPanel key={'cloud-' + classId} recorder={recorder} api={api}
-      classId={classId} title={title} disabled={disabled} controlsTarget={target}/></div>}
+      classId={classId} title={title} disabled={disabled} controlsTarget={target} background={background}/></div>}
   </>;
 }
 
@@ -171,6 +185,12 @@ function Waveform({ recorder }: { recorder: Recorder }) {
 function Controls({ recorder, classId, title, disabled, setTarget }: { recorder: Recorder; classId: string; title: string; disabled: boolean; setTarget: (target: HTMLDivElement | null) => void }) {
   const view = useSyncExternalStore(recorder.subscribe, recorder.snapshot);
   const [dialog, setDialog] = useState<'record' | 'discard' | null>(null);
+  const background = useContext(Background);
+  useLayoutEffect(() => {
+    const cancel = () => { if (document.visibilityState !== 'visible') setDialog(null); };
+    document.addEventListener('visibilitychange', cancel);
+    return () => document.removeEventListener('visibilitychange', cancel);
+  }, []);
   useLayoutEffect(() => () => recorder.leave(classId), [recorder, classId]);
   useLayoutEffect(() => { if (disabled) recorder.leave(classId); }, [disabled, recorder, classId]);
   if (view.bytes && view.classId !== classId) return <section className={styles.console}>
@@ -208,18 +228,23 @@ function Controls({ recorder, classId, title, disabled, setTarget }: { recorder:
     {held && <p>请下载并核对文件，刷新、关闭或退出后无法找回。</p>}
     <aside popover="auto" id="local-details" className={styles.info}>
       <strong>本机录音</strong>
-      <p>每段最多 120 分钟，切到后台或离开课堂会停麦。录音仅在此标签页暂存，关闭前请下载 WAV。</p>
+      <p>每段最多 120 分钟，离开课堂会停麦。录音仅在此标签页暂存，关闭前请下载 WAV。</p>
+      <p>{phase === 'recording'
+        ? view.background ? view.cloudBackground ? '本次允许后台录音和转写。' : '本次仅允许在后台录音，不会在后台转写。'
+          : '本次切到后台会停麦。'
+        : background ? '新录音允许在后台继续。' : '后台录音已关闭，切到后台会停麦。'}锁屏或系统挂起浏览器可能中断录音。</p>
       <p>选择「仅录音」不会发送音频。实时转写需单独授权，只发送接下来录到的声音，断线后不会自动补传。</p>
       <button type="button" popoverTarget="local-details" popoverTargetAction="hide">知道了</button>
     </aside>
     {dialog === 'record' && !disabled && <Dialog open title="本次麦克风授权" onOpenChange={open => { if (!open) setDialog(null); }}
       description={'即将在「' + title + '」录音。请确认已获得发言者许可。暂停后继续录音需要再次授权。'}>
       <p>声音只暂存在本页，不会发送给服务器或第三方。页面意外关闭、会话失效或设备内存不足都可能导致录音丢失，请及时下载。</p>
+      <p>{background ? '切换标签页、最小化或切换应用后仍会录音。锁屏或系统挂起浏览器可能导致录音中断。' : '切到后台会停止录音，返回后不会自动开麦。'}</p>
       <div className={styles.actions}>
         <Button variant="ghost" onClick={() => setDialog(null)}>取消</Button>
         <Button onClick={event => {
           setDialog(null);
-          void recorder.start(classId, event.nativeEvent);
+          if (document.visibilityState === 'visible') void recorder.start(classId, event.nativeEvent, undefined, background);
         }}>允许本次使用麦克风</Button>
       </div>
     </Dialog>}

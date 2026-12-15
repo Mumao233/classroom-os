@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef } from 'react';
 import { IconArrowUp, IconBook2, IconClock, IconMessage2, IconPaperclip, IconX } from '@tabler/icons-react';
 import type { CloudAnswer } from '../api/alpha-cloud';
 import { cloudTextLength, contextLimit, questionLimit } from '../domain/cloud-text';
+import { MathText } from '../ui/MathText';
 import { passageTime, recentRange, type Passage, type Quote } from './studio-segments';
 import s from './Studio.module.css';
 
@@ -53,13 +54,13 @@ export function StudioChat({
         只发送本次问题和你选中的文字。不会自动附带课堂内容、录音或历史问答。
       </p>}
       {turns.map((turn, i) => <article key={i} ref={i === turns.length - 1 ? last : undefined} className={s.turn}>
-        <p className={s.bubble}>{turn.question}</p>
+        <p className={s.bubble}><MathText text={turn.question}/></p>
         <strong><IconBook2 aria-hidden/>课间 AI</strong>
         {turn.reasoning_content && <details className={s.reasoning}>
           <summary>思考过程</summary>
-          <div dir="auto">{turn.reasoning_content}</div>
+          <div dir="auto"><MathText text={turn.reasoning_content}/></div>
         </details>}
-        <div className={s.answer}>{turn.answer}</div>
+        <div className={s.answer}><MathText text={turn.answer} allowSource/></div>
         {!!turn.sources.length && <div className={s.citations} aria-label="本次提问附加的原文">
           {turn.sources.map(range => <button type="button" key={range.first + '-' + range.last}
             title="查看提问时附加的原文" onClick={() => show(range)}>

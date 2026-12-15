@@ -265,6 +265,32 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
             with pytest.raises(AuthRejected, match='SERVICE_DISABLED'):
                 store.recheck(student, interrupted)
             assert store.finish(interrupted) == 'unknown'
+
+            # Simulate six two-hour sample counters, with no audio or network.
+            # The prior two seconds put the settled total over both old limits.
+            for _ in range(6):
+                stream = begin()
+                store.advance(student, stream, 7200 * 16000)
+                assert store.finish(stream, seconds=7200) == 'settled'
+            asr = buckets(quota_path)
+            for kind in ('asr_day_ms', 'asr_month_ms'):
+                assert asr[kind]['settled'] == 43_202_000 > asr[kind]['limit']
+                assert asr[kind]['remaining'] == 0
+
+            # An out-of-range meter stays unknown above the old 160 yuan
+            # speech pool. A fresh operation can still start, advance and settle.
+            excess = begin()
+            assert store.finish(excess, seconds=500_000) == 'unknown'
+            assert _state(database, excess.id) == ('unknown', 0, 500_000, 165_000_000)
+            stream = begin()
+            with pytest.raises(AuthRejected, match='TASK_CONFLICT'):
+                begin()
+            store.advance(student, stream, 16000 * 121)
+            assert _state(database, stream.id) == ('active', 16000 * 121, 150, 49500)
+            assert store.finish(stream, seconds=121) == 'settled'
+            assert _state(database, stream.id) == ('settled', 16000 * 121, 121, 39930)
+            with pytest.raises(AuthRejected, match='IDEMPOTENCY_MISMATCH'):
+                begin(ev=excess.id)
             current = begin()
             disabled = configure(revision=1, key=None)
             assert disabled['asr'] == dict(model=args['model'], configured=False, revision=2,
@@ -295,16 +321,16 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
             assert _state(database, uncertain.id) == ('unknown', 0, 1, 1270580)
             with pytest.raises(AuthRejected, match='IDEMPOTENCY_MISMATCH'):
                 ask(ev=uncertain.id)
-            # No adjustment row exists. The 20th question fits, the 21st must
-            # be denied even with money remaining in the platform pool.
+            # Legacy quota projections are informational even without an adjustment.
             with database.admin.connect() as db:
                 assert not db.scalar(sa.text("""SELECT count(*) FROM public.quota_periods
                     WHERE owner_id=:owner AND resource='interactive_month_count'"""), dict(owner=owner))
             for _ in range(17):
                 assert store.finish(ask(), cost_microyuan=100) == 'settled'
-            with pytest.raises(AuthRejected, match='QUOTA_EXCEEDED'):
-                ask()
             assert buckets(quota_path)['interactive_month_count']['remaining'] == 0
+            twenty_first = ask()
+            assert store.finish(twenty_first, cost_microyuan=100) == 'settled'
+            assert _state(database, twenty_first.id) == ('settled', 0, 1, 100)
             with database.admin.begin() as db:
                 db.execute(sa.text("""INSERT INTO public.quota_periods
                     (id,owner_id,resource,period_start,period_end,limit_value)
@@ -313,15 +339,22 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
                       AND period_end>clock_timestamp() ON CONFLICT(owner_id,resource,period_start)
                       DO UPDATE SET limit_value=0"""), dict(owner=owner))
             assert buckets(quota_path)['interactive_month_count']['limit'] == 0
-            with pytest.raises(AuthRejected, match='QUOTA_EXCEEDED'):
-                ask()
-            with database.admin.begin() as db:
-                db.execute(sa.text("""UPDATE public.quota_periods SET limit_value=21 WHERE owner_id=:owner
-                    AND resource='interactive_month_count'"""), dict(owner=owner))
-                db.execute(sa.text("""UPDATE alpha_cloud.requests SET risk_microyuan=104000000
-                    WHERE operation_id=:op"""), dict(op=uncertain.id))
-            with pytest.raises(AuthRejected, match='BUDGET_EXCEEDED'):
-                ask()
+            assert store.finish(ask(), cost_microyuan=100) == 'settled'
+            # Pass the old AI pool and then the entire platform threshold.
+            # Keep the full exposure and prevent replay even without admission caps.
+            for cost in (106_000_000, 401_000_000):
+                over = ask()
+                assert store.finish(over, cost_microyuan=cost) == 'unknown'
+                assert _state(database, over.id) == ('unknown', 0, 1, cost)
+                with pytest.raises(AuthRejected, match='IDEMPOTENCY_MISMATCH'):
+                    ask(ev=over.id)
+                fresh = ask()
+                assert store.finish(fresh, cost_microyuan=100) == 'settled'
+                assert _state(database, fresh.id) == ('settled', 0, 1, 100)
+            ai = buckets(quota_path)['interactive_month_count']
+            assert (ai['limit'], ai['settled'], ai['unknown'], ai['remaining']) == (0, 23, 3, 0)
+            assert int(usage()['unknown_microyuan']) >= 165_000_000 + 106_000_000 + 401_000_000
+            assert _state(database, uncertain.id) == ('unknown', 0, 1, 1270580)
             assert _protected_state(database) == before
 
 

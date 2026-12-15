@@ -12,10 +12,13 @@ import styles from '../pages.module.css';
 
 type S = components['schemas'];
 const statusTone: Record<S['User']['status'], string> = { active: 'success', pending: 'info', disabled: 'warning', deleting: 'danger' };
+const usageLabel = ALPHA_BETA ? '用量' : '额度';
+const measured = (kind: S['QuotaBucket']['kind'], value: number) =>
+  ALPHA_BETA && isDurationBucket(kind) ? `${value / 1000} 秒` : formatUnits(kind, value);
 
 /** AUTH-07 users page: account metadata, status changes and per-user quota — no study content. */
 export function AdminUsers() {
-  return <AdminPage title="用户" detail={ALPHA_BETA ? '管理学生账号的使用状态和个人额度。' : '查看账号状态、停用或恢复账号，并按需追加个人额度。'}><UsersBody /></AdminPage>;
+  return <AdminPage title="用户" detail={ALPHA_BETA ? '管理学生账号状态，查看各账号的用量。' : '查看账号状态、停用或恢复账号，并按需追加个人额度。'}><UsersBody /></AdminPage>;
 }
 
 function UsersBody() {
@@ -44,7 +47,7 @@ function UsersBody() {
             <td>{user.mfa_enabled ? '已启用' : '未启用'}</td>
             <td>{formatDate(user.created_at)}</td>
             <td><div className={styles.row}>
-              {user.status === 'active' && <button type="button" className={styles.buttonGhost} onClick={() => setQuotaUser(user)} aria-label={`查看 ${user.email} 的额度`}>额度</button>}
+              {user.status === 'active' && <button type="button" className={styles.buttonGhost} onClick={() => setQuotaUser(user)} aria-label={`查看 ${user.email} 的${usageLabel}`}>{usageLabel}</button>}
               {mayManage(user) && (user.status === 'active' || user.status === 'disabled') &&
                 <button type="button" className={user.status === 'active' ? styles.buttonDanger : styles.buttonSecondary} onClick={() => setStatusTarget(user)}>{user.status === 'active' ? '停用' : '恢复'}</button>}
             </div></td>
@@ -52,7 +55,7 @@ function UsersBody() {
         </table></div>}
       </AdminData>
     </section>
-    {quotaTarget && <QuotaPanel key={quotaTarget.id} user={quotaTarget} mayAdjust={!ALPHA_BETA || !!mayManage(quotaTarget)} onClose={() => setQuotaUser(null)} />}
+    {quotaTarget && <QuotaPanel key={quotaTarget.id} user={quotaTarget} mayAdjust={!ALPHA_BETA} onClose={() => setQuotaUser(null)} />}
     {statusTarget && latest && mayManage(latest) && <StatusDialog key={statusTarget.id} user={statusTarget} latest={latest} reload={() => void users.refetch()} onClose={() => setStatusTarget(null)} />}
   </ReadOnlyWhile>;
 }
@@ -108,16 +111,19 @@ function QuotaPanel({ user, mayAdjust, onClose }: { user: S['User']; mayAdjust: 
   // The dialog shows the latest readable bucket, not the copy taken when it was opened.
   const live = bucket ? readableCache(quota)?.buckets.find(item => item.kind === bucket.kind && item.period_start === bucket.period_start) : undefined;
   return <ReadOnlyWhile stale={quota.isError}><section className={styles.panel} aria-labelledby="admin-quota-title" data-testid="admin-quota">
-    <div className={styles.sectionHead}><h2 id="admin-quota-title">{user.email} 的额度</h2><button type="button" className={styles.buttonGhost} onClick={onClose}>收起</button></div>
-    <AdminData query={quota} label="正在读取额度…">{view => <>
-      <p className={`${styles.small} ${styles.muted}`}>转写服务（实时或重新转写）{view.asr_enabled ? '至少一项可用' : '全部暂停'}，AI 服务（问答或总结）{view.ai_enabled ? '至少一项可用' : '全部暂停'}；各项是否开放见运行状态页的平台开关。额度只记录用量数字，不包含任何学习内容。</p>
+    <div className={styles.sectionHead}><h2 id="admin-quota-title">{user.email} 的{usageLabel}</h2><button type="button" className={styles.buttonGhost} onClick={onClose}>收起</button></div>
+    <AdminData query={quota} label={`正在读取${usageLabel}…`}>{view => <>
+      <p className={`${styles.small} ${styles.muted}`}>{ALPHA_BETA
+        ? '本站只记录用量，不设使用额度。这里仅显示统计数字，不含学习内容。'
+        : <>转写服务（实时或重新转写）{view.asr_enabled ? '至少一项可用' : '全部暂停'}，AI 服务（问答或总结）{view.ai_enabled ? '至少一项可用' : '全部暂停'}；各项是否开放见运行状态页的平台开关。额度只记录用量数字，不包含任何学习内容。</>}</p>
       <div className={styles.tableWrap}><table className={styles.table}>
-        <thead><tr><th>额度</th><th>周期</th><th>上限</th><th>已结算</th><th>处理中</th><th>结果未知</th><th>剩余</th>{mayAdjust && <th>操作</th>}</tr></thead>
+        <thead><tr><th>{usageLabel}</th><th>周期</th>{!ALPHA_BETA && <th>上限</th>}<th>已结算</th><th>处理中</th><th>结果未知</th>{!ALPHA_BETA && <th>剩余</th>}{mayAdjust && <th>操作</th>}</tr></thead>
         <tbody>{view.buckets.map(item => <tr key={`${item.kind}:${item.period_start}`} data-testid={`admin-bucket-${item.kind}`}>
           <td>{bucketLabel[item.kind]}</td><td>{formatDateTime(item.period_start)} 起</td>
-          <td>{formatUnits(item.kind, item.limit)}</td><td>{formatUnits(item.kind, item.settled)}</td>
-          <td>{formatUnits(item.kind, item.reserved + item.submitted)}</td><td>{formatUnits(item.kind, item.unknown)}</td>
-          <td><strong>{formatUnits(item.kind, item.remaining)}</strong></td>
+          {!ALPHA_BETA && <td>{formatUnits(item.kind, item.limit)}</td>}
+          <td>{measured(item.kind, item.settled)}</td>
+          <td>{measured(item.kind, item.reserved + item.submitted)}</td><td>{measured(item.kind, item.unknown)}</td>
+          {!ALPHA_BETA && <td><strong>{formatUnits(item.kind, item.remaining)}</strong></td>}
           {mayAdjust && <td><button type="button" className={styles.buttonGhost} onClick={() => setBucket(item)} aria-label={`追加${bucketLabel[item.kind]}`}>追加</button></td>}
         </tr>)}</tbody>
       </table></div>
@@ -140,7 +146,6 @@ function AdjustDialog({ user, bucket, onClose }: { user: S['User']; bucket: S['Q
   const error = reasonError(reason);
   return <AdminActionDialog open onClose={onClose} write={write}
     title={`追加${bucketLabel[bucket.kind]}`} description={`为 ${user.email} 在 ${formatDateTime(bucket.period_start)} 起的周期追加额度。追加只增加上限，不会退还或改写已有用量。`}
-    confirmation={ALPHA_BETA && units !== null && !overflow ? `本次追加 ${formatUnits(bucket.kind, units)}，只增加该学生的个人额度。平台预算和服务开关保持不变。` : undefined}
     prepare={<>
       <div className={styles.field}><label htmlFor="quota-amount">追加数量（{isDurationBucket(bucket.kind) ? '分钟' : '次'}）</label>
         <input id="quota-amount" inputMode="numeric" value={amount} onChange={event => setAmount(event.target.value)} aria-invalid={amount !== '' && units === null ? true : undefined} />

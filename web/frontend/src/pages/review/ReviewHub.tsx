@@ -5,6 +5,7 @@ import type { components } from '../../generated/openapi';
 import { filtersToParams, kindLabel, narrowFilters, parseFilters, taskFirst, undecidedCandidates, type Doc, type LibraryFilters } from '../../domain/review';
 import { describeError, isConflict, readableCache, ReadOnlyWhile, useAllClassSessions, useAllCourses, useAppData, useInvalidateAccount, useQuestionLibrary, useSemesters } from '../../features/data';
 import { useReadingMemory, useReviewLibrary } from '../../features/review';
+import { MathText } from '../../ui/MathText';
 import { DataSourceNote, Empty, Loading, OfflineBanner, PageHeading, QueryError } from '../common';
 import pages from '../pages.module.css';
 import styles from './review.module.css';
@@ -102,7 +103,8 @@ function QuestionRow({ question, where }: { question: S['Question']; where: stri
   const invalidate = useInvalidateAccount();
   const toggle = useMutation({ mutationFn: () => app.api.updateQuestion(question.id, { base_revision: question.revision, understood: true }), onSettled: () => void invalidate() });
   return <li className={pages.listItem} data-question-id={question.id}>
-    <div><strong>{question.question}</strong><p>疑问 · {where}</p>{question.answer_markdown && <p>{question.answer_markdown}</p>}
+    <div><strong><MathText text={question.question}/></strong><p>疑问 · {where}</p>
+      {question.answer_markdown && <p><MathText text={question.answer_markdown}/></p>}
       {toggle.isError && <p role="alert" className={pages.error}>{isConflict(toggle.error) ? '这条疑问已在其他地方更新，请刷新后再标记。' : describeError(toggle.error)}</p>}</div>
     <button type="button" className={pages.buttonGhost} disabled={!app.online || toggle.isPending} onClick={() => toggle.mutate()}>标记已理解</button>
     <Link to={`/classrooms/${question.class_session_id}/record`} aria-label={`在课堂记录中查看疑问：${question.question}`}>查看</Link>

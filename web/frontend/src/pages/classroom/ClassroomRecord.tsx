@@ -13,6 +13,7 @@ import { useClassroomSync } from '../../features/classroom-sync';
 import { FlowStrip } from './ClassroomLive';
 import { ALPHA_BETA } from '../../app/access';
 import { ClassroomMark } from '../review/NoteMarks';
+import { MathText } from '../../ui/MathText';
 import styles from './classroom.module.css';
 
 type Session = components['schemas']['ClassSession'];
@@ -110,7 +111,11 @@ function RecordContent({ data, error }: { data: Session; error: unknown }) {
           {questions.isError ? <p className={styles.error} role="alert">{describeError(questions.error)}</p>
             : questions.isPending ? <p role="status" className={styles.muted}>正在读取问题…</p>
             : questions.data.items.length === 0 ? <p className={`${styles.small} ${styles.muted}`}>没有问题。</p>
-            : <ul className={styles.list}>{questions.data.items.map(item => <li key={item.id} className={styles.listItem}><div><strong>{item.question}</strong><p className={`${styles.small} ${styles.muted}`}>{TASK_STATE_LABEL[item.state]}{item.understood ? ' · 已理解' : ''}</p>{item.answer_markdown && <p className={styles.answer}>{item.answer_markdown}</p>}</div></li>)}</ul>}
+            : <ul className={styles.list}>{questions.data.items.map(item => <li key={item.id} className={styles.listItem}><div>
+              <strong><MathText text={item.question}/></strong>
+              <p className={`${styles.small} ${styles.muted}`}>{TASK_STATE_LABEL[item.state]}{item.understood ? ' · 已理解' : ''}</p>
+              {item.answer_markdown && <p className={styles.answer}><MathText text={item.answer_markdown}/></p>}
+            </div></li>)}</ul>}
         </section>
         <section className={styles.panel} aria-labelledby="record-slides"><h2 id="record-slides">课件图片</h2><SlidesPanel classId={classId} positionMs={0} readOnly /></section>
       </div>

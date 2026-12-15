@@ -1,0 +1,33 @@
+.display, .inline {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: normal;
+  text-align: start;
+  direction: ltr;
+}
+.display {
+  display: block;
+  margin: .45em 0;
+  padding: .35em 0;
+  overflow-x: auto;
+}
+.inline {
+  display: inline-block;
+  vertical-align: middle;
+  overflow-x: auto;
+  padding: .12em .08em;
+}
+.display math, .inline math {
+  font-family: "Cambria Math", "STIX Two Math", math;
+  color: inherit;
+  width: max-content;
+}
+.display math { margin-inline: auto; }
+.source {
+  display: block;
+  margin-top: .45em;
+  padding: .35em 0;
+  color: var(--blue);
+  font-size: .9em;
+}
+.source:hover { text-decoration: underline; }

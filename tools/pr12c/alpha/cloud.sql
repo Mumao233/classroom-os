@@ -264,7 +264,7 @@ BEGIN
         IF month_at IS NULL OR (action='quota' AND day_at IS NULL) THEN
           RETURN jsonb_build_object('error','VALIDATION_FAILED');
         END IF;
-        -- These are read-only projections. The budget gate counts the raw ledger
+        -- These are read-only projections. Count raw ledger exposure only
         -- once. A crashed stream stays charged even before the next admission.
         now_at := clock_timestamp();
         SELECT coalesce(jsonb_object_agg(phase,amounts),'{}'::jsonb) INTO answer FROM (
@@ -379,7 +379,7 @@ BEGIN
       IF action='advance' AND day_at<>req.day_start THEN
         RETURN jsonb_build_object('error','TASK_CONFLICT');
       END IF;
-      -- The existing PR-11a row serializes all risk checks including both pools.
+      -- Keep ledger writes serialized against the current PR-11a billing period.
       budget := alpha_cloud.limits(room,month_at,day_at);
       IF budget IS NULL THEN RETURN jsonb_build_object('error','FORBIDDEN'); END IF;
       IF budget->>'gate' IS NULL OR (action IN ('advance','recheck')
@@ -424,23 +424,28 @@ BEGIN
           cred.api_url='https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
           THEN 1270580 ELSE 5082317 END;
       END IF;
-      SELECT coalesce(sum(risk_microyuan),0),
-             coalesce(sum(risk_microyuan) FILTER (WHERE kind=service),0),
-             coalesce(sum(units) FILTER (WHERE kind=service AND owner_id=actor),0),
-             coalesce(sum(units) FILTER (WHERE kind=service AND owner_id=actor AND day_start=day_at),0)
-        INTO total,pool,personal,daily FROM alpha_cloud.requests
-        WHERE month_start=month_at AND operation_id<>op;
-      IF (service='asr' AND (
-            (personal+amount)*1000>coalesce((budget->'quotas'->>'asr_month_ms')::bigint,43200000)
-            OR (daily+amount)*1000>coalesce((budget->'quotas'->>'asr_day_ms')::bigint,10800000)))
-         OR (service='ai' AND personal+1>coalesce((budget->'quotas'->>'interactive_month_count')::bigint,20)) THEN
-        RETURN jsonb_build_object('error','QUOTA_EXCEEDED');
+      -- The current invitation-only site meters usage without enforcing personal
+      -- quotas or spending ceilings. This is deployment policy, never a flag
+      -- supplied by callers. Keep the previous admission rules on a v1 cutback.
+      IF cred.legacy_mode THEN
+        SELECT coalesce(sum(risk_microyuan),0),
+               coalesce(sum(risk_microyuan) FILTER (WHERE kind=service),0),
+               coalesce(sum(units) FILTER (WHERE kind=service AND owner_id=actor),0),
+               coalesce(sum(units) FILTER (WHERE kind=service AND owner_id=actor AND day_start=day_at),0)
+          INTO total,pool,personal,daily FROM alpha_cloud.requests
+          WHERE month_start=month_at AND operation_id<>op;
+        IF (service='asr' AND (
+              (personal+amount)*1000>coalesce((budget->'quotas'->>'asr_month_ms')::bigint,43200000)
+              OR (daily+amount)*1000>coalesce((budget->'quotas'->>'asr_day_ms')::bigint,10800000)))
+           OR (service='ai' AND personal+1>coalesce((budget->'quotas'->>'interactive_month_count')::bigint,20)) THEN
+          RETURN jsonb_build_object('error','QUOTA_EXCEEDED');
+        END IF;
+        IF total+risk+(budget->>'risk')::numeric>
+              least(400000000,(budget->>'budget_microyuan')::numeric-(budget->>'safety_microyuan')::numeric)
+           OR pool+risk+coalesce((budget->'pool_risk'->>service)::numeric,0)>
+              least((budget->'pools'->>service)::numeric,CASE service WHEN 'asr' THEN 160000000 ELSE 105000000 END)
+        THEN RETURN jsonb_build_object('error','BUDGET_EXCEEDED'); END IF;
       END IF;
-      IF total+risk+(budget->>'risk')::numeric>
-            least(400000000,(budget->>'budget_microyuan')::numeric-(budget->>'safety_microyuan')::numeric)
-         OR pool+risk+coalesce((budget->'pool_risk'->>service)::numeric,0)>
-            least((budget->'pools'->>service)::numeric,CASE service WHEN 'asr' THEN 160000000 ELSE 105000000 END)
-      THEN RETURN jsonb_build_object('error','BUDGET_EXCEEDED'); END IF;
       IF action='advance' THEN
         UPDATE alpha_cloud.requests SET units=amount,risk_microyuan=risk,samples=sample_count,
           last_seen=now_at WHERE operation_id=op;

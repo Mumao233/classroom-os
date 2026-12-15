@@ -112,7 +112,7 @@ function installWaveProbe() {
   return probe;
 }
 
-export async function exercise({ browser, origin, accounts, output }) {
+export async function exercise({ browser, origin, accounts, output, shell }) {
   check(typeof origin === 'string' && /^https:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(origin) && new URL(origin).origin === origin);
   check(Array.isArray(accounts));
   const [first, second] = accounts.filter(account => account.role === 'student');
@@ -145,7 +145,8 @@ export async function exercise({ browser, origin, accounts, output }) {
           !(!url.search && ((req.method() === 'GET' && url.pathname === api + '/alpha-cloud/status')
             || (req.method() === 'POST' && url.pathname === api + '/alpha-cloud/configuration'
               && ['admin-api-save', 'admin-api-disable'].includes(report.stage))));
-        if (url.origin !== origin || /\/(media|capture|asr-streams|generation-plans|ws-tickets)(\/|$)/.test(url.pathname)
+        if (url.origin !== origin || url.pathname === api + '/admin/quota-adjustments'
+            || /\/(media|capture|asr-streams|generation-plans|ws-tickets)(\/|$)/.test(url.pathname)
             || unexpectedCloud || (req.method() !== 'GET' && !url.pathname.startsWith(api + '/'))) {
           report.errors.push('unexpected request');
           return route.abort();
@@ -363,6 +364,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     const query = '模拟练习，复利比单利多了什么？';
     const reasoning = '先比较两种计息方式在第二期使用的本金。';
     const answer = '复利会把前一期产生的利息计入下一期的本金。';
+    const formula = String.raw`\[r=\sqrt{\frac{A}{P}}-1\]`;
     await page.route(origin + api + '/alpha-cloud/status', route =>
       route.fulfill({ json: { ai: localModel, asr: { ...localModel, configured: false } } }), { times: 1 });
     let localReplies = 0;
@@ -370,7 +372,7 @@ export async function exercise({ browser, origin, accounts, output }) {
       const req = route.request();
       if (req.method() !== 'POST' || req.postDataJSON().question !== query || req.postDataJSON().context !== '') return route.abort();
       localReplies++;
-      return route.fulfill({ json: { answer, reasoning_content: reasoning } });
+      return route.fulfill({ json: { answer: answer + '\n' + formula, reasoning_content: reasoning } });
     }, { times: 1 });
     await field('提问内容').fill(query);
     await button('核对发送内容').click();
@@ -378,7 +380,24 @@ export async function exercise({ browser, origin, accounts, output }) {
     await button('确认发送').click();
     const fold = page.locator('summary').filter({ hasText: '思考过程' });
     const notes = page.getByText(reasoning, { exact: true });
-    await visible(page.getByText(answer, { exact: true }));
+    const checkAnswer = async () => {
+      const reply = page.getByRole('region', { name: '本页问答', exact: true }).getByText(answer);
+      await visible(reply);
+      await visible(reply.locator('math msqrt mfrac'));
+      check(await reply.evaluate((node, expected) => {
+        const copy = node.cloneNode(true);
+        const math = copy.querySelector('math');
+        if (math?.namespaceURI !== 'http://www.w3.org/1998/Math/MathML') return false;
+        math.remove();
+        copy.querySelector('button')?.remove();
+        return copy.textContent.trim() === expected;
+      }, answer));
+    };
+    await checkAnswer();
+    await button('查看 LaTeX 原文').click();
+    await visible(page.getByText(formula, { exact: false }));
+    await button('显示排版').click();
+    await checkAnswer();
     check(await notes.count() === 1 && !await notes.isVisible());
     await fold.focus();
     await fold.press('Enter');
@@ -389,7 +408,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(notes);
     await fold.click();
     check(!await notes.isVisible() && localReplies === 1 && cloudCalls().length === 4);
-    await visible(page.getByText(answer, { exact: true }));
+    await checkAnswer();
     await snap('fold-compact');
     await button('原文').click();
     await page.setViewportSize({ width: 1440, height: 940 });
@@ -406,6 +425,7 @@ export async function exercise({ browser, origin, accounts, output }) {
       await page.emulateMedia({ reducedMotion: 'no-preference' });
       const meter = await page.evaluateHandle(installWaveProbe);
       await button('开始录音').click();
+      await visible(page.getByText(/切换标签页、最小化或切换应用后仍会录音/));
       await button('允许本次使用麦克风').click();
       step('recorder-running');
       await visible(button('暂停'));
@@ -418,6 +438,20 @@ export async function exercise({ browser, origin, accounts, output }) {
       await meter.evaluate(p => p.mute());
       await page.waitForFunction(p => p.read() && p.quiet >= 3, meter);
       report.waveform.quiet = true;
+      // Simulate page visibility, not OS background scheduling or screen lock.
+      const priorClock = await page.getByLabel('已录时长').textContent();
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await page.waitForFunction(before => document.querySelector('[aria-label="已录时长"]')?.textContent !== before, priorClock);
+      await page.evaluate(() => {
+        delete document.visibilityState;
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await visible(button('暂停'));
+      check(!report.calls.some(([method, path]) => method === 'POST' && path === '/alpha-cloud/open'));
+      report.waveform.simulatedBackground = true;
       await page.setViewportSize({ width: 390, height: 844 });
       await button('问答').click();
       await visible(button('暂停'));
@@ -515,6 +549,19 @@ export async function exercise({ browser, origin, accounts, output }) {
     await page.waitForURL('**/settings/appearance');
     await page.waitForLoadState('networkidle');
     await snap('settings');
+    await go('/settings/privacy');
+    const background = page.getByRole('checkbox', { name: '允许后台录音' });
+    await visible(background);
+    check(await background.isChecked());
+    await background.uncheck();
+    await go('/settings/privacy');
+    await visible(background);
+    check(!await background.isChecked());
+    await snap('background-off');
+    await background.check();
+    await go('/settings/privacy');
+    await visible(background);
+    check(await background.isChecked());
     await go('/account/security');
     await visible(button('查看登录会话'));
     await button('查看登录会话').click();
@@ -819,10 +866,35 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(target);
     check(await adminRow.getByRole('button', { name: /停用|恢复/ }).count() === 0);
     const quotaPanel = page.getByTestId('admin-quota');
-    await adminRow.getByRole('button', { name: /额度/ }).click();
-    await visible(quotaPanel.getByTestId('admin-bucket-summary_month_count'));
-    check(!await quotaPanel.getByRole('button', { name: /^追加/ }).count());
-    await quotaPanel.getByRole('button', { name: '收起' }).click();
+    const readUsage = async row => {
+      const id = (await row.getAttribute('data-testid')).slice('admin-user-'.length);
+      check(/^[a-f0-9-]{36}$/.test(id));
+      check(!await row.getByRole('button', { name: /额度|追加/ }).count());
+      const [response] = await Promise.all([
+        page.waitForResponse(r => r.url() === origin + api + '/admin/users/' + id + '/quota'
+          && r.request().method() === 'GET'),
+        row.getByRole('button', { name: /用量/ }).click(),
+      ]);
+      check(response.ok());
+      const { buckets } = await response.json();
+      await visible(quotaPanel.getByTestId('admin-bucket-summary_month_count'));
+      check(await quotaPanel.locator('tbody tr').count() === buckets.length);
+      check(!await quotaPanel.getByRole('button', { name: /追加|调整/ }).count());
+      check(!await page.locator('#quota-amount').count());
+      const headers = await quotaPanel.getByRole('columnheader').allTextContents();
+      check(headers.join('|') === '用量|周期|已结算|处理中|结果未知');
+      for (const item of buckets) {
+        const cells = await quotaPanel.getByTestId('admin-bucket-' + item.kind).getByRole('cell').allTextContents();
+        const units = value => item.kind.endsWith('_ms') ? (value / 1000) + ' 秒' : value + ' 次';
+        check(cells.length === 5 && cells[2] === units(item.settled)
+          && cells[3] === units(item.reserved + item.submitted) && cells[4] === units(item.unknown));
+      }
+      await quotaPanel.getByRole('button', { name: '收起' }).click();
+      await quotaPanel.waitFor({ state: 'hidden' });
+      return JSON.stringify(buckets.map(item => [item.kind, item.period_start, item.settled,
+        item.reserved, item.submitted, item.unknown]).sort());
+    };
+    const adminUsage = await readUsage(adminRow);
     await go('/admin/invites');
     await visible(page.getByRole('heading', { name: '邀请' }).first());
     check(!await page.getByRole('button', { name: /创建邀请|重新签发|撤销/ }).count());
@@ -883,7 +955,7 @@ export async function exercise({ browser, origin, accounts, output }) {
     const disabled = await act('PATCH', '/admin/users/' + targetId);
     check(disabled.id === targetId && disabled.status === 'disabled' && disabled.role === 'student');
     await visible(studentAction('恢复'));
-    check(!await target.getByRole('button', { name: /额度/ }).count());
+    check(!await target.getByRole('button', { name: /用量|额度/ }).count());
     done();
     step('admin-restore');
     await studentAction('恢复').click();
@@ -893,31 +965,14 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(studentAction('停用'));
     done();
     step('admin-quota');
-    const readQuota = async () => {
-      const [response] = await Promise.all([
-        page.waitForResponse(r => r.url() === origin + api + '/admin/users/' + targetId + '/quota'),
-        target.getByRole('button', { name: /额度/ }).click(),
-      ]);
-      check(response.ok());
-      return (await response.json()).buckets.find(bucket => bucket.kind === 'summary_month_count');
-    };
-    const previous = await readQuota();
-    check(previous && Number.isSafeInteger(previous.limit));
-    const bucket = quotaPanel.getByTestId('admin-bucket-summary_month_count');
-    await bucket.getByRole('button', { name: /^追加/ }).click();
-    await field('操作理由').fill('核验学生个人总结额度单次追加');
-    for (const amount of ['0', '-1', '1.5']) {
-      await page.locator('#quota-amount').fill(amount);
-      check(await next.isDisabled());
-    }
-    await page.locator('#quota-amount').fill('1');
-    const adjustment = await act('POST', '/admin/quota-adjustments');
-    const adjusted = adjustment.buckets.find(item => item.kind === previous.kind);
-    check(adjusted?.limit === previous.limit + 1 && adjusted.period_start === previous.period_start);
+    const studentUsage = await readUsage(target);
     await go('/admin/users');
     await visible(target);
-    check((await readQuota()).limit === adjusted.limit);
-    check(adminWrites().length === 3);
+    check(await readUsage(target) === studentUsage);
+    check(await readUsage(adminRow) === adminUsage);
+    check(adminWrites().length === 2 && adminWrites().every(([method, path]) =>
+      method === 'PATCH' && path === '/admin/users/:id'));
+    check(!report.calls.some(([, path]) => path === '/admin/quota-adjustments'));
     done();
     step('admin-api-read');
     await page.getByRole('link', { name: 'API 设置', exact: true }).click();
@@ -937,16 +992,64 @@ export async function exercise({ browser, origin, accounts, output }) {
     await snap('deepseek-url');
     const keyInput = field('新的 API Key');
     const sampleKey = 'mock._-' + randomBytes(24).toString('hex');
+    // Only Chromium's headless shell has a guaranteed non-platform clipboard.
+    // Fail closed before the first shortcut if a different browser is used.
+    check(browser.version() === '156.0.8078.4' && shell === join(process.env.PLAYWRIGHT_BROWSERS_PATH,
+      'chromium_headless_shell-1248', 'chrome-headless-shell-win64', 'chrome-headless-shell.exe'));
+    await keyInput.evaluate((node, value) => {
+      const source = document.createElement('input');
+      source.id = 'synthetic-copy-source';
+      source.value = value;
+      node.after(source);
+      source.select();
+      node.addEventListener('paste', event => { window.trustedPaste = event.isTrusted; }, { once: true });
+    }, sampleKey);
+    await page.keyboard.press('Control+c');
+    await page.locator('#synthetic-copy-source').evaluate(node => node.remove());
     await keyInput.focus();
-    // Untrusted paste events don't insert text. Check cancellation, then
-    // simulate the browser's insertion without accessing the OS clipboard.
-    check(await keyInput.evaluate((node, value) => {
+    await page.keyboard.press('Control+v');
+    check(await page.evaluate(() => window.trustedPaste === true));
+    check(await keyInput.inputValue() === sampleKey && writes('/alpha-cloud/configuration') === 0);
+    await keyInput.fill('');
+    await context.grantPermissions(['clipboard-read'], { origin });
+    await button('粘贴 API Key').click();
+    await visible(page.getByText('已粘贴，尚未保存。', { exact: true }));
+    check(await keyInput.inputValue() === sampleKey);
+    await context.clearPermissions();
+    report.keyPaste = { trustedShortcut: true, button: true, synthetic: true, headlessShell: true };
+    await keyInput.fill('');
+    const buttonKey = 'mock-' + randomBytes(24).toString('hex');
+    await page.evaluate(value => {
+      window.clipboardReads = 0;
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { readText: async () => { window.clipboardReads++; return value; } },
+      });
+    }, buttonKey);
+    // Synthetic paste has no default insertion. Only the application's own
+    // handler can change the value, including replacing a partial selection.
+    const paste = text => keyInput.evaluate((node, value) => {
       const clipboardData = new DataTransfer();
       clipboardData.setData('text/plain', value);
-      return node.dispatchEvent(new ClipboardEvent('paste', { clipboardData, cancelable: true, bubbles: true }));
-    }, sampleKey));
-    await page.keyboard.insertText(sampleKey);
+      return !node.dispatchEvent(new ClipboardEvent('paste', { clipboardData, cancelable: true, bubbles: true }));
+    }, text);
+    check(await paste(' \t' + sampleKey + '\r\n'));
     check(await keyInput.inputValue() === sampleKey && await keyInput.getAttribute('type') === 'password');
+    await keyInput.evaluate(node => node.setSelectionRange(4, 7));
+    check(await paste('_-.'));
+    const editedKey = 'mock_-.' + sampleKey.slice(7);
+    check(await keyInput.inputValue() === editedKey);
+    check(await paste('first\nsecond'));
+    await visible(page.locator('#cloud-key-error'));
+    check(await keyInput.inputValue() === editedKey && await keyInput.getAttribute('aria-invalid') === 'true');
+    check(await page.evaluate(() => window.clipboardReads) === 0);
+    await button('粘贴 API Key').click();
+    await visible(page.getByText('已粘贴，尚未保存。', { exact: true }));
+    check(await page.evaluate(() => window.clipboardReads) === 1);
+    check(await keyInput.inputValue() === buttonKey && await keyInput.getAttribute('aria-invalid') === 'false');
+    check(writes('/alpha-cloud/configuration') === 0);
+    await field('模型名称').fill('deepseek-chat');
+    check(await keyInput.inputValue() === '');
+    check(await paste(sampleKey) && await keyInput.inputValue() === sampleKey);
     await field('API URL').fill('https://chat.example.org/v1/chat/completions');
     check(await keyInput.inputValue() === '');
     await field('模型名称').fill('org/assist-v2');
