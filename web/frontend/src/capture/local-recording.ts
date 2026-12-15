@@ -33,6 +33,8 @@ type Input = {
   lastWallTime: number;
   gap: boolean;
   background: boolean;
+  grant: string | null;
+  withdrawn: boolean;
   full: boolean;
 };
 // On some platforms the monotonic clock pauses during system sleep.
@@ -42,6 +44,7 @@ const stalled = (current: Input) => performance.now() - current.lastFrame > 10_0
 /** One volatile WAV per workspace. Only a new, explicit cloud grant can forward new microphone frames. */
 export function createLocalRecorder() {
   let owns = () => false;
+  let readGrant: () => string | null = () => null;
   let view = empty();
   let input: Input | undefined;
   let stream: ReturnType<typeof createCaptionStream> | undefined;
@@ -111,8 +114,26 @@ export function createLocalRecorder() {
     publish({ phase, message: current.full ? FULL : message || (view.bytes ? '' : '没有录到声音。') });
     preview();
   };
+  const setBackgroundAllowed = (value: boolean) => {
+    // A preference change can narrow a live grant, never expand or revive it.
+    if (value) return;
+    if (input) {
+      if (!visible() && input.background) input.withdrawn = true;
+      input.background = false;
+    }
+    stream?.revokeBackground();
+    if (view.background || view.cloudBackground) publish({ background: false, cloudBackground: false });
+    if (!visible() && input) void finish(false, HIDDEN);
+  };
+  const permitted = (current: Input) => {
+    if (!current.background) return false;
+    if (current.grant !== null && current.grant === readGrant()) return true;
+    if (input === current) setBackgroundAllowed(false);
+    return false;
+  };
   const hidden = () => {
     if (!mayUse()) return;
+    if (input?.background && !permitted(input)) return;
     stream?.hidden();
     if (input && (!input.background || !input.handle)) void finish(false, HIDDEN);
     else if (input && stalled(input)) void finish(false, GAP);
@@ -121,8 +142,9 @@ export function createLocalRecorder() {
     if (!mayUse() || !visible() || !classId || input || !['idle', 'paused'].includes(view.phase)
       || (view.bytes && view.classId !== classId) || stream
       || (cloud && (cloud.offer.classId !== classId || !cloud.offer.confirmed || !cloud.offer.config.configured))) return;
+    const grant = background === true ? readGrant() : null;
     const current: Input = { controller: new AbortController(), lastFrame: performance.now(), lastWallTime: Date.now(),
-      gap: false, background: background === true, full: false };
+      gap: false, background: grant !== null, grant, withdrawn: false, full: false };
     const cloudBackground = current.background && cloud?.backgroundConfirmed === true;
     input = current;
     if (view.url) URL.revokeObjectURL(view.url);
@@ -130,7 +152,10 @@ export function createLocalRecorder() {
       background: current.background, cloudBackground,
       cloudTarget: cloud ? cloud.offer.config.host + ' · ' + cloud.offer.config.model : '' });
     if (cloud) {
-      const available = () => owns() && !current.gap && (current !== input || !stalled(current));
+      // The sender checks this again before dequeuing, including after pause
+      // when the microphone has closed but its approved tail is still draining.
+      const available = () => owns() && !current.gap && !current.withdrawn
+        && (current !== input || !stalled(current)) && (visible() || permitted(current));
       const active = createCaptionStream({ ...cloud, backgroundConfirmed: cloudBackground }, available, update => {
         if (stream !== active) return;
         const { status, batch } = update;
@@ -163,11 +188,12 @@ export function createLocalRecorder() {
       // verifies a trusted click, active user gesture, visibility and TLS.
       allow(click);
       return () => {};
-    }, () => current === input && current.background && owns());
+    }, () => current === input && owns() && permitted(current));
     try {
       const handle = await open(async bytes => {
         try {
-          if (current !== input || current.full || current.gap || !mayUse()) return;
+          if (current !== input || current.full || current.gap || current.withdrawn || !mayUse()) return;
+          if (!visible() && current.background && !permitted(current)) return;
           // A suspended page may receive queued audio before its watchdog fires.
           // Never let that late frame reset the timer or enter a resumed request.
           if (current.handle && stalled(current)) { void finish(false, GAP); return; }
@@ -210,6 +236,7 @@ export function createLocalRecorder() {
       if (current.full) { void finish(true); return; }
       current.timer = setInterval(() => {
         if (current !== input || !mayUse()) return;
+        if (!visible() && current.background && !permitted(current)) return;
         if (handle.failed() || stalled(current)) void finish(false, INTERRUPTED);
       }, 1000);
     } catch {
@@ -217,15 +244,7 @@ export function createLocalRecorder() {
     }
   };
   return {
-    start, finish, clear, preview, hidden,
-    setBackgroundAllowed(value: boolean) {
-      // A preference change can narrow a live grant, never expand or revive it.
-      if (value) return;
-      if (input) input.background = false;
-      stream?.revokeBackground();
-      if (view.background || view.cloudBackground) publish({ background: false, cloudBackground: false });
-      if (!visible() && input) void finish(false, HIDDEN);
-    },
+    start, finish, clear, preview, hidden, setBackgroundAllowed,
     readLevel() {
       if (view.phase !== 'recording' || !input || input.controller.signal.aborted || !owns()) return 0;
       return input.handle?.readLevel?.() ?? 0;
@@ -252,9 +271,10 @@ export function createLocalRecorder() {
       return !pending || view.cloud !== 'interrupted';
     },
     stopSending() { stream?.abort(); },
-    attach(check: () => boolean) {
+    attach(check: () => boolean, preference: () => string | null = () => null) {
       owns = check;
-      return () => { owns = () => false; clear(); };
+      readGrant = preference;
+      return () => { owns = () => false; readGrant = () => null; clear(); };
     },
     leave(classId: string) {
       if (view.classId === classId) {

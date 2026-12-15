@@ -556,10 +556,11 @@ it('respects persisted opt-outs on mount, account changes, local toggles and oth
   act(() => hook.result.current.setEnabled(true));
   expect(second.result.current.enabled).toBe(true);
   expect(backgroundAllowed(peer)).toBe(false);
-  expect(localStorage.getItem(key)).toBe('1');
+  const enabled = localStorage.getItem(key);
+  expect(enabled).toMatch(/^1:[0-9a-f-]{36}$/);
   act(() => {
     localStorage.setItem(key, '0');
-    window.dispatchEvent(new StorageEvent('storage', { key, newValue: '0', oldValue: '1' }));
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue: '0', oldValue: enabled }));
   });
   expect(hook.result.current.enabled).toBe(false);
   expect(second.result.current.enabled).toBe(false);

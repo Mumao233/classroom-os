@@ -59,6 +59,36 @@ describe('PR-10b formula boundaries', () => {
     expect(formulas('$x$ '.repeat(1000))).toHaveLength(64);
     expect(formulas('\\('.repeat(10000))).toEqual([]);
   });
+
+  it('keeps multiline TeX intact before splitting review headings, lists and paragraphs', () => {
+    const equation = ['\\[', 'x=3', '- 2', '', '* 4', '\\]'].join('\n');
+    const aligned = ['\\begin{aligned}', 'y&=a', '- b', '\\end{aligned}'].join('\r\n');
+    const display = '$$\na\n- b\n$$';
+    const blocks = markdownBlocks(['## 推导', equation, '- 例一 ' + aligned, '- 例二', '### 结果 ' + display, '续行', '合并'].join('\n'));
+    expect(blocks).toEqual([
+      { type: 'heading', level: 2, text: '推导' },
+      { type: 'paragraph', text: equation },
+      { type: 'list', items: ['例一 ' + aligned, '例二'] },
+      { type: 'heading', level: 3, text: '结果 ' + display },
+      { type: 'paragraph', text: '续行 合并' },
+    ]);
+    expect(formulas(blocks[1].type === 'paragraph' ? blocks[1].text : '')[0]?.source).toBe(equation);
+    expect(markdownBlocks('\\[x\n- 未闭合')).toEqual([
+      { type: 'paragraph', text: '\\[x' }, { type: 'list', items: ['未闭合'] },
+    ]);
+  });
+
+  it('keeps fenced examples literal across blank lines and resumes Markdown after their own fence', () => {
+    const code = ['````tex', '# <img src=x>', '', '- $x$', '```', '* \\(a\\)', '````'].join('\n');
+    const unfinished = '~~~\n\n- $$y$$\n';
+    expect(markdownBlocks(['正文', code, '- 继续 $z$', unfinished].join('\n'))).toEqual([
+      { type: 'paragraph', text: '正文' }, { type: 'code', text: code },
+      { type: 'list', items: ['继续 $z$'] }, { type: 'code', text: unfinished },
+    ]);
+    expect(markdownBlocks('```$x$```\n- 后续')).toEqual([
+      { type: 'paragraph', text: '```$x$```' }, { type: 'list', items: ['后续'] },
+    ]);
+  });
 });
 
 describe('PR-10b revision roles', () => {

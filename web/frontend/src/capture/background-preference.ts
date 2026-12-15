@@ -13,19 +13,44 @@ function storageKey(ownerId: string) {
 
 // Failed writes must not silently restore an older "on" value in this page.
 const failed = new Set<string>();
+// Every explicit re-enable starts a different preference revision. A background
+// tab can see the final value before either of two queued storage events.
+const enabledValue = (value: string) => value === '1' || /^1:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 function read(key: string) {
   if (!key) return 'unavailable';
   if (failed.has(key)) return 'unsaved';
   try {
     const value = localStorage.getItem(key);
-    if (value === null || value === '1') return 'on';
+    if (value === null) return '1';
+    if (enabledValue(value)) return value;
     if (value === '0') return 'off';
   } catch { /* Storage blocked or unavailable. */ }
   return 'unavailable';
 }
 
 export function backgroundAllowed(ownerId: string): boolean {
-  return read(storageKey(ownerId)) === 'on';
+  return backgroundGrant(ownerId) !== null;
+}
+
+export function backgroundGrant(ownerId: string): string | null {
+  const value = read(storageKey(ownerId));
+  return enabledValue(value) ? value : null;
+}
+
+// This stream of revocations is distinct from the current checkbox state.
+// Do not coalesce a close followed by an open into a single React snapshot.
+export function watchBackgroundRevocation(ownerId: string, revoke: () => void) {
+  const key = storageKey(ownerId);
+  const storage = (event: StorageEvent) => {
+    if (event.key === null || (event.key === key && !enabledValue(event.newValue ?? ''))) revoke();
+  };
+  const local = () => { if (!enabledValue(read(key))) revoke(); };
+  window.addEventListener('storage', storage);
+  window.addEventListener(changed, local);
+  return () => {
+    window.removeEventListener('storage', storage);
+    window.removeEventListener(changed, local);
+  };
 }
 
 export function useBackgroundPreference(ownerId: string) {
@@ -47,7 +72,7 @@ export function useBackgroundPreference(ownerId: string) {
   const setEnabled = useCallback((enabled: boolean) => {
     if (!key) return;
     try {
-      const value = enabled ? '1' : '0';
+      const value = enabled ? '1:' + crypto.randomUUID() : '0';
       localStorage.setItem(key, value);
       if (localStorage.getItem(key) === value) failed.delete(key);
       else failed.add(key);
@@ -56,5 +81,5 @@ export function useBackgroundPreference(ownerId: string) {
   }, [key]);
   const error = current === 'unavailable' ? '无法读取本机设置，后台录音已关闭。'
     : current === 'unsaved' ? '保存失败。本页已关闭后台录音，其他标签页和下次打开时可能仍沿用原设置。' : '';
-  return { enabled: current === 'on', setEnabled, error };
+  return { enabled: enabledValue(current), setEnabled, error };
 }

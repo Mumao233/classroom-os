@@ -389,9 +389,14 @@ export async function exercise({ browser, origin, accounts, output }) {
         const math = copy.querySelector('math');
         if (math?.namespaceURI !== 'http://www.w3.org/1998/Math/MathML') return false;
         math.remove();
+        copy.querySelector('button')?.remove();
         return copy.textContent.trim() === expected;
       }, answer));
     };
+    await checkAnswer();
+    await button('查看 LaTeX 原文').click();
+    await visible(page.getByText(formula, { exact: false }));
+    await button('显示排版').click();
     await checkAnswer();
     check(await notes.count() === 1 && !await notes.isVisible());
     await fold.focus();
@@ -978,15 +983,6 @@ export async function exercise({ browser, origin, accounts, output }) {
     await visible(questions.getByText('未配置', { exact: true }));
     await visible(transcription.getByText('wss://dashscope.aliyuncs.com/api-ws/v1/inference', { exact: true }));
     await visible(questions.getByText('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', { exact: true }));
-    // Shadow the OS clipboard before opening the dialog. The button may only
-    // read this page-local synthetic value on the user's explicit click.
-    const buttonKey = 'mock-' + randomBytes(24).toString('hex');
-    await page.evaluate(value => {
-      window.clipboardReads = 0;
-      Object.defineProperty(navigator, 'clipboard', {
-        value: { readText: async () => { window.clipboardReads++; return value; } },
-      });
-    }, buttonKey);
     await button('配置 AI 问答').click();
     check(await field('模型名称').inputValue() === 'qwen-plus');
     await snap('api-settings');
@@ -996,7 +992,41 @@ export async function exercise({ browser, origin, accounts, output }) {
     await snap('deepseek-url');
     const keyInput = field('新的 API Key');
     const sampleKey = 'mock._-' + randomBytes(24).toString('hex');
+    // Only Chromium's headless shell has a guaranteed non-platform clipboard.
+    // Fail closed before the first shortcut if a different browser is used.
+    const devtools = await browser.newBrowserCDPSession();
+    const command = await devtools.send('Browser.getBrowserCommandLine');
+    await devtools.detach();
+    check(/(?:^|[\\/])(?:chrome-headless-shell|headless_shell)\.exe$/i.test(command.arguments[0]));
+    await keyInput.evaluate((node, value) => {
+      const source = document.createElement('input');
+      source.id = 'synthetic-copy-source';
+      source.value = value;
+      node.after(source);
+      source.select();
+      node.addEventListener('paste', event => { window.trustedPaste = event.isTrusted; }, { once: true });
+    }, sampleKey);
+    await page.keyboard.press('Control+c');
+    await page.locator('#synthetic-copy-source').evaluate(node => node.remove());
     await keyInput.focus();
+    await page.keyboard.press('Control+v');
+    check(await page.evaluate(() => window.trustedPaste === true));
+    check(await keyInput.inputValue() === sampleKey && writes('/alpha-cloud/configuration') === 0);
+    await keyInput.fill('');
+    await context.grantPermissions(['clipboard-read'], { origin });
+    await button('粘贴 API Key').click();
+    await visible(page.getByText('已粘贴，尚未保存。', { exact: true }));
+    check(await keyInput.inputValue() === sampleKey);
+    await context.clearPermissions();
+    report.keyPaste = { trustedShortcut: true, button: true, synthetic: true, headlessShell: true };
+    await keyInput.fill('');
+    const buttonKey = 'mock-' + randomBytes(24).toString('hex');
+    await page.evaluate(value => {
+      window.clipboardReads = 0;
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { readText: async () => { window.clipboardReads++; return value; } },
+      });
+    }, buttonKey);
     // Synthetic paste has no default insertion. Only the application's own
     // handler can change the value, including replacing a partial selection.
     const paste = text => keyInput.evaluate((node, value) => {

@@ -60,7 +60,7 @@ export function StudioChat({
           <summary>思考过程</summary>
           <div dir="auto"><MathText text={turn.reasoning_content}/></div>
         </details>}
-        <div className={s.answer}><MathText text={turn.answer}/></div>
+        <div className={s.answer}><MathText text={turn.answer} allowSource/></div>
         {!!turn.sources.length && <div className={s.citations} aria-label="本次提问附加的原文">
           {turn.sources.map(range => <button type="button" key={range.first + '-' + range.last}
             title="查看提问时附加的原文" onClick={() => show(range)}>

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { createHash } from 'node:crypto';
 import { createElement } from 'react';
 import { MemoryRouter } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -110,6 +111,41 @@ const choose = async () => {
 };
 
 describe('Alpha cloud calls require a fresh user decision', () => {
+  it('honours a queued opt-out even if another tab has already re-enabled background recording', async () => {
+    let hidden = false;
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => hidden ? 'hidden' : 'visible');
+    const key = 'classroom-os.background.v1.' + createHash('sha256').update('background:v1:owner').digest('hex');
+    const env = panel();
+    try {
+      await click('录音并实时转写');
+      fireEvent.click(await screen.findByLabelText(/允许本次在后台继续向/));
+      fireEvent.click(screen.getByLabelText('我已获发言者许可，同意本次实时转写'));
+      await click('允许本次开麦并转写');
+      await act(async () => { await env.inputs[0](new Uint8Array(32000)); });
+      await waitFor(() => expect(env.room.localRecorder.snapshot().cloud).toBe('streaming'));
+      hidden = true;
+      fireEvent(document, new Event('visibilitychange'));
+      localStorage.setItem(key, '0');
+      const next = '1:' + crypto.randomUUID();
+      localStorage.setItem(key, next);
+      fireEvent(window, new StorageEvent('storage', { key: key + '-peer', newValue: '0' }));
+      expect(env.room.localRecorder.snapshot().phase).toBe('recording');
+      await act(async () => {
+        window.dispatchEvent(new StorageEvent('storage', { key, newValue: '0' }));
+        window.dispatchEvent(new StorageEvent('storage', { key, oldValue: '0', newValue: next }));
+      });
+      expect(env.room.localRecorder.snapshot()).toMatchObject({
+        phase: 'paused', cloud: 'interrupted', bytes: 32000, background: false, cloudBackground: false,
+      });
+      hidden = false;
+      fireEvent(document, new Event('visibilitychange'));
+      await act(async () => { await env.inputs[0](new Uint8Array(32000)); });
+      expect(env.inputs).toHaveLength(1);
+      expect(env.calls.filter(call => call.url.startsWith(streamPath + '/frames/'))).toHaveLength(1);
+      expect(env.calls.filter(call => call.url === streamPath + '/abort')).toHaveLength(1);
+    } finally { localStorage.removeItem(key); }
+  });
+
   it.each([true, false])('continues local sound but sends hidden frames only under this explicit grant (%s)', async allowed => {
     let hidden = false;
     vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => hidden ? 'hidden' : 'visible');

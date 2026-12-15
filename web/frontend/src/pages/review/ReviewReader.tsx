@@ -272,6 +272,7 @@ function OfflineCopy({ copy }: { copy: OfflineReviewCopy }) {
 function Markdown({ blocks }: { blocks: Block[] }) {
   if (blocks.length === 0) return <p className={pages.muted}>（空白内容）</p>;
   return <>{blocks.map((block, index) => {
+    if (block.type === 'code') return <pre key={index} style={{ whiteSpace: 'pre-wrap' }}>{block.text}</pre>;
     if (block.type === 'list') return <ul key={index}>{block.items.map((item, i) => <li key={i}><MathText text={item}/></li>)}</ul>;
     const Tag = block.type === 'paragraph' ? 'p' : block.level === 2 ? 'h2' : 'h3';
     return <Tag key={index}><MathText text={block.text}/></Tag>;

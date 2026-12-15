@@ -59,10 +59,10 @@ const click = async (name: string) => {
 };
 const allow = () => click('允许本次使用麦克风');
 
-function backgroundFixture() {
+function backgroundFixture(preference: () => string | null = () => '1') {
   const f = setup();
   const recorder = f.room.localRecorder;
-  const detach = recorder.attach(() => true);
+  const detach = recorder.attach(() => true, preference);
   const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
   const batch = { finals: [], partial: '' };
   const api = {
@@ -153,6 +153,49 @@ describe('PR-12c per-recording background consent', () => {
       expect(f.api.frame).toHaveBeenCalledTimes(2);
       expect(f.inputs).toHaveLength(1);
     } finally { f.detach(); }
+  });
+
+  it.each([null, 'new-revision'])('checks a hidden recording against the latest grant before accepting PCM (%s)', async next => {
+    let grant: string | null = 'original';
+    const f = backgroundFixture(() => grant);
+    try {
+      await f.recorder.start('a', new Event('click'), f.cloud, true);
+      await f.append();
+      f.hide();
+      grant = next; // no storage event yet
+      await f.append();
+      expect(f.inputs[0].scope.signal.aborted).toBe(true);
+      expect(f.api.frame).toHaveBeenCalledOnce();
+      expect(f.api.abort).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(f.recorder.snapshot()).toMatchObject({
+        phase: 'paused', bytes: 32000, background: false, cloudBackground: false, cloud: 'interrupted',
+      }));
+    } finally { f.detach(); }
+  });
+
+  it.each([false, true])('rechecks the hidden sender before draining queued frames, paused=%s', async paused => {
+    let grant = 'original';
+    const f = backgroundFixture(() => grant);
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    f.api.frame.mockImplementationOnce(async () => {
+      await hold;
+      return { partial: '', finals: ['late'] };
+    });
+    try {
+      await f.recorder.start('a', new Event('click'), f.cloud, true);
+      await f.append();
+      await f.append();
+      expect(f.api.frame).toHaveBeenCalledOnce();
+      f.hide();
+      if (paused) await f.recorder.finish(false);
+      grant = 'new-revision';
+      release();
+      await vi.waitFor(() => expect(f.recorder.snapshot()).toMatchObject({ phase: 'paused', cloud: 'interrupted', captions: [] }));
+      expect(f.api.frame).toHaveBeenCalledOnce();
+      expect(f.api.abort).toHaveBeenCalledOnce();
+      expect(f.api.finish).not.toHaveBeenCalled();
+    } finally { release(); f.detach(); }
   });
 
   it('drops delayed audio after sleep even if the watchdog has not run yet', async () => {

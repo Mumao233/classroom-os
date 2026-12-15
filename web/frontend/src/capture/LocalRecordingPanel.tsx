@@ -6,7 +6,7 @@ import type { AuthClient } from '../api/auth-client';
 import { createAlphaCloudClient, type AlphaCloudClient, type CloudSessionEvents } from '../api/alpha-cloud';
 import { ALPHA_BETA } from '../app/access';
 import { AlphaCloudPanel } from './AlphaCloudPanel';
-import { backgroundAllowed, useBackgroundPreference } from './background-preference';
+import { backgroundGrant, useBackgroundPreference, watchBackgroundRevocation } from './background-preference';
 import type { components } from '../generated/openapi';
 import { Button, Dialog } from '../ui';
 import type { Recorder, RecordingRoom } from './local-recording';
@@ -44,19 +44,20 @@ export function LocalRecordingHost({ room, client, session, children, locked = f
   }, [locked, localRecorder, view.classId]);
   useLayoutEffect(() => {
     const owns = () => client.holds(identity);
-    const detach = localRecorder.attach(owns);
+    const detach = localRecorder.attach(owns, () => backgroundGrant(identity.user.id));
+    const unwatch = watchBackgroundRevocation(identity.user.id, () => localRecorder.setBackgroundAllowed(false));
     const off = client.subscribeSession(() => { if (!owns()) localRecorder.clear(); });
     // A document restored by Back must not contain the preceding login's audio.
     window.addEventListener('pagehide', localRecorder.clear);
     window.addEventListener('offline', localRecorder.stopSending);
     const hidden = () => {
       if (document.visibilityState === 'visible') return;
-      if (!backgroundAllowed(identity.user.id)) localRecorder.setBackgroundAllowed(false);
       localRecorder.hidden();
     };
     document.addEventListener('visibilitychange', hidden);
     return () => {
       off();
+      unwatch();
       window.removeEventListener('pagehide', localRecorder.clear);
       window.removeEventListener('offline', localRecorder.stopSending);
       document.removeEventListener('visibilitychange', hidden);

@@ -12,11 +12,17 @@ afterEach(() => { cleanup(); });
 
 it('typesets inline and displayed equations without interpreting HTML or accepting links', async () => {
   const text = String.raw`增长率 \(g=\sqrt{x}\)，\[r=\frac{a}{b}\] <img src=x> $\href{https://example.org}{X}$ $\badcommand{x}$`;
-  const { container, rerender } = render(createElement(MathText, { text }));
+  const { container, rerender } = render(createElement(MathText, { text, allowSource: true }));
   await waitFor(() => expect(container.querySelectorAll('math msqrt, math mfrac')).toHaveLength(2));
   expect(container.querySelector('img, a, [href], [src]')).toBeNull();
   expect(container.textContent).toContain('<img src=x>');
   expect(container.textContent).toContain('\\badcommand{x}');
+  expect(container.querySelector('math[display=block] mfrac')).not.toBeNull();
+  fireEvent.click(screen.getByText('查看 LaTeX 原文'));
+  expect(container.firstElementChild?.textContent).toBe(text);
+  expect(container.querySelector('math, img, a')).toBeNull();
+  fireEvent.click(screen.getByText('显示排版'));
+  await waitFor(() => expect(container.querySelector('math[display=block] mfrac')).not.toBeNull());
   rerender(createElement(MathText, { text: '普通文字' }));
   expect(container.textContent).toBe('普通文字');
   expect(container.querySelector('math')).toBeNull();
