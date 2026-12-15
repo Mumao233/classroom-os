@@ -1,4 +1,5 @@
 import type { components } from '../generated/openapi';
+import { exceedsLimit, invalidText } from '../domain/text-limits';
 import v4WriteKeys from '../generated/uuid-v4-write-keys.json';
 import { advanceTask, ensureDemoClassroom, finishAsr, handleClassroom, expireManifestCursors, persistFinal, projectTask, recordDurable, releaseAccountLeases, releaseLease, revokeAudio, revokeClassroom, seedClassroom, seedHistoricalManifests, setManifestDev, setRetranscribeDev, activeVersionIds, taskSourcesUnavailable, type ClassroomHelpers, type ClassroomHost, type ClassroomStore, type TaskOutcome } from './classroom-backend';
 import { createAdminBackend, type AdminHealthDev, type AdminReauthBinding } from './admin-backend';
@@ -323,7 +324,8 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
   for (const account of accounts) seedOperations(account);
   function findCourse(store: Store, id: string) { return liveCourses(store).find(course => course.id === id); }
   function findSemester(store: Store, id: string) { return store.semesters.find(item => item.id === id && !store.deletedSemesters.has(item.id)); }
-  const str = (value: unknown, max: number, min = 0) => typeof value === 'string' && value.length <= max && value.trim().length >= min;
+  const str = (value: unknown, max: number, min = 0) => typeof value === 'string'
+    && !exceedsLimit(value, max) && !invalidText(value) && value.trim().length >= min;
   const date = (value: unknown) => value === null || value === undefined || (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value));
   const languages = ['auto', 'zh', 'en', 'mixed'];
   const only = (body: Record<string, unknown>, keys: string[]) => Object.keys(body).every(key => keys.includes(key));
@@ -657,7 +659,11 @@ export function createMockBackend(options: { now?: () => string; newId?: () => s
         const current = store.materials.find(item => item.course_id === id);
         if (!current) return error(404, 'NOT_FOUND', '课程资料不存在');
         if (!only(body, ['base_revision', 'syllabus', 'glossary', 'language']) || !str(body.syllabus, 120000) || !Array.isArray(body.glossary) || body.glossary.length > 2000 || !languages.includes(String(body.language))
-          || !(body.glossary as unknown[]).every(term => typeof term === 'object' && term !== null && str((term as Record<string, unknown>).term, 160, 1) && str((term as Record<string, unknown>).meaning, 1000) && languages.includes(String((term as Record<string, unknown>).language))))
+          || !(body.glossary as unknown[]).every(row => {
+            if (!row || typeof row !== 'object') return false;
+            const { term, meaning, language } = row as Record<string, unknown>;
+            return str(term, 160, 1) && str(meaning, 1000) && languages.includes(String(language));
+          }))
           return error(400, 'VALIDATION_FAILED', '资料格式无效');
         const conflict = cas(current, body); if (conflict) return conflict;
         // Like the backend's update_material: every write appends a new immutable version with its own ID.

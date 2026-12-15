@@ -192,7 +192,7 @@ async function ownerLogin(state: ReturnType<typeof server>, one: Session, expect
   // the old form. Only enter credentials once its submit control is ready.
   const logins = () => state.calls.filter(c => c.method === 'POST' && c.path === '/auth/login').length;
   const before = logins();
-  const submit = await screen.findByRole('button', { name: '继续', exact: true });
+  const submit = await screen.findByRole('button', { name: /^继续$/ });
   type('邮箱', one.user.email); type('密码', 'synthetic-password');
   expect((screen.getByLabelText('密码', { exact: true }) as HTMLInputElement).value.length).toBe('synthetic-password'.length);
   await act(async () => { fireEvent.click(submit); });
@@ -200,7 +200,7 @@ async function ownerLogin(state: ReturnType<typeof server>, one: Session, expect
   await screen.findByRole('heading', { name: '验证登录' });
   expect(document.body.textContent).not.toContain(expected);
   expect(screen.getByRole('heading', { name: '恢复码已暂时隐藏' })).toBeDefined();
-  const verify = await screen.findByRole('button', { name: '验证', exact: true });
+  const verify = await screen.findByRole('button', { name: /^验证$/ });
   type('验证器验证码', '234567');
   await act(async () => { fireEvent.click(verify); });
   await screen.findByRole('heading', { name: one.user.nickname });

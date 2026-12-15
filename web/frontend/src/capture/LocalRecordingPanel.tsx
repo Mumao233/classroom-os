@@ -3,7 +3,7 @@ import { Link, useLocation } from 'react-router';
 import { IconAdjustmentsHorizontal, IconMicrophone, IconPlayerPauseFilled, IconPlayerStopFilled } from '@tabler/icons-react';
 import type { LiveClassroom } from '../app/live-classroom';
 import type { AuthClient } from '../api/auth-client';
-import { createAlphaCloudClient, type AlphaCloudClient } from '../api/alpha-cloud';
+import { createAlphaCloudClient, type AlphaCloudClient, type CloudSessionEvents } from '../api/alpha-cloud';
 import { ALPHA_BETA } from '../app/access';
 import { AlphaCloudPanel } from './AlphaCloudPanel';
 import type { components } from '../generated/openapi';
@@ -19,16 +19,16 @@ const Cloud = createContext<AlphaCloudClient | null>(null);
 export const useAlphaCloudClient = () => useContext(Cloud);
 type Session = components['schemas']['SessionContext'];
 
-export function LocalRecordingHost({ room, client, session, children, locked = false }: {
+export function LocalRecordingHost({ room, client, session, children, locked = false, sessionEvents }: {
   room: LiveClassroom; client: Pick<AuthClient, 'holds' | 'subscribeSession'> & Partial<Pick<AuthClient, 'csrf'>>;
-  session: Session; children: ReactNode; locked?: boolean;
+  session: Session; children: ReactNode; locked?: boolean; sessionEvents?: CloudSessionEvents;
 }) {
   const { localRecorder } = room as RecordingRoom;
   // SessionWorkspace is keyed by identity. Re-verification updates the session
   // object in place without ending the recording of that same identity.
   const [identity] = useState(session);
   const [api] = useState(() => ALPHA_BETA ? createAlphaCloudClient(() =>
-    client.holds(identity) && client.csrf === identity.csrf_token ? identity.csrf_token : null) : null);
+    client.holds(identity) && client.csrf === identity.csrf_token ? identity.csrf_token : null, fetch, sessionEvents) : null);
   const { pathname } = useLocation();
   useSyncExternalStore(room.subscribe, room.version);
   const view = localRecorder.snapshot();

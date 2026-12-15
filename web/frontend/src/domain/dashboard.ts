@@ -30,10 +30,36 @@ export function liveSessions(sessions: readonly ClassSession[], courses: readonl
 }
 
 /** Most recent real classes first; equal times fall back to id so the order is deterministic. */
+const compareSessions = (a: ClassSession, b: ClassSession) =>
+  sessionTime(b) - sessionTime(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
 export function recentSessions(sessions: readonly ClassSession[], courses: readonly Course[], limit = 5) {
-  return liveSessions(sessions, courses)
-    .sort((a, b) => sessionTime(b) - sessionTime(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .slice(0, limit);
+  return liveSessions(sessions, courses).sort(compareSessions).slice(0, limit);
+}
+
+/** The same live list supplies both the course cards and the question queries. */
+export function dashboardClasses(sessions: readonly ClassSession[], courses: readonly Course[]) {
+  const live = liveSessions(sessions, courses);
+  const lastByCourse = new Map<string, ClassSession>();
+  for (const item of live) {
+    const last = lastByCourse.get(item.course_id);
+    if (!last || compareSessions(item, last) < 0) lastByCourse.set(item.course_id, item);
+  }
+  return { ids: live.map(item => item.id), lastByCourse };
+}
+
+/** A single pass for a single result, with the same ID tie-break as the list. */
+function newest<T extends { id: string }>(items: readonly T[], timestamp: (item: T) => number) {
+  let winner: T | undefined;
+  let latest = Number.NEGATIVE_INFINITY;
+  for (const item of items) {
+    const at = timestamp(item);
+    if (!winner || at > latest || (at === latest && item.id < winner.id)) {
+      winner = item;
+      latest = at;
+    }
+  }
+  return winner;
 }
 
 /**
@@ -46,11 +72,10 @@ export function chooseContinueEntry(input: { capture: CaptureView; localRisk: Lo
   const sessions = liveSessions(input.sessions, input.courses);
   const byId = new Map(sessions.map(session => [session.id, session]));
   const courseById = new Map(input.courses.map(course => [course.id, course]));
-  const [session] = recentSessions(sessions, input.courses, 1);
-  const notes = input.documents
-    .filter(document => document.kind === 'note' && document.latest_personal_revision_id !== null && byId.has(document.class_session_id))
-    .sort((a, b) => time(b.updated_at) - time(a.updated_at) || (a.id < b.id ? -1 : 1));
-  const note = notes[0];
+  const session = newest(sessions, sessionTime);
+  const notes = input.documents.filter(document =>
+    document.kind === 'note' && document.latest_personal_revision_id !== null && byId.has(document.class_session_id));
+  const note = newest(notes, document => time(document.updated_at));
   if (note && (!session || time(note.updated_at) > sessionTime(session))) {
     const noteSession = byId.get(note.class_session_id)!;
     return { kind: 'note', document: note, session: noteSession, course: courseById.get(noteSession.course_id)! };
@@ -104,13 +129,10 @@ export function activityItems(notifications: readonly Notification[], limit = 5)
     .map(item => ({ id: item.id, label: notificationLabels[item.kind], severity: item.severity, at: item.created_at, resolved: item.resolved_at !== null, read: item.read_at !== null }));
 }
 
-export function formatDateTime(value: string) {
-  const date = new Date(value);
-  return new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Shanghai' }).format(date);
-}
-export function formatDate(value: string) {
-  return new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric', timeZone: 'Asia/Shanghai' }).format(new Date(value));
-}
+const dateTime = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Shanghai' });
+const dateOnly = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric', timeZone: 'Asia/Shanghai' });
+export const formatDateTime = (value: string) => dateTime.format(new Date(value));
+export const formatDate = (value: string) => dateOnly.format(new Date(value));
 export function formatDuration(ms: number) {
   const minutes = Math.round(ms / 60000);
   if (minutes < 60) return `${minutes} 分钟`;

@@ -961,6 +961,23 @@ export async function exercise({ browser, origin, accounts, output }) {
     done();
 
     step('admin-api-save');
+    // The app consumes this response with a stream reader. Chromium can
+    // discard a streamed body before Playwright asks for a second copy over
+    // DevTools. Tee only the synthetic configuration response in this tab,
+    // observing the same POST without replaying or recording credentials.
+    await page.addInitScript(endpoint => {
+      const send = window.fetch;
+      window.fetch = async function (input, init) {
+        const response = await send.call(this, input, init);
+        if (response.url === endpoint && init?.method === 'POST') {
+          const copy = response.clone();
+          window.configurationReply = copy.json().catch(() => null);
+        }
+        return response;
+      };
+    }, origin + api + '/alpha-cloud/configuration');
+    await go('/admin/api');
+    await visible(transcription.getByText('未配置', { exact: true }));
     const model = 'org/custom-asr:2';
     const customUrl = 'wss://voice.example.org/api-ws/v1/inference';
     const synthetic = 'sk-vm._-' + randomBytes(32).toString('hex');
@@ -983,13 +1000,14 @@ export async function exercise({ browser, origin, accounts, output }) {
       check(data.kind === 'asr' && data.model === model && data.revision === revision
         && data.api_url === customUrl && data.price_confirmed === !disable
         && data.key === (disable ? null : synthetic) && data.password === adminPassword && data.mfa_code === code);
-      const saved = await receipt.json();
+      await visible(transcription.getByText(disable ? '已禁用' : '已配置', { exact: true }));
+      const saved = await page.evaluate(() => window.configurationReply);
+      check(!!saved);
       check(Object.keys(saved).sort().join() === 'ai,asr');
       for (const item of [saved.ai, saved.asr]) check(Object.keys(item).sort().join() === 'api_url,configured,host,model,revision');
       check(saved.asr.configured === !disable && saved.asr.revision === revision + 1 && saved.asr.model === model
         && saved.asr.host === 'voice.example.org' && saved.asr.api_url === customUrl
         && !saved.ai.configured && saved.ai.revision === 0 && saved.ai.model === 'qwen-plus');
-      await visible(transcription.getByText(disable ? '已禁用' : '已配置', { exact: true }));
       check(!await page.locator('#cloud-secret').count() && !((await page.content()).includes(synthetic)));
       await go('/admin/api');
       await visible(transcription.getByText('版本 ' + (revision + 1), { exact: true }));

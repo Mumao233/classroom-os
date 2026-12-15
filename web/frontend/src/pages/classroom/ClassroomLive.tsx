@@ -4,7 +4,9 @@ import { IconFlag, IconHelpCircle, IconPhoto, IconPlayerPause, IconPlayerPlay, I
 import type { components } from '../../generated/openapi';
 import { ApiClientError } from '../../api/client';
 import { Dialog } from '../../ui';
-import { describeError, useAppData, useCourse, useInvalidateAccount, useMeta, usePreferences, useQuota } from '../../features/data';
+import { describeError, readableCache, useAppData, useCourse, useInvalidateAccount, useMeta, usePreferences, useQuota } from '../../features/data';
+import { useRevocationVersion } from '../../features/operations';
+import { isAuthoritativeDenial, isUnauthenticated } from '../../features/revocation';
 import { CONSENT_TEXT, commandCapture, reconcileCommand, startCapture, startUnconfirmed, stopCapture, textDigest, useClassSession, useClassroomShell, useMarks, useSlides, useTranscript, type BoundCapture, type CaptureConsent } from '../../features/classroom';
 import { buildTimeline, currentThoughtGroup, formatClock, preparationQuotaLines, transcriptionStopText } from '../../domain/classroom';
 import { useClassroomSync } from '../../features/classroom-sync';
@@ -41,7 +43,40 @@ export function FlowStrip({ flows }: { flows: PresentedFlows }) {
     <li key={item.key}><span className={`${styles.badge} ${toneClass[item.tone] ?? ''}`} data-flow={item.key} data-state={flows[item.key]}>{item.abnormal ? '! ' : ''}{item.name}：{item.label}</span></li>)}</ul>;
 }
 
-export function ClassroomLive() {
+// The invited studio records locally. It has no server capture lease to
+// reconcile, and uses course materials instead of a slide or transcript feed.
+export const ClassroomLive = ALPHA_BETA ? StudioClassroom : CaptureClassroom;
+
+function StudioClassroom() {
+  const { classId = '' } = useParams();
+  const { online, revocation } = useAppData();
+  useRevocationVersion();
+  const revoked = revocation?.isClassRevoked(classId);
+  const session = useClassSession(revoked ? '' : classId);
+  // Do not unmount the current studio and lose local questions or bookmarks
+  // when a background refresh is throttled or the gateway is unavailable.
+  const error = session.error;
+  const temporary = error instanceof ApiClientError && error.kind === 'http'
+    && [408, 429, 500, 502, 503, 504].includes(error.status ?? 0)
+    && !isAuthoritativeDenial(error) && !isUnauthenticated(error);
+  const data = temporary ? session.data : readableCache(session);
+  const available = !revoked && data?.id === classId && data.deleted_at === null;
+  const course = useCourse(available ? data.course_id : '', available);
+  if (!revoked && session.isPending) return <main id="main-content" className={styles.page}><p role="status" className={styles.muted}>正在读取课堂…</p></main>;
+  if (!available) return <main id="main-content" className={styles.page}>
+    <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert">
+      <div>{session.isError ? describeError(session.error) : '该课堂已不可用。'} <Link to="/classrooms">返回课堂入口</Link></div>
+    </div>
+  </main>;
+  const elsewhere = data.capture_ended_at === null && (data.flows.capture === 'recording' || data.flows.capture === 'paused');
+  const info = readableCache(course);
+  return <AlphaStudio key={classId} classId={classId} courseId={data.course_id}
+    courseName={info?.id === data.course_id ? info.name : '课程'} title={data.title || '未命名课堂'}
+    disabled={!online || elsewhere || session.isError}
+    retryRead={online && session.isError ? () => { void session.refetch({ cancelRefetch: false }); } : undefined}/>;
+}
+
+function CaptureClassroom() {
   const { classId = '' } = useParams();
   const app = useAppData();
   const shell = useClassroomShell();
@@ -96,7 +131,8 @@ export function ClassroomLive() {
   const live = shell.capture.liveSegments(classId);
   const entries = useMemo(() => buildTimeline(classId, transcript.data?.segments ?? [], live, transcript.data?.versions), [classId, transcript.data, live]);
   // Slides attach to the capture clock while capturing here; otherwise to the end of known subtitles.
-  const positionMs = shell.capture.positionMs(classId) ?? Math.max(0, ...entries.map(entry => entry.endMs ?? entry.startMs ?? 0));
+  const positionMs = shell.capture.positionMs(classId)
+    ?? entries.reduce((end, entry) => Math.max(end, entry.endMs ?? entry.startMs ?? 0), 0);
 
   if (session.isPending) return <main id="main-content" className={styles.page}><p role="status" className={styles.muted}>正在读取课堂…</p></main>;
   if (!session.data || accessLost) return <main id="main-content" className={styles.page}><div className={`${styles.banner} ${styles.bannerDanger}`} role="alert"><div>{describeError(session.error)} <Link to="/classrooms">返回课堂入口</Link></div></div></main>;
@@ -168,9 +204,6 @@ export function ClassroomLive() {
     qa: <QaPanel classId={classId} disabled={(aiBlocked ?? noFinal) !== null} disabledReason={aiBlocked ?? noFinal} />,
   };
 
-  if (ALPHA_BETA && !revoked) return <AlphaStudio key={classId} classId={classId} courseId={data.course_id}
-    courseName={course.data?.name ?? '课程'} title={data.title || '未命名课堂'}
-    disabled={readOnly || session.isError} />;
   return <main id="main-content" className={styles.page} style={{ ['--classroom-font' as string]: `${fontPx}px` }} data-phase={phase}>
     <header className={styles.header}>
       <div>

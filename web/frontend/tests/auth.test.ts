@@ -22,11 +22,11 @@ describe('formal authentication consumer',()=>{
     await expect(pending).rejects.toMatchObject({code:'STALE_ACCOUNT'});expect(client.csrf).toBe('');
   });
   it('does not automatically retry a secret operation or an unknown commit',async()=>{
-    const fetcher=vi.fn(async()=>Response.json({error:{code:'RESULT_UNKNOWN'}},{status:503}));
+    const fetcher=vi.fn<typeof fetch>(async()=>Response.json({error:{code:'RESULT_UNKNOWN'}},{status:503}));
     const client=new AuthClient(fetcher);
     await expect(client.request('/auth/mfa/recovery-codes',{})).rejects.toMatchObject({code:'RESULT_UNKNOWN'});
     expect(fetcher).toHaveBeenCalledTimes(1);
-    const options=fetcher.mock.calls[0]?.[1] as RequestInit|undefined;
+    const options=fetcher.mock.calls[0]?.[1];
     expect(options?.credentials).toBe('same-origin');expect(options?.cache).toBe('no-store');expect(options?.redirect).toBe('error');
   });
   it('only a 401 session response leads to anonymous protocol bootstrap',async()=>{

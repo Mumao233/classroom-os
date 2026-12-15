@@ -7,7 +7,7 @@ import { useAccountQuery, useAppData } from './data';
  * key) and write through the API client with CAS and stable keys; nothing here talks to storage
  * except the device-local reading memory, which holds document IDs and scroll offsets only.
  */
-export const useReviewLibrary = (query: ReviewLibraryQuery) => useAccountQuery(['review-library', query], (api, signal) => api.reviewLibrary(query, signal));
+export const useReviewLibrary = (query: ReviewLibraryQuery, enabled = true) => useAccountQuery(['review-library', query], (api, signal) => api.reviewLibrary(query, signal), enabled);
 export const useReviewDocument = (id: string) => useAccountQuery(['review-document', id], (api, signal) => api.reviewDocument(id, signal));
 export const useReviewRevisions = (id: string) => useAccountQuery(['review-revisions', id], (api, signal) => api.reviewRevisions(id, signal));
 export const useSourceSnapshot = (id: string | null) => useAccountQuery(['source-snapshot', id], (api, signal) => api.sourceSnapshot(id!, signal), id !== null);

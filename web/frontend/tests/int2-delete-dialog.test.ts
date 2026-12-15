@@ -25,7 +25,7 @@ function show(kind: 'course' | 'semester', moved: Moved) {
   const value = { api, accountKey: 'acct', online: true, now: () => Date.now(), capture: {}, localRisk: {}, dataSourceLabel: null } as unknown as AppData;
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const dialog = createElement(DeleteDialog, { open: true, onOpenChange: () => {}, target: { kind, id: COURSE, name: '合成范围', revision: 3 }, destinations: [], onDeleted: () => {} });
-  render(createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null, createElement(AppDataProvider, { value }, dialog))));
+  render(createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null, createElement(AppDataProvider, { value, children: dialog }))));
 }
 
 it.each(['course', 'semester'] as const)('a %s deletion names the moved-out classrooms that close with it', async kind => {

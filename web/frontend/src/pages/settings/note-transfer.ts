@@ -1,4 +1,5 @@
 import type { ApiClient } from '../../api/client';
+import { createdNoteId } from '../../domain/personal-note';
 import type { components } from '../../generated/openapi';
 
 type S = components['schemas'];
@@ -21,13 +22,14 @@ export async function readTextNote(file: File) {
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(raw); }
   catch { throw new TransferError('无法读取文件，请另存为 UTF-8 文本后重试。'); }
   if (!text.trim()) throw new TransferError('文件没有可导入的文字。');
+  let count = 0;
   for (const char of text) {
+    if (++count > 120_000) throw new TransferError('每篇笔记最多 12 万字，请拆分后再导入。');
     const code = char.charCodeAt(0);
-    if ((code < 32 && ![9, 10, 13].includes(code)) || (code >= 127 && code <= 159)) {
+    if ((code < 32 && code !== 9 && code !== 10 && code !== 13) || (code >= 127 && code <= 159)) {
       throw new TransferError('文件包含不可显示的控制字符，请检查是否为纯文本。');
     }
   }
-  if ([...text].length > 120_000) throw new TransferError('每篇笔记最多 12 万字，请拆分后再导入。');
   return text;
 }
 
@@ -51,11 +53,9 @@ export async function verifyTarget(api: Pick<ApiClient, 'classSession' | 'course
 export async function createNote(api: Pick<ApiClient, 'createPersonalNote'>, intent: ImportIntent, title: string, body: string) {
   const { key, target } = intent;
   const result = await api.createPersonalNote({ class_session_id: target.id, title, body_markdown: body, draft_id: key }, key);
-  if (result?.kind !== 'note' || result.class_session_id !== target.id || !result.latest_personal_revision_id
-    || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(result.id)) {
-    throw new TransferError('导入结果不完整，请使用原请求重新核对。');
-  }
-  return result.id;
+  const id = createdNoteId(result, target.id);
+  if (!id) throw new TransferError('导入结果不完整，请使用原请求重新核对。');
+  return id;
 }
 
 /** Read a single immutable personal version again. Never export from the list cache or an AI candidate. */

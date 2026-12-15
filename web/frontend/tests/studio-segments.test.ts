@@ -30,12 +30,45 @@ describe('classroom transcript segments', () => {
     expect(outline(lines, { first: 1, last: 1 }).key).toBeUndefined();
   });
 
+  it('recomputes only the open segment and agrees with a full pass after every append', () => {
+    const lines: string[] = [], times: number[] = [];
+    let groups = groupCaptions(lines, times);
+    for (let i = 0; i < 120; i++) {
+      const before = groups;
+      const saved = before.map(range => ({ ...range }));
+      for (let j = 0; j <= i % 3; j++) {
+        lines.push(i % 11 === 0 ? '接下来，看第二点。' : j === 1 ? '为什么？' : '因为'.repeat(i % 9 + 1) + '。');
+        times.push(i * 3 + 25 * Math.floor(i / 12));
+      }
+      groups = groupCaptions(lines, times, before);
+      expect(groups).toEqual(groupCaptions(lines, times));
+      expect(before).toEqual(saved);
+      if (before.length > 1) expect(groups[before.length - 2]).toBe(before[before.length - 2]);
+    }
+  });
+
   it('limits recent quotes to finalized captions in the selected time window', () => {
     const times = [3, 39, 40, 58, 70, 71];
     expect(recentRange(times, 70, 30)).toEqual({ first: 2, last: 4 });
     expect(recentRange(times, 70, 120)).toEqual({ first: 0, last: 4 });
     expect(recentRange(times, 102, 30)).toBeNull();
     expect(recentRange([], 3, 30)).toBeNull();
+    expect(recentRange([39, 40, 40, 70, 70, 71], 70, 30)).toEqual({ first: 1, last: 4 });
+    expect(recentRange([2, 3], 1, 30)).toBeNull();
+    expect(recentRange([0, 0, 120, 120], 120, 120)).toEqual({ first: 0, last: 3 });
+    expect(recentRange([0, 1], Number.NaN, 120)).toBeNull();
+  });
+
+  it('finds both endpoints without walking every caption in a long class', () => {
+    let reads = 0;
+    const times = new Proxy(Array.from({ length: 12_000 }, (_, i) => i / 2), {
+      get(target, key, receiver) {
+        if (key !== 'length') reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    expect(recentRange(times, 5900, 120)).toEqual({ first: 11560, last: 11800 });
+    expect(reads).toBeLessThan(60);
   });
 
   it('freezes a selection, preserves existing material and refuses overflow', () => {
@@ -46,6 +79,9 @@ describe('classroom transcript segments', () => {
     expect(attach(quote, lines, { first: 1, last: 1 })).toBe(quote);
     expect(attach(emptyQuote, lines, { first: 0, last: 3 })).toBeNull();
     expect(attach(emptyQuote, ['字'.repeat(4000)], { first: 0, last: 0 })?.text).toHaveLength(4000);
+    expect(attach(emptyQuote, ['𠮷'.repeat(4000)], { first: 0, last: 0 })?.text).toBe('𠮷'.repeat(4000));
+    expect(attach(emptyQuote, ['𠮷'.repeat(4001)], { first: 0, last: 0 })).toBeNull();
+    expect(attach(emptyQuote, lines, { first: NaN, last: 0 })).toBeNull();
     expect(attach(quote, ['字'.repeat(4000), '1', '2'], { first: 0, last: 2 })).toBeNull();
     expect(emptyQuote).toEqual({ text: '', sources: [] });
   });

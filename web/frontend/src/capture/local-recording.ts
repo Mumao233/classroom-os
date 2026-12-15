@@ -3,6 +3,7 @@ import { createMicrophoneSource } from './microphone-source';
 import { wavHeader } from './recovery';
 import type { CaptureSource } from './session';
 import { createCaptionStream, type CaptionStatus, type CloudStart } from './alpha-stream';
+import { groupCaptions, type Passage } from './studio-segments';
 
 const BYTES_PER_SECOND = 32_000;
 const LIMIT = BYTES_PER_SECOND * 60 * 120;
@@ -14,11 +15,11 @@ const FAILED = '未能开启麦克风，请检查浏览器授权和输入设备�
 type Phase = 'idle' | 'permission' | 'recording' | 'finishing' | 'paused' | 'stopped';
 type View = {
   classId: string | null; phase: Phase; bytes: number; url: string | null; message: string;
-  captions: string[]; captionTimes: number[];
+  captions: string[]; captionTimes: number[]; captionGroups: Passage[];
   partial: string; cloud: CaptionStatus | null; cloudError: string; cloudTarget: string;
 };
 const empty = (): View => ({ classId: null, phase: 'idle', bytes: 0, url: null, message: '',
-  captions: [], captionTimes: [], partial: '', cloud: null, cloudError: '', cloudTarget: '' });
+  captions: [], captionTimes: [], captionGroups: [], partial: '', cloud: null, cloudError: '', cloudTarget: '' });
 type Input = {
   controller: AbortController;
   handle?: Awaited<ReturnType<CaptureSource>>;
@@ -107,19 +108,26 @@ export function createLocalRecorder() {
       const active = createCaptionStream(cloud, () => owns() && document.visibilityState === 'visible', update => {
         if (stream !== active) return;
         const { status, batch } = update;
+        const terminal = status === 'finished' || status === 'interrupted';
+        const partial = terminal ? '' : batch?.partial ?? view.partial;
         if (batch) {
-          characters += batch.finals.reduce((sum, line) => sum + line.length, 0);
-          if (characters + batch.partial.length > 500_000 || view.captions.length + batch.finals.length > 12_000) {
+          const next = characters + batch.finals.reduce((sum, line) => sum + line.length, 0);
+          if (next + partial.length > 500_000 || view.captions.length + batch.finals.length > 12_000) {
             active.abort('字幕已达本页上限，请先下载已有字幕。');
             return;
           }
+          characters = next;
         }
-        if (status === 'finished' || status === 'interrupted') stream = undefined;
-        publish({ cloud: status, cloudError: update.reason ?? '',
-          partial: status === 'interrupted' ? '' : batch?.partial ?? view.partial,
-          // Receipt offsets in the local WAV, never vendor word timings or wall time.
-          captionTimes: batch?.finals.length ? view.captionTimes.concat(batch.finals.map(() => view.bytes / BYTES_PER_SECOND)) : view.captionTimes,
-          captions: batch?.finals.length ? view.captions.concat(batch.finals) : view.captions });
+        if (terminal) stream = undefined;
+        const change = { cloud: status, cloudError: update.reason ?? '', partial };
+        if (!batch?.finals.length) {
+          if (status !== view.cloud || partial !== view.partial || change.cloudError !== view.cloudError) publish(change);
+          return;
+        }
+        // WAV receipt offsets and segment boundaries belong to this recording only.
+        const captions = view.captions.concat(batch.finals);
+        const captionTimes = view.captionTimes.concat(batch.finals.map(() => view.bytes / BYTES_PER_SECOND));
+        publish({ ...change, captions, captionTimes, captionGroups: groupCaptions(captions, captionTimes, view.captionGroups) });
       });
       stream = active;
     }

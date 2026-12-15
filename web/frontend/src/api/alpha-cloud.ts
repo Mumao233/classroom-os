@@ -1,4 +1,5 @@
-import { ApiClientError } from './client';
+import { cloudTextLength, contextLimit, questionLimit, validCloudText } from '../domain/cloud-text';
+import { ApiClientError, readSmallJson } from './client';
 
 export type CloudModel = { configured: boolean; model: string; revision: number; host: string; api_url: string | null };
 export type CaptionBatch = { partial: string; finals: string[] };
@@ -69,8 +70,14 @@ function offer(kind: CloudKind, { classId, config, confirmed }: CloudOffer) {
   return { class_session_id: classId, confirmed: true, host: config.host, model: config.model, revision: config.revision, consent: 'alpha-cloud-v2' };
 }
 function batch(value: CaptionBatch): CaptionBatch {
-  if (typeof value?.partial !== 'string' || !Array.isArray(value.finals)
-    || value.finals.some(line => typeof line !== 'string')) invalid();
+  if (!validCloudText(value?.partial, 8192, true) || !Array.isArray(value.finals) || value.finals.length > 128) invalid();
+  let remaining = 16_384;
+  for (const line of value.finals) {
+    if (typeof line !== 'string' || !line.trim()) invalid();
+    const count = cloudTextLength(line);
+    if (count === null || count > 8192 || count > remaining) return invalid();
+    remaining -= count;
+  }
   return { partial: value.partial, finals: value.finals };
 }
 function stream(id: string) {
@@ -78,8 +85,10 @@ function stream(id: string) {
   return '/streams/' + id;
 }
 
+export type CloudSessionEvents = { verify: () => void; ended: () => void };
+
 /** Session-scoped requests. Every send is one attempt, including after a missing response. */
-export function createAlphaCloudClient(token: () => string | null, transport: typeof fetch = fetch) {
+export function createAlphaCloudClient(token: () => string | null, transport: typeof fetch = fetch, session?: CloudSessionEvents) {
   async function request<T>(path: string, body: object | undefined, timeout: number, signal?: AbortSignal): Promise<T> {
     const csrf = token();
     if (!csrf || signal?.aborted) throw new ApiClientError('stale');
@@ -87,8 +96,10 @@ export function createAlphaCloudClient(token: () => string | null, transport: ty
     const abort = () => stop.abort();
     const timer = setTimeout(abort, timeout);
     signal?.addEventListener('abort', abort, { once: true });
-    const assertSession = () => {
-      if (signal?.aborted || csrf !== token()) throw new ApiClientError('stale');
+    const assertSession = (unread?: Response) => {
+      const stale = signal?.aborted || csrf !== token();
+      if (stale || stop.signal.aborted) void unread?.body?.cancel().catch(() => undefined);
+      if (stale) throw new ApiClientError('stale');
       if (stop.signal.aborted) throw new ApiClientError('network');
     };
     try {
@@ -103,11 +114,23 @@ export function createAlphaCloudClient(token: () => string | null, transport: ty
         method: body ? 'POST' : 'GET', headers,
         body: binary ? body as PCM : body ? JSON.stringify(body) : undefined,
       });
+      assertSession(response);
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => undefined);
+        // Configuration also checks the operator's password. A refusal there
+        // needs a session check, never a replay of the settings or credentials.
+        if (response.status === 403 || (response.status === 401 && path === '/configuration')) session?.verify();
+        else if (response.status === 401) session?.ended();
+        throw new ApiClientError('http', response.status);
+      }
+      const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+      if (response.status !== 200 || type !== 'application/json') {
+        void response.body?.cancel().catch(() => undefined);
+        invalid();
+      }
+      const result = await readSmallJson(response, stop.signal).catch(invalid);
       assertSession();
-      if (!response.ok) throw new ApiClientError('http', response.status);
-      const result = await response.json();
-      assertSession();
-      return result;
+      return result as T;
     } catch (error) {
       assertSession();
       if (error instanceof ApiClientError) throw error;
@@ -153,10 +176,10 @@ export function createAlphaCloudClient(token: () => string | null, transport: ty
       if (result?.accepted !== true) invalid();
     },
     async ask(input: CloudOffer, question: string, context: string, signal: AbortSignal): Promise<CloudAnswer> {
-      if (!question.trim() || question.length > 512 || context.length > 4000) invalid();
+      if (!validCloudText(question, questionLimit) || !validCloudText(context, contextLimit, true)) invalid();
       const result = await request<CloudAnswer>('/ask', { ...offer('ai', input), question, context }, 32_000, signal);
-      const validText = (text: unknown) => typeof text === 'string' && !!text.trim() && [...text].length <= 16_384;
-      if (!validText(result?.answer) || (result.reasoning_content !== undefined && !validText(result.reasoning_content))) invalid();
+      if (!validCloudText(result?.answer, 16_384)
+        || (result.reasoning_content !== undefined && !validCloudText(result.reasoning_content, 16_384))) invalid();
       return { answer: result.answer, reasoning_content: result.reasoning_content };
     },
   };

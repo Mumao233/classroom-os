@@ -1,15 +1,21 @@
 // @vitest-environment jsdom
 import { webcrypto } from 'node:crypto';
 import { createElement } from 'react';
+import { createMemoryRouter, RouterProvider } from 'react-router';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import AuthWorkbench from '../src/app/AuthWorkbench';
 import Workspace, { type WorkspaceHost } from '../src/app/Workspace';
 import { AuthClient } from '../src/api/auth-client';
-import { createApiClient } from '../src/api/client';
+import { ApiClientError, createApiClient } from '../src/api/client';
 import { createHttpAdminReauth } from '../src/features/admin';
+import { AppDataProvider, useQuestionLibrary, useQuestionsFor, type AppData } from '../src/features/data';
 import { captureInput } from '../src/app/capture-source';
 import { OFFLINE_ENABLED } from '../src/app/OfflinePanel';
+import { CourseList } from '../src/pages/courses/CourseList';
+import { ClassroomLive } from '../src/pages/classroom/ClassroomLive';
+import { createViewerClassroomShell } from '../src/app/viewer-classroom';
 
 vi.hoisted(() => {
   vi.stubEnv('MODE', 'alpha');
@@ -111,6 +117,393 @@ it('binds dashboard and account reads to this session without opening a socket o
     if (original) Object.defineProperty(navigator, 'mediaDevices', original);
     else Reflect.deleteProperty(navigator, 'mediaDevices');
   }
+});
+
+it.each(['network', 'http', 'invalid_response'] as const)('keeps cached questions only through a transport outage (%s)', async kind => {
+  const id = crypto.randomUUID();
+  const accountKey = 'synthetic-session';
+  const query = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  const item = { id: crypto.randomUUID(), class_session_id: id, question: '合成问题' };
+  query.setQueryData(['account', accountKey, 'questions', id], { items: [item], next_cursor: null });
+  const questions = vi.fn(async () => { throw new ApiClientError(kind, kind === 'http' ? 403 : undefined); });
+  const app = { accountKey, api: { questions } } as unknown as AppData;
+  const { result } = renderHook(() => useQuestionsFor([id, id]), {
+    wrapper: ({ children }) => createElement(QueryClientProvider, { client: query },
+      createElement(AppDataProvider, { value: app, children })),
+  });
+  await waitFor(() => expect(result.current.error).toBe(true));
+  expect(questions).toHaveBeenCalledOnce();
+  expect(result.current.items).toEqual(kind === 'network' ? [item] : []);
+});
+
+it('shares one question read across thirty classrooms and immediately hides removed rooms', async () => {
+  const ids = Array.from({ length: 30 }, () => crypto.randomUUID());
+  const items = Array.from({ length: 80 }, (_, i) => ({ id: String(i), class_session_id: ids[i % ids.length] }));
+  const allQuestions = vi.fn(async () => ({ items, next_cursor: null }));
+  const app = { accountKey: 'synthetic:1', api: { allQuestions } } as unknown as AppData;
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  const { result, rerender } = renderHook((rooms: string[]) => useQuestionLibrary(rooms), {
+    initialProps: [] as string[],
+    wrapper: ({ children }) => createElement(QueryClientProvider, { client },
+      createElement(AppDataProvider, { value: app, children })),
+  });
+  expect(allQuestions).not.toHaveBeenCalled();
+  rerender(ids);
+  await waitFor(() => expect(result.current.items).toHaveLength(80));
+  rerender(ids.slice(1));
+  expect(result.current.items).toEqual(items.filter(item => item.class_session_id !== ids[0]));
+  rerender([]);
+  expect(result.current.items).toEqual([]);
+  expect(result.current.pending).toBe(false);
+  expect(allQuestions).toHaveBeenCalledOnce();
+});
+
+it('waits for a valid course search and does not navigate again for trailing whitespace', async () => {
+  const query = '𠮷'.repeat(200);
+  const invalid = query + '末';
+  const term = { id: crypto.randomUUID(), name: '合成学期', archived: false, created_at: at, starts_on: null };
+  const semesters = async () => ({ items: [term], next_cursor: null });
+  const courses = vi.fn<(query: { q?: string }) => Promise<typeof empty>>(async () => empty);
+  const value = { accountKey: 'synthetic:search', online: true, api: { courses, semesters } } as unknown as AppData;
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  const router = createMemoryRouter([{ path: '/courses', element: createElement(CourseList) }],
+    { initialEntries: ['/courses?' + new URLSearchParams({ q: invalid, sort: 'name' })] });
+  const page = render(createElement(QueryClientProvider, { client },
+    createElement(AppDataProvider, { value, children: createElement(RouterProvider, { router }) })));
+  try {
+    const input = await screen.findByLabelText('搜索课程') as HTMLInputElement;
+    expect(input.hasAttribute('maxlength')).toBe(false);
+    expect(input.value).toBe(invalid);
+    expect(screen.getByRole('alert').textContent).toContain('200');
+    expect(courses).not.toHaveBeenCalled();
+    vi.useFakeTimers();
+    const advance = () => act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    fireEvent.change(input, { target: { value: query } });
+    await advance();
+    const saved = router.state.location;
+    expect(new URLSearchParams(saved.search).get('q')).toBe(query);
+    expect(new URLSearchParams(saved.search).get('sort')).toBe('name');
+    expect(courses).toHaveBeenCalledOnce();
+    expect(courses.mock.calls[0][0].q).toBe(query);
+    fireEvent.change(input, { target: { value: query + '  ' } });
+    await advance();
+    expect(router.state.location.key).toBe(saved.key);
+    fireEvent.change(input, { target: { value: invalid } });
+    await advance();
+    expect(input.value).toBe(invalid);
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(router.state.location.key).toBe(saved.key);
+    expect(courses).toHaveBeenCalledOnce();
+  } finally {
+    page.unmount(); router.dispose(); client.clear(); vi.useRealTimers();
+  }
+});
+
+it('requires a new choice for a missing course and retries a mismatched creation receipt with its original key', async () => {
+  const first = { id: crypto.randomUUID(), name: '第一门课', archived: false };
+  const other = { id: crypto.randomUUID(), name: '第二门课', archived: false };
+  const id = crypto.randomUUID();
+  const title = '𠮷'.repeat(200);
+  const writes: { key: string | null; course_id: string; title: string }[] = [];
+  const room = { id, course_id: other.id, title, deleted_at: null, capture_ended_at: null,
+    flows: { capture: 'idle', upload: 'pending', asr: 'idle', ai: 'idle', sync: 'synced' } };
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const url = new URL(input, location.href);
+    const path = url.pathname.replace('/api/web/v1', '');
+    if (path === '/auth/session') return response('0');
+    if (path === '/me') return Response.json(student);
+    if (path === '/courses') {
+      const next = url.searchParams.get('cursor') === 'more';
+      return Response.json({ items: [next ? other : first], next_cursor: next ? null : 'more' });
+    }
+    if (path === '/class-sessions' && init.method === 'POST') {
+      writes.push({ ...JSON.parse(String(init.body)), key: new Headers(init.headers).get('Idempotency-Key') });
+      return Response.json(writes.length === 1 ? { ...room, course_id: first.id } : room, { status: 201 });
+    }
+    if (path === '/class-sessions/' + id) return Response.json(room);
+    if (path === '/courses/' + other.id) return Response.json(other);
+    return Response.json(empty);
+  });
+  history.replaceState(null, '', '/classrooms?course=' + crypto.randomUUID());
+  open();
+  const course = await screen.findByRole('combobox', { name: '课程' }) as HTMLSelectElement;
+  const field = screen.getByLabelText('课堂标题') as HTMLInputElement;
+  const submit = screen.getByRole('button', { name: '创建并进入课堂' }) as HTMLButtonElement;
+  expect(course.value).toBe('');
+  expect(field.hasAttribute('maxlength')).toBe(false);
+  fireEvent.change(field, { target: { value: title } });
+  expect(submit.disabled).toBe(true);
+  fireEvent.submit(submit.form!);
+  expect(writes).toHaveLength(0);
+  fireEvent.change(course, { target: { value: other.id } });
+  fireEvent.change(field, { target: { value: title + '末' } });
+  expect(submit.disabled).toBe(true);
+  expect(screen.getByText(/课堂标题最多 200 字/)).toBeTruthy();
+  fireEvent.change(field, { target: { value: title } });
+  fireEvent.submit(submit.form!);
+  fireEvent.submit(submit.form!);
+  await screen.findByText(/课堂创建结果尚未确认/);
+  expect(location.pathname).toBe('/classrooms');
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({ course_id: other.id, title, key: expect.any(String) });
+  fireEvent.click(submit);
+  await screen.findByTestId('classroom-studio');
+  expect(location.pathname).toBe('/classrooms/' + id + '/live');
+  expect(writes).toEqual([writes[0], writes[0]]);
+});
+
+function openStudio(capture: 'idle' | 'recording' | 'paused', unavailable?: 'deleted' | 'mismatch',
+  route: 'live' | 'record' | 'review' = 'live', read?: (path: string) => Promise<Response> | undefined) {
+  const id = crypto.randomUUID(), courseId = crypto.randomUUID();
+  const paths: string[] = [];
+  const room = { id: unavailable === 'mismatch' ? crypto.randomUUID() : id, course_id: courseId, title: '合成课堂',
+    deleted_at: unavailable === 'deleted' ? at : null, capture_ended_at: null,
+    flows: { capture, upload: 'pending', asr: 'idle', ai: 'idle', sync: 'synced' } };
+  vi.stubGlobal('fetch', async (input: string) => {
+    const path = new URL(input, location.href).pathname.replace('/api/web/v1', '');
+    paths.push(path);
+    if (path === '/auth/session') return response('0');
+    if (path === '/me') return Response.json(student);
+    if (path === '/class-sessions/' + id) return Response.json(room);
+    if (path === '/courses/' + courseId) return Response.json({ id: courseId, name: '合成课程' });
+    return read?.(path) ?? Response.json(empty);
+  });
+  history.replaceState(null, '', '/classrooms/' + id + '/' + route);
+  open();
+  return { paths, id, courseId };
+}
+
+it.each(['idle', 'recording', 'paused'] as const)('loads the invited studio without fetching unused capture data (%s)', async capture => {
+  const { paths, id, courseId } = openStudio(capture);
+  const studio = within(await screen.findByTestId('classroom-studio'));
+  await studio.findByRole('button', { name: '切换课程，合成课程' });
+  expect((studio.getByRole('button', { name: '开始录音' }) as HTMLButtonElement).disabled).toBe(capture !== 'idle');
+  expect(paths).toContain('/courses/' + courseId + '/materials');
+  expect(paths).not.toContain('/class-sessions/' + id + '/slides');
+  expect(paths).not.toContain('/me/preferences');
+  expect(paths.some(path => path.includes('/transcript') || path.includes('/alpha-cloud/'))).toBe(false);
+});
+
+it('keeps the mounted studio read-only on a temporary refresh error, but drops it on denial', async () => {
+  const id = crypto.randomUUID(), course_id = crypto.randomUUID();
+  let status = 200;
+  const classSession = vi.fn(async () => {
+    if (status !== 200) throw new ApiClientError('http', status);
+    return { id, course_id, title: '回读课堂', deleted_at: null, capture_ended_at: null, flows: { capture: 'idle' } };
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const value = {
+    accountKey: 'test', online: true, classroom: createViewerClassroomShell('test'),
+    api: { classSession, course: async () => ({ id: course_id, name: '合成课程' }),
+      courses: async () => empty, classSessions: async () => empty, materials: async () => empty },
+  } as unknown as AppData;
+  const router = createMemoryRouter([{ path: '/:classId', element: createElement(ClassroomLive) }], { initialEntries: ['/' + id] });
+  const page = render(createElement(QueryClientProvider, { client }, createElement(AppDataProvider, {
+    value, children: createElement(RouterProvider, { router }),
+  })));
+  const refresh = async (code: number) => {
+    status = code;
+    await act(async () => { await client.invalidateQueries({ queryKey: ['account', 'test', 'class-session', id] }); });
+  };
+  try {
+    const original = await screen.findByTestId('classroom-studio');
+    fireEvent.click(screen.getByRole('button', { name: '专注模式' }));
+    for (const code of [429, 503]) {
+      await refresh(code);
+      const retry = await screen.findByRole('button', { name: '重新读取课堂' });
+      expect(screen.getByTestId('classroom-studio')).toBe(original);
+      expect(original.dataset.focus).toBe('true');
+      status = 200;
+      fireEvent.click(retry);
+      await waitFor(() => expect(screen.queryByText('重新读取课堂')).toBeNull());
+      expect(screen.getByTestId('classroom-studio')).toBe(original);
+    }
+    await refresh(403);
+    await screen.findByRole('link', { name: '返回课堂入口' });
+    expect(screen.queryByTestId('classroom-studio')).toBeNull();
+    expect(screen.queryByText('回读课堂')).toBeNull();
+  } finally { page.unmount(); router.dispose(); client.clear(); }
+});
+
+it('clears only the revoked classroom including pending note snapshots and empty edit markers', () => {
+  const { drafts } = createViewerClassroomShell('test');
+  drafts.set('AB', 'new-note-intent', 'sent', 'new-note');
+  drafts.set('AB', 'new-note-body', 'draft', 'new-note');
+  drafts.set('AB', 'new-note-body', '', 'new-note');
+  drafts.set('ABC', 'new-note-body', 'keep', 'new-note');
+  drafts.clearClass('ab');
+  expect(drafts.get('AB', 'new-note-intent')).toBe('');
+  expect(drafts.pendingEdits('ab')).toBe(0);
+  expect(drafts.get('ABC', 'new-note-body')).toBe('keep');
+  expect(drafts.pendingEdits()).toBe(1);
+});
+
+it.each(['deleted', 'mismatch'] as const)('keeps an unavailable classroom out of the studio (%s)', async reason => {
+  const { paths, courseId } = openStudio('idle', reason);
+  await screen.findByRole('link', { name: '返回课堂入口' });
+  expect(screen.queryByTestId('classroom-studio')).toBeNull();
+  expect(screen.queryByText('合成课堂')).toBeNull();
+  expect(paths).not.toContain('/courses/' + courseId);
+  expect(paths).not.toContain('/courses/' + courseId + '/materials');
+});
+
+it.each([
+  ['record', 'deleted'], ['record', 'mismatch'], ['review', 'deleted'], ['review', 'mismatch'],
+] as const)('does not read related content for %s when the classroom is unavailable (%s)', async (route, reason) => {
+  const { paths, id, courseId } = openStudio('idle', reason, route);
+  await screen.findByRole('link', { name: route === 'record' ? '返回课堂入口' : '返回复习' });
+  expect(screen.queryByText('合成课堂')).toBeNull();
+  expect(paths).not.toContain('/courses/' + courseId);
+  expect(paths.some(path => path.startsWith('/class-sessions/' + id + '/'))).toBe(false);
+  expect(paths).not.toContain('/questions');
+  expect(paths).not.toContain('/review-documents');
+});
+
+it('keeps the loading, empty and wrong-class states distinct on a local classroom record', async () => {
+  let finishMarks!: (value: Response) => void;
+  let finishQuestions!: (value: Response) => void;
+  const { paths } = openStudio('idle', undefined, 'record', path => {
+    if (path.endsWith('/marks')) return new Promise(resolve => { finishMarks = resolve; });
+    if (path === '/questions') return new Promise(resolve => { finishQuestions = resolve; });
+  });
+  await screen.findByText('正在读取标记…');
+  expect(screen.getByText('正在读取问题…')).toBeTruthy();
+  expect(screen.queryByText('没有标记。')).toBeNull();
+  expect(screen.queryByText('没有问题。')).toBeNull();
+  expect(screen.queryByTestId('classroom-flows')).toBeNull();
+  expect(screen.getByTestId('audio-status').textContent).toContain('本机录音');
+  await waitFor(() => expect(paths).toContain('/questions'));
+  finishMarks(Response.json({ items: [{ id: crypto.randomUUID(), class_session_id: crypto.randomUUID(), note: '别的课堂' }], next_cursor: null }));
+  finishQuestions(Response.json(empty));
+  await screen.findByText('无法核对标记所属的课堂。');
+  await screen.findByText('没有问题。');
+  expect(document.body.textContent).not.toContain('别的课堂');
+  expect(paths.some(path => path.includes('/transcript') || path.includes('/alpha-cloud/'))).toBe(false);
+});
+
+function openMaterials(scenario: 'normal' | 'other-course' | 'other-receipt' | 'conflict') {
+  const id = crypto.randomUUID();
+  const path = '/courses/' + id;
+  const reads: string[] = [];
+  const writes: { base_revision: number; glossary: { term: string; meaning: string }[] }[] = [];
+  const info = { id, name: '合成课程', language: 'zh', class_session_count: 1, icon_token: 'book', color_token: 'blue' };
+  const material = { id: crypto.randomUUID(), course_id: id, revision: 2, language: 'zh', glossary: [], syllabus: '合成大纲' };
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const url = new URL(input, location.href);
+    const route = url.pathname.replace('/api/web/v1', '');
+    if (route === '/auth/session') return response('0');
+    if (route === '/me') return Response.json(student);
+    if (route === path) return Response.json(scenario === 'other-course' ? { ...info, id: crypto.randomUUID() } : info);
+    if (route !== path + '/materials') return Response.json(empty);
+    if (init.method !== 'POST') {
+      reads.push(url.search);
+      const current = scenario === 'conflict' && writes.length ? { ...material, revision: 3, syllabus: '外部新版本' } : material;
+      return Response.json({ items: [current], next_cursor: 'earlier' });
+    }
+    const body = JSON.parse(String(init.body));
+    writes.push(body);
+    if (scenario === 'conflict' && writes.length === 1) return Response.json({ error: { code: 'REVISION_CONFLICT' } }, { status: 409 });
+    return Response.json({ ...material, id: crypto.randomUUID(), revision: body.base_revision + 1, syllabus: body.syllabus,
+      glossary: scenario === 'other-receipt' ? [] : body.glossary, language: body.language }, { status: 201 });
+  });
+  history.replaceState(null, '', path + '/materials');
+  open();
+  return { reads, writes };
+}
+
+it('does not open the material editor for a mismatched course', async () => {
+  const { reads } = openMaterials('other-course');
+  await screen.findByRole('heading', { name: '无法读取课程' });
+  expect(screen.queryByText('合成课程')).toBeNull();
+  expect(reads).toEqual([]);
+});
+
+it.each(['normal', 'other-receipt'] as const)('requests only the current material and never silently drops a definition (%s)', async scenario => {
+  const { reads, writes } = openMaterials(scenario);
+  fireEvent.click(await screen.findByRole('button', { name: '添加术语' }));
+  expect(reads).toEqual(['?limit=1']);
+  const definition = screen.getByLabelText('释义 1') as HTMLInputElement;
+  fireEvent.change(definition, { target: { value: '增加一单位产出所需的额外成本' } });
+  const save = screen.getByRole('button', { name: '保存资料' }) as HTMLButtonElement;
+  expect(save.disabled).toBe(true);
+  expect(screen.getByText(/第 1 行只有释义/)).toBeTruthy();
+  fireEvent.submit(save.form!);
+  expect(writes).toHaveLength(0);
+  fireEvent.change(screen.getByLabelText('术语 1'), { target: { value: '边际成本' } });
+  fireEvent.click(save);
+  if (scenario === 'normal') await screen.findByText('已保存到云端（版本 3）。');
+  else {
+    await screen.findByText(/服务返回了无法识别的结果/);
+    expect(screen.queryByText(/已保存到云端/)).toBeNull();
+  }
+  expect(definition.value).toBe('增加一单位产出所需的额外成本');
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({ base_revision: 2, glossary: [{ term: '边际成本', meaning: definition.value }] });
+});
+
+it('keeps the whole pasted syllabus and glossary visible and counts non-BMP characters once', async () => {
+  const { writes } = openMaterials('normal');
+  fireEvent.click(await screen.findByRole('button', { name: '添加术语' }));
+  const syllabus = screen.getByLabelText('课程大纲') as HTMLTextAreaElement;
+  const term = screen.getByLabelText('术语 1') as HTMLInputElement;
+  const meaning = screen.getByLabelText('释义 1') as HTMLInputElement;
+  const save = screen.getByRole('button', { name: '保存资料' }) as HTMLButtonElement;
+  const text = '𠮷'.repeat(120_000);
+  const name = '𠮷'.repeat(160);
+  const definition = '📚'.repeat(1000);
+  for (const [field, value, message] of [
+    [syllabus, text, /大纲最多 12 万字/],
+    [term, name, /第 1 行术语最多 160 字/],
+    [meaning, definition, /第 1 行释义最多 1000 字/],
+  ] as const) {
+    expect(field.hasAttribute('maxlength')).toBe(false);
+    fireEvent.change(field, { target: { value: value + '末' } });
+    expect(field.value).toBe(value + '末');
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(save.disabled).toBe(true);
+    fireEvent.submit(save.form!);
+    expect(writes).toHaveLength(0);
+    fireEvent.change(field, { target: { value } });
+    expect(save.disabled).toBe(false);
+  }
+  fireEvent.change(meaning, { target: { value: '坏\ud800' } });
+  expect(screen.getByText(/第 1 行含无效字符/)).toBeTruthy();
+  expect(save.disabled).toBe(true);
+  fireEvent.change(meaning, { target: { value: definition } });
+  fireEvent.click(save);
+  await screen.findByText('已保存到云端（版本 3）。');
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({ syllabus: text, glossary: [{ term: name, meaning: definition }] });
+});
+
+it('uses the new material revision only when overwrite was explicitly selected', async () => {
+  const { writes } = openMaterials('conflict');
+  const field = await screen.findByLabelText('课程大纲') as HTMLTextAreaElement;
+  fireEvent.change(field, { target: { value: '我新写的大纲' } });
+  fireEvent.click(screen.getByRole('button', { name: '保存资料' }));
+  await screen.findByText('外部新版本');
+  expect(field.value).toBe('我新写的大纲');
+  fireEvent.submit(field.form!);
+  expect(writes).toHaveLength(1);
+  fireEvent.click(screen.getByRole('button', { name: '以我的输入覆盖最新版本' }));
+  await screen.findByText('已保存到云端（版本 4）。');
+  expect(writes.map(write => write.base_revision)).toEqual([2, 3]);
+  expect(field.value).toBe('我新写的大纲');
+});
+
+it.each(['users', 'invites', 'usage', 'runtime', 'api'])('keeps the account check on direct navigation to the %s admin screen', async section => {
+  const paths: string[] = [];
+  vi.stubGlobal('fetch', async (input: string) => {
+    const path = new URL(input, location.href).pathname.replace('/api/web/v1', '');
+    paths.push(path);
+    if (path === '/auth/session') return response('0');
+    return Response.json(path === '/me' ? student : empty);
+  });
+  history.replaceState(null, '', '/admin/' + section);
+  open();
+  await screen.findByTestId('admin-denied');
+  expect(paths).toContain('/me');
+  expect(paths.some(path => path.startsWith('/admin/') || path.startsWith('/alpha-cloud/'))).toBe(false);
 });
 
 it('limits invited account actions to eligible students and leaves admin quotas readable only', async () => {

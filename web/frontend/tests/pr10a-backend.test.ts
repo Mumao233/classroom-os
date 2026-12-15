@@ -343,9 +343,11 @@ describe('PR-10a review round 2 regressions', () => {
     const request = (scope: string) => ({ kind: 'ai_question', question: '为什么？', scope, seen_sources: [], include_images: false, accept_partial_scope: false });
     const recent = call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, request('recent30')).body as S['GenerationPlan'];
     const segments = backend.classroomStore('A').segments;
+    const end = recent.source_snapshot?.end_ms;
+    if (end == null) throw new Error('A recent-30s snapshot must have an end time');
     for (const ref of recent.source_snapshot!.source_refs) {
       const segment = segments.find(item => item.id === ref.id)!;
-      expect(segment.start_ms!).toBeGreaterThanOrEqual(recent.source_snapshot!.end_ms - 30_000);
+      expect(segment.start_ms!).toBeGreaterThanOrEqual(end - 30_000);
     }
     const marked = call('A', 'POST', `/class-sessions/${ENDED}/generation-plans`, request('marked')).body as S['GenerationPlan'];
     expect(marked.source_snapshot!.source_refs.map(ref => ref.id)).toEqual(['73000000-0000-4000-8000-000000000003']);

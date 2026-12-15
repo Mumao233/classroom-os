@@ -12,7 +12,7 @@ import httpx
 from websockets.asyncio.client import connect
 
 from .alpha_endpoint import DEFAULT_URLS, valid_url
-from .alpha_provider import (MAX_REQUEST, MAX_RESPONSE, TIMEOUT, check_result, check_text, decode,
+from .alpha_provider import (MAX_FINAL_CHARS, MAX_REQUEST, MAX_RESPONSE, TIMEOUT, check_result, check_text, decode,
                              encode, exchange, require, validate)
 
 
@@ -129,6 +129,7 @@ class Stream:
         self.ws = self.reader = self.writer = None
         self.closed = self.finishing = False
         self.finals = []
+        self.final_chars = 0
         self.partial = ''
         self.last_id = self.final_id = self.size = 0
         self.usage = None
@@ -155,6 +156,7 @@ class Stream:
         self.timer.cancel()
         self.key = self.partial = ''
         self.finals.clear()
+        self.final_chars = 0
         for task in (self.reader, self.writer):
             if task and task != asyncio.current_task() and not task.done():
                 task.cancel()
@@ -204,8 +206,9 @@ class Stream:
             self.final_id = number
             self.partial = ''
             if text.strip():
-                require(len(self.finals) < 128 and sum(map(len, self.finals)) + len(text) <= 16_384)
+                require(len(self.finals) < 128 and self.final_chars + len(text) <= MAX_FINAL_CHARS)
                 self.finals.append(text)
+                self.final_chars += len(text)
         else:
             self.partial = text
 
@@ -224,8 +227,11 @@ class Stream:
             self.abort()
 
     def delta(self):
-        result = dict(partial=self.partial, finals=self.finals)
+        # A task may end without a final for its last preview. Never export that
+        # preview as part of the terminal receipt.
+        result = dict(partial='' if self.finishing else self.partial, finals=self.finals)
         self.finals = []
+        self.final_chars = 0
         return result
 
     async def push(self, pcm):

@@ -122,11 +122,14 @@ function Content(host: WorkspaceHost) {
     : captureInput ? createLiveClassroom({ deviceId: session.device_id, identity: client,
     api: () => apiRef.current, transport, openSource: captureInput.open, readClass, notice: captureInput.notice,
     recording: OFFLINE_ENABLED ? recording.authorize : undefined }) : createViewerClassroomShell(session.device_id));
-  useEffect(() => () => classroom.close(), [classroom]);
+  useEffect(() => () => { classroom.drafts.clear(); classroom.close(); }, [classroom]);
   useSyncExternalStore(classroom.subscribe, classroom.version, classroom.version);
   const [revocation] = useState(() => createRevocationLedger({ client: queryClient, accountKey, api, hooks: {
     boundClassId: () => classroom.capture.bound()?.classId ?? null,
-    onClassRevoked: classId => classroom.revoke(classId),
+    onClassRevoked: classId => {
+      classroom.drafts.clearClass(classId);
+      classroom.revoke(classId);
+    },
     // The class may have been deleted, but that is not confirmed: end the capture the normal way.
     onCaptureSuspended: classId => {
       const bound = classroom.capture.bound();
@@ -292,7 +295,13 @@ function Content(host: WorkspaceHost) {
     </SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} localDraftRecovery={localDraftRecovery} />
   </>;
   return <AppDataProvider value={appData}>
-    {ALPHA_BETA ? <LocalRecordingHost room={classroom} client={client} session={session} locked={security === null}>{application}</LocalRecordingHost> : application}
+    {ALPHA_BETA ? <LocalRecordingHost room={classroom} client={client} session={session} locked={security === null}
+      sessionEvents={{
+        verify: () => { if (live.current) hostRef.current.onVerify(); },
+        ended: () => { if (live.current) hostRef.current.onSessionEnded(); },
+      }}>
+      {application}
+    </LocalRecordingHost> : application}
   </AppDataProvider>;
 }
 

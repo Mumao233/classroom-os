@@ -1,10 +1,11 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { Notes, Transcript } from './StudioReading';
 import { StudioChat, type Turn } from './StudioChat';
-import { attach, emptyQuote, groupCaptions, type Passage } from './studio-segments';
+import { attach, emptyQuote, type Passage } from './studio-segments';
 import s from './Studio.module.css';
 import { cloudError, type AlphaCloudClient, type CloudModel } from '../api/alpha-cloud';
+import { downloadBlob } from '../app/download';
 import { Button, Dialog, StatusBadge } from '../ui';
 import type { Recorder } from './local-recording';
 import styles from './LocalRecordingPanel.module.css';
@@ -15,18 +16,14 @@ const labels = { connecting: '正在连接', streaming: '正在转写', finishin
 const disclosure = '服务商可能保存输入并收取费用。请勿发送敏感信息。';
 const noLines: string[] = [];
 const noTimes: number[] = [];
+const noGroups: Passage[] = [];
 const panels = { transcript: '原文', notes: '意群笔记', chat: '问答' } as const;
 type Panel = keyof typeof panels;
 const visible = () => document.visibilityState === 'visible';
 
 function download(lines: string[], partial: string) {
   const contents = lines.concat(partial ? ['（暂定）' + partial] : []).join('\n');
-  const url = URL.createObjectURL(new Blob([contents], { type: 'text/plain;charset=utf-8' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = '课堂字幕.txt';
-  try { link.click(); }
-  finally { setTimeout(() => URL.revokeObjectURL(url), 30_000); }
+  return downloadBlob(new Blob([contents], { type: 'text/plain;charset=utf-8' }), '课堂字幕.txt', 30_000);
 }
 
 /** No network work on mount, while editing, or when a caption is selected. */
@@ -41,6 +38,13 @@ export function AlphaCloudPanel(props: Props) {
     if (wasHere.current && !here) reset(value => value + 1);
     wasHere.current = here;
   }, [here]);
+  useLayoutEffect(() => {
+    // Questions can exist without any recording. Clear this visit's chat and
+    // consent state before the browser stores the page in its history cache.
+    const leave = () => flushSync(() => reset(value => value + 1));
+    window.addEventListener('pagehide', leave);
+    return () => window.removeEventListener('pagehide', leave);
+  }, []);
   return <Workspace {...props} key={props.classId + '/' + epoch} view={view}/>;
 }
 
@@ -53,8 +57,9 @@ function Workspace({ api, recorder, classId, title, disabled, controlsTarget, vi
   const partial = here ? view.partial : '';
   const [panel, setPanel] = useState<Panel>('transcript');
   const [selected, setSelected] = useState<Passage | null>(null);
-  const groups = useMemo(() => groupCaptions(lines, times), [lines, times]);
-  const current = selected ? groups.find(g => g.first <= selected.first && selected.first <= g.last) : groups.at(-1);
+  const groups = here ? view.captionGroups : noGroups;
+  const current = useMemo(() => selected
+    ? groups.find(g => g.first <= selected.first && selected.first <= g.last) : groups.at(-1), [groups, selected]);
   const show = useCallback((range: Passage) => { setSelected({ ...range }); setPanel('transcript'); }, []);
   const [question, setQuestion] = useState('');
   const [quote, setQuote] = useState(emptyQuote);
@@ -66,6 +71,7 @@ function Workspace({ api, recorder, classId, title, disabled, controlsTarget, vi
   const [busy, setBusy] = useState<'ai' | 'asr' | 'asking' | null>(null);
   const [problem, setProblem] = useState<{ mode: 'ai' | 'asr'; text: string } | null>(null);
   const active = useRef<AbortController | null>(null);
+  const release = useRef<(() => void) | null>(null);
   const canStart = (view.phase === 'idle' || (here && view.phase === 'paused')) && cloud !== 'finishing';
   const pause = () => {
     const request = active.current;
@@ -77,24 +83,24 @@ function Workspace({ api, recorder, classId, title, disabled, controlsTarget, vi
   };
   useLayoutEffect(() => {
     const interrupt = () => {
-      if (active.current) setProblem({ mode: busy === 'asr' ? 'asr' : 'ai', text: '请求已中断，已发送的内容无法撤回。不会自动重试。' });
+      if (active.current) setProblem({ mode: busy === 'asr' ? 'asr' : 'ai',
+        text: busy === 'asking' ? '提问已中断，已发送的内容无法撤回。不会自动重试。' : '核对已中断，没有发送声音或提问。' });
       pause();
     };
     const hide = () => { if (!visible()) interrupt(); };
     if (disabled) interrupt();
     document.addEventListener('visibilitychange', hide);
     window.addEventListener('offline', interrupt);
-    window.addEventListener('pagehide', interrupt);
     return () => {
       document.removeEventListener('visibilitychange', hide);
       window.removeEventListener('offline', interrupt);
-      window.removeEventListener('pagehide', interrupt);
     };
   }, [disabled, busy]);
   useLayoutEffect(() => () => {
     const request = active.current;
     active.current = null;
     request?.abort();
+    release.current?.();
   }, []);
 
   const run = async (kind: 'ai' | 'asr' | 'asking', work: (signal: AbortSignal) => Promise<void>) => {
@@ -131,7 +137,7 @@ function Workspace({ api, recorder, classId, title, disabled, controlsTarget, vi
     setExpanded(false);
     setQuestion('');
   });
-  const add = (range: Passage) => {
+  const add = useCallback((range: Passage) => {
     if (busy || disabled) return;
     const next = attach(quote, lines, range);
     setPanel('chat');
@@ -142,7 +148,7 @@ function Workspace({ api, recorder, classId, title, disabled, controlsTarget, vi
     }
     setQuote(next);
     setProblem(null);
-  };
+  }, [busy, disabled, quote, lines]);
   const activeCloud = cloud === 'connecting' || cloud === 'streaming' || cloud === 'finishing';
   const controls = <>
     {canStart && <Button data-cloud-action="start" variant="secondary" disabled={disabled || !!busy}
@@ -176,7 +182,7 @@ function Workspace({ api, recorder, classId, title, disabled, controlsTarget, vi
         <Transcript {...shared} visible={panel === 'transcript'} partial={partial} message={message}
           controls={controlsTarget ? null : <div className={s.controls}>{controls}</div>}
           returnLive={() => setSelected(null)} download={() => {
-            try { download(lines, partial); }
+            try { release.current?.(); release.current = download(lines, partial); }
             catch { setProblem({ mode: 'asr', text: '无法下载，请选中需要的字幕并复制。' }); }
           }}/>
         <Notes {...shared} groups={groups} visible={panel === 'notes'}/>

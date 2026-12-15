@@ -11,6 +11,7 @@ import type { components } from '../generated/openapi';
 import { listRecoverableKeys } from '../sync/historical-recovery';
 import { Button, Input, Panel } from '../ui';
 import { readExitPage } from './exit-page';
+import { downloadBlob } from './download';
 import { recordingOptions } from './RecordingAuthorization';
 import styles from './AuthWorkbench.module.css';
 
@@ -18,16 +19,6 @@ type Session = components['schemas']['SessionContext'];
 type Props = { session: Session; client: AuthClient; transport: typeof fetch; onChange: () => void };
 type Action = 'export' | 'upload' | 'discard';
 const date = (instant: string | number) => new Date(instant).toLocaleString('zh-CN');
-
-function downloadWav(blob: Blob) {
-  const url = URL.createObjectURL(blob);
-  try {
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `待传片段-${new Date().toISOString().slice(0, 10)}.wav`;
-    link.click();
-  } finally { setTimeout(() => URL.revokeObjectURL(url), 60_000); }
-}
 
 /** Open a separate read window per action. A later sign-in must recover precisely this older key. */
 async function openReader({ client, session }: Props, row: LocalRecording, password: string, mfa: string,
@@ -126,7 +117,7 @@ export function RecordingPanel(props: Props) {
         if (verified.class_session_id !== classSessionId || verified.capture_epoch_id !== epochId
           || Date.parse(verified.recording_destroy_at) !== Date.parse(deadline)) throw new CaptureError('LOCKED');
         authorized(reader);
-        downloadWav(blob);
+        downloadBlob(blob, `待传片段-${new Date().toISOString().slice(0, 10)}.wav`);
         return `已生成 WAV，仅包含尚未确认上传的片段。请核对下载文件。原片段仍保留，最晚于 ${date(deadline)} 失去解密能力。`;
       }
       const uploader = new CaptureClient(client, (input, init) => {

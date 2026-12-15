@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'react-router';
 import { IconLayoutGrid, IconList, IconPlus } from '@tabler/icons-react';
-import { defaultSemester, languageLabels, readCourseListParams, writeCourseListParams, type CourseListParams } from '../../domain/courses';
+import { courseSearchProblem, defaultSemester, languageLabels, readCourseListParams, writeCourseListParams, type CourseListParams } from '../../domain/courses';
 import { formatDate } from '../../domain/dashboard';
 import { useAppData, useCourses, useSemesters } from '../../features/data';
 import { Badge, CourseGlyph, coverClass, DataSourceNote, Empty, Loading, OfflineBanner, PageHeading, QueryError } from '../common';
@@ -15,37 +15,47 @@ export function CourseList() {
   const [searchParams, setSearchParams] = useSearchParams();
   const params = readCourseListParams(searchParams);
   const semesters = useSemesters();
-  const fallback = semesters.data ? defaultSemester(semesters.data.items) : null;
-  const semesterId = params.semester === 'all' ? undefined : params.semester ?? fallback?.id;
-  const courses = useCourses({ semester_id: semesterId, archived: params.archived, q: params.q || undefined, sort: params.sort }, semesters.isSuccess);
+  const catalog = semesters.data;
+  const fallbackId = useMemo(() => catalog ? defaultSemester(catalog.items)?.id : undefined, [catalog]);
+  const semesterId = params.semester === 'all' ? undefined : params.semester ?? fallbackId;
+  const invalidUrlQuery = !!courseSearchProblem(params.q);
+  const courses = useCourses({ semester_id: semesterId, archived: params.archived, q: invalidUrlQuery ? undefined : params.q || undefined, sort: params.sort },
+    semesters.isSuccess && !invalidUrlQuery);
   const [query, setQuery] = useState(params.q);
+  const search = query.trim();
+  const problem = courseSearchProblem(search);
   useEffect(() => { setQuery(params.q); }, [params.q]);
   // The URL update runs in a router transition; mirror the checkbox locally so it never
   // shows its old state between the click and the committed navigation.
   const [archivedOnly, setArchivedOnly] = useState(params.archived);
   useEffect(() => { setArchivedOnly(params.archived); }, [params.archived]);
-  // Search is debounced into the URL so back/forward and reloads keep the same context.
-  useEffect(() => {
-    if (query === params.q) return;
-    const handle = setTimeout(() => update({ q: query.trim() }), 300);
-    return () => clearTimeout(handle);
-  });
   // Successive changes build on the latest written URL, not on the params of the last render:
   // the router commits each URL change in a transition, so a quick second change (view, then
   // sort) would otherwise overwrite the first.
   const written = useRef(searchParams);
   useEffect(() => { written.current = searchParams; }, [searchParams]);
-  const update = (change: Partial<CourseListParams>) => {
+  const update = useCallback((change: Partial<CourseListParams>) => {
     const current = readCourseListParams(written.current);
-    const next = writeCourseListParams({ ...current, semester: current.semester ?? fallback?.id ?? null }, change);
+    const next = writeCourseListParams({ ...current, semester: current.semester ?? fallbackId ?? null }, change);
     written.current = next;
     setSearchParams(next, { replace: true });
-  };
-  const semesterName = new Map((semesters.data?.items ?? []).map(item => [item.id, item.name]));
-  const currentSemester = semesters.data?.items.find(item => item.id === semesterId);
-  const items = courses.data?.items ?? [];
-  const nameCounts = new Map<string, number>();
-  for (const course of items) nameCounts.set(course.name, (nameCounts.get(course.name) ?? 0) + 1);
+  }, [fallbackId, setSearchParams]);
+  // Compare the same trimmed value we write. Trailing spaces must not cause
+  // a new navigation every time the router commits the unchanged URL.
+  useEffect(() => {
+    if (problem || search === params.q) return;
+    const handle = setTimeout(() => update({ q: search }), 300);
+    return () => clearTimeout(handle);
+  }, [search, params.q, problem, update]);
+  const bySemester = useMemo(() => new Map(catalog?.items.map(item => [item.id, item])), [catalog]);
+  const currentSemester = semesterId ? bySemester.get(semesterId) : undefined;
+  const listing = courses.data;
+  const items = listing?.items ?? [];
+  const nameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const course of listing?.items ?? []) counts.set(course.name, (counts.get(course.name) ?? 0) + 1);
+    return counts;
+  }, [listing]);
 
   return <main id="main-content" className={shell.page} tabIndex={-1} data-testid="course-list">
     <PageHeading title="课程" detail="按学期整理课程，课堂记录归属于具体课程。" actions={online && semesters.data && semesters.data.items.length > 0 ? <>
@@ -63,7 +73,11 @@ export function CourseList() {
                 {semesters.data.items.map(item => <option key={item.id} value={item.id}>{item.name}{item.archived ? '（已归档）' : ''}</option>)}
                 <option value="all">全部学期</option>
               </select></div>
-            <div className={styles.field}><label htmlFor="course-search">搜索课程</label><input id="course-search" type="search" value={query} maxLength={200} placeholder="课程名或英文名" onChange={event => setQuery(event.target.value)} /></div>
+            <div className={styles.field}><label htmlFor="course-search">搜索课程</label>
+              <input id="course-search" type="search" value={query} aria-invalid={!!problem} aria-describedby={problem ? 'course-search-error' : undefined}
+                placeholder="课程名或英文名" onChange={event => setQuery(event.target.value)} />
+              {problem && <span id="course-search-error" className={styles.error} role="alert">{problem}</span>}
+            </div>
             <div className={styles.field}><label htmlFor="course-sort">排序</label>
               <select id="course-sort" value={params.sort} onChange={event => update({ sort: event.target.value === 'name' ? 'name' : 'recent' })}><option value="recent">最近上课</option><option value="name">名称</option></select></div>
             <label className={styles.choice}><input type="checkbox" checked={archivedOnly} onChange={event => { setArchivedOnly(event.target.checked); update({ archived: event.target.checked }); }} /> 只看已归档</label>
@@ -76,7 +90,7 @@ export function CourseList() {
             {online && <Link className={styles.buttonGhost} to={`/semesters/${currentSemester.id}/edit`}>编辑学期</Link>}</div>}
         </section>
         <section aria-live="polite" aria-busy={courses.isFetching}>
-          {courses.isError && !courses.data ? <QueryError error={courses.error} retry={() => void courses.refetch()} /> : courses.isPending ? <Loading label="正在读取课程…" /> :
+          {problem || invalidUrlQuery ? null : courses.isError && !listing ? <QueryError error={courses.error} retry={() => void courses.refetch()} /> : courses.isPending ? <Loading label="正在读取课程…" /> :
             items.length === 0 ? <section className={styles.panel}><Empty title={params.q ? '没有匹配的课程' : params.archived ? '没有已归档课程' : '这个学期还没有课程'} description={params.q ? '换个关键词，或切换学期后再试。' : '课程名称和学期是必填项，教师、教室、大纲和词表可以之后再补。'}>
               {online && !params.q && !params.archived && <Link className={styles.button} to={`/courses/new${semesterId ? `?semester=${semesterId}` : ''}`}>新建课程</Link>}</Empty></section> :
             params.view === 'card'
@@ -85,7 +99,7 @@ export function CourseList() {
                   <div className={styles.cardBody}><CourseGlyph course={course} />
                     <h2 className={styles.cardTitle}>{course.name}</h2>
                     {course.english_name && <p className={styles.cardMeta} lang="en">{course.english_name}</p>}
-                    <p className={styles.cardMeta}>{languageLabels[course.language]} · {course.class_session_count} 节课堂{params.semester === 'all' ? ` · ${semesterName.get(course.semester_id) ?? ''}` : ''}</p>
+                    <p className={styles.cardMeta}>{languageLabels[course.language]} · {course.class_session_count} 节课堂{params.semester === 'all' ? ` · ${bySemester.get(course.semester_id)?.name ?? ''}` : ''}</p>
                     <p className={styles.cardMeta}>{course.last_class_session_at ? `最近课堂 ${formatDate(course.last_class_session_at)}` : '还没有课堂记录'}</p>
                     <div className={styles.row}>{course.archived && <Badge>已归档</Badge>}{(nameCounts.get(course.name) ?? 0) > 1 && <Badge tone="info">同名课程 · 各自独立</Badge>}</div>
                   </div></Link>)}</div>

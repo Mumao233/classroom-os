@@ -43,7 +43,7 @@ type Fake={calls:unknown[][];closed:boolean;lockNow():void};
 const opened=()=>port.opened.at(-1) as unknown as Fake;
 async function panel(offline=new Offline(),online=true) {
   const {RecoveryPanel}=await import('../src/app/RecoveryPanel');
-  render(createElement(MemoryRouter,null,createElement(RecoveryPanel,{client:{} as never,session,offline:offline as never,online})));
+  render(createElement(MemoryRouter,null,createElement(RecoveryPanel,{client:{} as never,session,offline:offline as never,online,recordingRevision:0})));
   return offline;
 }
 const button=(name:string)=>screen.getByRole('button',{name}) as HTMLButtonElement;
@@ -178,7 +178,7 @@ describe('INT-7b recovery of earlier sign-ins',()=>{
     const {RecoveryPanel}=await import('../src/app/RecoveryPanel');
     const source=key();port.keys=[source];port.local=[leftover(source)];
     const offline=new Offline();
-    const view=(online:boolean)=>createElement(MemoryRouter,null,createElement(RecoveryPanel,{client:{} as never,session,offline:offline as never,online}));
+    const view=(online:boolean)=>createElement(MemoryRouter,null,createElement(RecoveryPanel,{client:{} as never,session,offline:offline as never,online,recordingRevision:0}));
     const {rerender}=render(view(true));await screen.findByText(/本浏览器 2 条/);identify();fireEvent.click(button('打开'));
     await screen.findByText('已打开，最多可查看 30 分钟。');
     rerender(view(false));
@@ -222,7 +222,7 @@ describe('INT-7b recovery of earlier sign-ins',()=>{
     const source=key();port.keys=[source];port.local=[leftover(source)];
     port.next={unlock:()=>new Promise<void>(()=>undefined)};
     const offline=new Offline();
-    const view=(online:boolean)=>createElement(MemoryRouter,null,createElement(RecoveryPanel,{client:{} as never,session,offline:offline as never,online}));
+    const view=(online:boolean)=>createElement(MemoryRouter,null,createElement(RecoveryPanel,{client:{} as never,session,offline:offline as never,online,recordingRevision:0}));
     const {rerender}=render(view(true));await screen.findByText(/本浏览器 2 条/);identify();fireEvent.click(button('打开'));
     const locked=vi.fn();(opened() as unknown as EventTarget).addEventListener('locked',locked);
     rerender(view(false));expect(locked).not.toHaveBeenCalled();

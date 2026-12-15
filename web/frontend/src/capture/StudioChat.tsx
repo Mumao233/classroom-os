@@ -1,6 +1,7 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import { IconArrowUp, IconBook2, IconClock, IconMessage2, IconPaperclip, IconX } from '@tabler/icons-react';
 import type { CloudAnswer } from '../api/alpha-cloud';
+import { cloudTextLength, contextLimit, questionLimit } from '../domain/cloud-text';
 import { passageTime, recentRange, type Passage, type Quote } from './studio-segments';
 import s from './Studio.module.css';
 
@@ -18,6 +19,13 @@ export function StudioChat({
 }: Props) {
   const body = useRef<HTMLDivElement>(null);
   const last = useRef<HTMLElement>(null);
+  const questionSize = useMemo(() => cloudTextLength(question), [question]);
+  const contextSize = useMemo(() => cloudTextLength(quote.text), [quote.text]);
+  const invalidQuestion = questionSize === null || questionSize > questionLimit;
+  const invalidContext = contextSize === null || contextSize > contextLimit;
+  const issue = questionSize === null || contextSize === null ? '请移除问题或补充材料中的无效字符。'
+    : invalidQuestion ? '问题最多 ' + questionLimit + ' 字，请缩短后再核对。'
+    : invalidContext ? '补充材料最多 ' + contextLimit + ' 字，请缩短后再核对。' : '';
   useLayoutEffect(() => {
     const container = body.current;
     if (!container) return;
@@ -62,26 +70,26 @@ export function StudioChat({
       </article>)}
       {!!target && <p className={s.hint} role="status">本次提问由 {target} 处理。正在回答…</p>}
     </div>
-    {problem && <p role="alert" className={s.error}>{problem}</p>}
+    {(issue || problem) && <p role="alert" className={s.error}>{issue || problem}</p>}
     <div className={s.composer}>
       <div hidden={!expanded} className={s.material}>
         <div>
-          <span>补充材料 {quote.text.length}/4000</span>
+          <span>补充材料 {contextSize ?? '—'}/{contextLimit}</span>
           <button type="button" title="移除补充材料" aria-label="移除补充材料" disabled={busy}
             onClick={() => { change(''); expand(false); }}><IconX aria-hidden/></button>
         </div>
-        <textarea rows={3} maxLength={4000} aria-label="补充材料（可选）" value={quote.text} disabled={busy}
+        <textarea rows={3} autoComplete="off" aria-invalid={invalidContext} aria-label="补充材料（可选）" value={quote.text} disabled={busy}
           placeholder="从字幕中选择，或粘贴要解释的文字" onChange={event => change(event.target.value)}/>
       </div>
-      <textarea rows={2} aria-label="提问内容" maxLength={512} placeholder="问问刚才的内容…"
+      <textarea rows={2} autoComplete="off" aria-label="提问内容" aria-invalid={invalidQuestion} placeholder="问问刚才的内容…"
         value={question} disabled={busy} onChange={event => edit(event.target.value)}/>
       <div className={s.sendRow}>
         <button type="button" onClick={() => expand(!expanded)} aria-expanded={expanded} disabled={busy}>
-          <IconPaperclip aria-hidden/>{quote.text ? '已附 ' + quote.text.length + ' 字' : '补充材料'}
+          <IconPaperclip aria-hidden/>{quote.text ? '已附 ' + (contextSize ?? '—') + ' 字' : '补充材料'}
         </button>
-        {!!question && <span>{question.length}/512</span>}
+        {!!question && <span>{questionSize ?? '—'}/{questionLimit}</span>}
         <button type="button" aria-label="核对发送内容" title="核对发送内容" className={s.send}
-          disabled={busy || !question.trim()} onClick={review}><IconArrowUp aria-hidden/></button>
+          disabled={busy || !!issue || !question.trim()} onClick={review}><IconArrowUp aria-hidden/></button>
       </div>
     </div>
   </section>;

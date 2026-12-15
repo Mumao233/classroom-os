@@ -18,7 +18,10 @@ export async function attachPcmWorklet(context: AudioContext, source: AudioNode,
   if (!Number.isSafeInteger(maxBufferedBytes) || maxBufferedBytes < 32000) throw new CaptureError('INVALID_CAPACITY');
   await context.audioWorklet.addModule(workletUrl);
   const node = new AudioWorkletNode(context, 'classroom-pcm');
-  const pending: number[] = [];
+  // The processor sends small Float32 blocks. Keep one second of samples
+  // in a fixed buffer instead of spreading every block into a JS array.
+  const pending = new Float32Array(16_000);
+  let used = 0;
   let writes = Promise.resolve();
   let failure: unknown;
   let closed = false;
@@ -27,10 +30,11 @@ export async function attachPcmWorklet(context: AudioContext, source: AudioNode,
   const disconnect = () => { if (!disconnected) { source.disconnect(node); disconnected = true; } };
   const flushes = new Map<string, () => void>();
   const submit = (samples: Float32Array) => {
-    const bytes = pcm16(samples);
-    if (failure || bufferedBytes + bytes.length > maxBufferedBytes) {
+    if (failure || bufferedBytes + samples.length * 2 > maxBufferedBytes) {
       failure ??= new CaptureError('CAPACITY_EXCEEDED'); disconnect(); return;
     }
+    // Conversion copies synchronously, so the next message can reuse pending.
+    const bytes = pcm16(samples);
     bufferedBytes += bytes.length;
     writes = writes.then(async () => {
       if (failure) return;
@@ -39,8 +43,17 @@ export async function attachPcmWorklet(context: AudioContext, source: AudioNode,
   };
   node.port.onmessage = ({ data }: MessageEvent<{ type: string; samples?: Float32Array; token?: string }>) => {
     if (data.type === 'pcm' && data.samples && !failure) {
-      pending.push(...data.samples);
-      while (pending.length >= 16000) submit(new Float32Array(pending.splice(0, 16000)));
+      const samples = data.samples;
+      for (let offset = 0; offset < samples.length && !failure;) {
+        const count = Math.min(pending.length - used, samples.length - offset);
+        pending.set(count === samples.length ? samples : samples.subarray(offset, offset + count), used);
+        offset += count;
+        used += count;
+        if (used === pending.length) {
+          submit(pending);
+          used = 0;
+        }
+      }
     }
     if (data.type === 'flushed' && data.token) { flushes.get(data.token)?.(); flushes.delete(data.token); }
   };
@@ -60,10 +73,17 @@ export async function attachPcmWorklet(context: AudioContext, source: AudioNode,
           flushes.set(token, resolve);
           node.port.postMessage({ type: 'flush', token });
         });
-        if (pending.length) submit(new Float32Array(pending.splice(0)));
+        if (used) submit(pending.subarray(0, used));
         await writes;
         if (failure) throw failure;
-      } finally { clearTimeout(timer!); node.disconnect(); node.port.close(); }
+      } finally {
+        clearTimeout(timer!);
+        flushes.delete(token);
+        pending.fill(0);
+        node.port.onmessage = null;
+        node.disconnect();
+        node.port.close();
+      }
     },
   };
 }

@@ -390,6 +390,16 @@ export function createDraftStore() {
       const prefix = classroomId.toLowerCase() + '\u0000';
       return new Set([...edits.values()].filter(value => value.toLowerCase().startsWith(prefix))).size;
     },
+    clearClass: (classroomId: string) => {
+      const prefix = classroomId.toLowerCase() + '\u0000';
+      let changed = false;
+      for (const fields of [values, edits]) {
+        for (const key of fields.keys()) {
+          if (key.toLowerCase().startsWith(prefix)) { fields.delete(key); changed = true; }
+        }
+      }
+      if (changed) notify();
+    },
     clear: () => { values.clear(); edits.clear(); notify(); },
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     version: () => version,
