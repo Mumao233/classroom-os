@@ -245,6 +245,10 @@ export function createLocalRecorder() {
   };
   return {
     start, finish, clear, preview, hidden, setBackgroundAllowed,
+    lessonAudio(classId: string) {
+      if (!mayUse() || view.classId !== classId || view.phase !== 'stopped' || !view.bytes || input || stream) return;
+      return new File([wavHeader(view.bytes), ...parts], '本节录音.wav', { type: 'audio/wav' });
+    },
     readLevel() {
       if (view.phase !== 'recording' || !input || input.controller.signal.aborted || !owns()) return 0;
       return input.handle?.readLevel?.() ?? 0;

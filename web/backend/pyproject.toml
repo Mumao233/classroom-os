@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "classroom-os-web-backend"
-version = "0.1.0a1"
-description = "Independent Classroom OS Web data foundation"
+version = "0.1.0"
+description = "Classroom OS Web backend"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "boto3==1.44.3",
@@ -36,7 +36,7 @@ classroom-recovery = "classroom_web.entrypoints.recovery_cli:main"
 include = ["classroom_web*"]
 
 [tool.setuptools.package-data]
-"classroom_web.entrypoints" = ["alpha_registration.sql"]
+"classroom_web.entrypoints" = ["alpha_registration.sql", "alpha_site.sql"]
 "classroom_web.pr06a_real_poc" = ["samples.json", "install.sql", "authorization_batches.sql", "authorization_batch_three.sql", "authorization_batch_four.sql"]
 
 [tool.pytest.ini_options]

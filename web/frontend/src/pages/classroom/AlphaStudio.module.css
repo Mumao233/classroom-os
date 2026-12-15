@@ -51,7 +51,7 @@
 }
 .crumbs button:first-child, .resources .tag { min-width: 0; }
 .topic h1, .crumbs span, .tag span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-.resources { gap: 4px; }
+.resources { gap: 4px; flex-wrap: wrap; }
 .resources button, .resources a { padding: 5px 7px; font-size: var(--detail-size); }
 .resources button:first-child { margin-left: -8px; margin-right: 10px; }
 .resources button:first-child::after { content: ""; position: absolute; right: -8px; height: 1rem; width: 1px; background: var(--color-control-border); }
@@ -106,6 +106,10 @@
 }
 @media (max-width: 455px) {
   .resources .tag { display: none; }
+  .resources button { gap: 3px; padding-inline: 4px; }
+  .resources button:first-child { margin-left: -4px; margin-right: 4px; }
+  .resources button:first-child::after { right: -4px; }
+  .resources button[popovertarget] svg:last-child { display: none; }
   .tools .end { gap: 4px; padding-inline: 7px; }
 }
 @media (prefers-reduced-motion: reduce) {

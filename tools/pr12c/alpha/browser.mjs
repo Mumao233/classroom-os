@@ -932,6 +932,131 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
     check(cloudCalls().length === readsBeforeDenial);
     check(!report.calls.some(([, path]) => path.startsWith('/admin/')));
     done();
+    step('lesson-audio-upload');
+    const lessonDocs = [];
+    {
+      // Only the two cloud providers are simulated. Classroom creation, both
+      // saves and every read use the isolated PostgreSQL-backed application.
+      const subject = '债券的利率风险';
+      await go('/classrooms');
+      await page.locator('#class-course').selectOption({ label: '金融学基础' });
+      await page.locator('#class-title').fill(subject);
+      await button('创建并进入课堂').click();
+      await page.waitForURL('**/classrooms/*/live');
+      const lesson = new URL(page.url()).pathname.split('/').at(-2);
+      check(/^[a-f0-9-]{36}$/.test(lesson) && lesson !== classId);
+      const review = '/classrooms/' + lesson + '/review';
+      const before = noteWrites();
+      const pcm = Buffer.alloc(38_400);
+      for (let i = 0; i < pcm.length / 2; i++) pcm.writeInt16LE(Math.round(1000 * Math.sin(i * Math.PI / 20)), i * 2);
+      const wave = Buffer.alloc(44);
+      wave.write('RIFF'); wave.writeUInt32LE(36 + pcm.length, 4); wave.write('WAVEfmt ', 8);
+      wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+      wave.writeUInt32LE(16_000, 24); wave.writeUInt32LE(32_000, 28);
+      wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34);
+      wave.write('data', 36); wave.writeUInt32LE(pcm.length, 40);
+      const asr = { configured: true, host: 'dashscope.aliyuncs.com', model: 'fun-asr-realtime', revision: 2, api_url: null };
+      const ai = { ...localModel, revision: 3 };
+      const stream = '9d180d10-e780-4165-a5da-a27d2ef2c46b';
+      const finals = ['利率变化会影响债券定价。', '收益率上行时，固定现金流的现值下降。'];
+      const summary = '固定现金流的折现率与债券价格反向变动。';
+      const endpoint = origin + api + '/alpha-cloud/';
+      const requests = [];
+      let authorized = false;
+      const routed = async route => {
+        const req = route.request();
+        const path = req.url().slice(endpoint.length);
+        if (req.method() === 'GET' && path === 'status') return route.fulfill({ json: { asr, ai } });
+        const reject = () => { report.errors.push('unexpected lesson request'); return route.abort(); };
+        if (!authorized || req.method() !== 'POST') return reject();
+        const index = requests.length;
+        requests.push(path);
+        const prefix = 'streams/' + stream + '/';
+        if (path !== ['open', prefix + 'frames/0', prefix + 'frames/1', prefix + 'finish', 'ask'][index]) return reject();
+        if (index === 0 || index === 4) {
+          const body = req.postDataJSON(), selected = index === 0 ? asr : ai;
+          if (body.confirmed !== true || body.consent !== 'alpha-cloud-v2' || body.class_session_id !== lesson
+            || body.host !== selected.host || body.model !== selected.model || body.revision !== selected.revision) return reject();
+          if (index === 0) return route.fulfill({ json: { stream_id: stream } });
+          if (noteWrites() !== before + 1 || body.context !== finals.join('\n') || !body.question.includes('课堂笔记')) return reject();
+          return route.fulfill({ json: { answer: summary + '\n【本段完】', reasoning_content: '模拟推理禁止入库' } });
+        }
+        if (index === 3) return route.fulfill({ json: { partial: '', finals: finals.slice(1) } });
+        const frame = req.postDataBuffer();
+        if (!frame?.equals(index === 1 ? pcm.subarray(0, 32_000) : pcm.subarray(32_000))) return reject();
+        return route.fulfill({ json: { partial: '待定片段禁止入库', finals: index === 1 ? finals.slice(0, 1) : [] } });
+      };
+      // Never continue a provider request. Unmatched requests are still
+      // subject to the existing context-level origin and endpoint guards.
+      await page.route(endpoint + '**', routed);
+      await button('上传录音').click();
+      const upload = page.getByRole('dialog', { name: '上传录音', exact: true });
+      await upload.locator('input[type="file"]').setInputFiles({
+        name: '课堂样本.wav', mimeType: 'audio/wav', buffer: Buffer.concat([wave, pcm]),
+      });
+      const permitted = upload.getByRole('checkbox', { name: /已获发言者许可/ });
+      const submit = upload.getByRole('button', { name: '转写并生成笔记', exact: true });
+      await visible(permitted);
+      await visible(submit);
+      check(!await permitted.isChecked() && await submit.isDisabled());
+      check(!await upload.getByRole('checkbox', { name: /切到后台时继续处理/ }).isChecked());
+      const notice = await upload.innerText();
+      check([asr.host, asr.model, ai.host, ai.model].every(item => notice.includes(item)));
+      await snap('lesson-upload');
+      await page.setViewportSize({ width: 390, height: 844 });
+      await snap('lesson-upload-mobile');
+      await page.setViewportSize({ width: 1440, height: 940 });
+      await permitted.check();
+      check(requests.length === 0 && noteWrites() === before && await page.evaluate(() => !window.captureStats.length));
+      authorized = true;
+      await submit.click();
+      const view = button('查看本课资料');
+      await visible(view);
+      authorized = false;
+      check(requests.length === 5 && noteWrites() === before + 2 && await page.evaluate(() => !window.captureStats.length));
+      await snap('lesson-complete');
+      await view.click();
+      await page.waitForURL(origin + review);
+      done();
+      step('lesson-persistence');
+      await go(review);
+      const docs = page.getByTestId('class-review-list');
+      await visible(docs);
+      check(await docs.getByRole('listitem').count() === 2);
+      for (const prefix of ['录音转写', 'AI 课堂笔记']) {
+        const row = docs.getByRole('listitem').filter({ hasText: prefix + ' · ' + subject });
+        const id = await row.getAttribute('data-document-id');
+        check(/^[a-f0-9-]{36}$/.test(id) && !lessonDocs.includes(id));
+        lessonDocs.push(id);
+      }
+      await snap('lesson-materials');
+      for (const [index, id] of lessonDocs.entries()) {
+        await go('/review/items/' + id);
+        const reader = page.getByTestId('reader');
+        await visible(reader);
+        const text = await reader.innerText();
+        check(!/待定片段禁止入库|模拟推理禁止入库/.test(text));
+        check(index === 0 ? finals.every(line => text.includes(line)) && !text.includes(summary) : text.includes(summary));
+      }
+      done();
+      step('lesson-end-prompt');
+      await go(review);
+      await page.getByRole('link', { name: '返回课堂', exact: true }).click();
+      await button('结束课堂').click();
+      await button('结束并去复习').click();
+      const prompt = page.getByRole('dialog', { name: '生成本节课的课堂笔记？', exact: true });
+      await visible(prompt);
+      await snap('lesson-end');
+      await prompt.getByRole('button', { name: '暂不生成', exact: true }).click();
+      await page.waitForURL(origin + review);
+      await visible(docs);
+      check(await docs.getByRole('listitem').count() === 2 && requests.length === 5 && noteWrites() === before + 2);
+      check(await page.evaluate(() => !window.captureStats.length));
+      await page.unroute(endpoint + '**', routed);
+      report.lesson = { simulatedProviders: true, frames: 2, tail: true, asks: 1, savedAndReadBack: lessonDocs.length,
+        skippedOnExit: true, microphoneRequests: 0 };
+    }
+    done();
     let adminPassword;
     for (const account of [second, admin]) {
       step(account.role + '-activation');
@@ -943,7 +1068,7 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
       step(account.role + '-isolation');
       check(!await page.getByText(title, { exact: true }).count());
       check(!await page.getByText(newTitle, { exact: true }).count());
-      check(await page.evaluate(async id => {
+      for (const isolatedId of [noteId, ...lessonDocs]) check(await page.evaluate(async id => {
         const base = '/api/web/v1';
         const session = await fetch(base + '/auth/session', { cache: 'no-store', redirect: 'error' });
         const { csrf_token } = await session.json();
@@ -951,7 +1076,7 @@ export async function exercise({ browser, origin, accounts, output, shell, inbox
           headers: { 'X-CSRF-Token': csrf_token }, cache: 'no-store', redirect: 'error',
         });
         return response.status;
-      }, noteId) === 404);
+      }, isolatedId) === 404);
       done();
     }
     step('admin-read');

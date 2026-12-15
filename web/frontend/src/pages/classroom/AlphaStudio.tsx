@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router';
-import { IconBook, IconChevronDown, IconChevronRight, IconEdit, IconFocus2, IconLayersSubtract, IconPlus, IconSquare, IconX } from '@tabler/icons-react';
+import { IconBook, IconChevronDown, IconChevronRight, IconEdit, IconFocus2, IconLayersSubtract, IconPlus, IconSquare, IconUpload, IconX } from '@tabler/icons-react';
 import { LocalRecordingPanel, useLocalRecorder } from '../../capture/LocalRecordingPanel';
+import { LessonDialog } from '../../capture/LessonDialog';
 import { ReadOnlyWhile, readableCache, useClassSessions, useCourses, useMaterials } from '../../features/data';
 import { useDraft } from '../../features/classroom';
 import { Button, Dialog } from '../../ui';
@@ -42,8 +43,11 @@ function Switcher({ classId, courseId }: Pick<Props, 'classId' | 'courseId'>) {
 export function AlphaStudio({ classId, courseId, courseName, title, disabled, retryRead }: Props) {
   const navigate = useNavigate();
   const recorder = useLocalRecorder();
+  const recordingBusy = useSyncExternalStore(recorder?.subscribe ?? (() => () => {}),
+    () => !!recorder?.exit().active || recorder?.snapshot().cloud === 'finishing');
   const [focus, setFocus] = useState(false);
   const [ending, setEnding] = useState(false);
+  const [lesson, setLesson] = useState<'upload' | 'end'>();
   const [stopping, setStopping] = useState(false);
   const exit = useRef<AbortController | null>(null);
   useEffect(() => () => exit.current?.abort(), []);
@@ -69,7 +73,9 @@ export function AlphaStudio({ classId, courseId, courseName, title, disabled, re
       setEnding(false);
       return;
     }
-    navigate(review);
+    setStopping(false);
+    setEnding(false);
+    setLesson('end');
   };
   const cancelExit = () => {
     exit.current?.abort();
@@ -102,6 +108,8 @@ export function AlphaStudio({ classId, courseId, courseName, title, disabled, re
       <div className={s.resources}>
         <button popoverTarget="studio-files"><IconLayersSubtract size={19}/>本节课件<IconChevronDown size={15}/></button>
         <button popoverTarget="studio-terms"><IconBook size={18}/>本节术语</button>
+        <button type="button" disabled={disabled || recordingBusy}
+          onClick={() => setLesson('upload')}><IconUpload size={17}/>上传录音</button>
         {terms.slice(0, 2).map(({ term }, i) => <button key={i} className={s.tag} popoverTarget="studio-terms"><span>{term}</span></button>)}
         <Link to={edit} aria-label="编辑课程术语" title="编辑课程术语"><IconPlus size={17}/></Link>
       </div>
@@ -128,8 +136,11 @@ export function AlphaStudio({ classId, courseId, courseName, title, disabled, re
       <Link to={review}>历史笔记与版本</Link>
       <Link to={'/classrooms/' + classId + '/record'}>课堂记录</Link>
     </Drawer>
+    {lesson && <LessonDialog classId={classId} title={title} mode={lesson} disabled={disabled}
+      close={leaving => { if (lesson === 'end' && !leaving) navigate(review); else setLesson(undefined); }}
+      review={() => navigate(review)}/>}
     {ending && <Dialog open title="结束课堂？" onOpenChange={open => { if (!open) cancelExit(); }}
-      description="将停止本节录音并前往本课复习。录音与字幕仅留在当前标签页，建议先下载。随堂问答离开后不保留。">
+      description="将停止本节录音，等最后一句字幕到达后询问是否整理笔记。录音请及时下载，随堂问答离开后不保留。">
       {hasDraft && <p>随手记还有未保存的内容，进入复习后可以继续编辑。刷新或退出会丢失草稿。</p>}
       {stopping && <p role="status">正在收尾，请等待最后一段字幕。留在课堂可继续查看或停止发送。</p>}
       <div className={s.actions}><Button variant="ghost" onClick={cancelExit}>留在课堂</Button>

@@ -1,9 +1,9 @@
 {
   "name": "@classroom-os/web-frontend",
   "private": true,
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0",
   "type": "module",
-  "description": "Classroom OS Web Alpha 0.1.0 frontend shell and Aurora design system (PR-09a).",
+  "description": "Classroom OS Web frontend",
   "engines": {
     "node": ">=24.0.0"
   },
@@ -15,7 +15,7 @@
     "typecheck": "node scripts/gen-contracts.mjs --check && tsc -b --pretty false",
     "lint": "eslint . --max-warnings 0",
     "test:contract": "vitest run --config tests/vitest.config.ts tests/contract.test.ts tests/pr10a-contract.test.ts tests/pr10b-contract.test.ts tests/pr11b-contract.test.ts",
-    "test:unit": "vitest run --config tests/vitest.config.ts tests/unit.test.ts tests/api.test.ts tests/pr09b-domain.test.ts tests/pr09b-backend.test.ts tests/pr10a-domain.test.ts tests/pr10a-backend.test.ts tests/pr10b-domain.test.ts tests/pr10b-backend.test.ts tests/pr11b-domain.test.ts tests/pr11b-backend.test.ts tests/pr11b-followups.test.ts tests/revocation.test.ts tests/int1-mock.test.ts tests/int4-workspace.test.ts tests/int2-delete-dialog.test.ts tests/int6-capture.test.ts tests/int-fix.test.ts tests/int6-workspace.test.ts tests/int6-mock.test.ts tests/int7-ui.test.ts tests/owner.test.ts tests/text.test.ts tests/alpha.test.ts tests/pr12c-local-recording.test.ts tests/pr12c-note-transfer.test.ts tests/alpha-note-marks.test.ts tests/alpha-cloud.test.ts tests/studio-panel.test.ts tests/studio-segments.test.ts tests/slides-panel.test.ts tests/worklet.test.ts",
+    "test:unit": "vitest run --config tests/vitest.config.ts tests/unit.test.ts tests/api.test.ts tests/pr09b-domain.test.ts tests/pr09b-backend.test.ts tests/pr10a-domain.test.ts tests/pr10a-backend.test.ts tests/pr10b-domain.test.ts tests/pr10b-backend.test.ts tests/pr11b-domain.test.ts tests/pr11b-backend.test.ts tests/pr11b-followups.test.ts tests/revocation.test.ts tests/int1-mock.test.ts tests/int4-workspace.test.ts tests/int2-delete-dialog.test.ts tests/int6-capture.test.ts tests/int-fix.test.ts tests/int6-workspace.test.ts tests/int6-mock.test.ts tests/int7-ui.test.ts tests/owner.test.ts tests/text.test.ts tests/alpha.test.ts tests/pr12c-local-recording.test.ts tests/pr12c-note-transfer.test.ts tests/alpha-note-marks.test.ts tests/alpha-cloud.test.ts tests/studio-panel.test.ts tests/studio-segments.test.ts tests/slides-panel.test.ts tests/worklet.test.ts tests/lesson-audio.test.ts tests/lesson-notes.test.ts",
     "test:ui": "playwright test --config tests/playwright.config.ts",
     "build": "tsc -b --pretty false && vite build --mode production && node scripts/verify-build.mjs",
     "build:text": "tsc -b --pretty false && vite build --mode text && node scripts/verify-build.mjs --text",
