@@ -75,7 +75,7 @@ def test_cloud_restricted_gateway_and_rollback(pg, tmp_path):
                         "SELECT identity_api.validate_session('{}'::jsonb)"):
                 with pytest.raises(sa.exc.DBAPIError), db.begin_nested():
                     db.exec_driver_sql(sql)
-            for action in ('status', 'begin', 'configure', 'advance', 'finish'):
+            for action in ('status', 'begin', 'configure', 'advance', 'finish', 'meters'):
                 result = db.scalar(sa.text("""SELECT alpha_cloud.access(jsonb_build_object(
                     'action',cast(:action AS text),'op',gen_random_uuid()))"""), dict(action=action))
                 assert 'error' in result
@@ -96,6 +96,57 @@ def test_cloud_restricted_gateway_and_rollback(pg, tmp_path):
             with database.admin.begin() as db:
                 db.exec_driver_sql('REVOKE USAGE ON SCHEMA alpha_cloud FROM PUBLIC')
             CloudStore(config, store._auth, store._gateway)
+
+
+def test_cloud_meter_upgrade_paging_and_cutback(pg, tmp_path):
+    with _isolated(pg) as (database, beta, urls):
+        config = _config(tmp_path, beta, urls)
+        admin = dict(beta.accounts[0], password=token_urlsafe(24))
+        with database.admin.begin() as db:
+            db.execute(sa.text("""UPDATE public.users SET security_epoch=security_epoch+1,
+                password_hash=:phc WHERE role='admin'"""), {'phc': beta.crypto.hash(admin['password'])})
+            # Reproduce the previous V2 requests table in this disposable database.
+            db.exec_driver_sql("""ALTER TABLE alpha_cloud.requests DROP COLUMN input_tokens,
+                DROP COLUMN output_tokens,DROP COLUMN asr_seconds""")
+            db.exec_driver_sql("""WITH accounts AS (
+                    SELECT DISTINCT ON (role) id,role FROM public.users ORDER BY role,id
+                ), models AS (
+                    SELECT n,'2025-03-01 00:00+08'::timestamptz
+                             + CASE WHEN n=33 THEN interval '24 hours' ELSE interval '0' END AS d
+                    FROM generate_series(1,33) AS series(n)
+                )
+                INSERT INTO alpha_cloud.requests
+                (operation_id,owner_id,session_id,device_id,classroom_id,kind,model,revision,
+                 month_start,day_start,started_at,last_seen,state,samples,units,risk_microyuan)
+                SELECT gen_random_uuid(),u.id,gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),
+                       CASE WHEN n=33 THEN 'asr' ELSE 'ai' END,'synthetic-'||n,1,
+                       '2025-03-01 00:00+08',d,d,d,'settled',0,1,330
+                FROM accounts u CROSS JOIN models
+                WHERE n<=32 OR u.role='admin'""")
+            _install(db, database, urls, 'upgrade')
+            _install(db, database, urls, 'upgrade')
+            with pytest.raises(sa.exc.IntegrityError), db.begin_nested():
+                db.exec_driver_sql("UPDATE alpha_cloud.requests SET input_tokens=1 WHERE kind='ai'")
+        with _site(config, tmp_path) as (client, store):
+            csrf = _admin_login(client, database, admin, pending=False)
+            manager = _ctx(client, csrf)
+            first = store.usage(manager, month='2025-03')
+            assert len(first['items']) == 64 and len(first['next_cursor']) == 72
+            assert all(row['day'] == '2025-03-01' and row['kind'] == 'ai' for row in first['items'])
+            last = store.usage(manager, month='2025-03', cursor=first['next_cursor'])
+            assert last['next_cursor'] is None and len(last['items']) == 1
+            assert last['items'][0]['day'] == '2025-03-02' and last['items'][0]['kind'] == 'asr'
+            rows = first['items'] + last['items']
+            assert len({row['user_id'] for row in rows}) == 2
+            assert len({(row['user_id'], row['model']) for row in rows}) == 65
+            for row in rows:
+                assert (row['requests'], row['missing'], row['pending'], row['reported']) == (1, 1, 0, 0)
+                assert all(row[field] is None for field in ('input_tokens', 'output_tokens', 'total_tokens', 'asr_seconds'))
+            assert store.usage(manager, month='2025-02')['items'] == []
+            with database.admin.begin() as db:
+                _install(db, database, urls, 'rollback')
+                _install(db, database, urls, 'upgrade')
+            assert store.usage(manager, month='2025-03') == first
 
 
 def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
@@ -135,6 +186,10 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
                     for kind, model in [('asr', 'fun-asr-realtime'), ('ai', 'qwen-plus')]}
             with pytest.raises(AuthRejected, match='FORBIDDEN'):
                 store.status(replace(student, csrf=manager.csrf))
+            with pytest.raises(AuthRejected, match='FORBIDDEN'):
+                store.usage(student)
+            with pytest.raises(AuthRejected, match='FORBIDDEN'):
+                store._call('meters', token_hash=digest('session', student.session))
             key = 'sk-._-' + 'a' * 506
             op = str(uuid4())
             args = dict(kind='asr', model='fun-asr-realtime-2026-02-28', key=key, revision=0,
@@ -277,11 +332,7 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
                 assert asr[kind]['settled'] == 43_202_000 > asr[kind]['limit']
                 assert asr[kind]['remaining'] == 0
 
-            # An out-of-range meter stays unknown above the old 160 yuan
-            # speech pool. A fresh operation can still start, advance and settle.
-            excess = begin()
-            assert store.finish(excess, seconds=500_000) == 'unknown'
-            assert _state(database, excess.id) == ('unknown', 0, 500_000, 165_000_000)
+            # The personal limits above are informational only.
             stream = begin()
             with pytest.raises(AuthRejected, match='TASK_CONFLICT'):
                 begin()
@@ -289,9 +340,22 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
             assert _state(database, stream.id) == ('active', 16000 * 121, 150, 49500)
             assert store.finish(stream, seconds=121) == 'settled'
             assert _state(database, stream.id) == ('settled', 16000 * 121, 121, 39930)
+            # Fill the ASR pool with uncertain exposure, leaving just enough
+            # room for one initial hold. Advance must replace, not double it.
+            with database.admin.connect() as db:
+                held = int(db.scalar(sa.text("""SELECT sum(risk_microyuan) FROM alpha_cloud.requests
+                    WHERE kind='asr' AND month_start=date_trunc('month',clock_timestamp(),'Asia/Shanghai')""")))
+            excess = begin()
+            seconds = (160_000_000 - held - 39600) // 330
+            assert store.finish(excess, seconds=seconds) == 'unknown'
+            assert _state(database, excess.id) == ('unknown', 0, seconds, seconds * 330)
             with pytest.raises(AuthRejected, match='IDEMPOTENCY_MISMATCH'):
                 begin(ev=excess.id)
             current = begin()
+            store.advance(student, current, 16000)
+            with pytest.raises(AuthRejected, match='BUDGET_EXCEEDED'):
+                store.advance(student, current, 16000 * 121)
+            assert _state(database, current.id) == ('active', 16000, 120, 39600)
             disabled = configure(revision=1, key=None)
             assert disabled['asr'] == dict(model=args['model'], configured=False, revision=2,
                                            host=BEIJING, api_url=DEFAULT_URLS['asr'])
@@ -340,20 +404,24 @@ def test_cloud_proofs_ownership_durable_risk_and_quotas(pg, tmp_path):
                       DO UPDATE SET limit_value=0"""), dict(owner=owner))
             assert buckets(quota_path)['interactive_month_count']['limit'] == 0
             assert store.finish(ask(), cost_microyuan=100) == 'settled'
-            # Pass the old AI pool and then the entire platform threshold.
-            # Keep the full exposure and prevent replay even without admission caps.
-            for cost in (106_000_000, 401_000_000):
-                over = ask()
-                assert store.finish(over, cost_microyuan=cost) == 'unknown'
-                assert _state(database, over.id) == ('unknown', 0, 1, cost)
-                with pytest.raises(AuthRejected, match='IDEMPOTENCY_MISMATCH'):
-                    ask(ev=over.id)
-                fresh = ask()
-                assert store.finish(fresh, cost_microyuan=100) == 'settled'
-                assert _state(database, fresh.id) == ('settled', 0, 1, 100)
+            malformed = ask()
+            assert store.finish(malformed, cost_microyuan=10, input_tokens=True, output_tokens=7) == 'unknown'
+            assert _state(database, malformed.id) == ('unknown', 0, 1, 1270580)
+            # Uncertain usage consumes the shared AI pool even when callers
+            # have no personal quota. A duplicate operation remains a conflict.
+            over = ask()
+            assert store.finish(over, cost_microyuan=106_000_000) == 'unknown'
+            assert _state(database, over.id) == ('unknown', 0, 1, 106_000_000)
+            with pytest.raises(AuthRejected, match='IDEMPOTENCY_MISMATCH'):
+                ask(ev=over.id)
+            with pytest.raises(AuthRejected, match='BUDGET_EXCEEDED'):
+                ask()
             ai = buckets(quota_path)['interactive_month_count']
-            assert (ai['limit'], ai['settled'], ai['unknown'], ai['remaining']) == (0, 23, 3, 0)
-            assert int(usage()['unknown_microyuan']) >= 165_000_000 + 106_000_000 + 401_000_000
+            assert (ai['limit'], ai['settled'], ai['unknown'], ai['remaining']) == (0, 21, 3, 0)
+            assert int(usage()['unknown_microyuan']) >= seconds * 330 + 106_000_000
+            meters = store.usage(manager)['items']
+            assert sum(row['asr_seconds'] or 0 for row in meters) == 2 + 6*7200 + 121
+            assert all(row['total_tokens'] is None for row in meters)
             assert _state(database, uncertain.id) == ('unknown', 0, 1, 1270580)
             assert _protected_state(database) == before
 
@@ -479,4 +547,13 @@ def test_cloud_legacy_credentials_and_provider_revision_binding(pg, tmp_path):
                            dict(url=endpoint))
             # Even direct metadata tampering cannot transfer a v2 envelope.
             with pytest.raises(AuthRejected, match='SERVICE_DISABLED'):
+                open_service('ai', 'qwen-flash', 5, 'gateway.example.com')
+            with database.admin.begin() as db:
+                db.execute(sa.text("UPDATE alpha_cloud.credentials SET api_url=:url WHERE kind='ai'"),
+                           dict(url=endpoint + '/different'))
+            # Exhaust the overall budget through speech. The AI pool by itself
+            # still fits, so a rejection here requires the cross-service guard.
+            exposure = open_service('asr', model, 4, 'voice.example.com')
+            assert store.finish(exposure, seconds=1_300_000) == 'unknown'
+            with pytest.raises(AuthRejected, match='BUDGET_EXCEEDED'):
                 open_service('ai', 'qwen-flash', 5, 'gateway.example.com')

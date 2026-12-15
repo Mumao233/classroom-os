@@ -104,7 +104,7 @@ export class SessionClient {
   /** Server time minus local time as of the latest answer, so a server deadline can be read on this browser's clock. */
   serverClockOffset(): number | null { return this.clockOffset; }
 
-  async request<T>(path: string, body?: unknown, options: { key?: string; reauth?: string; method?: 'POST' | 'PATCH' } = {}): Promise<T> {
+  async request<T>(path: string, body?: unknown, options: { key?: string; reauth?: string; method?: 'POST' | 'PATCH'; signal?: AbortSignal } = {}): Promise<T> {
     const generation = this.generation;
     const sentCsrf = this.csrf;
     const privateRead = ALPHA_BETA && body === undefined && path !== '/auth/session' && path !== '/auth/csrf' && path !== '/meta';
@@ -115,6 +115,7 @@ export class SessionClient {
     const sent = Date.now();
     try {
       response = await this.transport.call(globalThis, '/api/web/v1' + path, { method: body === undefined ? 'GET' : options.method ?? 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+        ...(options.signal ? { signal: options.signal } : {}),
         headers: body === undefined ? (privateRead ? { 'X-CSRF-Token': sentCsrf } : {}) : { 'Content-Type': 'application/json', 'X-CSRF-Token': sentCsrf, 'Idempotency-Key': options.key ?? crypto.randomUUID(), ...(options.reauth ? {'X-Reauth-Token': options.reauth} : {}) },
         body: body === undefined ? undefined : JSON.stringify(body) });
     } catch {

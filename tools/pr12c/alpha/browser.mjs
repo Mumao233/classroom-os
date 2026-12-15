@@ -112,7 +112,7 @@ function installWaveProbe() {
   return probe;
 }
 
-export async function exercise({ browser, origin, accounts, output, shell }) {
+export async function exercise({ browser, origin, accounts, output, shell, inbox }) {
   check(typeof origin === 'string' && /^https:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(origin) && new URL(origin).origin === origin);
   check(Array.isArray(accounts));
   const [first, second] = accounts.filter(account => account.role === 'student');
@@ -142,6 +142,8 @@ export async function exercise({ browser, origin, accounts, output, shell }) {
         const url = new URL(req.url());
         // The fixture may store a synthetic credential, never open a provider stream or ask a model.
         const unexpectedCloud = url.pathname.startsWith(api + '/alpha-cloud/') &&
+          !(req.method() === 'GET' && url.pathname === api + '/alpha-cloud/usage'
+            && report.stage === 'admin-usage' && /^\?month=\d{4}-\d\d$/.test(url.search)) &&
           !(!url.search && ((req.method() === 'GET' && url.pathname === api + '/alpha-cloud/status')
             || (req.method() === 'POST' && url.pathname === api + '/alpha-cloud/configuration'
               && ['admin-api-save', 'admin-api-disable'].includes(report.stage))));
@@ -250,7 +252,8 @@ export async function exercise({ browser, origin, accounts, output, shell }) {
     check(start?.status() === 200 && start.headers()['permissions-policy']?.includes('microphone=(self)'));
     check(await page.locator('meta[name=classroom-access]').getAttribute('content') === 'alpha-beta');
     await visible(field('邮箱'));
-    check(!await page.getByText(/注册/).count());
+    await visible(button('注册账号'));
+    check(!await page.getByText(/邀请码/).count());
     await checkBrand(page.getByText('Classroom OS', { exact: true }).locator('..'));
     await checkFiling(page);
     await snap('login');
@@ -259,6 +262,39 @@ export async function exercise({ browser, origin, accounts, output, shell }) {
       await checkFiling(page);
       if (width === 390) await snap('login-mobile');
     }
+    done();
+
+    step('verified-email-registration');
+    await button('注册账号').click();
+    await visible(field('邮箱验证码'));
+    await checkFiling(page);
+    await snap('registration');
+    await page.setViewportSize({ width: 390, height: 900 });
+    await snap('registration-mobile');
+    const entrant = { login: 'new-student@example.org', role: 'student' };
+    const chosen = randomBytes(26).toString('base64url');
+    await field('邮箱').fill(entrant.login);
+    await button('发送验证码').click();
+    await visible(page.getByText(/请查收 6 位验证码/));
+    check(await page.getByRole('button', { name: /秒后重发/ }).isDisabled());
+    check(inbox.endsWith('synthetic-inbox'));
+    await field('邮箱验证码').fill(await readFile(inbox, 'ascii'));
+    await field('设置密码').fill(chosen);
+    await field('确认密码').fill(chosen);
+    await field('我已阅读并同意隐私告知').check();
+    await button('完成注册').click();
+    await visible(page.getByText(/邮箱验证完成/));
+    check(await field('密码').inputValue() === '');
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await login(entrant, chosen);
+    await visible(nav('首页'));
+    check(!await page.getByText('首次登录，请修改密码').count());
+    await go('/admin/usage');
+    await visible(page.getByTestId('admin-denied'));
+    check(!report.calls.some(([, path]) => path === '/alpha-cloud/usage'));
+    page = await fresh();
+    await page.goto('/');
+    await visible(field('邮箱'));
     done();
 
     step('student-first-password');
@@ -904,6 +940,17 @@ export async function exercise({ browser, origin, accounts, output, shell }) {
     check(await switches.getByRole('checkbox').count() > 0 && !await switches.locator('input:enabled').count());
     check(!await button('保存变更').count());
     await snap('admin-runtime');
+    done();
+    step('admin-usage');
+    await go('/admin/usage');
+    await visible(page.getByTestId('provider-usage'));
+    await visible(page.getByText('这个月还没有调用记录', { exact: true }));
+    check(report.calls.some(([method, path, status]) =>
+      method === 'GET' && path === '/alpha-cloud/usage' && status === 200));
+    await snap('admin-usage');
+    await page.setViewportSize({ width: 390, height: 900 });
+    await snap('admin-usage-mobile');
+    await page.setViewportSize({ width: 1440, height: 940 });
     await go('/admin/users');
     await visible(target);
     const targetId = (await target.getAttribute('data-testid')).slice('admin-user-'.length);

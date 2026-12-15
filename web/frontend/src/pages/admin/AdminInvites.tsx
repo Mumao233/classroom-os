@@ -17,7 +17,7 @@ type Issued = { token: string; invitation: S['Invitation']; reissued: boolean };
 
 /** AUTH-07 invitations page. A one-time token lives only in this page's memory until it is dismissed. */
 export function AdminInvites() {
-  return <AdminPage title="邀请" detail={ALPHA_BETA ? '查看邀请记录。内测期间仅已获分配的账号可以登录。' : '创建、撤销或重新签发注册邀请。邀请只能注册学生账号。'}><InvitesBody /></AdminPage>;
+  return <AdminPage title="邀请" detail={ALPHA_BETA ? '仅供查看历史邀请记录。开放注册时，学生可以在登录页通过邮箱验证注册。' : '创建、撤销或重新签发注册邀请。邀请只能注册学生账号。'}><InvitesBody /></AdminPage>;
 }
 
 function InvitesBody() {
@@ -58,7 +58,7 @@ function InvitesBody() {
     {issued && tokenCurrent && <TokenPanel key={`${issued.invitation.id}:${issued.invitation.revision}`} issued={issued} label={refs.get(issued.invitation.id) ?? invitationRef(issued.invitation.id)} onDismiss={() => setIssued(null)} />}
     <section className={styles.panel} aria-labelledby="admin-invites-title">
       <div className={styles.sectionHead}><h2 id="admin-invites-title">邀请</h2>{!ALPHA_BETA && <button type="button" className={styles.button} disabled={!online} onClick={() => setCreating(true)}>创建邀请</button>}</div>
-      <AdminData query={invitations} label="正在读取邀请…">{page => page.items.length === 0 ? <Empty title="还没有邀请" description={ALPHA_BETA ? '已分配的内测账号可以直接登录。' : '创建邀请后，把一次性令牌通过可信渠道交给受邀人。'} /> :
+      <AdminData query={invitations} label="正在读取邀请…">{page => page.items.length === 0 ? <Empty title="还没有邀请" description={ALPHA_BETA ? '邮箱验证注册无需邀请码。' : '创建邀请后，把一次性令牌通过可信渠道交给受邀人。'} /> :
         <div className={styles.tableWrap}><table className={styles.table} data-testid="admin-invitations">
           <thead><tr><th>编号</th><th>类型</th><th>邮箱</th><th>状态</th><th>创建时间</th><th>有效至</th>{!ALPHA_BETA && <th>操作</th>}</tr></thead>
           <tbody>{page.items.map(item => <tr key={item.id} data-testid={`admin-invitation-${item.id}`}>

@@ -91,6 +91,34 @@ def test_backup_service_follows_fixed_release_after_http_rollback(monkeypatch):
         upgrade.fixed_backup(template, '../current')
 
 
+def test_public_signup_restore_quarantines_added_accounts_and_codes(pg, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from tools.pr12c.text.recovery import backup, check_restore
+    from test_alpha_registration import _site, _send, _body, _post, REGISTER
+
+    with _site(pg, tmp_path) as (client, csrf, mail, database, _beta, _switch):
+        address = 'recovery@example.org'
+        data = _body(address, _send(client, csrf, mail, address))
+        assert _post(client, REGISTER, csrf, data).status_code == 200
+        _send(client, csrf, mail, 'pending@example.org')
+        url = validate_test_database_target(database.admin_url.render_as_string(hide_password=False))
+        dump = tmp_path / 'signup.dump'
+        sources = backup.pg_sources(_tools()[0], database=url.database, user=url.username, host=url.host,
+                                    port=url.port, env=_environment())
+        with sources['classroom.dump'] as stream:
+            dump.write_bytes(stream.read())
+        with _restored(url, dump) as (clone, _target), clone.begin() as db:
+            check_restore.seal_restored(db)
+            assert db.scalar(sa.text("""SELECT (SELECT count(*) FROM public.users WHERE state='disabled')=12
+                AND (SELECT count(*) FROM alpha_registration.consents)=1
+                AND (SELECT NOT enabled AND sent_total=2 FROM alpha_registration.settings)
+                AND NOT EXISTS (SELECT FROM alpha_registration.codes WHERE state<>'closed')"""))
+        with database.admin.begin() as db:
+            assert db.scalar(sa.text("""SELECT (SELECT count(*) FROM public.users WHERE state='active')=12
+                AND (SELECT enabled AND sent_total=2 FROM alpha_registration.settings)
+                AND (SELECT count(*)=1 FROM alpha_registration.codes WHERE state='sent')"""))
+
+
 def test_text_backup_authentication_and_isolated_restore(pg, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT))
     from tools.pr12c.text.recovery import archive, backup, check_restore

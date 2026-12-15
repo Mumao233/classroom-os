@@ -155,6 +155,15 @@ class CloudStore:
         return self._public(self._call('status', token_hash=digest('session', ctx.session)),
                             admin=session['role'] == 'admin' and session['mfa_level'] == 'totp')
 
+    def usage(self, ctx, *, month=None, cursor=None):
+        session = self._auth.require_csrf(ctx, 'session')
+        if session['role'] != 'admin' or session['mfa_level'] != 'totp':
+            raise AuthRejected('FORBIDDEN', 403)
+        if ((month is not None and not re.fullmatch('[1-9][0-9]{3}-(0[1-9]|1[0-2])', month))
+                or (cursor is not None and not re.fullmatch('[0-9]{8}[0-9a-f]{64}', cursor))):
+            raise AuthRejected('VALIDATION_FAILED', 422)
+        return self._call('meters', token_hash=digest('session', ctx.session), month=month, cursor=cursor)
+
     def configure(self, ctx, *, kind, model, api_url, key, password, mfa_code, revision, operation_id,
                   price_confirmed):
         auth = self._auth
@@ -230,7 +239,7 @@ class CloudStore:
                    kind=permit.kind, model=permit.model, revision=permit.revision,
                    capability=digest('alpha-cloud', permit._capability), gate=permit._gate)
 
-    def finish(self, permit, *, seconds=None, cost_microyuan=None):
+    def finish(self, permit, *, seconds=None, cost_microyuan=None, input_tokens=None, output_tokens=None):
         """Accept only trusted provider usage. Any missing or ambiguous result remains at risk."""
         if not permit._capability:
             raise AuthRejected('TASK_CONFLICT', 409)
@@ -238,6 +247,12 @@ class CloudStore:
             cost_microyuan if permit.kind == 'ai' and seconds is None else None)
         if type(value) is not int or not 0 < value <= 9007199254740991:
             value = None
+        # No client-supplied meter. Only the internal, validated AI response
+        # may provide a pair. A malformed pair cannot lower the reservation.
+        if input_tokens is not None or output_tokens is not None:
+            if (permit.kind != 'ai' or type(input_tokens) is not int or not 0 < input_tokens <= 1_048_576
+                    or type(output_tokens) is not int or not 0 < output_tokens <= 1024):
+                input_tokens = output_tokens = value = None
         cap, permit._capability, permit.key = permit._capability, None, None
         return self._call('finish', op=permit.id, capability=digest('alpha-cloud', cap),
-                          usage=value)['state']
+                          usage=value, input_tokens=input_tokens, output_tokens=output_tokens)['state']

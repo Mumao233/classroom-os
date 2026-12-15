@@ -47,21 +47,107 @@ afterEach(() => {
 });
 afterAll(() => { vi.unstubAllEnvs(); });
 
-it('keeps registration, email recovery, synthetic capture and automatic device access outside invited login', async () => {
+it.each([false, null])('keeps login independent of closed or unavailable public registration (%s)', async enabled => {
   const calls: string[] = [];
   vi.stubGlobal('fetch', async (input: string) => {
     calls.push(input);
     if (input.endsWith('/auth/csrf')) return Response.json({ csrf_token: 'a'.repeat(43) });
+    if (enabled === false && input.endsWith('/alpha-registration/status')) return Response.json({ enabled, privacy_version: 'alpha-privacy-v1' });
     return Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 });
   });
   history.replaceState(null, '', '/reset-password#token=' + 'x'.repeat(43));
   open();
   await screen.findByRole('heading', { name: '登录课间' });
   expect(location.pathname + location.hash).toBe('/');
-  expect(document.body.textContent).not.toMatch(/注册|找回密码|忘记密码|恢复码/);
+  await screen.findByText(enabled === false ? /暂未开放新账号注册/ : /暂时无法确认注册状态/);
+  expect(screen.queryByRole('button', { name: '注册账号' })).toBeNull();
+  expect((screen.getByRole('button', { name: '登录' }) as HTMLButtonElement).disabled).toBe(false);
+  expect(document.body.textContent).not.toMatch(/邀请|找回密码|忘记密码|恢复码/);
   expect(captureInput).toBeNull();
   expect(OFFLINE_ENABLED).toBe(true);
-  expect(calls).toEqual(['/api/web/v1/auth/session', '/api/web/v1/auth/csrf']);
+  expect(calls).toEqual(['/api/web/v1/auth/session', '/api/web/v1/auth/csrf', '/api/web/v1/alpha-registration/status']);
+});
+
+it('sends one email code, verifies consent and returns to a clean login after registration', async () => {
+  const writes: Array<{ path: string; body: unknown; headers: Headers }> = [];
+  const csrf = 'c'.repeat(43);
+  const privacy_version = 'alpha-privacy-v1';
+  const email = 'signup@example.test';
+  const password = 'mock-signup-873';
+  let signedIn = false;
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    const path = url.replace('/api/web/v1', '');
+    if (path === '/auth/session') return signedIn ? response('0', { ...student, email }) : Response.json({}, { status: 401 });
+    if (path === '/auth/csrf') return Response.json({ csrf_token: csrf });
+    if (path === '/alpha-registration/status') return Response.json({ enabled: true, privacy_version });
+    if (path === '/me') return Response.json({ ...student, email });
+    if (init.method === 'POST') writes.push({ path, body: JSON.parse(String(init.body)), headers: new Headers(init.headers) });
+    if (path === '/alpha-registration/code') return Response.json({ accepted: true, cooldown_seconds: 60, expires_in: 600 });
+    if (path === '/alpha-registration/register') return Response.json({ accepted: true });
+    if (path === '/auth/login') {
+      signedIn = true;
+      return Response.json({ state: 'authenticated', challenge_id: null, user: { ...student, email },
+        device_id: session.device_id, csrf_token: session.csrf_token });
+    }
+    return Response.json(empty);
+  });
+  open();
+  fireEvent.click(await screen.findByRole('button', { name: '注册账号' }));
+  expect(document.body.textContent).not.toContain('邀请码');
+  const fill = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  fill('邮箱', email);
+  fireEvent.click(screen.getByRole('button', { name: '发送验证码' }));
+  const cooldown = await screen.findByRole('button', { name: /秒后重发/ });
+  expect((cooldown as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(cooldown);
+  fill('邮箱验证码', '301728');
+  fill('设置密码', password);
+  fill('确认密码', password);
+  const submit = screen.getByRole('button', { name: '完成注册' });
+  fireEvent.submit(submit.closest('form')!);
+  expect(writes).toHaveLength(1);
+  expect(screen.getByRole('alert').textContent).toContain('请先阅读并同意');
+  fireEvent.click(screen.getByLabelText('我已阅读并同意隐私告知'));
+  fireEvent.click(submit);
+  await screen.findByText(/邮箱验证完成。新账号请用刚设置的密码登录，已有账号仍使用原密码/);
+  expect(writes.map(write => write.path)).toEqual(['/alpha-registration/code', '/alpha-registration/register']);
+  expect(writes[0].body).toEqual({ email });
+  expect(writes[1].body).toEqual({ email, code: '301728', password, privacy_version, privacy_accepted: true });
+  expect(new Set(writes.map(write => write.headers.get('Idempotency-Key'))).size).toBe(2);
+  for (const { headers } of writes) {
+    expect(headers.get('X-CSRF-Token')).toBe(csrf);
+    expect(headers.get('Idempotency-Key')).toMatch(/^[0-9a-f-]{36}$/);
+    expect(headers.get('Content-Type')).toBe('application/json');
+  }
+  expect((screen.getByLabelText('邮箱') as HTMLInputElement).value).toBe(email);
+  expect((screen.getByLabelText('密码') as HTMLInputElement).value).toBe('');
+  fill('密码', password);
+  fireEvent.click(screen.getByRole('button', { name: '登录' }));
+  await screen.findByTestId('desktop-nav');
+  expect(writes[2].path).toBe('/auth/login');
+});
+
+it('drops a code on an email change and does not disclose or retry registration errors', async () => {
+  let sends = 0;
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/auth/session')) return Response.json({}, { status: 401 });
+    if (url.endsWith('/auth/csrf')) return Response.json({ csrf_token: 'c'.repeat(43) });
+    if (url.endsWith('/alpha-registration/status')) return Response.json({ enabled: true, privacy_version: 'alpha-privacy-v1' });
+    sends++;
+    return Response.json({ code: 'account-exists-private' }, { status: 429 });
+  });
+  open();
+  fireEvent.click(await screen.findByRole('button', { name: '注册账号' }));
+  fireEvent.change(screen.getByLabelText('邮箱验证码'), { target: { value: '334455' } });
+  fireEvent.change(screen.getByLabelText('邮箱'), { target: { value: 'other@example.test' } });
+  expect((screen.getByLabelText('邮箱验证码') as HTMLInputElement).value).toBe('');
+  fireEvent.click(screen.getByRole('button', { name: '发送验证码' }));
+  await screen.findByText(/操作过于频繁/);
+  expect(document.body.textContent).not.toContain('account-exists-private');
+  fireEvent.click(screen.getByRole('button', { name: '返回登录' }));
+  fireEvent.click(await screen.findByRole('button', { name: '注册账号' }));
+  expect((screen.getByRole('button', { name: /秒后重发/ }) as HTMLButtonElement).disabled).toBe(true);
+  expect(sends).toBe(1);
 });
 
 it('fails closed without a valid password-change header or with an administrator missing MFA', async () => {
@@ -611,12 +697,29 @@ it('displays personal usage beyond legacy limits without reporting a billing pau
   expect(usage.textContent).not.toMatch(/剩余|上限|暂停|预算|配额/);
 });
 
-it('shows the cost ledger without applying old budget thresholds to cloud services', async () => {
+it('keeps monthly provider meters separate from the cost ledger and groups all pages by account, model or date', async () => {
   const me = { ...student, id: crypto.randomUUID(), role: 'admin', mfa_enabled: true };
-  vi.stubGlobal('fetch', async (input: string) => {
-    const path = new URL(input, location.href).pathname.replace('/api/web/v1', '');
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const url = new URL(input, location.href);
+    const path = url.pathname.replace('/api/web/v1', '');
     if (path === '/auth/session') return response('0', me);
     if (path === '/me') return Response.json(me);
+    if (path === '/alpha-cloud/usage') {
+      requests.push(url.search);
+      expect(new Headers(init.headers).get('X-CSRF-Token')).toBe(session.csrf_token);
+      expect(init.method).toBe('GET');
+      const month = url.searchParams.get('month')!;
+      const cursor = month.replace('-', '') + '01' + 'a'.repeat(64);
+      const item = { day: month + '-01', user_id: student.id, email: student.email, kind: 'ai', model: 'model-a',
+        requests: 3, reported: 1, missing: 1, pending: 1, input_tokens: 12, output_tokens: 4, total_tokens: 16, asr_seconds: null };
+      if (!url.searchParams.has('cursor')) return Response.json({ month, next_cursor: cursor, items: [item] });
+      expect(url.searchParams.get('cursor')).toBe(cursor);
+      return Response.json({ month, next_cursor: null, items: [
+        { ...item, day: month + '-02', user_id: me.id, email: null, input_tokens: 20, output_tokens: 9, total_tokens: 29 },
+        { ...item, kind: 'asr', model: 'voice-a', input_tokens: null, output_tokens: null, total_tokens: null, asr_seconds: 32 },
+      ] });
+    }
     if (path === '/admin/usage') return Response.json({
       period_start: at, period_end: '2027-01-01T00:00:00Z', price_version: 'multiple-or-unreconciled',
       budget_microyuan: '0', safety_reserve_microyuan: '0', fixed_and_accrued_microyuan: '1000000',
@@ -634,6 +737,22 @@ it('shows the cost ledger without applying old budget thresholds to cloud servic
   expect(ledger.textContent).toContain('实际收费以服务商账单为准');
   expect(ledger.textContent).not.toMatch(/新任务可用|预算|暂停|提醒线/);
   expect(within(ledger).queryByRole('meter')).toBeNull();
+  const totals = await screen.findByTestId('provider-usage-totals');
+  expect(totals.textContent).toContain('输入 Token32输出 Token13合计 Token45转写时长（秒）32');
+  const table = screen.getByRole('table', { name: '按账号汇总' });
+  expect(table.textContent).toContain('已清除账号');
+  expect(table.textContent).toContain('未提供');
+  expect([...table.querySelectorAll('tfoot td')].map(cell => cell.textContent)).toEqual(['32', '13', '45', '32', '3', '3', '3']);
+  const group = screen.getByRole('combobox', { name: '汇总方式' });
+  fireEvent.change(group, { target: { value: 'model' } });
+  expect(screen.getByRole('table', { name: '按模型汇总' }).textContent).toContain('转写 · voice-a');
+  fireEvent.change(screen.getByLabelText('筛选账号'), { target: { value: student.id } });
+  expect(totals.textContent).toContain('合计 Token16');
+  fireEvent.change(screen.getByLabelText('筛选模型'), { target: { value: '转写 · voice-a' } });
+  fireEvent.change(group, { target: { value: 'day' } });
+  expect(screen.getByRole('table', { name: '按日期汇总' }).textContent).toContain('—');
+  expect(totals.textContent).toContain('合计 Token—转写时长（秒）32');
+  expect(requests).toHaveLength(2);
 });
 
 it('limits invited account actions to eligible students and keeps all account usage read-only', async () => {

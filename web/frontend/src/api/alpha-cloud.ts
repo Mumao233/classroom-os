@@ -11,6 +11,12 @@ export const cloudDefaults = {
 };
 export type CloudKind = keyof typeof cloudDefaults;
 export type CloudStatus = Record<CloudKind, CloudModel>;
+export type ProviderUsage = {
+  day: string; user_id: string; email: string | null; kind: CloudKind; model: string;
+  requests: number; reported: number; missing: number; pending: number;
+  input_tokens: number | null; output_tokens: number | null; total_tokens: number | null; asr_seconds: number | null;
+};
+type UsagePage = { month: string; next_cursor: string | null; items: ProviderUsage[] };
 export type CloudChange = {
   kind: CloudKind; model: string; revision: number; api_url: string; price_confirmed: boolean;
   key: string | null; password: string; mfa_code: string;
@@ -52,6 +58,23 @@ type PCM = Uint8Array<ArrayBuffer>;
 const prefix = '/api/web/v1/alpha-cloud';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const invalid = (): never => { throw new ApiClientError('invalid_response'); };
+const count = (n: number | null): n is number => Number.isSafeInteger(n) && n !== null && n >= 0;
+
+function validUsage(row: ProviderUsage, month: string) {
+  if (!row || typeof row.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(row.day) || row.day.slice(0, 7) !== month
+    || !Number.isFinite(Date.parse(row.day)) || new Date(row.day).toISOString().slice(0, 10) !== row.day
+    || typeof row.user_id !== 'string' || !uuid.test(row.user_id)
+    || (row.email !== null && (typeof row.email !== 'string' || !row.email || row.email.length > 254))
+    || (row.kind !== 'ai' && row.kind !== 'asr') || !validCloudModel(row.model)
+    || ![row.requests, row.reported, row.missing, row.pending].every(count)
+    || row.requests !== row.reported + row.missing + row.pending) return false;
+  const tokens = row.kind === 'ai' && row.reported > 0;
+  const seconds = row.kind === 'asr' && row.reported > 0;
+  return (tokens ? count(row.input_tokens) && count(row.output_tokens) && count(row.total_tokens)
+      && row.input_tokens + row.output_tokens === row.total_tokens
+    : row.input_tokens === null && row.output_tokens === null && row.total_tokens === null)
+    && (seconds ? count(row.asr_seconds) && row.asr_seconds > 0 : row.asr_seconds === null);
+}
 
 function validSelection(kind: CloudKind, model: string, revision: number) {
   return (kind === 'asr' || kind === 'ai') && validCloudModel(model)
@@ -144,6 +167,32 @@ export function createAlphaCloudClient(token: () => string | null, transport: ty
     async status(signal: AbortSignal) {
       return status(await request<CloudStatus>('/status', undefined, 10_000, signal));
     },
+    async usage(month: string, signal: AbortSignal) {
+      if (!/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(month)) invalid();
+      const csrf = token();
+      const rows: ProviderUsage[] = [];
+      const seen = new Set<string>();
+      let cursor: string | null = null;
+      do {
+        if (csrf !== token()) throw new ApiClientError('stale');
+        const path: string = '/usage?month=' + month + (cursor ? '&cursor=' + cursor : '');
+        const page: UsagePage = await request<UsagePage>(path, undefined, 15_000, signal);
+        if (page?.month !== month || !Array.isArray(page.items) || page.items.length > 64) invalid();
+        for (const row of page.items) {
+          if (!validUsage(row, month)) invalid();
+          const id = [row.day, row.user_id, row.kind, row.model].join('|');
+          if (seen.has(id)) invalid();
+          seen.add(id);
+          rows.push(row);
+        }
+        cursor = page.next_cursor;
+        if (cursor !== null) {
+          if (typeof cursor !== 'string' || !/^[0-9a-f]{72}$/.test(cursor) || seen.has(cursor) || !page.items.length) invalid();
+          seen.add(cursor);
+        }
+      } while (cursor);
+      return rows;
+    },
     async configure({ kind, model, revision, api_url, price_confirmed, key, password, mfa_code }: CloudChange, signal: AbortSignal) {
       const host = cloudHost(kind, api_url);
       if (!host || !validSelection(kind, model, revision)
@@ -190,7 +239,7 @@ export function cloudError(error: unknown) {
   switch (error instanceof ApiClientError ? error.status : undefined) {
     case 401: case 403: return '当前登录或授权已失效，请先核对账号。';
     case 409: return '服务忙或模型配置已变化，请稍后重新核对。';
-    case 429: return '请求过于频繁，请稍后再试。';
+    case 429: return '服务繁忙或已达本站费用上限，请稍后再试或联系管理员。';
     case 502: case 503: return '云端服务暂不可用，请稍后查看或联系管理员。';
     default: return '未收到有效结果，调用可能已计费，不会自动重试。';
   }

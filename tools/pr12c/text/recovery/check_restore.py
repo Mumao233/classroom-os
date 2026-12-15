@@ -23,12 +23,19 @@ def seal_restored(db):
     require(db.in_transaction() and not db.connection.driver_connection.autocommit)
     require(db.scalar(sa.text('SELECT public.classroom_web_deletion_admission()')) is None)
     validate_database(db)
+    count = db.scalar(sa.text('SELECT count(*) FROM public.users'))
+    if db.scalar(sa.text("SELECT to_regnamespace('alpha_registration') IS NOT NULL")):
+        db.exec_driver_sql('UPDATE alpha_registration.settings SET enabled=false WHERE singleton')
+        db.exec_driver_sql("UPDATE alpha_registration.codes SET state='closed' WHERE state<>'closed'")
+        require(db.scalar(sa.text("""SELECT NOT enabled AND NOT EXISTS (
+            SELECT FROM alpha_registration.codes WHERE state<>'closed')
+            FROM alpha_registration.settings WHERE singleton""")) is True)
     db.exec_driver_sql('SELECT public.classroom_web_close_deletion_gate()')
     # A snapshot cannot establish which credentials were revoked since it was taken.
     # Invalidate all derived grants and quarantine accounts, including the operator's
     # application account, until checked against independent current evidence.
     result = db.scalar(sa.text('SELECT public.classroom_web_restore_seal()'))
-    require(result == {'accounts_sealed': 11, 'leases_cleared': 0, 'tasks_quarantined': 0})
+    require(result == {'accounts_sealed': count, 'leases_cleared': 0, 'tasks_quarantined': 0})
     db.exec_driver_sql("""UPDATE public.auth_challenges SET consumed_at=clock_timestamp()
                           WHERE consumed_at IS NULL""")
     db.exec_driver_sql("""UPDATE public.devices SET revoked_at=clock_timestamp() WHERE revoked_at IS NULL""")

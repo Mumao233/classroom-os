@@ -9,6 +9,7 @@ import type { WorkspaceHost } from './Workspace';
 import { discardExitInventory } from '../cache/exit-inventory';
 import { ExitReview, type ExitAction, type ExitApproval } from './ExitReview';
 import { ALPHA_BETA, OWNER_ONLY, hasOfflineStorage } from './access';
+import { AlphaRegistration, RegistrationAccess } from './AlphaRegistration';
 import signIn from '../text/text.module.css';
 import styles from './AuthWorkbench.module.css';
 
@@ -67,6 +68,8 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   const [exit,setExit]=useState<{action:ExitAction;session:string}|null>(null);
   const busy=executing||exit!==null;
   const [mode,setMode]=useState<'login'|'register'|'forgot'|'reset'|'verify'|'confirm_email'>('login'),[linkToken,setLinkToken]=useState('');
+  const [registering,setRegistering]=useState(false),[registered,setRegistered]=useState(false);
+  const [resendAt,setResendAt]=useState(0);
   const [mailIntent,setMailIntent]=useState<{mode:'reset'|'verify'|'confirm_email';token:string}|null>(null);
   const last=useRef<{user:string;session:string}|null>(null);
   const adopt=useCallback((value:S['SessionContext'])=>{
@@ -372,6 +375,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   }
   function submit(event:FormEvent) {
     event.preventDefault();
+    setRegistered(false);
     void run(async()=>{
       if(screen==='login') {
         if(mode==='login')await accept(await client().login({email:ALPHA_BETA?email.trim():email,password,remember_me:remember,device_name:'浏览器'}));
@@ -560,13 +564,17 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
         <div className={signIn.paper} aria-hidden><i/><i/><i/><i/></div>
       </div>
       <main id="main-content" className={signIn.center}>
+        {screen==='login'&&registering?<AlphaRegistration client={client()} initialEmail={email}
+          resendAt={resendAt} setResendAt={setResendAt}
+          back={(address,completed)=>{setRegistering(false);setEmail(address);setRegistered(completed);}}
+          expired={()=>{setRegistering(false);void restartLogin();}}/>:
         <form key={first?first.session_id:screen} className={signIn.form} method="post" onSubmit={first?change:submit}>
           {first?<><h2>首次登录，请修改密码</h2><p>请设置至少 {minimum} 位的新密码。修改后需要重新登录。</p>
             <Input label="当前密码" name="password" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} maxLength={2048} required/>
             <Input label="新密码" name="next" type="password" autoComplete="new-password" value={newPassword} onChange={e=>setNewPassword(e.target.value)} minLength={minimum} maxLength={2048} required/>
             <Input label="确认新密码" name="repeat" type="password" autoComplete="new-password" minLength={minimum} maxLength={2048} required/>
             {first.user.mfa_enabled&&<p>请等待验证器更新，使用与登录时不同的新验证码。</p>}
-          </>:screen==='login'?<><h2>登录课间</h2><p>请使用内测账号登录，首次登录需要修改密码。</p>
+          </>:screen==='login'?<><h2>登录课间</h2>{registered?<p role="status">邮箱验证完成。新账号请用刚设置的密码登录，已有账号仍使用原密码。</p>:<p>使用邮箱和密码登录，继续上次的学习。</p>}
             <Input label="邮箱" name="email" type="email" autoComplete="username" value={email} onChange={e=>setEmail(e.target.value)} maxLength={254} required/>
             <Input label="密码" name="password" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} maxLength={2048} required/>
           </>:screen==='mfa'?<><h2>双重验证</h2><p>在验证器中查看当前账号的动态验证码。</p></>:
@@ -577,7 +585,10 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
             <Button disabled={busy} variant="ghost" onClick={()=>void endSession('logout',{recheck})}>退出登录</Button></>:
             screen==='login'?<Button type="submit" disabled={busy}>{busy?'正在登录…':'登录'} <IconArrowRight size={19} aria-hidden/></Button>:
               screen==='mfa'?<><Button type="submit" disabled={busy}>验证</Button><Button variant="ghost" disabled={busy} onClick={()=>void restartLogin()}>返回登录</Button></>:null}
-        </form>
+          {screen==='login'&&<RegistrationAccess disabled={busy} start={()=>{
+            setPassword('');setMessage('');setRegistered(false);setRegistering(true);
+          }}/>}
+        </form>}
       </main>
     </div>;
   }

@@ -1,16 +1,19 @@
-"""PR-12c invitation-only HTTP assembly. Only the private provider RPC is mocked."""
+"""PR-12c cloud HTTP assembly. Only the private provider RPC is mocked."""
 from inspect import signature
+import json
 from secrets import token_urlsafe
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 from httpx import Cookies
+from jsonschema import Draft202012Validator
 import sqlalchemy as sa
 
 from classroom_web.entrypoints import alpha_beta
 from classroom_web.entrypoints.alpha_endpoint import DEFAULT_URLS
 from classroom_web.entrypoints.alpha_provider import ProviderClient, ProviderError
 from classroom_web.entrypoints.http import PREFIX
+from conftest import ROOT as REPOSITORY
 from test_alpha_beta import (_activate, _admin_login, _client, _config, _isolated, _post,
                              _read, _student, _write_note, ORIGIN)
 from test_alpha_cloud_store import _state
@@ -18,6 +21,15 @@ from test_alpha_management import _totp
 
 
 ROOT = '/alpha-cloud'
+
+
+def _usage_contract():
+    spec = json.loads((REPOSITORY / 'tools/pr12c/alpha/alpha-cloud-v2.openapi.json').read_text(encoding='utf8'))
+    endpoint = spec['paths'][PREFIX + ROOT + '/usage']['get']
+    assert {(p['in'], p['name']) for p in endpoint['parameters']} == {('query', 'month'), ('query', 'cursor')}
+    response = endpoint['responses']['200']['content']['application/json']['schema']
+    return Draft202012Validator(response | {'components': spec['components']},
+                                format_checker=Draft202012Validator.FORMAT_CHECKER)
 
 
 def _arguments(mock, method):
@@ -45,8 +57,12 @@ def test_cloud_invited_http(pg, tmp_path):
         with patch('classroom_web.entrypoints.alpha_cloud_http.ProviderClient', return_value=provider), \
                 _client(alpha_beta.workspace, config, tmp_path) as client:
             status = ROOT + '/status'
+            usage = ROOT + '/usage'
             assert _read(client, status, 'missing').status_code in (401, 403)
+            assert _read(client, usage, 'missing').status_code in (401, 403)
             student, csrf = _activate(client, beta.accounts[1])
+            owner = _read(client, '/me', csrf).json()['id']
+            assert _read(client, usage, csrf).status_code == 403
             room = _write_note(client, csrf)[2].split('/')[-1]
             first = Cookies(client.cookies)
             assert client.get(PREFIX + status).status_code == 403
@@ -66,6 +82,22 @@ def test_cloud_invited_http(pg, tmp_path):
             admin_token = _admin_login(client, database, admin, pending=False)
             admin_cookies = Cookies(client.cookies)
             actor = _read(client, '/me', admin_token).json()['id']
+            assert _read(client, usage, csrf).status_code == 403
+            empty = _read(client, usage, admin_token)
+            assert empty.status_code == 200 and empty.json()['items'] == []
+            contract = _usage_contract()
+            contract.validate(empty.json())
+            month = empty.json()['month']
+            cursor = month.replace('-', '') + '01' + '1'*64
+            query = f'?month={month}&cursor={cursor}'
+            assert _read(client, usage + query, admin_token).status_code == 200
+            # The decoded query is valid, but raw query bytes also have a limit.
+            oversized = ''.join(c if c in '?=&' else f'%{ord(c):02X}' for c in query)
+            for query in ('?month=2026-13', '?month=2026-1', '?month=2026-01&month=2026-02',
+                          '?cursor=123', '?month=2026-01&cursor=' + '0'*72, '?owner=any',
+                          oversized, f'?cursor={cursor}&cursor={cursor}'):
+                assert _read(client, usage + query, admin_token).status_code == 422
+            assert _read(client, status + '?month=' + month, admin_token).status_code == 403
             secret = 'sk-test._-' + token_urlsafe(24)
             for kind, model in (('ai', ask['model']), ('asr', live['model'])):
                 change = dict(kind=kind, model=model, revision=0, password=admin['password'],
@@ -94,7 +126,8 @@ def test_cloud_invited_http(pg, tmp_path):
                     assert _post(client, ROOT + path, csrf, data | bad).status_code in (403, 422)
                 assert _post(client, ROOT + path, csrf, dict(data, host='elsewhere.example.org')).status_code == 409
                 assert _post(client, ROOT + path, csrf, dict(data, revision=0)).status_code == 409
-            for bad in (dict(question='问'*513), dict(context='文'*4001), dict(reasoning_content='旧记录')):
+            for bad in (dict(question='问'*513), dict(context='文'*4001), dict(reasoning_content='旧记录'),
+                        dict(input_tokens=1), dict(output_tokens=1), dict(total_tokens=1)):
                 assert _post(client, ROOT + '/ask', csrf, ask | bad).status_code == 422
             assert not provider.mock_calls
 
@@ -194,4 +227,34 @@ def test_cloud_invited_http(pg, tmp_path):
             stream = open_stream(str(uuid4()))
             args = _arguments(provider, 'start')
             assert args['key'] == keys['asr'] and args['api_url'] == custom['asr']
+            _switch(client, admin_cookies)
+            active = _read(client, usage, admin_token).json()
+            contract.validate(active)
+            pending, = [row for row in active['items'] if row['model'] == live['model']]
+            assert (pending['pending'], pending['reported'], pending['missing'], pending['asr_seconds']) == (1, 0, 0, None)
+            _switch(client, first)
             assert _post(client, stream + '/abort', csrf, {}).status_code == 200
+            _switch(client, admin_cookies)
+            report = _read(client, usage + '?month=' + month, admin_token)
+            assert report.status_code == 200 and 'no-store' in report.headers['cache-control']
+            contract.validate(report.json())
+            assert all(value not in report.text for value in (secret, *keys.values(), ask['context'], ask['question'],
+                                                               '复利计息。', '先看本金。', question_id, room))
+            assert report.json()['month'] == month and report.json()['next_cursor'] is None
+            rows = report.json()['items']
+            assert len(rows) == 3 and all(row['user_id'] == owner and row['email'] == student['login']
+                                         and row['day'].startswith(month + '-') for row in rows)
+            ai, = [row for row in rows if row['kind'] == 'ai']
+            # Same model after a settings change; duplicate submits and reasoning
+            # do not add tokens. The provider failure remains explicitly missing.
+            assert ai == dict(day=ai['day'], user_id=owner, email=student['login'], kind='ai', model='qwen-plus',
+                              requests=3, reported=2, pending=0, missing=1, input_tokens=334, output_tokens=18,
+                              total_tokens=352, asr_seconds=None)
+            voice, = [row for row in rows if row['model'] == 'fun-asr-realtime']
+            assert voice == dict(day=voice['day'], user_id=owner, email=student['login'], kind='asr',
+                                 model='fun-asr-realtime', requests=2, reported=1, pending=0, missing=1,
+                                 input_tokens=None, output_tokens=None, total_tokens=None, asr_seconds=1)
+            aborted, = [row for row in rows if row['model'] == live['model']]
+            assert aborted == pending | dict(pending=0, missing=1)
+            assert _read(client, usage, admin_token).json() == report.json()
+            assert provider.ask.await_count == provider.start.await_count == 3

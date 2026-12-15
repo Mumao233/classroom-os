@@ -37,7 +37,7 @@ function UsersBody() {
   // A list kept after a failed refresh is read-only: no write is based on a projection marked stale.
   return <ReadOnlyWhile stale={users.isError || identity.isError}>
     <section className={styles.panel} aria-labelledby="admin-users-title"><h2 id="admin-users-title">账号</h2>
-      <AdminData query={users} label="正在读取用户列表…">{page => page.items.length === 0 ? <Empty title="还没有用户" description="通过邀请注册的账号会出现在这里。" /> :
+      <AdminData query={users} label="正在读取用户列表…">{page => page.items.length === 0 ? <Empty title="还没有用户" description="注册完成的账号会出现在这里。" /> :
         <div className={styles.tableWrap}><table className={styles.table} data-testid="admin-users">
           <thead><tr><th>账号</th><th>角色</th><th>状态</th><th>双重验证</th><th>注册时间</th><th>操作</th></tr></thead>
           <tbody>{page.items.map(user => <tr key={user.id} data-testid={`admin-user-${user.id}`}>
@@ -114,7 +114,7 @@ function QuotaPanel({ user, mayAdjust, onClose }: { user: S['User']; mayAdjust: 
     <div className={styles.sectionHead}><h2 id="admin-quota-title">{user.email} 的{usageLabel}</h2><button type="button" className={styles.buttonGhost} onClick={onClose}>收起</button></div>
     <AdminData query={quota} label={`正在读取${usageLabel}…`}>{view => <>
       <p className={`${styles.small} ${styles.muted}`}>{ALPHA_BETA
-        ? '本站只记录用量，不设使用额度。这里仅显示统计数字，不含学习内容。'
+        ? '个人不设使用额度，云服务仍受站点费用保护。这里只显示用量统计，不含学习内容。'
         : <>转写服务（实时或重新转写）{view.asr_enabled ? '至少一项可用' : '全部暂停'}，AI 服务（问答或总结）{view.ai_enabled ? '至少一项可用' : '全部暂停'}；各项是否开放见运行状态页的平台开关。额度只记录用量数字，不包含任何学习内容。</>}</p>
       <div className={styles.tableWrap}><table className={styles.table}>
         <thead><tr><th>{usageLabel}</th><th>周期</th>{!ALPHA_BETA && <th>上限</th>}<th>已结算</th><th>处理中</th><th>结果未知</th>{!ALPHA_BETA && <th>剩余</th>}{mayAdjust && <th>操作</th>}</tr></thead>
