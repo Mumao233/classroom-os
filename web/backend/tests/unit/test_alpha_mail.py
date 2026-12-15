@@ -1,6 +1,9 @@
 """DirectMail boundaries. No real mailbox or externally reachable listener."""
+from email import policy
+from email.parser import BytesParser
 import json
 from pathlib import Path
+import re
 import socket
 import ssl
 from unittest.mock import patch
@@ -34,10 +37,34 @@ def test_template_and_single_destination(mail):
         assert sender == mail.SENDER and recipients == [recipient]
         assert str(content['To']) == recipient and not content['Cc'] and not content['Bcc']
         assert '000007' not in content['Subject']
-        parts = list(content.iter_parts())
-        assert len(parts) == 2
-        for part in parts:
-            assert '000007' in part.get_content() and '有效期以注册页面为准' in part.get_content()
+        raw = content.as_bytes()
+        assert len(raw) < 24000
+        decoded = BytesParser(policy=policy.default).parsebytes(raw)
+        assert not any(part.defects for part in decoded.walk())
+        assert [part.get_content_type() for part in decoded.walk()] == [
+            'multipart/alternative', 'text/plain', 'multipart/related', 'text/html', 'image/png']
+        assert not list(decoded.iter_attachments())
+        plain = decoded.get_body(('plain',)).get_content()
+        html = decoded.get_body(('html',)).get_content()
+        for text in plain, html:
+            assert text.count('000007') == 1 and '有效期以注册页面为准' in text
+            assert '如果你没有申请注册' in text and '请勿将验证码告诉他人' in text
+            assert recipient not in text
+        assert '>000007</div>' in html and 'class="digits"' in html
+        assert '000007' not in html.split('<body', 1)[0] and '000007' not in html.split('</div>', 1)[0]
+        assert 'linear-gradient' in html and 'bgcolor=' in html and 'alt="间"' in html
+        mark = next(p for p in decoded.walk() if p.get_content_type() == 'image/png')
+        assert mark.get_content_disposition() == 'inline'
+        assert mark.get_content().startswith(b'\x89PNG\r\n\x1a\n')
+        assert re.findall(r'src="([^"]+)"', html) == ['cid:' + mark['Content-ID'][1:-1]]
+        assert re.findall(r'href="([^"]+)"', html) == ['https://class.mumao.cc/']
+        assert not re.search(r'<(script|iframe|form|svg)\b|url\s*\(', html, re.I)
+
+
+def test_separate_messages_never_share_artwork_ids(mail):
+    a, b = [mail.message('first@example.org', '001200') for _ in range(2)]
+    assert a['Message-ID'] != b['Message-ID']
+    assert a.get_payload()[-1].get_payload()[1]['Content-ID'] != b.get_payload()[-1].get_payload()[1]['Content-ID']
 
 
 def test_unconfirmed_delivery_no_retries(mail):
