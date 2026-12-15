@@ -118,6 +118,60 @@ def test_lazy_start_ordered_audio_and_terminal_drain(provider, model):
     asyncio.run(run())
 
 
+def test_terminal_receipt_drops_an_unfinished_preview(provider, monkeypatch):
+    client, service, peers = provider
+
+    async def run():
+        sid = str(uuid4())
+        await client.start(sid, rpc.ASR_MODELS[0], KEY, api_url=ASR)
+        await client.push(sid, bytes(3200))
+        peer, = peers
+
+        async def finish(frame):
+            assert json.loads(frame)['header']['action'] == 'finish-task'
+            peer.transcript(1, '已定稿', True)
+            peer.transcript(2, '未定稿', False)
+            peer.emit('task-finished', usage=None, output={})
+
+        monkeypatch.setattr(peer, 'send', finish)
+        assert await client.finish(sid) == dict(partial='', finals=['已定稿'], duration_seconds=1)
+        assert peer.closed and not service.stream.partial
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('action', ['push', 'finish'])
+def test_caption_receipt_preserves_the_streams_total_character_budget(action):
+    receipt = dict(partial='', finals=['𠮷' * 8192, '字' * 8192])
+    if action == 'finish':
+        receipt['duration_seconds'] = 1
+    assert rpc.check_result(action, receipt) == receipt
+    receipt['finals'].append('字')
+    with pytest.raises(rpc.ProviderError):
+        rpc.check_result(action, receipt)
+
+
+def test_caption_character_budget_resets_for_each_receipt():
+    async def run():
+        stream = cloud.Stream(str(uuid4()), rpc.ASR_MODELS[0], KEY, ASR)
+
+        def line(number, text):
+            stream.sentence(dict(sentence_id=number, text=text, sentence_end=True))
+
+        try:
+            for number in (1, 2):
+                line(number, '字' * 8192)
+            assert len(stream.delta()['finals']) == 2
+            line(3, '一')
+            line(4, '二' * 8192)
+            with pytest.raises(rpc.ProviderError):
+                line(5, '三' * 8192)
+        finally:
+            stream.abort()
+
+    asyncio.run(run())
+
+
 def test_abort_expiry_and_unconfirmed_usage(provider):
     client, service, peers = provider
 

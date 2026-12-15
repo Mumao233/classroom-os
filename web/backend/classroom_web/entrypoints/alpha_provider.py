@@ -15,6 +15,7 @@ ASR_MODELS = DEFAULT_MODELS['asr']
 CHAT_MODELS = DEFAULT_MODELS['ai']
 MAX_REQUEST = 65_536
 MAX_RESPONSE = 131_072
+MAX_FINAL_CHARS = 16_384
 TIMEOUT = {'start': 3, 'push': 12, 'finish': 11, 'abort': 3, 'ask': 30}
 _FIELDS = {'start': {'stream_id', 'model', 'key', 'api_url'}, 'push': {'stream_id', 'pcm'},
            'finish': {'stream_id'}, 'abort': {'stream_id'},
@@ -103,8 +104,11 @@ def check_result(action, result, *, key=None):
         require(result.keys() == fields)
         check_text(result['partial'], 8192, empty=True)
         require(type(result['finals']) is list and len(result['finals']) <= 128)
+        remaining = MAX_FINAL_CHARS
         for sentence in result['finals']:
             check_text(sentence, 8192)
+            remaining -= len(sentence)
+            require(remaining >= 0)
     return result
 
 

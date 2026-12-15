@@ -25,7 +25,7 @@ describe('authentication UI context recovery',()=>{
     }));
     render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
     enter('当前密码','synthetic-password');enter('新密码','synthetic-new-password');
-    fireEvent.click(screen.getByRole('button',{name:'更改密码',exact:true}));
+    fireEvent.click(screen.getByRole('button',{name:/^更改密码$/}));
     if(missing){await screen.findByRole('heading',{name:'登录课间'});expect(screen.queryByRole('heading',{name:user.email})).toBeNull();}
     else {await screen.findByText('当前操作未获授权，请刷新页面后重试。');expect(screen.getByRole('heading',{name:user.email})).toBeDefined();}
     expect(writes).toBe(1);expect(probes).toBe(missing?2:1);
@@ -68,11 +68,11 @@ describe('authentication UI context recovery',()=>{
       throw new Error('unexpected route');
     }));
     render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:'登录课间'});
-    const login=async()=>{enter('邮箱',user.email);enter('密码','synthetic-password');fireEvent.click(screen.getByRole('button',{name:'继续',exact:true}));await screen.findByRole('heading',{name:'验证登录'});};
+    const login=async()=>{enter('邮箱',user.email);enter('密码','synthetic-password');fireEvent.click(screen.getByRole('button',{name:/^继续$/}));await screen.findByRole('heading',{name:'验证登录'});};
     await login();
     if(mode==='recovery')fireEvent.click(screen.getByLabelText('使用恢复码'));
     enter(mode==='recovery'?'恢复码':'验证器验证码',mode==='recovery'?'synthetic-recovery':'123456');
-    fireEvent.click(screen.getByRole('button',{name:'验证',exact:true}));
+    fireEvent.click(screen.getByRole('button',{name:/^验证$/}));
     if(mode==='recovery'){
       await screen.findByRole('heading',{name:'更换验证器'});enter('再次验证当前密码','synthetic-password');
       fireEvent.click(screen.getByRole('button',{name:'生成新验证器'}));
@@ -86,7 +86,7 @@ describe('authentication UI context recovery',()=>{
     await login();expect(logins).toBe(2);expect(mfaWrites).toBe(1);
     expect(screen.queryByRole('heading',{name:'更换验证器'})).toBeNull();
     // A second explicit submission must use the newly issued challenge.
-    enter('验证器验证码','234567');fireEvent.click(screen.getByRole('button',{name:'验证',exact:true}));
+    enter('验证器验证码','234567');fireEvent.click(screen.getByRole('button',{name:/^验证$/}));
     await waitFor(()=>expect(challenges).toEqual([first,second]));
   });
 });
@@ -133,7 +133,7 @@ describe('authentication UI outcomes that must not be lost or misreported',()=>{
     enter('验证器验证码','123456');fireEvent.click(screen.getByRole('button',{name:'验证'}));
     await screen.findByText(/凭据无效或已过期/);
     for(const value of codes)expect(screen.queryByText(value)).toBeNull();
-    enter('验证器验证码','234567');fireEvent.click(screen.getByRole('button',{name:'验证',exact:true}));
+    enter('验证器验证码','234567');fireEvent.click(screen.getByRole('button',{name:/^验证$/}));
     await screen.findByRole('heading',{name:'恢复码只展示这一次'});
     for(const value of codes)expect(screen.getByText(value)).toBeDefined();
     expect(issues).toBe(1);expect(attempts).toBe(2);
@@ -195,7 +195,7 @@ describe('authentication UI outcomes that must not be lost or misreported',()=>{
     render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
     fireEvent.click(screen.getByRole('button',{name:'退出当前会话'}));
     await screen.findByRole('heading',{name:'登录课间'});
-    enter('邮箱',user.email);enter('密码','synthetic-password');fireEvent.click(screen.getByRole('button',{name:'继续',exact:true}));
+    enter('邮箱',user.email);enter('密码','synthetic-password');fireEvent.click(screen.getByRole('button',{name:/^继续$/}));
     await waitFor(()=>expect(sent.length).toBe(1));
     expect(sent).toEqual([anonymous]);
   });
@@ -211,7 +211,7 @@ describe('authentication UI outcomes that must not be lost or misreported',()=>{
     }));
     render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
     enter('当前密码','synthetic-password');enter('新密码','synthetic-new-password');
-    fireEvent.click(screen.getByRole('button',{name:'更改密码',exact:true}));
+    fireEvent.click(screen.getByRole('button',{name:/^更改密码$/}));
     await screen.findByText('密码已更改。');
     expect(screen.queryByText(/请重新登录/)).toBeNull();expect(screen.getByRole('heading',{name:user.email})).toBeDefined();
   });
@@ -227,7 +227,7 @@ describe('authentication UI outcomes that must not be lost or misreported',()=>{
       throw new Error('unexpected route');
     }));
     render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:'重置密码'});
-    enter('新密码','synthetic-new-password');fireEvent.click(screen.getByRole('button',{name:'继续',exact:true}));
+    enter('新密码','synthetic-new-password');fireEvent.click(screen.getByRole('button',{name:/^继续$/}));
     await screen.findByRole('heading',{name:other.user.email});
     expect(screen.queryByRole('heading',{name:'登录课间'})).toBeNull();
   });
@@ -271,7 +271,7 @@ describe('authentication UI outcomes that must not be lost or misreported',()=>{
     }));
     render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:user.email});
     enter('当前密码','synthetic-password');enter('新密码','synthetic-new-password');
-    fireEvent.click(screen.getByRole('button',{name:'更改密码',exact:true}));
+    fireEvent.click(screen.getByRole('button',{name:/^更改密码$/}));
     await screen.findByText(/提交结果暂不确定/);
     expect(screen.queryByText(/服务暂不可用/)).toBeNull();expect(changes).toBe(1);
   });
@@ -309,11 +309,11 @@ describe('authentication UI outcomes that must not be lost or misreported',()=>{
     }));
     render(createElement(AuthWorkbench));await screen.findByRole('heading',{name:'重置密码'});
     expect(location.hash).toBe('');
-    enter('新密码','weak');fireEvent.click(screen.getByRole('button',{name:'继续',exact:true}));
+    enter('新密码','weak');fireEvent.click(screen.getByRole('button',{name:/^继续$/}));
     await screen.findByText(/请检查输入内容/);
     expect((screen.getByLabelText('邮件令牌') as HTMLInputElement).value).toBe(link);
     expect((screen.getByLabelText('新密码') as HTMLInputElement).value).toBe('');
-    enter('新密码','synthetic-new-password');fireEvent.click(screen.getByRole('button',{name:'继续',exact:true}));
+    enter('新密码','synthetic-new-password');fireEvent.click(screen.getByRole('button',{name:/^继续$/}));
     await screen.findByRole('heading',{name:'登录课间'});
     expect(sent).toEqual([{token:link,new_password:'weak'},{token:link,new_password:'synthetic-new-password'}]);
   });

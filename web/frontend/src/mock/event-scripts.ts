@@ -59,6 +59,6 @@ export const eventScripts = {
     { protocol_version: 1, type: 'error', sent_at: timestamp, connection_seq: 3,
       data: { code: 'AUTH_REVOKED', message: '模拟会话已撤销', request_id: segment, retryable: false } },
   ],
-} satisfies Record<string, readonly ClassroomOSWebV1EventEnvelope[]>;
+} as const satisfies Record<string, readonly ClassroomOSWebV1EventEnvelope[]>;
 
 export type EventScriptName = keyof typeof eventScripts;

@@ -1,15 +1,15 @@
-import { useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { IconArrowRight, IconBolt, IconBook2, IconCalendar, IconChevronRight, IconFileText, IconListCheck, IconMicrophone, IconTimeline } from '@tabler/icons-react';
 import { Link } from 'react-router';
-import { activityItems, chooseContinueEntry, deriveTodos, EXPIRY_WARNING_MS, formatDate, formatDateTime, liveSessions, recentSessions, type ContinueEntry } from '../domain/dashboard';
+import { activityItems, chooseContinueEntry, dashboardClasses, deriveTodos, EXPIRY_WARNING_MS, formatDate, formatDateTime, type ContinueEntry } from '../domain/dashboard';
 import { defaultSemester } from '../domain/courses';
-import { useAppData, useClassSessions, useCourses, useMe, useNotifications, useQuestionsFor, useReviewDocuments, useSemesters } from '../features/data';
+import { isTransportFailure, readableCache, useAppData, useClassSessions, useCourses, useMe, useNotifications, useQuestionLibrary, useReviewDocuments, useSemesters } from '../features/data';
 import { Badge, CourseGlyph, coverClass, DataSourceNote, Empty, FlowSummaryView, Loading, OfflineBanner, QueryError } from './common';
 import shell from '../app/Shell.module.css';
 import styles from './pages.module.css';
 
-const zhDate = (now: number) => new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'long', timeZone: 'Asia/Shanghai' }).format(new Date(now));
-const dayOf = (now: number) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(now));
+const zhDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'long', timeZone: 'Asia/Shanghai' }).format;
+const dayOf = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format;
 const todoLabel = { conflict: '冲突', failed: '失败', unknown: '待核对', unsynced: '未同步', expiring: '临近到期', not_understood: '未懂' } as const;
 
 /**
@@ -30,31 +30,38 @@ export function Dashboard() {
   const sessions = useClassSessions();
   const documents = useReviewDocuments({ kind: 'note' });
   const notifications = useNotifications();
-  const allCourses = [...(active.data?.items ?? []), ...(archived.data?.items ?? [])];
+  const current = readableCache(active);
+  const past = readableCache(archived);
+  const rooms = readableCache(sessions);
+  const allCourses = useMemo(() => [...(current?.items ?? []), ...(past?.items ?? [])], [current, past]);
+  // Keep the course cards stable while questions and notifications refresh.
+  const recentCourses = useMemo(() => [...(current?.items ?? [])].sort((a, b) =>
+    (b.last_class_session_at ?? '').localeCompare(a.last_class_session_at ?? '') || (a.id < b.id ? -1 : 1)).slice(0, 3), [current]);
+  const { ids, lastByCourse } = useMemo(() => dashboardClasses(rooms?.items ?? [], allCourses), [rooms, allCourses]);
   // Unresolved questions come from every live loaded classroom, not just the five shown (UI-DASH-06).
-  const questions = useQuestionsFor(liveSessions(sessions.data?.items ?? [], allCourses).map(item => item.id));
+  const questions = useQuestionLibrary(ids);
   const core = [semesters, active, archived, sessions];
-  // A failed background refetch (e.g. offline) keeps showing what was already read.
-  const failed = core.find(query => query.isError && !query.data);
+  // Only a transport outage permits showing a previously loaded projection.
+  const failed = core.find(query => query.isError && (!query.data || !isTransportFailure(query.error)));
   if (failed) return <main id="main-content" className={shell.page} tabIndex={-1}><Heading /><OfflineBanner scope="只能显示本次页面已读取的内容。" /><QueryError error={failed.error} retry={() => core.forEach(query => void query.refetch())} /></main>;
   if (core.some(query => query.isPending)) return <main id="main-content" className={shell.page} tabIndex={-1}><Heading /><Loading label="正在读取学习记录…" /></main>;
 
   const now = app.now();
   const courses = active.data!.items;
   const isNew = courses.length === 0 && archived.data!.items.length === 0;
-  const entry = chooseContinueEntry({ capture: app.capture, localRisk: app.localRisk, sessions: sessions.data!.items, courses: allCourses, documents: documents.data?.items ?? [] });
+  const entry = chooseContinueEntry({ capture: app.capture, localRisk: app.localRisk, sessions: sessions.data!.items, courses: allCourses, documents: readableCache(documents)?.items ?? [] });
   const todos = deriveTodos({ sessions: sessions.data!.items, courses: allCourses, questions: questions.items, now });
-  const lastByCourse = new Map<string, ReturnType<typeof recentSessions>[number]>();
-  for (const item of recentSessions(sessions.data!.items, allCourses, 1000)) if (!lastByCourse.has(item.course_id)) lastByCourse.set(item.course_id, item);
-  const recentCourses = [...courses].sort((a, b) => (b.last_class_session_at ?? '').localeCompare(a.last_class_session_at ?? '') || (a.id < b.id ? -1 : 1)).slice(0, 3);
+  const incomplete = questions.error || sessions.isError || active.isError || archived.isError;
+  const more = !!(rooms?.next_cursor || current?.next_cursor || past?.next_cursor);
   const semester = defaultSemester(semesters.data!.items);
   const today = dayOf(now);
   const week = semester?.starts_on && semester.ends_on && today >= semester.starts_on && today <= semester.ends_on
     ? Math.floor((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${semester.starts_on}T00:00:00Z`)) / 604800000) + 1 : null;
-  const activity = activityItems(notifications.data?.items ?? []);
+  const notices = readableCache(notifications);
+  const activity = activityItems(notices?.items ?? []);
 
   return <main id="main-content" className={shell.page} tabIndex={-1} data-testid="dashboard">
-    <Heading name={me.data?.nickname} detail={<>{semester ? <>{semester.name}{week ? ` · 第 ${week} 周` : ''}</> : '尚未创建学期'} <span aria-hidden="true">·</span> {zhDate(now)}</>} />
+    <Heading name={readableCache(me)?.nickname} detail={<>{semester ? <>{semester.name}{week ? ` · 第 ${week} 周` : ''}</> : '尚未创建学期'} <span aria-hidden="true">·</span> {zhDate(now)}</>} />
     <div className={styles.stack}>
       <OfflineBanner scope="首页只显示本次已读取的课程与课堂元数据；不能开始新课堂或修改内容。" />
       <DataSourceNote />
@@ -88,8 +95,10 @@ export function Dashboard() {
         <section className={styles.panel} aria-labelledby="dash-todo" data-module="todo">
           <div className={styles.sectionHead}><h2 id="dash-todo"><IconListCheck size={18} aria-hidden="true" /> 待处理</h2>
             {import.meta.env.MODE === 'alpha' && <Link to="/tasks">任务记录 <IconChevronRight size={14} aria-hidden="true" /></Link>}</div>
-          {questions.error && <p className={`${styles.small} ${styles.warning}`}>部分课堂的疑问暂时无法读取，待办可能不完整。</p>}
-          {todos.length === 0 ? <Empty title="没有需要处理的事项" description="未同步、冲突、失败、未懂和临近到期的原音会在这里出现。" /> :
+          {incomplete && <p className={`${styles.small} ${styles.warning}`}>部分课堂或疑问暂时无法读取，待办可能不完整。</p>}
+          {more && <p className={styles.small}>这里只统计已加载的课堂。<Link to="/review">查看全部复习资料和疑问</Link></p>}
+          {questions.pending && <Loading label="正在读取疑问…" />}
+          {todos.length === 0 ? !incomplete && !more && !questions.pending && <Empty title="没有需要处理的事项" description="未同步、冲突、失败、未懂和临近到期的原音会在这里出现。" /> :
             <ul className={styles.list} data-testid="todo-list" id="todo-list">{(showAllTodos ? todos : todos.slice(0, TODO_PREVIEW)).map(todo => <li key={todo.id} className={styles.listItem} data-kind={todo.kind}>
               <Badge tone={todo.kind === 'not_understood' || todo.kind === 'expiring' ? 'info' : todo.kind === 'failed' ? 'danger' : 'warning'}>{todoLabel[todo.kind]}</Badge>
               <div><strong>{todo.title}</strong><p>{todo.detail}</p></div><Link to={todo.to} aria-label={`定位：${todo.title}，${todoLabel[todo.kind]}`}>定位</Link></li>)}</ul>}
@@ -98,7 +107,7 @@ export function Dashboard() {
         </section>
         <section className={styles.panel} aria-labelledby="dash-activity" data-module="activity">
           <div className={styles.sectionHead}><h2 id="dash-activity"><IconTimeline size={18} aria-hidden="true" /> 学习动态</h2>{activity.length > 0 && <Link to="/notifications">通知 <IconChevronRight size={14} aria-hidden="true" /></Link>}</div>
-          {notifications.isError && !notifications.data ? <QueryError error={notifications.error} /> : notifications.isPending ? <Loading label="正在读取动态…" /> :
+          {notifications.isError && !notices ? <QueryError error={notifications.error} /> : notifications.isPending ? <Loading label="正在读取动态…" /> :
             activity.length === 0 ? <Empty title="还没有学习动态" description="课堂处理完成、冲突和提醒等真实记录会显示在这里。" /> :
             <ul className={styles.list}>{activity.map(item => <li key={item.id} className={styles.listItem}>
               <div><strong>{item.label}</strong><p>{formatDateTime(item.at)}{item.resolved ? ' · 已解决' : item.read ? ' · 已读，尚未解决' : ''}</p></div>

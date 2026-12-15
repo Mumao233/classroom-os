@@ -292,7 +292,13 @@ function Content(host: WorkspaceHost) {
     </SecurityPage>} noticeToken={noticeToken} onVerify={() => hostRef.current.onVerify()} offline={offline} localDraftRecovery={localDraftRecovery} />
   </>;
   return <AppDataProvider value={appData}>
-    {ALPHA_BETA ? <LocalRecordingHost room={classroom} client={client} session={session} locked={security === null}>{application}</LocalRecordingHost> : application}
+    {ALPHA_BETA ? <LocalRecordingHost room={classroom} client={client} session={session} locked={security === null}
+      sessionEvents={{
+        verify: () => { if (live.current) hostRef.current.onVerify(); },
+        ended: () => { if (live.current) hostRef.current.onSessionEnded(); },
+      }}>
+      {application}
+    </LocalRecordingHost> : application}
   </AppDataProvider>;
 }
 

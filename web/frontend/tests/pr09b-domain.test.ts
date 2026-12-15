@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { components } from '../src/generated/openapi';
 import { flowItems, isClassComplete, summarizeFlows, type FlowStates } from '../src/domain/flows';
-import { activityItems, chooseContinueEntry, deriveTodos, EXPIRY_WARNING_MS, recentSessions } from '../src/domain/dashboard';
-import { defaultSemester, readCourseListParams, safeReturnTo, sameNameCourses, semesterPayload, validateCourse, validateSemester, writeCourseListParams } from '../src/domain/courses';
+import { activityItems, chooseContinueEntry, dashboardClasses, deriveTodos, EXPIRY_WARNING_MS, formatDate, formatDateTime, recentSessions } from '../src/domain/dashboard';
+import { coursePayload, courseSearchProblem, defaultSemester, readCourseListParams, safeReturnTo, sameNameCourses, semesterPayload, validateCourse, validateSemester, writeCourseListParams } from '../src/domain/courses';
 
 type S = components['schemas'];
 const ok: FlowStates = { capture: 'ended', upload: 'durable', asr: 'succeeded', ai: 'idle', sync: 'synced' };
@@ -66,12 +66,36 @@ describe('deterministic continue entry (UI-DASH-04)', () => {
     const list = [session('b', 'c1', '2026-10-01T00:00:00Z'), session('a', 'c1', '2026-10-01T00:00:00Z'), session('never', 'c1', null, { created_at: '2026-10-05T00:00:00Z' })];
     expect(recentSessions(list, courses).map(item => item.id)).toEqual(['never', 'a', 'b']);
   });
+  it('picks the same most recent classroom and note regardless of input order', () => {
+    const when = '2026-11-01T12:00:00Z';
+    const live = [session('b', 'c1', when), session('a', 'c1', when), session('c', 'c2', null)];
+    const list = [...live, session('removed', 'c1', when, { deleted_at: when }), session('gone', 'unknown', when)];
+    const notes = [note('z', 'a', '2026-11-02T12:00:00Z'), note('y', 'b', '2026-11-02T12:00:00Z')];
+    for (const order of [list, [...list].reverse()]) {
+      const { ids, lastByCourse } = dashboardClasses(order, courses);
+      expect([...ids].sort()).toEqual(['a', 'b', 'c']);
+      expect(lastByCourse.get('c1')?.id).toBe('a');
+      expect(lastByCourse.get('c2')?.id).toBe('c');
+      const base = { capture: idle, localRisk: null, sessions: order, courses };
+      expect(chooseContinueEntry({ ...base, documents: [] })).toMatchObject({ kind: 'class_session', session: { id: 'a' } });
+      for (const documents of [notes, [...notes].reverse()]) {
+        expect(chooseContinueEntry({ ...base, documents })).toMatchObject({ kind: 'note', document: { id: 'y' } });
+      }
+    }
+  });
+  it('keeps repeated date and time labels in Shanghai time across midnight', () => {
+    const before = '2026-12-14T15:59:00Z', after = '2026-12-14T16:01:00Z';
+    expect(formatDate(before)).not.toBe(formatDate(after));
+    expect(formatDate(after)).toBe(formatDate('2026-12-15T00:01:00+08:00'));
+    expect(formatDateTime(after)).toBe(formatDateTime('2026-12-15T00:01:00+08:00'));
+    expect(formatDateTime(before)).not.toBe(formatDateTime(after));
+  });
 });
 
 describe('real todos only (UI-DASH-06)', () => {
   const now = Date.parse('2026-10-28T08:00:00Z');
   const courses = [course('c1', '线代')];
-  const question = (id: string, sessionId: string, over: Partial<S['Question']> = {}): S['Question'] => ({ id, revision: 1, created_at: '2026-10-27T00:00:00Z', updated_at: '2026-10-27T00:00:00Z', class_session_id: sessionId, task_id: 't', source_snapshot_id: 'x', question: `问题${id}`, answer_markdown: 'a', state: 'succeeded', understood: false, ...over });
+  const question = (id: string, sessionId: string, over: Partial<S['Question']> = {}): S['Question'] => ({ id, revision: 1, created_at: '2026-10-27T00:00:00Z', updated_at: '2026-10-27T00:00:00Z', class_session_id: sessionId, task_id: 't', source_snapshot_id: 'x', question: `问题${id}`, answer_markdown: 'a', state: 'succeeded', understood: false, cited_source_ids: [], ...over });
   it('derives each kind from records and removes it once resolved', () => {
     const sessions = [
       session('conflict', 'c1', '2026-10-20T00:00:00Z', { flows: { ...ok, sync: 'conflict' } }),
@@ -99,6 +123,31 @@ describe('real todos only (UI-DASH-06)', () => {
 });
 
 describe('course and semester forms', () => {
+  it('checks trimmed semester and course fields by code point without splitting a supplementary character', () => {
+    const semester = { name: '  ' + '𠮷'.repeat(100), academic_year: '𠮷'.repeat(30), starts_on: '', ends_on: '' };
+    expect(validateSemester(semester)).toEqual({});
+    expect(semesterPayload(semester).name).toBe('𠮷'.repeat(100));
+    expect(validateSemester({ ...semester, name: semester.name + '年', academic_year: semester.academic_year + '末' }))
+      .toMatchObject({ name: expect.any(String), academic_year: expect.any(String) });
+    const fields = { name: '𠮷'.repeat(160), english_name: '𠮷'.repeat(200), teacher: '𠮷'.repeat(100), room: '𠮷'.repeat(100) };
+    const values = { ...fields, semester_id: 's', language: 'zh' as const, color_token: 'blue', icon_token: 'book' };
+    expect(validateCourse(values)).toEqual({});
+    expect(coursePayload({ ...values, name: '  ' + fields.name + '  ' })).toMatchObject(fields);
+    for (const [field, value] of Object.entries(fields)) {
+      for (const invalid of [value + '末', '错误\0值', '\ud800']) {
+        expect(Object.keys(validateCourse({ ...values, [field]: invalid }))).toEqual([field]);
+      }
+    }
+  });
+  it('keeps search text editable and never cuts a Unicode character while reading the URL', () => {
+    const query = '物'.repeat(199) + '𠮷';
+    const read = (q: string) => readCourseListParams(new URLSearchParams({ q })).q;
+    expect(read('  ' + query + '\t')).toBe(query);
+    expect(courseSearchProblem(read(query))).toBe('');
+    expect(read(query + '末')).toBe(query + '末');
+    expect(courseSearchProblem(read(query + '末'))).toContain('200');
+    expect(courseSearchProblem('课程\0')).toContain('无效字符');
+  });
   it('semester: required name, date validity and end ≥ start', () => {
     expect(validateSemester({ name: ' ', academic_year: '', starts_on: '', ends_on: '' })).toMatchObject({ name: expect.any(String) });
     expect(validateSemester({ name: '秋', academic_year: '', starts_on: '2026-09-07', ends_on: '2026-09-06' })).toEqual({ ends_on: '结束日期不能早于开始日期。' });

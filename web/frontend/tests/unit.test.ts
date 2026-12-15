@@ -526,7 +526,7 @@ describe('pending history and vault unlock idempotency', () => {
   it('accepts interleaved old durable receipts in three independent epochs without altering the active chunk', () => {
     const runtime = createMockRuntime();
     expect(runtime.getState().uploadHistory).toEqual([expect.objectContaining({ chunkId: runtime.getState().captureScope!.chunkId, status: 'pending', seq: 1, canAccept: true })]);
-    const scopes = [];
+    const scopes: NonNullable<ReturnType<typeof runtime.getState>['captureScope']>[] = [];
     for (let round = 0; round < 3; round++) {
       expect(runtime.start()).toBe(true);
       scopes.push(runtime.getState().captureScope!);

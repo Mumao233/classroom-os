@@ -6,9 +6,15 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createViewerClassroomShell } from '../src/app/viewer-classroom';
+import { downloadBlob } from '../src/app/download';
 import { AppDataProvider, type AppData } from '../src/features/data';
 import { NoteTransfer } from '../src/pages/settings/NoteTransfer';
+import { DataExport } from '../src/pages/settings/DataExport';
 import { noteFile, readTextNote, TransferError } from '../src/pages/settings/note-transfer';
+import { bodyProblem, titleProblem } from '../src/domain/personal-note';
+import { codePointLength } from '../src/domain/text-limits';
+import { NewNote } from '../src/pages/review/ClassReview';
+import { ApiClientError } from '../src/api/client';
 import type { components } from '../src/generated/openapi';
 
 type S = components['schemas'];
@@ -28,7 +34,128 @@ function file(value: string | number[], name = '合成.md') {
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-function setup() {
+describe('temporary browser download URLs', () => {
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+  it.each(['timer', 'pagehide', 'unmount', 'rejected'])('releases a URL once on %s', cause => {
+    vi.useFakeTimers();
+    const revoke = vi.fn();
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL() { return 'blob:synthetic'; }
+      static revokeObjectURL = revoke;
+    });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      expect(this.download).toBe('合成.txt');
+      expect(this.href).toBe('blob:synthetic');
+      if (cause === 'rejected') throw new Error('download declined');
+    });
+    const request = () => downloadBlob(new Blob(['示例']), '合成.txt', 30_000);
+    if (cause === 'rejected') expect(request).toThrow('download declined');
+    else {
+      const release = request();
+      vi.advanceTimersByTime(29_999);
+      expect(revoke).not.toHaveBeenCalled();
+      if (cause === 'timer') vi.advanceTimersByTime(1);
+      if (cause === 'pagehide') window.dispatchEvent(new Event('pagehide'));
+      if (cause === 'unmount') release();
+      expect(revoke).toHaveBeenCalledOnce();
+      release();
+    }
+    window.dispatchEvent(new Event('pagehide'));
+    vi.advanceTimersByTime(60_000);
+    expect(click).toHaveBeenCalledOnce();
+    expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:synthetic');
+  });
+});
+
+describe('study export selection and download lifetime', () => {
+  const second = { ...room, id: crypto.randomUUID(), title: '另一节课堂' };
+  const task = { id: crypto.randomUUID(), kind: 'export', state: 'succeeded', result_id: 'file', created_at: at };
+  const mount = () => {
+    const accountKey = 'synthetic:export';
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const api = {
+      me: async () => ({ id: 'student' }),
+      allCourses: async () => ({ items: [course], next_cursor: null }),
+      allClassSessions: async () => ({ items: [room, second], next_cursor: null }),
+      allTasks: async () => ({ items: [task], next_cursor: null }),
+      createExport: vi.fn(), exportFile: vi.fn<AppData['api']['exportFile']>(),
+    };
+    const app = { api, accountKey, online: true } as unknown as AppData;
+    const view = render(createElement(QueryClientProvider, { client },
+      createElement(AppDataProvider, { value: app, children: createElement(DataExport) })));
+    return { client, accountKey, api, view };
+  };
+
+  it('pins the initial classroom across reordering and requires a choice if that classroom disappears', async () => {
+    const f = mount();
+    await screen.findByRole('option', { name: /另一节课堂/ });
+    const select = screen.getByLabelText('课堂') as HTMLSelectElement;
+    expect(select.value).toBe(room.id);
+    const update = (items: typeof room[]) => act(() => {
+      f.client.setQueryData(['account', f.accountKey, 'class-sessions', 'all'], { items, next_cursor: null });
+    });
+    update([second, room]);
+    await waitFor(() => expect(select.options[0].value).toBe(second.id));
+    expect(select.value).toBe(room.id);
+    update([second]);
+    await screen.findByRole('option', { name: /原选择已不可用/ });
+    expect(select.value).toBe('');
+    expect((screen.getByRole('button', { name: '生成导出文件' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(f.api.createExport).not.toHaveBeenCalled();
+  });
+
+  it('requires a new choice if the explicitly selected classroom disappears', async () => {
+    const f = mount();
+    await screen.findByRole('option', { name: /另一节课堂/ });
+    const select = screen.getByLabelText('课堂') as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: second.id } });
+    expect(select.value).toBe(second.id);
+    act(() => {
+      f.client.setQueryData(['account', f.accountKey, 'class-sessions', 'all'], { items: [room], next_cursor: null });
+    });
+    await screen.findByRole('option', { name: /原选择已不可用/ });
+    expect(select.value).toBe('');
+    expect((screen.getByRole('button', { name: '生成导出文件' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(f.api.createExport).not.toHaveBeenCalled();
+  });
+
+  it('retains the request key when a successful-looking receipt is for another kind of task', async () => {
+    const f = mount();
+    f.api.createExport.mockResolvedValueOnce({ ...task, kind: 'import' }).mockResolvedValueOnce(task);
+    await screen.findByRole('option', { name: /示例课堂/ });
+    await click('生成导出文件');
+    expect((await screen.findByRole('alert')).textContent).toContain('无法识别');
+    expect(screen.queryByText(/已开始生成/)).toBeNull();
+    await click('生成导出文件');
+    await screen.findByText(/已开始生成/);
+    expect(f.api.createExport.mock.calls[0][0]).toMatchObject({ scope: 'class_session', scope_id: room.id });
+    expect(f.api.createExport.mock.calls[1]).toEqual(f.api.createExport.mock.calls[0]);
+  });
+
+  it.each(['exit', 'removed'] as const)('aborts a pending download on %s and ignores its late result', async reason => {
+    const f = mount();
+    let finish!: (result: { name: string; blob: Blob }) => void;
+    f.api.exportFile.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const create = vi.fn(() => 'blob:synthetic');
+    vi.stubGlobal('URL', class extends URL { static createObjectURL = create; });
+    await click('下载');
+    const signal = f.api.exportFile.mock.calls[0][1];
+    expect(signal.aborted).toBe(false);
+    if (reason === 'exit') f.view.unmount();
+    else act(() => {
+      f.client.setQueryData(['account', f.accountKey, 'export-tasks'], { items: [], next_cursor: null });
+    });
+    await waitFor(() => expect(signal.aborted).toBe(true));
+    await act(async () => {
+      finish({ name: 'test.zip', blob: new Blob(['example']) });
+      await f.api.exportFile.mock.results[0].value;
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+});
+
+function setup(view: 'transfer' | 'draft' = 'transfer') {
   const api = {
     allCourses: async () => ({ items: [course] }), allClassSessions: async () => ({ items: [room] }),
     reviewLibrary: async () => ({ items: [] }), classSession: vi.fn(async () => room), course: vi.fn(async () => course),
@@ -38,7 +165,8 @@ function setup() {
   const app = { accountKey: 'student:session', api, online: true, classroom } as unknown as AppData;
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   const mount = () => render(createElement(MemoryRouter, null,
-    createElement(QueryClientProvider, { client }, createElement(AppDataProvider, { value: app, children: createElement(NoteTransfer) }))));
+    createElement(QueryClientProvider, { client }, createElement(AppDataProvider, { value: app,
+      children: view === 'draft' ? createElement(NewNote, { classId: room.id }) : createElement(NoteTransfer) }))));
   const ui = mount();
   return { api, classroom, mount, ui };
 }
@@ -52,11 +180,91 @@ async function prepare() {
   await click('核对导入');
 }
 
+describe('personal note drafts shared by classroom and review', () => {
+  const field = (name: string) => screen.getByLabelText(name) as HTMLInputElement | HTMLTextAreaElement;
+  const edit = (name: string, value: string) => fireEvent.change(field(name), { target: { value } });
+
+  it('keeps an uncertain draft after a mismatched receipt and a refused replay, including across navigation', async () => {
+    const f = setup('draft');
+    f.api.createPersonalNote.mockResolvedValueOnce({ ...note, class_session_id: crypto.randomUUID() })
+      .mockRejectedValueOnce(new ApiClientError('http', 409));
+    edit('标题', note.title);
+    edit('内容', '需要保存的正文');
+    await click('保存笔记');
+    await screen.findByRole('alert');
+    expect(screen.queryByText('笔记已保存。')).toBeNull();
+    expect(f.classroom.drafts.pendingEdits()).toBe(1);
+    f.ui.unmount();
+    f.mount();
+    await click('使用原请求重试');
+    await waitFor(() => expect(f.api.createPersonalNote).toHaveBeenCalledTimes(2));
+    expect(field('内容').value).toBe('需要保存的正文');
+    await click('使用原请求重试');
+    await screen.findByText('笔记已保存。');
+    const [first, second, third] = f.api.createPersonalNote.mock.calls;
+    expect(first).toEqual(second);
+    expect(second).toEqual(third);
+    expect(first[0].draft_id).toBe(first[1]);
+    expect(field('内容').value).toBe('');
+    expect(f.classroom.drafts.pendingEdits()).toBe(0);
+  });
+
+  it('does not clear a later edit when the first classroom save arrives on the review page', async () => {
+    const f = setup('draft');
+    let finish!: (result: typeof note) => void;
+    f.api.createPersonalNote.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    edit('标题', note.title);
+    edit('内容', '旧正文');
+    const form = screen.getByRole('form', { name: '新建个人笔记' });
+    act(() => { fireEvent.submit(form); fireEvent.submit(form); });
+    await waitFor(() => expect(f.api.createPersonalNote).toHaveBeenCalledOnce());
+    f.ui.unmount();
+    f.mount();
+    expect((screen.getByRole('button', { name: '正在保存…' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.submit(screen.getByRole('form', { name: '新建个人笔记' }));
+    expect(f.api.createPersonalNote).toHaveBeenCalledOnce();
+    edit('内容', '修改后的正文');
+    await act(async () => { finish(note); await f.api.createPersonalNote.mock.results[0].value; });
+    expect(field('内容').value).toBe('修改后的正文');
+    expect(f.classroom.drafts.pendingEdits()).toBe(1);
+    await click('保存笔记');
+    await screen.findByText('笔记已保存。');
+    const [first, second] = f.api.createPersonalNote.mock.calls;
+    expect(second[1]).not.toEqual(first[1]);
+    expect(second[0].body_markdown).toBe('修改后的正文');
+  });
+
+  it('counts by code point and enforces the same limits on keyboard submission', async () => {
+    const f = setup('draft');
+    const title = '𠮷'.repeat(200);
+    expect(bodyProblem('🦉'.repeat(120_000))).toBe('');
+    expect(bodyProblem('🦉'.repeat(120_001))).not.toBe('');
+    edit('标题', title + '字');
+    edit('内容', '合成正文');
+    fireEvent.submit(screen.getByRole('form', { name: '新建个人笔记' }));
+    expect(field('标题').value).toBe(title + '字');
+    expect(f.api.createPersonalNote).not.toHaveBeenCalled();
+    edit('标题', title);
+    await click('保存笔记');
+    await screen.findByText('笔记已保存。');
+    expect(f.api.createPersonalNote.mock.calls[0][0].title).toBe(title);
+  });
+});
+
 describe('PR-08c personal note transfers in the invited beta', () => {
   it('accepts UTF-8 and an initial BOM, preserving whitespace, markup and Unicode scalars', async () => {
     expect(await readTextNote(file('\ufeff' + text, 'note.TXT'))).toBe(text);
     const long = '🦉'.repeat(120_000);
     expect(await readTextNote(file(long, 'x.markdown'))).toBe(long);
+    expect(codePointLength(long)).toBe(120_000);
+    expect(codePointLength('中𠮷文\r\n')).toBe(5);
+  });
+
+  it('keeps a valid Unicode title intact and declines malformed text before confirmation', () => {
+    expect(titleProblem('𠮷'.repeat(200))).toBe('');
+    for (const title of ['\0', '不完整\udfff', '\ud800', '𠮷'.repeat(201)]) {
+      expect(titleProblem(title)).not.toBe('');
+    }
   });
 
   it('rejects binary, malformed, oversized and empty files before any network operation', async () => {
@@ -75,6 +283,58 @@ describe('PR-08c personal note transfers in the invited beta', () => {
     expect(preview.querySelector('img')).toBeNull();
     expect(f.api.createPersonalNote).not.toHaveBeenCalled();
     expect(f.classroom.drafts.pendingEdits()).toBe(1);
+  });
+
+  it.each(['read', 'error'])('does not restore a cleared import after a late file %s', async result => {
+    const f = setup();
+    await screen.findByRole('option', { name: /示例课堂/ });
+    fireEvent.change(screen.getByLabelText('导入或导出的课堂'), { target: { value: room.id } });
+    const source = file(text);
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const slow = { ...source, async arrayBuffer() {
+      await pending;
+      if (result === 'error') throw new Error('read interrupted');
+      return source.arrayBuffer();
+    } };
+    fireEvent.change(screen.getByLabelText('本地文件'), { target: { files: [slow] } });
+    expect(screen.getByText('正在读取本地文件…')).toBeTruthy();
+    act(() => f.classroom.drafts.clear());
+    await act(async () => { finish(); await pending; });
+    expect(screen.queryByTestId('note-preview')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(f.classroom.drafts.pendingEdits()).toBe(0);
+    expect(f.api.createPersonalNote).not.toHaveBeenCalled();
+  });
+
+  it('keeps the full title for correction and counts supplementary Unicode characters once', async () => {
+    const f = setup();
+    await prepare();
+    await click('取消');
+    const field = screen.getByLabelText('新笔记标题') as HTMLInputElement;
+    const title = '𠮷'.repeat(200);
+    fireEvent.change(field, { target: { value: title + '字' } });
+    expect(field.value).toBe(title + '字');
+    expect((screen.getByRole('button', { name: '核对导入' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(field, { target: { value: title } });
+    await click('核对导入');
+    expect(screen.getByRole('dialog').textContent).toContain(title);
+    expect(f.api.createPersonalNote).not.toHaveBeenCalled();
+  });
+
+  it('retains the original import intent if the revision receipt is incomplete', async () => {
+    const f = setup();
+    await prepare();
+    f.api.createPersonalNote.mockResolvedValueOnce({ ...note, latest_personal_revision_id: 'incomplete' });
+    await click('确认导入为新笔记');
+    await screen.findByRole('alert');
+    expect(screen.getByTestId('note-preview').textContent).toBe(text);
+    expect(f.api.createPersonalNote).toHaveBeenCalledOnce();
+    await click('核对原请求');
+    await click('使用原请求重试');
+    await screen.findByText('打开新笔记');
+    const [first, retry] = f.api.createPersonalNote.mock.calls;
+    expect(first).toEqual(retry);
   });
 
   it('rejects a changed destination before posting any note text', async () => {

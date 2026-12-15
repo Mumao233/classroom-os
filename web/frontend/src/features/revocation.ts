@@ -189,7 +189,7 @@ const CLASS_ONLY: NonNullable<Strict> = { cascade: false, semesterCascade: false
 /** Queries whose fourth key part is a classroom ID and whose whole content belongs to it (`question` adds its own ID). */
 const CLASS_KEYED = new Set(['audio-manifests', 'marks', 'slides', 'tasks', 'questions', 'question', 'transcript', 'transcript-versions', 'class-segments']);
 /** Every query kind the ledger judges (the rest are account-level and never revoked by content deletions). */
-const REVOCABLE = new Set([...CLASS_KEYED, 'semesters', 'courses', 'course', 'materials', 'class-sessions', 'class-session', 'review-library', 'review-documents', 'review-document', 'review-revisions', 'source-snapshot', 'transcript-segments']);
+const REVOCABLE = new Set([...CLASS_KEYED, 'semesters', 'courses', 'course', 'materials', 'class-sessions', 'class-session', 'question-library', 'review-library', 'review-documents', 'review-document', 'review-revisions', 'source-snapshot', 'transcript-segments']);
 /** Single resources whose earlier successful read makes a later denial evidence of revocation. */
 const SERVED_KINDS = new Set(['class-session', 'course', 'review-document']);
 const DENIAL_CODES = new Set(['NOT_FOUND', 'GONE', 'FORBIDDEN']);
@@ -433,6 +433,7 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
       case 'course': return typeof arg === 'string' && arg ? tri(courseGone(arg, m, strict, str(value?.semester_id))) : KEEP;
       case 'materials': return typeof arg === 'string' ? tri(courseGone(arg, m, strict)) : KEEP;
       case 'class-sessions': return filterList(data, item => classGone(String(item.id), m, strict, str(item.course_id)));
+      case 'question-library': return filterList(data, item => viaClass(str(item.class_session_id), m, strict));
       case 'class-session': return typeof arg === 'string' && arg ? tri(classGone(arg, m, strict, str(value?.course_id))) : KEEP;
       case 'review-library': case 'review-documents': {
         const filter = record(arg);
@@ -764,7 +765,7 @@ export function createRevocationLedger({ client, accountKey, api, hooks = {} }: 
       if (query.queryKey[0] !== 'account' || query.queryKey[2] !== 'class-sessions') continue;
       const list = items(query.state.data);
       if (!list || !list.some(item => str(record(item)?.id) === classId)) continue;
-      const filter = typeof query.queryKey[3] === 'string' ? query.queryKey[3] : undefined;
+      const filter = typeof query.queryKey[3] === 'string' && query.queryKey[3] !== 'all' ? query.queryKey[3] : undefined;
       const next = filter && filter !== courseId ? list.filter(item => str(record(item)?.id) !== classId) : list.map(item => str(record(item)?.id) === classId ? session : item);
       query.setState({ data: { ...record(query.state.data), items: next } });
     }

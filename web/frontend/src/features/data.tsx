@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from 'react';
+import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiClientError, type ApiClient } from '../api/client';
 import type { CaptureView, LocalRisk } from '../domain/dashboard';
@@ -86,7 +86,12 @@ export const useSemesters = () => useAccountQuery(['semesters'], (api, signal) =
 export const useCourses = (query: { semester_id?: string; archived?: boolean; q?: string; sort?: 'recent' | 'name' } = {}, enabled = true) =>
   useAccountQuery(['courses', query], (api, signal) => api.courses(query, signal), enabled);
 export const useCourse = (id: string, enabled = true) => useAccountQuery(['course', id], (api, signal) => api.course(id, signal), enabled);
-export const useClassSessions = (courseId?: string) => useAccountQuery(['class-sessions', courseId ?? null], (api, signal) => api.classSessions(courseId ? { course_id: courseId } : {}, signal));
+// Course tabs and the classroom switcher need the entire course. The home
+// page and recent-classroom preview keep a bounded account-level first page.
+export const useClassSessions = (courseId?: string) => useAccountQuery(['class-sessions', courseId ?? null], (api, signal) =>
+  courseId ? api.allClassSessions({ course_id: courseId }, signal) : api.classSessions({}, signal));
+export const useAllClassSessions = () => useAccountQuery(['class-sessions', 'all'], (api, signal) => api.allClassSessions({}, signal));
+export const useAllCourses = () => useAccountQuery(['courses', 'all'], (api, signal) => api.allCourses({}, signal));
 export const useMaterials = (courseId: string) => useAccountQuery(['materials', courseId], (api, signal) => api.materials(courseId, signal));
 export const useReviewDocuments = (query: { course_id?: string; kind?: 'summary' | 'card' | 'note'; understood?: boolean } = {}) =>
   useAccountQuery(['review-documents', query], (api, signal) => api.reviewDocuments(query, signal));
@@ -97,11 +102,25 @@ export const useDeviceSessions = () => useAccountQuery(['device-sessions'], (api
 export const useDevices = () => useAccountQuery(['devices'], (api, signal) => api.devices(signal));
 export const useMeta = () => useAccountQuery(['meta'], (api, signal) => api.meta(signal));
 
-/** Questions are only filterable per class (contract gap §3.4); query each listed class. */
+/** The dashboard and review hub share a paginated account read. Restrict the
+ * projection to the currently readable classrooms, including after a refresh. */
+export function useQuestionLibrary(sessionIds: readonly string[]) {
+  const enabled = sessionIds.length > 0;
+  const query = useAccountQuery(['question-library'], (api, signal) => api.allQuestions(signal), enabled);
+  const data = readableCache(query);
+  const items = useMemo(() => {
+    const visible = new Set(sessionIds);
+    return data?.items.filter(item => visible.has(item.class_session_id)) ?? [];
+  }, [data, sessionIds]);
+  return { items, pending: enabled && query.isPending, error: enabled && query.isError };
+}
+
+/** A course overview reads only its five recent classrooms. */
 export function useQuestionsFor(sessionIds: readonly string[]) {
   const { api, accountKey } = useAppData();
-  const results = useQueries({ queries: sessionIds.map(id => ({ queryKey: ['account', accountKey, 'questions', id], queryFn: ({ signal }: { signal: AbortSignal }) => api.questions(id, signal) })) });
-  return { items: results.flatMap(result => result.data?.items ?? []), pending: results.some(result => result.isPending), error: results.some(result => result.isError) };
+  const ids = [...new Set(sessionIds)];
+  const results = useQueries({ queries: ids.map(id => ({ queryKey: ['account', accountKey, 'questions', id], queryFn: ({ signal }: { signal: AbortSignal }) => api.questions(id, signal) })) });
+  return { items: results.flatMap(result => readableCache(result)?.items ?? []), pending: results.some(result => result.isPending), error: results.some(result => result.isError) };
 }
 
 const messages: Partial<Record<NonNullable<ApiClientError['code']>, string>> = {

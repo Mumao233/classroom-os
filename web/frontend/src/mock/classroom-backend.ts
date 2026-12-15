@@ -1,4 +1,5 @@
 import type { components } from '../generated/openapi';
+import { exceedsLimit, invalidText } from '../domain/text-limits';
 import { sha256Hex } from './sha256';
 import { meta } from './fixtures';
 import { MOCK_SLIDE_SHA256, numbered, slideSource, textSource } from './source-items';
@@ -362,7 +363,8 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
 
   switch (route) {
     case 'POST /class-sessions': return replayChecked(h.idempotent(key, 'class-session', body, () => {
-      if (!only(body, ['course_id', 'title', 'language']) || !isUuid(body.course_id) || typeof body.title !== 'string' || body.title.length > 200
+      if (!only(body, ['course_id', 'title', 'language']) || !isUuid(body.course_id) || typeof body.title !== 'string'
+        || !body.title.trim() || exceedsLimit(body.title, 200) || invalidText(body.title)
         || ('language' in body && !['auto', 'zh', 'en', 'mixed'].includes(String(body.language)))) return h.error(400, 'VALIDATION_FAILED', '课堂信息无效');
       if (!host.courseExists(body.course_id)) return h.error(404, 'NOT_FOUND', '课程不存在');
       const created = h.now();
@@ -529,7 +531,8 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
     case 'POST /media/uploads': return h.idempotent(key, 'media-upload', body, () => {
       if (!only(body, ['purpose', 'class_session_id', 'mime_type', 'byte_length', 'sha256', 'filename']) || body.purpose !== 'slide' || !isUuid(body.class_session_id)
         || !['image/png', 'image/jpeg', 'image/webp'].includes(String(body.mime_type)) || !Number.isSafeInteger(body.byte_length) || (body.byte_length as number) < 1
-        || (body.byte_length as number) > 16_000_000 || !isHex64(body.sha256) || typeof body.filename !== 'string' || body.filename.length > 200) return h.error(400, 'VALIDATION_FAILED', '图片不符合要求（PNG/JPEG/WebP，不超过 16,000,000 字节）');
+        || (body.byte_length as number) > 16_000_000 || !isHex64(body.sha256) || typeof body.filename !== 'string'
+        || exceedsLimit(body.filename, 200) || invalidText(body.filename)) return h.error(400, 'VALIDATION_FAILED', '图片不符合要求（PNG/JPEG/WebP，不超过 16,000,000 字节）');
       if (!findSession(body.class_session_id)) return notFound();
       const upload: S['MediaUpload'] = { id: h.newId(), asset_id: h.newId(), upload_path: '', state: 'staging', expires_at: iso(Date.parse(h.now()) + 3_600_000) };
       upload.upload_path = `/api/web/v1/media/uploads/${upload.id}/content`;
@@ -563,7 +566,7 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
     });
     case 'POST /class-sessions/:id/slides': return h.idempotent(key, `slide:${id}`, body, () => {
       if (!findSession(id)) return notFound();
-      if (!only(body, ['asset_id', 'title', 'start_ms', 'end_ms']) || !isUuid(body.asset_id) || typeof body.title !== 'string' || body.title.length > 160 || !nonNegative(body.start_ms)
+      if (!only(body, ['asset_id', 'title', 'start_ms', 'end_ms']) || !isUuid(body.asset_id) || typeof body.title !== 'string' || exceedsLimit(body.title, 160) || invalidText(body.title) || !nonNegative(body.start_ms)
         || !(body.end_ms === null || (nonNegative(body.end_ms) && (body.end_ms as number) >= (body.start_ms as number)))) return h.error(400, 'VALIDATION_FAILED', '课件信息无效');
       const asset = store.assets.find(item => item.id === body.asset_id && item.class_session_id === id && item.state === 'available');
       if (!asset) return h.error(409, 'SOURCE_UNAVAILABLE', '图片尚未校验完成');
@@ -576,7 +579,7 @@ export function handleClassroom(store: ClassroomStore, host: ClassroomHost, h: C
       const slide = store.slides.find(item => item.id === id);
       if (!slide || !findSession(slide.class_session_id)) return h.error(404, 'NOT_FOUND', '课件不存在');
       if (!only(body, ['base_revision', 'title', 'start_ms', 'end_ms', 'rotate', 'removed']) || ('rotate' in body && !['left', 'right'].includes(String(body.rotate))) || ('removed' in body && typeof body.removed !== 'boolean')
-        || ('title' in body && (typeof body.title !== 'string' || body.title.length > 160))) return h.error(400, 'VALIDATION_FAILED', '课件修改无效');
+        || ('title' in body && (typeof body.title !== 'string' || exceedsLimit(body.title, 160) || invalidText(body.title)))) return h.error(400, 'VALIDATION_FAILED', '课件修改无效');
       if (!Number.isInteger(body.base_revision)) return h.error(400, 'VALIDATION_FAILED', '缺少基础版本');
       if (body.base_revision !== slide.revision) return h.error(409, 'REVISION_CONFLICT', '课件已在其他地方更新', slide.revision);
       const turns = ['0', '90', '180', '270'] as const;

@@ -10,6 +10,7 @@ const interrupted = '实时转写已中断。尚未发送的声音不会补传�
 export function createCaptionStream({ api, offer }: CloudStart, available: () => boolean, notify: (update: CaptionUpdate) => void) {
   const controller = new AbortController();
   const queue: Uint8Array<ArrayBuffer>[] = [];
+  let sending: Uint8Array<ArrayBuffer> | undefined;
   let buffered = 0;
   let id: string | undefined;
   let sequence = 0;
@@ -21,7 +22,11 @@ export function createCaptionStream({ api, offer }: CloudStart, available: () =>
     if (done) return;
     done = true;
     controller.abort();
-    for (const frame of queue.splice(0)) frame.fill(0);
+    // The transport can outlive cancellation. Release our PCM copies now,
+    // including the one already removed from the queue.
+    sending?.fill(0);
+    for (const frame of queue) frame.fill(0);
+    queue.length = 0;
     if (id) void api.abort(id).catch(() => undefined);
     notify({ status: 'interrupted', reason });
   };
@@ -41,10 +46,11 @@ export function createCaptionStream({ api, offer }: CloudStart, available: () =>
       }
       while (queue.length && active()) {
         const frame = queue.shift()!;
+        sending = frame;
         try {
           const batch = await api.frame(id, sequence++, frame, controller.signal);
           if (active()) notify({ status: finishing ? 'finishing' : 'streaming', batch });
-        } finally { buffered -= frame.length; frame.fill(0); }
+        } finally { sending = undefined; buffered -= frame.length; frame.fill(0); }
       }
       if (finishing && active()) {
         const batch = await api.finish(id, controller.signal);

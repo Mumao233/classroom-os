@@ -15,11 +15,6 @@ import { ClassroomRecord } from '../pages/classroom/ClassroomRecord';
 import { ReviewHub } from '../pages/review/ReviewHub';
 import { ReviewReader } from '../pages/review/ReviewReader';
 import { ClassReview } from '../pages/review/ClassReview';
-import { AdminUsers } from '../pages/admin/AdminUsers';
-import { AdminInvites } from '../pages/admin/AdminInvites';
-import { AdminUsage } from '../pages/admin/AdminUsage';
-import { AdminRuntime } from '../pages/admin/AdminRuntime';
-import { AdminApi } from '../pages/admin/AdminApi';
 import { SearchRoute } from '../pages/search/SearchRoute';
 import { NotificationsRoute } from '../pages/notifications/NotificationsRoute';
 import { FeedbackPage } from '../pages/feedback/FeedbackPage';
@@ -117,17 +112,40 @@ export function ShellRoutes({ appearance, noticeToken, reviewNotice, extra }: { 
     <Route path="/review/items/:documentId" element={<PerDocument/>}/>
     <Route path="/review/*" element={<ReviewHub notice={reviewNotice}/>}/>
     <Route path="/admin" element={<Navigate to="/admin/users" replace/>}/>
-    <Route path="/admin/users" element={<AdminUsers/>}/>
-    <Route path="/admin/invites" element={<AdminInvites/>}/>
-    <Route path="/admin/usage" element={<AdminUsage/>}/>
-    <Route path="/admin/runtime" element={<AdminRuntime/>}/>
-    {ALPHA_BETA && <Route path="/admin/api" element={<AdminApi/>}/>}
+    <Route path="/admin/users" element={<AdminScreen section="users"/>}/>
+    <Route path="/admin/invites" element={<AdminScreen section="invites"/>}/>
+    <Route path="/admin/usage" element={<AdminScreen section="usage"/>}/>
+    <Route path="/admin/runtime" element={<AdminScreen section="runtime"/>}/>
+    {ALPHA_BETA && <Route path="/admin/api" element={<AdminScreen section="api"/>}/>}
     <Route path="/tasks" element={ALPHA_BETA ? <TaskHistory/> : <Placeholder title="待处理" detail="查看需要关注的任务。"/>}/>
     <Route path="/notifications" element={<NotificationsRoute refreshToken={noticeToken}/>}/>
     <Route path="/search" element={<SearchRoute/>}/>
     <Route path="/feedback" element={<FeedbackPage/>}/>
     <Route path="*" element={<Placeholder title="页面不可用" detail="该页面不存在或尚未开放。"/>}/>
   </Routes>;
+}
+
+type AdminScreens = typeof import('../pages/admin/screens').screens;
+
+/** Load only on an operations route. Retry just the module, never reload a
+ * workspace with unsaved notes or a local recording. */
+function AdminScreen({ section }: { section: keyof AdminScreens }) {
+  const [screens, setScreens] = useState<AdminScreens | null | 'failed'>(null);
+  useEffect(() => {
+    if (screens !== null) return;
+    let active = true;
+    void import('../pages/admin/screens').then(
+      module => { if (active) setScreens(module.screens); },
+      () => { if (active) setScreens('failed'); },
+    );
+    return () => { active = false; };
+  }, [screens]);
+  if (screens === 'failed') return <main id="main-content" className={styles.page}>
+    <p role="alert">运营后台加载失败，请检查网络后重试。</p>
+    <button type="button" className={styles.primaryButton} onClick={() => setScreens(null)}>重新加载后台</button>
+  </main>;
+  const Page = screens?.[section];
+  return Page ? <Page/> : <main id="main-content" className={styles.page}><p role="status">正在加载运营后台…</p></main>;
 }
 
 function CourseRedirect() { const { courseId } = useParams(); return <Navigate to={`/courses/${courseId}/overview`} replace />; }

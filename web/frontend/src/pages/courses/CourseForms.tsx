@@ -113,8 +113,8 @@ function SemesterForm({ semester, others = [] }: { semester?: S['Semester']; oth
       <OfflineBanner scope="学期信息只读。" /><DataSourceNote />
       <form className={`${styles.panel} ${styles.form}`} onSubmit={submit} noValidate aria-label="学期信息">
         <fieldset disabled={save.isPending} className={styles.stack} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>{/* Locked while saving so no edit made after submit is lost when the page navigates away. */}
-        <Field id="semester-name" label="学期名称（必填）" error={errors.name?.message}><input {...form.register('name')} {...described('semester-name', errors.name?.message)} maxLength={100} autoComplete="off" /></Field>
-        <Field id="semester-year" label="学年" error={errors.academic_year?.message} hint="例如 2026-2027，可留空。"><input {...form.register('academic_year')} {...described('semester-year', errors.academic_year?.message, 'hint')} maxLength={30} /></Field>
+        <Field id="semester-name" label="学期名称（必填）" error={errors.name?.message}><input {...form.register('name')} {...described('semester-name', errors.name?.message)} autoComplete="off" /></Field>
+        <Field id="semester-year" label="学年" error={errors.academic_year?.message} hint="例如 2026-2027，可留空。"><input {...form.register('academic_year')} {...described('semester-year', errors.academic_year?.message, 'hint')} /></Field>
         <div className={styles.formGrid}>
           <Field id="semester-start" label="开始日期" error={errors.starts_on?.message}><input type="date" {...form.register('starts_on')} {...described('semester-start', errors.starts_on?.message)} /></Field>
           <Field id="semester-end" label="结束日期" error={errors.ends_on?.message}><input type="date" {...form.register('ends_on')} {...described('semester-end', errors.ends_on?.message)} /></Field>
@@ -195,15 +195,15 @@ function CourseForm({ course, semesters, defaultSemesterId, existing }: { course
       <form className={`${styles.panel} ${styles.form}`} onSubmit={form.handleSubmit(v => save.mutate({ values: v, revision: baseRevision }))} noValidate aria-label="课程信息">
         <fieldset disabled={save.isPending} className={styles.stack} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>{/* Locked while saving so no edit made after submit is lost when the page navigates away. */}
         <Field id="course-name" label="课程名称（必填）" error={errors.name?.message} hint={sameName.length ? `已有 ${sameName.length} 门同名课程。保存后会是一门独立的新课程，不会合并。` : undefined}>
-          <input {...form.register('name')} {...described('course-name', errors.name?.message, sameName.length ? 'hint' : undefined)} maxLength={160} autoComplete="off" /></Field>
-        <Field id="course-english" label="英文名" error={errors.english_name?.message}><input {...form.register('english_name')} {...described('course-english', errors.english_name?.message)} maxLength={200} lang="en" /></Field>
+          <input {...form.register('name')} {...described('course-name', errors.name?.message, sameName.length ? 'hint' : undefined)} autoComplete="off" /></Field>
+        <Field id="course-english" label="英文名" error={errors.english_name?.message}><input {...form.register('english_name')} {...described('course-english', errors.english_name?.message)} lang="en" /></Field>
         <div className={styles.formGrid}>
           <Field id="course-semester" label="所属学期（必填）" error={errors.semester_id?.message}>
             <select {...form.register('semester_id')} {...described('course-semester', errors.semester_id?.message)}><option value="">请选择</option>{semesters.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
           <Field id="course-language" label="课堂语言" hint={languageChanged ? '修改语言只影响之后新建课堂的默认值，不会重新识别或重新生成历史结果。' : '默认自动识别。'}>
             <select {...form.register('language')} {...described('course-language', undefined, 'hint')}>{(Object.keys(languageLabels) as Array<keyof typeof languageLabels>).map(key => <option key={key} value={key}>{languageLabels[key]}</option>)}</select></Field>
-          <Field id="course-teacher" label="教师" error={errors.teacher?.message}><input {...form.register('teacher')} {...described('course-teacher', errors.teacher?.message)} maxLength={100} /></Field>
-          <Field id="course-room" label="教室" error={errors.room?.message}><input {...form.register('room')} {...described('course-room', errors.room?.message)} maxLength={100} /></Field>
+          <Field id="course-teacher" label="教师" error={errors.teacher?.message}><input {...form.register('teacher')} {...described('course-teacher', errors.teacher?.message)} /></Field>
+          <Field id="course-room" label="教室" error={errors.room?.message}><input {...form.register('room')} {...described('course-room', errors.room?.message)} /></Field>
           <Field id="course-color" label="课程颜色"><select {...form.register('color_token')} id="course-color">{colorTokens.map(key => <option key={key} value={key}>{colorLabels[key]}</option>)}{!(colorTokens as readonly string[]).includes(values.color_token) && <option value={values.color_token}>{values.color_token}</option>}</select></Field>
           <Field id="course-icon" label="课程图标"><select {...form.register('icon_token')} id="course-icon">{iconTokens.map(key => <option key={key} value={key}>{iconLabels[key]}</option>)}{!(iconTokens as readonly string[]).includes(values.icon_token) && <option value={values.icon_token}>{values.icon_token}</option>}</select></Field>
         </div>

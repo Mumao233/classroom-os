@@ -1,8 +1,12 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router';
+import { downloadBlob } from '../../app/download';
 import { formatDateTime } from '../../domain/dashboard';
+import { titleProblem } from '../../domain/personal-note';
+import { codePointLength } from '../../domain/text-limits';
 import { isDefinitiveRejection, useClassroomShell, useDraft } from '../../features/classroom';
-import { describeError, useAccountQuery, useAppData, useInvalidateAccount } from '../../features/data';
+import { describeError, useAccountQuery, useAllClassSessions, useAllCourses, useAppData, useInvalidateAccount } from '../../features/data';
+import { useRevocationVersion } from '../../features/operations';
 import { useReviewLibrary } from '../../features/review';
 import { Dialog } from '../../ui';
 import { Loading, QueryError } from '../common';
@@ -23,36 +27,52 @@ export function NoteTransfer() {
   const { api, online, revocation } = useAppData();
   const { drafts } = useClassroomShell();
   const [raw, write] = useDraft(SCOPE, FIELD);
-  const draft: Draft = raw ? JSON.parse(raw) : empty();
-  const save = (next: Draft) => write(JSON.stringify(next), next.text || next.title ? FIELD : undefined);
+  const draft = useMemo<Draft>(() => raw ? JSON.parse(raw) : empty(), [raw]);
+  const textLength = useMemo(() => codePointLength(draft.text), [draft.text]);
+  const titleError = titleProblem(draft.title);
+  const save = (next: Draft) => {
+    const snapshot = JSON.stringify(next);
+    write(snapshot, next.text || next.title ? FIELD : undefined);
+    return snapshot;
+  };
   const invalidate = useInvalidateAccount();
-  const courses = useAccountQuery(['courses', 'all'], (client, signal) => client.allCourses({}, signal));
-  const rooms = useAccountQuery(['class-sessions', 'all'], (client, signal) => client.allClassSessions({}, signal));
+  const courses = useAllCourses();
+  const rooms = useAllClassSessions();
   const available = !courses.isError && !rooms.isError && courses.data && rooms.data;
-  const byId = new Map(courses.data?.items.map(course => [course.id, course]));
-  const options = available ? rooms.data!.items.flatMap(room => {
-    const course = byId.get(room.course_id);
-    return !course || room.deleted_at !== null || revocation?.isClassRevoked(room.id) ? [] : [destination(room, course)];
-  }) : [];
-  const target = options.find(item => item.id === draft.id);
+  const choices = useMemo(() => {
+    const byId = new Map(courses.data?.items.map(course => [course.id, course]));
+    return rooms.data?.items.flatMap(room => {
+      const course = byId.get(room.course_id);
+      if (!course || room.deleted_at !== null) return [];
+      const item = destination(room, course);
+      return [{ item, option: <option key={item.id} value={item.id}>{label(item)}</option> }];
+    }) ?? [];
+  }, [courses.data, rooms.data]);
+  // Labels depend on the list data. Eligibility can change independently.
+  useRevocationVersion();
+  const options = available ? choices.filter(({ item }) => !revocation?.isClassRevoked(item.id)) : [];
+  const target = options.find(({ item }) => item.id === draft.id)?.item;
   const [reading, setReading] = useState(false);
   const [confirm, setConfirm] = useState<{ snapshot: string; target: Destination } | 'clear' | null>(null);
   const operation = useRef<AbortController | null>(null);
   useLayoutEffect(() => () => operation.current?.abort(), []);
   const locked = reading || draft.busy || !!draft.intent;
   const matches = target && (!draft.intent || sameTarget(draft.intent.target, target));
-  const ready = !!(online && !reading && !draft.busy && matches && draft.title.trim() && draft.text);
+  const ready = !!(online && !reading && !draft.busy && matches && !titleError && draft.title.trim() && draft.text);
 
   const read = async (file: File) => {
-    if (locked || draft.text) return;
+    if (locked || !online || !target || draft.text || drafts.get(SCOPE, FIELD) !== raw) return;
     operation.current?.abort();
     const controller = operation.current = new AbortController();
+    // Reading a local file can outlive the selection or a cleared draft.
+    const current = () => !controller.signal.aborted && drafts.get(SCOPE, FIELD) === raw
+      && !revocation?.isClassRevoked(target.id);
     setReading(true);
     try {
       const text = await readTextNote(file);
-      if (!controller.signal.aborted) save({ ...empty(draft.id), title: draft.title, text });
+      if (current()) save({ ...empty(draft.id), title: draft.title, text });
     } catch (error) {
-      if (!controller.signal.aborted) save({ ...empty(draft.id), title: draft.title, error: explain(error) });
+      if (current()) save({ ...empty(draft.id), title: draft.title, error: explain(error) });
     } finally { if (!controller.signal.aborted) setReading(false); }
   };
 
@@ -61,9 +81,8 @@ export function NoteTransfer() {
       || confirm.snapshot !== raw || drafts.get(SCOPE, FIELD) !== raw) return;
     setConfirm(null);
     const intent = draft.intent ?? { target, key: crypto.randomUUID() };
-    const frozen = { ...draft, intent, busy: true, error: undefined };
-    save(frozen);
-    const current = () => drafts.get(SCOPE, FIELD) === JSON.stringify(frozen);
+    const frozen = save({ ...draft, intent, busy: true, error: undefined });
+    const current = () => drafts.get(SCOPE, FIELD) === frozen;
     const controller = operation.current = new AbortController();
     let sent = false;
     try {
@@ -97,7 +116,7 @@ export function NoteTransfer() {
             <select id="transfer-classroom" disabled={locked} value={target?.id ?? ''}
               onChange={event => save({ ...draft, id: event.target.value, error: undefined, created: undefined })}>
               <option value="">请选择课堂</option>
-              {options.map(item => <option key={item.id} value={item.id}>{label(item)}</option>)}
+              {options.map(({ option }) => option)}
             </select>
           </div>}
     </section>
@@ -119,11 +138,12 @@ export function NoteTransfer() {
         {draft.text && <>
           <div className={styles.field}>
             <label htmlFor="import-title">新笔记标题</label>
-            <input id="import-title" value={draft.title} maxLength={200} disabled={locked} autoComplete="off"
+            <input id="import-title" value={draft.title} aria-invalid={!!titleError} disabled={locked} autoComplete="off"
               onChange={event => save({ ...draft, title: event.target.value, error: undefined })}/>
+            {titleError && <span role="alert" className={styles.error}>{titleError}</span>}
           </div>
           <div className={styles.field}>
-            <strong>原文预览 · {[...draft.text].length} 字</strong>
+            <strong>原文预览 · {textLength} 字</strong>
             <pre className={styles.banner} data-testid="note-preview" tabIndex={0}
               style={{ display: 'block', whiteSpace: 'pre-wrap', maxHeight: '16rem', minWidth: 0, margin: 0, overflow: 'auto' }}>{draft.text}</pre>
           </div>
@@ -142,7 +162,7 @@ export function NoteTransfer() {
       {confirm && confirm !== 'clear' && <Dialog open title="确认导入笔记" onOpenChange={open => { if (!open) setConfirm(null); }}
         description="只将标题和正文保存到指定课堂。文件名、附件和录音不会上传。">
         <p className={styles.wrap}>课堂 {label(confirm.target)}</p>
-        <p className={styles.wrap}>标题 {draft.title.trim()}（{[...draft.text].length} 字）</p>
+        <p className={styles.wrap}>标题 {draft.title.trim()}（{textLength} 字）</p>
         {(!target || !sameTarget(confirm.target, target)) && <p role="alert">课堂已变化，请取消后重新核对。</p>}
         <div className={styles.row}>
           <button type="button" className={styles.buttonSecondary} onClick={() => setConfirm(null)}>取消</button>
@@ -165,7 +185,7 @@ export function NoteTransfer() {
   </>;
 }
 
-function NoteExport({ classId }: { classId: string }) {
+const NoteExport = memo(function NoteExport({ classId }: { classId: string }) {
   const list = useReviewLibrary({ class_session_id: classId, kind: 'note' });
   const [id, setId] = useState('');
   const notes = list.data?.items.filter(item => item.kind === 'note' && item.class_session_id === classId && item.source_status !== 'unavailable') ?? [];
@@ -186,7 +206,7 @@ function NoteExport({ classId }: { classId: string }) {
           {note && <VersionExport key={note.id} note={note}/>}
         </div>}
   </section>;
-}
+});
 
 function VersionExport({ note }: { note: Parameters<typeof noteFile>[2] }) {
   const { api, online, revocation } = useAppData();
@@ -210,13 +230,7 @@ function VersionExport({ note }: { note: Parameters<typeof noteFile>[2] }) {
       const { name, blob } = await noteFile(api, note.class_session_id, note, version, part, request.signal);
       if (request.signal.aborted || revocation?.isClassRevoked(note.class_session_id)) return;
       release.current?.();
-      const url = URL.createObjectURL(blob);
-      const timer = setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      release.current = () => { clearTimeout(timer); URL.revokeObjectURL(url); };
-      const link = document.createElement('a');
-      link.download = name;
-      link.href = url;
-      link.click();
+      release.current = downloadBlob(blob, name);
       setStatus('已请求下载，请在设备上核对文件。');
     } catch (caught) { if (!request.signal.aborted) setError(explain(caught)); }
     finally { if (controller.current === request) setBusy(false); }

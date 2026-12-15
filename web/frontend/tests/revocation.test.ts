@@ -256,6 +256,7 @@ describe('scenario 5 · one mechanism covers 09b, 10a and 10b projections', () =
     client.setQueryData(key('transcript', 'c1'), { segments: [] });
     client.setQueryData(key('question', 'c1', 'q1'), { id: 'q1', answer_markdown: 'private' });
     client.setQueryData(key('question', 'c2', 'q2'), { id: 'q2', answer_markdown: 'kept' });
+    client.setQueryData(key('question-library'), page([{ id: 'q1', class_session_id: 'c1' }, { id: 'q2', class_session_id: 'c2' }]));
     client.setQueryData(key('class-segments', 'c1'), []);
     // 10b: review library, documents, revisions, snapshots, segments
     client.setQueryData(key('review-library', {}), page([{ id: 'd1', class_session_id: 'c1' }, { id: 'd2', class_session_id: 'c2' }]));
@@ -274,6 +275,7 @@ describe('scenario 5 · one mechanism covers 09b, 10a and 10b projections', () =
     expect(ids(client, 'courses', {})).toEqual(['k2']);
     expect((client.getQueryData(['account', 'A', 'courses', 1]) as { items: Array<{ id: string }> }).items.map(item => item.id)).toEqual(['k2']);
     expect(client.getQueryData(key('question', 'c2', 'q2'))).toBeDefined();
+    expect(ids(client, 'question-library')).toEqual(['q2']);
     for (const parts of [['course', 'k1'], ['materials', 'k1'], ['class-session', 'c1'], ['transcript', 'c1'], ['question', 'c1', 'q1'], ['class-segments', 'c1'], ['review-document', 'd1'], ['review-revisions', 'd1'], ['source-snapshot', 'p1'], ['transcript-segments', 'transcript-versions-1']]) {
       expect(client.getQueryData(key(...parts)), parts.join('/')).toBeUndefined();
     }
@@ -293,10 +295,20 @@ describe('scenario 5 · one mechanism covers 09b, 10a and 10b projections', () =
     const { client, ledger, revoked } = seeded();
     ledger.revokeClass('c1');
     expect(revoked).toEqual(['c1']);
+    expect(ids(client, 'question-library')).toEqual(['q2']);
     expect(ids(client, 'class-sessions', null)).toEqual(['c2']);
     expect(ids(client, 'review-library', {})).toEqual(['d2']);
     expect(client.getQueryData(key('review-revisions', 'd1'))).toBeUndefined();
     expect(ids(client, 'courses', {})).toEqual(['k1', 'k2']);
+  });
+  it('filters a question library read that finishes after classroom revocation', async () => {
+    const { client, ledger } = setup();
+    const pending = deferred<unknown>();
+    const read = fetchInto(client, ['question-library'], () => pending.promise);
+    ledger.revokeClass('c1');
+    pending.resolve(page([{ id: 'q1', class_session_id: 'c1' }, { id: 'q2', class_session_id: 'c2' }]));
+    await read;
+    expect(ids(client, 'question-library')).toEqual(['q2']);
   });
   it('an audio revocation makes the classroom manifest traversal unavailable, never a filtered "complete" result', () => {
     const { client, ledger } = setup();

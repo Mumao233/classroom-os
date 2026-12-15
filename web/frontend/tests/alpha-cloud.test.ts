@@ -31,7 +31,7 @@ const result = { partial: '暂定', finals: ['已确认的第一句', '仅供核
 
 function service(admin = false) {
   const calls: Array<{ url: string; method: string; headers: Headers; body: unknown }> = [];
-  const flags = { configured: true, frameStatus: 200, tail: Promise.resolve(), reasoning: undefined as string | undefined };
+  const flags = { configured: true, frameStatus: 200, tail: Promise.resolve(), tailPartial: '', reasoning: undefined as string | undefined };
   const status = {
     asr: { ...config, api_url: admin ? asrUrl : null },
     ai: { ...aiConfig, api_url: admin ? aiUrl : null },
@@ -51,7 +51,7 @@ function service(admin = false) {
     if (path.startsWith(streamPath + '/frames/')) return Response.json(result, { status: flags.frameStatus });
     if (path === streamPath + '/finish') {
       await flags.tail;
-      return Response.json({ partial: '', finals: ['尾句'] });
+      return Response.json({ partial: flags.tailPartial, finals: ['尾句'] });
     }
     if (path === streamPath + '/abort') return Response.json({ accepted: true });
     if (path === prefix + '/ask') return Response.json({ answer: '这是合成回答。', reasoning_content: flags.reasoning });
@@ -91,11 +91,12 @@ function panel(account?: { role: 'student' | 'admin'; mfa_enabled: boolean }) {
       value: { online: true, accountKey: 'admin-test', api: { me: async () => account } } as unknown as AppData,
       children: createElement(AdminApi),
     })) : createElement(LocalRecordingPanel, { classId, title: '合成课堂', disabled: false });
+  const sessionEvents = { verify: vi.fn(), ended: vi.fn() };
   const tree = (locked: boolean) => createElement(MemoryRouter, null, createElement(LocalRecordingHost, {
-    room, client, session, locked, children,
+    room, client, session, locked, children, sessionEvents,
   }));
   const rendered = render(tree(false));
-  return { ...backend, room, inputs, lock: () => rendered.rerender(tree(true)) };
+  return { ...backend, room, inputs, sessionEvents, lock: () => rendered.rerender(tree(true)) };
 }
 
 const button = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement;
@@ -109,6 +110,124 @@ const choose = async () => {
 };
 
 describe('Alpha cloud calls require a fresh user decision', () => {
+  it.each([401, 403])('reports a refused status to the session host without opening a stream (%i)', async status => {
+    const env = panel();
+    env.send.mockResolvedValueOnce(Response.json({}, { status }));
+    await click('录音并实时转写');
+    expect(env.sessionEvents.ended).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+    expect(env.sessionEvents.verify).toHaveBeenCalledTimes(status === 403 ? 1 : 0);
+    expect(env.inputs).toHaveLength(0);
+    expect(env.send).toHaveBeenCalledOnce();
+  });
+
+  it('ignores refusals belonging to a previous session or cancelled request', async () => {
+    let token = 'first';
+    const controller = new AbortController();
+    const events = { verify: vi.fn(), ended: vi.fn() };
+    const send = vi.fn(async () => {
+      if (token === 'first') token = 'second';
+      else controller.abort();
+      return Response.json({}, { status: 401 });
+    });
+    const api = createAlphaCloudClient(() => token, send, events);
+    await expect(api.status(controller.signal)).rejects.toMatchObject({ kind: 'stale' });
+    await expect(api.status(controller.signal)).rejects.toMatchObject({ kind: 'stale' });
+    expect(events.ended).not.toHaveBeenCalled();
+    expect(events.verify).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it('matches v2 Unicode limits on both sides of a single question', async () => {
+    const env = service();
+    const signal = new AbortController().signal;
+    const input = { ...offer, config: aiConfig };
+    const question = '𠮷'.repeat(512), context = '🎵'.repeat(4000);
+    for (const [q, c] of [[question + '？', context], [question, context + '。'], ['  ', ''], ['问题', '\u0000'], ['\ud800', '']]) {
+      await expect(env.api.ask(input, q, c, signal)).rejects.toMatchObject({ kind: 'invalid_response' });
+    }
+    expect(env.send).not.toHaveBeenCalled();
+    await env.api.ask(input, question, context, signal);
+    expect(env.calls[0].body).toMatchObject({ question, context });
+    expect(env.send).toHaveBeenCalledOnce();
+  });
+
+  it('rejects malformed or oversized replies without replay or partial results', async () => {
+    const env = service();
+    const signal = new AbortController().signal;
+    const item = { answer: '合成文本' };
+    const badAnswers = [
+      Response.json(item, { status: 202 }), new Response(JSON.stringify(item)), Response.json({ answer: '字'.repeat(16385) }),
+      new Response('{', { headers: { 'Content-Type': 'application/json' } }), Response.json({ answer: '\udfff' }),
+    ];
+    for (const response of badAnswers) {
+      env.send.mockResolvedValueOnce(response);
+      await expect(env.api.ask({ ...offer, config: aiConfig }, '问题', '', signal)).rejects.toMatchObject({ kind: 'invalid_response' });
+    }
+    const badBatches = [
+      { partial: '字'.repeat(8193), finals: [] }, { partial: '', finals: Array(129).fill('字') },
+      { partial: '', finals: ['定稿', '  '] }, { partial: '', finals: ['🎵'.repeat(8193)] },
+      { partial: '', finals: ['𠮷'.repeat(8192), '字'.repeat(8192), '多'] },
+    ];
+    for (const batch of badBatches) {
+      env.send.mockResolvedValueOnce(Response.json(batch));
+      await expect(env.api.finish(streamId, signal)).rejects.toMatchObject({ kind: 'invalid_response' });
+    }
+    expect(env.send).toHaveBeenCalledTimes(badAnswers.length + badBatches.length);
+  });
+
+  it('decodes multi-byte text split between chunks and respects the exact receipt limit', async () => {
+    const env = service();
+    const signal = new AbortController().signal;
+    const receipt = { partial: '', finals: ['𠮷'.repeat(8192), '字'.repeat(8192)] };
+    const bytes = new TextEncoder().encode(JSON.stringify(receipt));
+    const split = bytes.indexOf(0xf0) + 1;
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes.subarray(0, split));
+        controller.enqueue(bytes.subarray(split));
+        controller.close();
+      },
+    });
+    env.send.mockResolvedValueOnce(new Response(body, { headers: { 'Content-Type': 'application/json' } }));
+    await expect(env.api.finish(streamId, signal)).resolves.toEqual(receipt);
+    expect(env.send).toHaveBeenCalledOnce();
+  });
+
+  it('stops reading an oversized JSON response before parsing, even without Content-Length', async () => {
+    const env = service();
+    const cancel = vi.fn();
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(131_072).fill(32));
+        controller.enqueue(new TextEncoder().encode('{"answer":"合成回答"}'));
+      },
+      cancel,
+    });
+    env.send.mockResolvedValueOnce(new Response(body, { headers: { 'Content-Type': 'application/json' } }));
+    const request = env.api.ask({ ...offer, config: aiConfig }, '问题', '', new AbortController().signal);
+    await expect(request).rejects.toMatchObject({ kind: 'invalid_response' });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(env.send).toHaveBeenCalledOnce();
+  });
+
+  it('drops a trailing preview even if a previous server returns it with the final caption', async () => {
+    const env = panel();
+    env.flags.tailPartial = '不应保留的暂定字幕';
+    await choose();
+    await act(async () => env.inputs[0](new Uint8Array(32000)));
+    await screen.findByText('已确认的第一句');
+    await click('停止录音');
+    await screen.findByText('尾句');
+    const view = env.room.localRecorder.snapshot();
+    expect(view.cloud).toBe('finished');
+    expect(view.partial).toBe('');
+    expect(view.captions.at(-1)).toBe('尾句');
+    expect(view.captionGroups.at(-1)?.last).toBe(view.captions.length - 1);
+    expect(document.body.textContent).not.toContain(env.flags.tailPartial);
+    act(() => env.room.localRecorder.clear());
+    expect(env.room.localRecorder.snapshot().captionGroups).toEqual([]);
+  });
+
   it('shows the actual recipient at confirmation and during use, and binds the original choice to each send', async () => {
     const env = panel();
     const asr = { ...config, model: 'speech/v3', host: 'speech.example.com' };
@@ -338,6 +457,31 @@ describe('Alpha cloud calls require a fresh user decision', () => {
     await waitFor(() => expect(env.calls.map(call => call.url)).toEqual([streamPath + '/abort']));
   });
 
+  it('wipes the pending PCM copy immediately on cancel even when the transport does not settle', async () => {
+    const env = service();
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const frame = vi.fn<typeof env.api.frame>(async () => { await pending; return result; });
+    const abort = vi.fn(async () => {});
+    const notify = vi.fn();
+    const task = createCaptionStream({ api: { ...env.api, frame, abort }, offer }, () => true, notify);
+    const source = new Uint8Array(3200).fill(7);
+    task.append(source);
+    await waitFor(() => expect(frame).toHaveBeenCalledOnce());
+    task.append(source);
+    const [, , copy, signal] = frame.mock.calls[0];
+    expect(copy[0]).toBe(7);
+    task.abort();
+    expect(signal.aborted).toBe(true);
+    expect(copy.every(byte => byte === 0)).toBe(true);
+    expect(source[0]).toBe(7);
+    release();
+    await frame.mock.results[0].value;
+    expect(abort).toHaveBeenCalledExactlyOnceWith(streamId);
+    expect(frame).toHaveBeenCalledOnce();
+    expect(notify).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'interrupted' }));
+  });
+
   it('rejects missing session credentials, invalid lengths and replaced sessions without retrying', async () => {
     let csrf: string | null = null;
     const send = vi.fn(async () => { csrf = 'changed'; return Response.json({ answer: '不可显示' }); });
@@ -361,6 +505,16 @@ describe('Alpha administrator settings', () => {
     key: synthetic, password: 'synthetic', mfa_code: '012345',
   };
   const input = (name: string) => screen.getByLabelText(name) as HTMLInputElement;
+  it('checks the session on a rejected configuration proof without signing out or resending', async () => {
+    const events = { verify: vi.fn(), ended: vi.fn() };
+    const send = vi.fn(async () => Response.json({}, { status: 401 }));
+    const api = createAlphaCloudClient(() => 'tab', send, events);
+    await expect(api.configure(change, new AbortController().signal)).rejects.toMatchObject({ kind: 'http', status: 401 });
+    expect(events.verify).toHaveBeenCalledOnce();
+    expect(events.ended).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   const proof = () => {
     fireEvent.change(input('管理员当前密码'), { target: { value: change.password } });
     fireEvent.change(input('验证器中的 6 位验证码'), { target: { value: change.mfa_code } });

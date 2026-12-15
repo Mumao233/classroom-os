@@ -1,4 +1,5 @@
 import type { components } from '../generated/openapi';
+import { exceedsLimit, invalidText } from './text-limits';
 
 type S = components['schemas'];
 export type Language = S['Course']['language'];
@@ -13,15 +14,25 @@ export const iconLabels: Record<(typeof iconTokens)[number], string> = { book: '
 export const normalizeColor = (token: string) => (colorTokens as readonly string[]).includes(token) ? token as (typeof colorTokens)[number] : 'blue';
 
 export type FieldErrors<T extends string> = Partial<Record<T, string>>;
+// Validate the same trimmed text we send. HTML maxlength would split the
+// allowed number of characters in half for supplementary-plane names.
+function textProblem(value: string, label: string, limit: number, required = false) {
+  const text = value.trim();
+  if (required && !text) return `请输入${label}。`;
+  if (exceedsLimit(text, limit)) return `${label}最多 ${limit} 个字符。`;
+  return invalidText(text) ? `请移除${label}中的无效字符。` : '';
+}
+
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const validDate = (value: string) => ISO_DATE.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().startsWith(value);
 
 export type SemesterValues = { name: string; academic_year: string; starts_on: string; ends_on: string };
 export function validateSemester(values: SemesterValues): FieldErrors<keyof SemesterValues> {
   const errors: FieldErrors<keyof SemesterValues> = {};
-  if (!values.name.trim()) errors.name = '请输入学期名称。';
-  else if (values.name.trim().length > 100) errors.name = '学期名称最多 100 个字符。';
-  if (values.academic_year.trim().length > 30) errors.academic_year = '学年最多 30 个字符。';
+  const name = textProblem(values.name, '学期名称', 100, true);
+  const year = textProblem(values.academic_year, '学年', 30);
+  if (name) errors.name = name;
+  if (year) errors.academic_year = year;
   if (values.starts_on && !validDate(values.starts_on)) errors.starts_on = '请输入有效的开始日期。';
   if (values.ends_on && !validDate(values.ends_on)) errors.ends_on = '请输入有效的结束日期。';
   if (!errors.starts_on && !errors.ends_on && values.starts_on && values.ends_on && values.ends_on < values.starts_on) errors.ends_on = '结束日期不能早于开始日期。';
@@ -35,12 +46,13 @@ export function semesterPayload(values: SemesterValues) {
 export type CourseValues = { name: string; english_name: string; semester_id: string; language: Language; teacher: string; room: string; color_token: string; icon_token: string };
 export function validateCourse(values: CourseValues): FieldErrors<keyof CourseValues> {
   const errors: FieldErrors<keyof CourseValues> = {};
-  if (!values.name.trim()) errors.name = '请输入课程名称。';
-  else if (values.name.trim().length > 160) errors.name = '课程名称最多 160 个字符。';
+  const name = textProblem(values.name, '课程名称', 160, true);
+  if (name) errors.name = name;
   if (!values.semester_id) errors.semester_id = '请选择所属学期。';
-  if (values.english_name.trim().length > 200) errors.english_name = '英文名最多 200 个字符。';
-  if (values.teacher.trim().length > 100) errors.teacher = '教师最多 100 个字符。';
-  if (values.room.trim().length > 100) errors.room = '教室最多 100 个字符。';
+  for (const [field, label, limit] of [['english_name', '英文名', 200], ['teacher', '教师', 100], ['room', '教室', 100]] as const) {
+    const problem = textProblem(values[field], label, limit);
+    if (problem) errors[field] = problem;
+  }
   return errors;
 }
 /** Optional fields may stay empty and be filled later (UI-COURSE-05). */
@@ -54,12 +66,15 @@ export function sameNameCourses(courses: readonly S['Course'][], name: string, e
 }
 
 export type CourseListParams = { semester: string | null; view: 'card' | 'list'; sort: 'recent' | 'name'; q: string; archived: boolean };
+export const courseSearchProblem = (query: string) => textProblem(query, '搜索词', 200);
+
 export function readCourseListParams(params: URLSearchParams): CourseListParams {
   return {
     semester: params.get('semester') || null,
     view: params.get('view') === 'list' ? 'list' : 'card',
     sort: params.get('sort') === 'name' ? 'name' : 'recent',
-    q: (params.get('q') ?? '').slice(0, 200),
+    // Keep invalid deep links editable. The list withholds the query until corrected.
+    q: (params.get('q') ?? '').trim(),
     archived: params.get('archived') === '1',
   };
 }

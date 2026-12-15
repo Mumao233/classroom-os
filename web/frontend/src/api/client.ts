@@ -1,4 +1,5 @@
 import type { components } from '../generated/openapi';
+import { languageLabels } from '../domain/courses';
 
 type Scope = { epoch: number; isCurrent: (epoch: number) => boolean };
 type S = components['schemas'];
@@ -65,23 +66,94 @@ const withQuery = (path: string, query: Query = {}) => {
 const segment = (value: string) => encodeURIComponent(value);
 /** One range of an export download. The server allows 16 MB; a smaller one fits its 60 s budget on a slow line. */
 const EXPORT_RANGE = 4_000_000;
+const EXPORT_LIMIT = 500_000_000; // PORTABLE_V21.archive_bytes (TBD-06).
 const EXPORT_NAME: Record<string, string> = { 'application/zip': 'classroom-export.zip', 'application/json': 'classroom-export.json', 'text/markdown': 'classroom-export.md' };
+
+/** Bound the decoded bytes, including when Content-Length is absent. Cancelling
+ * the reader also wakes an outstanding read if a transport ignores abort. */
+async function readChunks(response: Response, limit: number, signal: AbortSignal, accept: (bytes: Uint8Array, offset: number) => void) {
+  if (!response.body) throw new ApiClientError('invalid_response');
+  const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener('abort', cancel, { once: true });
+  let offset = 0;
+  try {
+    signal.throwIfAborted();
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) return offset;
+      if (offset + value.length > limit) throw new ApiClientError('invalid_response');
+      accept(value, offset);
+      offset += value.length;
+    }
+  } catch (error) {
+    cancel();
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
+}
+
+/** For small control responses only. Large study documents have separate limits. */
+export async function readSmallJson(response: Response, signal: AbortSignal): Promise<unknown> {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let text = '';
+  await readChunks(response, 131_072, signal, bytes => { text += decoder.decode(bytes, { stream: true }); });
+  return JSON.parse(text + decoder.decode());
+}
+
+async function readExportRange(response: Response, first: number, last: number, length: number, type: string, signal: AbortSignal) {
+  const mime = response.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase() ?? '';
+  const declared = response.headers.get('Content-Length');
+  if (response.status !== 206 || response.headers.get('Content-Range') !== `bytes ${first}-${last}/${length}`
+    || !Object.hasOwn(EXPORT_NAME, mime) || (type && type !== mime)
+    || (declared !== null && !response.headers.has('Content-Encoding') && declared !== String(last - first + 1))) {
+    void response.body?.cancel().catch(() => undefined);
+    throw new ApiClientError('invalid_response');
+  }
+  const part = new Uint8Array(last - first + 1);
+  const size = await readChunks(response, part.length, signal, (bytes, offset) => part.set(bytes, offset));
+  if (size !== part.length) throw new ApiClientError('invalid_response');
+  return { part, mime };
+}
+
+function waitForRetry(delay: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', stop);
+      resolve();
+    }, delay);
+    function stop() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener('abort', stop, { once: true });
+  });
+}
 
 /** A request belongs to the account epoch captured by its caller, including during body parsing. */
 export function createApiClient(scope: Scope, transportOrOptions: typeof fetch | ApiOptions = fetch) {
   const options: ApiOptions = typeof transportOrOptions === 'function' ? { transport: transportOrOptions } : transportOrOptions;
   const transport = options.transport ?? fetch;
   const newKey = options.newKey ?? (() => crypto.randomUUID());
-  const assertCurrent = () => { if (!scope.isCurrent(scope.epoch)) throw new ApiClientError('stale'); };
+  const assertCurrent = (signal?: AbortSignal, unread?: Response) => {
+    const current = scope.isCurrent(scope.epoch);
+    if (!current || signal?.aborted) void unread?.body?.cancel().catch(() => undefined);
+    if (!current) throw new ApiClientError('stale');
+    signal?.throwIfAborted();
+  };
 
-  async function request<T>(method: 'GET' | 'POST' | 'PATCH', url: string, body?: unknown, signal?: AbortSignal, key?: string, reauth?: string, extra?: { headers?: Record<string, string>; received?: (headers: Headers) => void }): Promise<T> {
-    assertCurrent();
+  async function request<T>(method: 'GET' | 'POST' | 'PATCH', url: string, body?: unknown, signal?: AbortSignal, key?: string, reauth?: string, ticket?: { headers: Record<string, string>; received: (headers: Headers) => void }): Promise<T> {
+    assertCurrent(signal);
     let response: Response;
     try {
       if (method === 'GET') {
-        response = await transport(url, { method, credentials: 'same-origin', cache: 'no-store', signal });
+        response = await transport(url, { method, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal });
       } else {
-        const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Idempotency-Key': key ?? newKey(), ...extra?.headers };
+        const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Idempotency-Key': key ?? newKey(), ...ticket?.headers };
         const csrf = options.csrfToken?.();
         if (csrf) headers['X-CSRF-Token'] = csrf;
         // Purpose-bound proof for a sensitive write; held in memory by the caller only, never persisted.
@@ -94,15 +166,15 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
       if (signal?.aborted) throw error;
       throw new ApiClientError('network');
     }
-    assertCurrent();
+    assertCurrent(signal, response);
     let parsed: unknown;
-    try { parsed = await response.json(); } catch {
-      assertCurrent();
+    try { parsed = ticket && signal ? await readSmallJson(response, signal) : await response.json(); } catch {
+      assertCurrent(signal);
       throw new ApiClientError(response.ok ? 'invalid_response' : 'http', response.status);
     }
-    assertCurrent();
+    assertCurrent(signal);
     if (!response.ok) throw new ApiClientError('http', response.status, parsed as ErrorBody);
-    extra?.received?.(response.headers);
+    ticket?.received(response.headers);
     return parsed as T;
   }
   /**
@@ -110,14 +182,21 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
    * server issued with the first ticket; a ticket lasts 60 s, so a later range may need a new one for that version.
    */
   async function exportFile(assetId: string, signal: AbortSignal, onProgress: (received: number, total: number) => void): Promise<{ blob: Blob; name: string }> {
+    if (typeof assetId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(assetId)) throw new ApiClientError('invalid_response');
+    const download = `${PREFIX}/media/${segment(assetId)}/content?ticket=`;
     let expected: { version: string; sha256: string; length: number } | null = null;
     const issue = async () => {
+      signal.throwIfAborted();
       let issued: Headers | null = null;
       const access: S['MediaAccess'] = await request('POST', `${PREFIX}/media/${segment(assetId)}/access`, {}, signal, undefined, undefined,
         { headers: expected ? { 'X-Asset-Version': expected.version } : {}, received: headers => { issued = headers; } });
       const headers = issued as Headers | null;
-      const next = { version: headers?.get('X-Asset-Version') ?? '', sha256: headers?.get('X-Archive-SHA256') ?? '', length: Number(headers?.get('X-Archive-Length')) };
-      if (!access.download_path.startsWith(`${PREFIX}/`) || !next.version || !/^[0-9a-f]{64}$/.test(next.sha256) || !index(next.length, 1)
+      const size = headers?.get('X-Archive-Length') ?? '';
+      const next = { version: headers?.get('X-Asset-Version') ?? '', sha256: headers?.get('X-Archive-SHA256') ?? '', length: Number(size) };
+      if (access?.requires_session !== true || typeof access.download_path !== 'string'
+        || !access.download_path.startsWith(download) || access.download_path.length > 500
+        || !/^[a-zA-Z0-9_-]+$/.test(access.download_path.slice(download.length))
+        || !next.version || !/^[0-9a-f]{64}$/.test(next.sha256) || !/^[1-9]\d{0,8}$/.test(size) || next.length > EXPORT_LIMIT
         || (expected && (next.version !== expected.version || next.sha256 !== expected.sha256 || next.length !== expected.length))) throw new ApiClientError('invalid_response');
       expected = next;
       return { path: access.download_path, ...next };
@@ -130,82 +209,95 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
       const last = Math.min(length, first + EXPORT_RANGE) - 1;
       // Reading a range again changes nothing on the server, so a lost or refused one is tried twice more.
       for (let attempt = 1; ; attempt++) {
+        assertCurrent(signal);
         try {
-          assertCurrent();
-          signal.throwIfAborted();
-          let response: Response;
-          let bytes: Uint8Array<ArrayBuffer>;
-          try {
-            response = await transport(ticket.path, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal, headers: { Range: `bytes=${first}-${last}` } });
-            bytes = new Uint8Array(await response.arrayBuffer());
-          } catch (error) {
-            assertCurrent();
-            if (signal.aborted) throw error;
-            throw new ApiClientError('network');
-          }
-          assertCurrent();
+          const response = await transport(ticket.path, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal, headers: { Range: `bytes=${first}-${last}` } });
+          assertCurrent(signal, response);
           if (!response.ok) {
-            let detail: ErrorBody | undefined;
-            try { detail = JSON.parse(new TextDecoder().decode(bytes)) as ErrorBody; } catch { /* no typed body */ }
+            const detail = await readSmallJson(response, signal).catch(() => undefined) as ErrorBody | undefined;
             throw new ApiClientError('http', response.status, detail);
           }
-          if (response.status !== 206 || response.headers.get('Content-Range') !== `bytes ${first}-${last}/${length}` || bytes.byteLength !== last - first + 1) throw new ApiClientError('invalid_response');
-          type = response.headers.get('Content-Type')?.split(';')[0]?.trim() ?? '';
-          parts.push(bytes);
+          const { part, mime } = await readExportRange(response, first, last, length, type, signal);
+          assertCurrent(signal);
+          type = mime;
+          parts.push(part);
           break;
-        } catch (error) {
-          const again = error instanceof ApiClientError && (error.kind === 'network' || error.status === 403 || error.status === 503);
+        } catch (caught) {
+          assertCurrent(signal);
+          const error = caught instanceof ApiClientError ? caught : new ApiClientError('network');
+          const again = error.kind === 'network' || error.status === 403 || error.status === 503;
           if (!again || attempt === 3) throw error;
           if (error.status === 403) ticket = await issue();
-          else await new Promise(resolve => setTimeout(resolve, attempt * 500));
-          if (signal.aborted) throw error;
+          else await waitForRetry(attempt * 500, signal);
         }
       }
       first = last + 1;
       onProgress(first, length);
     }
-    const blob = new Blob(parts, { type });
-    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
-    assertCurrent();
+    assertCurrent(signal);
+    // A one-range file is already contiguous. Large downloads are assembled
+    // only after all ranges arrived, never on the strength of a length header.
+    const content = parts.length === 1 ? parts[0] : new Uint8Array(length);
+    if (parts.length > 1) parts.forEach((part, i) => content.set(part, i * EXPORT_RANGE));
+    parts.length = 0;
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', content));
+    assertCurrent(signal);
     if ([...digest].map(value => value.toString(16).padStart(2, '0')).join('') !== sha256) throw new ApiClientError('invalid_response');
-    return { blob, name: EXPORT_NAME[type] ?? 'classroom-export' };
+    return { blob: new Blob([content], { type }), name: EXPORT_NAME[type] };
   }
   /** Raw bytes to a server-issued same-origin upload path (media content). */
-  async function putBytes<T>(url: string, bytes: Uint8Array<ArrayBuffer>, digest: string, key: string): Promise<T> {
-    assertCurrent();
-    if (!url.startsWith(`${PREFIX}/`)) throw new ApiClientError('invalid_response');
+  async function putBytes<T>(upload: S['MediaUpload'], bytes: Uint8Array<ArrayBuffer>, digest: string, key: string, signal?: AbortSignal): Promise<T> {
+    assertCurrent(signal);
+    const url = upload?.upload_path;
+    if (typeof upload?.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(upload.id)
+      || url !== `${PREFIX}/media/uploads/${segment(upload.id)}/content`) throw new ApiClientError('invalid_response');
     let response: Response;
     // The contract accepts only octet-stream bytes here; the image type travels in the upload descriptor.
     const headers: Record<string, string> = { 'Content-Type': 'application/octet-stream', 'Content-Digest': `sha-256=:${digest}:`, 'Idempotency-Key': key };
     const csrf = options.csrfToken?.();
     if (csrf) headers['X-CSRF-Token'] = csrf;
-    try { response = await transport(url, { method: 'PUT', credentials: 'same-origin', cache: 'no-store', headers, body: bytes }); }
-    catch { assertCurrent(); throw new ApiClientError('network'); }
-    assertCurrent();
+    try { response = await transport(url, { method: 'PUT', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers, body: bytes, signal }); }
+    catch { assertCurrent(signal); throw new ApiClientError('network'); }
+    assertCurrent(signal, response);
     let parsed: unknown;
-    try { parsed = await response.json(); } catch { assertCurrent(); throw new ApiClientError(response.ok ? 'invalid_response' : 'http', response.status); }
-    assertCurrent();
+    try { parsed = await readSmallJson(response, signal ?? new AbortController().signal); } catch {
+      assertCurrent(signal);
+      throw new ApiClientError(response.ok ? 'invalid_response' : 'http', response.status);
+    }
+    assertCurrent(signal);
     if (!response.ok) throw new ApiClientError('http', response.status, parsed as ErrorBody);
     return parsed as T;
   }
   const get = <T>(path: string, query?: Query, signal?: AbortSignal) => request<T>('GET', withQuery(path, query), undefined, signal);
   /** Every page of a cursor list, at the contract's maximum page size of 100. */
-  async function allPages<T>(path: string, signal?: AbortSignal, filter: Query = {}): Promise<{ items: T[]; next_cursor: null }> {
+  async function allPages<T>(path: string, signal?: AbortSignal, filter: Query = {}, valid?: (item: unknown) => boolean): Promise<{ items: T[]; next_cursor: null }> {
     const items: T[] = [];
+    const seen = new Set<string>();
     let cursor: string | null = null;
     for (let pages = 0; pages < 1000; pages++) {
+      signal?.throwIfAborted();
       const page: { items?: unknown; next_cursor?: unknown } = await get(path, cursor ? { ...filter, limit: 100, cursor } : { ...filter, limit: 100 }, signal);
+      signal?.throwIfAborted();
       // A malformed page never ends a traversal as "complete": only an explicit null cursor does.
-      if (!Array.isArray(page.items)) throw new ApiClientError('invalid_response');
+      if (!Array.isArray(page?.items) || page.items.length > 100 || (valid && !page.items.every(valid))) throw new ApiClientError('invalid_response');
       items.push(...page.items as T[]);
       if (page.next_cursor === null) return { items, next_cursor: null };
-      if (typeof page.next_cursor !== 'string' || !page.next_cursor) throw new ApiClientError('invalid_response');
+      if (typeof page.next_cursor !== 'string' || !page.next_cursor || page.next_cursor.length > 512
+        || seen.has(page.next_cursor)) throw new ApiClientError('invalid_response');
+      seen.add(page.next_cursor);
       cursor = page.next_cursor;
     }
     throw new ApiClientError('invalid_response');
   }
-  const post = <T>(path: string, body: unknown, key?: string) => request<T>('POST', withQuery(path), body, undefined, key);
-  const patch = <T>(path: string, body: unknown, key?: string) => request<T>('PATCH', withQuery(path), body, undefined, key);
+  const post = <T>(path: string, body: unknown, key?: string, signal?: AbortSignal) => request<T>('POST', withQuery(path), body, signal, key);
+  const patch = <T>(path: string, body: unknown, key?: string, signal?: AbortSignal) => request<T>('PATCH', withQuery(path), body, signal, key);
+  // listQuestions supports both a classroom and the authenticated account.
+  // Pages are oldest first, so the first page alone can miss recent questions.
+  const questions = (classId: string | undefined, signal?: AbortSignal) =>
+    allPages<S['Question']>('/questions', signal, { class_session_id: classId }, item => {
+      const room = (item as S['Question'] | null)?.class_session_id;
+      return typeof room === 'string' && !!room && (classId === undefined || room === classId);
+    });
   /** PR-11b admin writes: always an explicit Idempotency-Key and the reauthentication proof bound to it. */
   const adminWrite = <T>(method: 'POST' | 'PATCH', path: string, body: unknown, key: string, reauth: string) => request<T>(method, withQuery(path), body, undefined, key, reauth);
 
@@ -240,20 +332,33 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     devices: (signal?: AbortSignal) => get<S['TrustedDevicePage']>('/me/devices', { limit: 100 }, signal),
     revokeDevice: (id: string) => post<S['Acknowledged']>(`/me/devices/${segment(id)}/revoke`, {}),
 
-    semesters: (signal?: AbortSignal) => get<S['SemesterPage']>('/semesters', { limit: 100 }, signal),
+    semesters: (signal?: AbortSignal) => allPages<S['Semester']>('/semesters', signal),
     semester: (id: string, signal?: AbortSignal) => get<S['Semester']>(`/semesters/${segment(id)}`, undefined, signal),
     createSemester: (body: S['SemesterCreate'], key?: string) => post<S['Semester']>('/semesters', body, key),
     updateSemester: (id: string, body: S['SemesterPatch']) => patch<S['Semester']>(`/semesters/${segment(id)}`, body),
     semesterDeletionPreview: (id: string) => get<S['DeletionPreview']>(`/semesters/${segment(id)}/deletion-preview`),
     deleteSemester: (id: string, body: S['DeleteScopeRequest']) => post<S['Deletion']>(`/semesters/${segment(id)}/delete`, body),
 
-    courses: (query: { semester_id?: string; archived?: boolean; q?: string; sort?: 'recent' | 'name' }, signal?: AbortSignal) => get<S['CoursePage']>('/courses', { ...query, limit: 100 }, signal),
+    courses: (query: { semester_id?: string; archived?: boolean; q?: string; sort?: 'recent' | 'name' }, signal?: AbortSignal) => allPages<S['Course']>('/courses', signal, query),
     course: (id: string, signal?: AbortSignal) => get<S['Course']>(`/courses/${segment(id)}`, undefined, signal),
     createCourse: (body: S['CourseCreate'], key?: string) => post<S['Course']>('/courses', body, key),
     updateCourse: (id: string, body: S['CoursePatch']) => patch<S['Course']>(`/courses/${segment(id)}`, body),
     courseDeletionPreview: (id: string) => get<S['DeletionPreview']>(`/courses/${segment(id)}/deletion-preview`),
     deleteCourse: (id: string, body: S['DeleteScopeRequest']) => post<S['Deletion']>(`/courses/${segment(id)}/delete`, body),
-    materials: (courseId: string, signal?: AbortSignal) => get<S['CourseMaterialPage']>(`/courses/${segment(courseId)}/materials`, undefined, signal),
+    // The classroom, editor and conflict comparison use only the current
+    // version. listCourseMaterials orders revisions newest first.
+    materials: async (courseId: string, signal?: AbortSignal) => {
+      const page = await get<S['CourseMaterialPage']>(`/courses/${segment(courseId)}/materials`, { limit: 1 }, signal);
+      if (!Array.isArray(page?.items) || page.items.length > 1 || page.items.some(item => item?.course_id !== courseId
+        || !index(item.revision, 1) || typeof item.syllabus !== 'string'
+        || typeof item.language !== 'string' || !Object.hasOwn(languageLabels, item.language)
+        || !Array.isArray(item.glossary) || item.glossary.length > 2000
+        || item.glossary.some(row => typeof row?.term !== 'string' || !row.term.trim() || typeof row.meaning !== 'string'
+          || typeof row.language !== 'string' || !Object.hasOwn(languageLabels, row.language)))) {
+        throw new ApiClientError('invalid_response');
+      }
+      return page;
+    },
     writeMaterial: (courseId: string, body: S['CourseMaterialWrite']) => post<S['CourseMaterial']>(`/courses/${segment(courseId)}/materials`, body),
 
     classSessions: (query: { course_id?: string }, signal?: AbortSignal) => get<S['ClassSessionPage']>('/class-sessions', { ...query, limit: 100 }, signal),
@@ -270,7 +375,8 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     },
     updateClassSession: (id: string, body: S['ClassSessionPatch']) => patch<S['ClassSession']>(`/class-sessions/${segment(id)}`, body),
     reviewDocuments: (query: { course_id?: string; kind?: 'summary' | 'card' | 'note'; understood?: boolean }, signal?: AbortSignal) => get<S['ReviewDocumentPage']>('/review-documents', { ...query, limit: 100 }, signal),
-    questions: (classSessionId: string, signal?: AbortSignal) => get<S['QuestionPage']>('/questions', { class_session_id: classSessionId, limit: 100 }, signal),
+    questions: (classSessionId: string, signal?: AbortSignal) => questions(classSessionId, signal),
+    allQuestions: (signal?: AbortSignal) => questions(undefined, signal),
     notifications: (signal?: AbortSignal) => get<S['NotificationPage']>('/notifications', { limit: 50 }, signal),
 
     // PR-11c search, notification centre and feedback. Keyword search only: never a model call.
@@ -305,22 +411,8 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
      */
     audioManifests: async (id: string, signal?: AbortSignal) => {
       const path = `/class-sessions/${segment(id)}/audio-manifests`;
-      // Only an explicit null ends the traversal; a missing or empty cursor is a malformed page, never "done".
-      const traverse = async () => {
-        const items: S['AudioManifest'][] = [];
-        let cursor: string | null = null;
-        for (let pages = 0; pages < 1000; pages++) {
-          const page: S['AudioManifestPage'] = await get(path, cursor ? { limit: 100, cursor } : { limit: 100 }, signal);
-          const next: unknown = (page as { next_cursor?: unknown }).next_cursor;
-          if (!Array.isArray(page.items) || !page.items.every(isAudioManifest) || !(next === null || (typeof next === 'string' && next.length >= 1 && next.length <= 512))) throw new ApiClientError('invalid_response');
-          items.push(...page.items);
-          if (next === null) return { items, next_cursor: null };
-          cursor = next as string;
-        }
-        throw new ApiClientError('invalid_response');
-      };
       for (let attempt = 0; ; attempt++) {
-        try { return await traverse(); }
+        try { return await allPages<S['AudioManifest']>(path, signal, {}, isAudioManifest); }
         catch (error) { if (attempt < 2 && error instanceof ApiClientError && error.code === 'CURSOR_EXPIRED') continue; throw error; }
       }
     },
@@ -329,12 +421,13 @@ export function createApiClient(scope: Scope, transportOrOptions: typeof fetch |
     marks: (id: string, signal?: AbortSignal) => allPages<S['Mark']>(`/class-sessions/${segment(id)}/marks`, signal),
     createMark: (id: string, body: S['MarkCreate'], key?: string) => post<S['Mark']>(`/class-sessions/${segment(id)}/marks`, body, key),
     updateMark: (id: string, body: S['MarkPatch'], key: string) => patch<S['Mark']>(`/marks/${segment(id)}`, body, key),
-    slides: (id: string, signal?: AbortSignal) => allPages<S['Slide']>(`/class-sessions/${segment(id)}/slides`, signal),
-    createMediaUpload: (body: S['MediaUploadCreate'], key?: string) => post<S['MediaUpload']>('/media/uploads', body, key),
-    putMediaContent: (upload: S['MediaUpload'], bytes: Uint8Array<ArrayBuffer>, digestBase64: string, key: string) => putBytes<S['MediaUpload']>(upload.upload_path, bytes, digestBase64, key),
-    completeMediaUpload: (uploadId: string, body: S['MediaVerify'], key?: string) => post<S['MediaAsset']>(`/media/uploads/${segment(uploadId)}/complete`, body, key),
-    createSlide: (id: string, body: S['SlideCreate'], key?: string) => post<S['Slide']>(`/class-sessions/${segment(id)}/slides`, body, key),
-    updateSlide: (slideId: string, body: S['SlidePatch'], key: string) => patch<S['Slide']>(`/slides/${segment(slideId)}`, body, key),
+    slides: (id: string, signal?: AbortSignal) => allPages<S['Slide']>(`/class-sessions/${segment(id)}/slides`, signal, {},
+      item => (item as S['Slide'] | null)?.class_session_id === id),
+    createMediaUpload: (body: S['MediaUploadCreate'], key?: string, signal?: AbortSignal) => post<S['MediaUpload']>('/media/uploads', body, key, signal),
+    putMediaContent: (upload: S['MediaUpload'], bytes: Uint8Array<ArrayBuffer>, digestBase64: string, key: string, signal?: AbortSignal) => putBytes<S['MediaUpload']>(upload, bytes, digestBase64, key, signal),
+    completeMediaUpload: (uploadId: string, body: S['MediaVerify'], key?: string, signal?: AbortSignal) => post<S['MediaAsset']>(`/media/uploads/${segment(uploadId)}/complete`, body, key, signal),
+    createSlide: (id: string, body: S['SlideCreate'], key?: string, signal?: AbortSignal) => post<S['Slide']>(`/class-sessions/${segment(id)}/slides`, body, key, signal),
+    updateSlide: (slideId: string, body: S['SlidePatch'], key: string, signal?: AbortSignal) => patch<S['Slide']>(`/slides/${segment(slideId)}`, body, key, signal),
     createPlan: (id: string, body: S['GenerationPlanRequest'], key?: string) => post<S['GenerationPlan']>(`/class-sessions/${segment(id)}/generation-plans`, body, key),
     plan: (planId: string, signal?: AbortSignal) => get<S['GenerationPlan']>(`/generation-plans/${segment(planId)}`, undefined, signal),
     executePlan: (planId: string, body: S['ExecutePlan'], key?: string) => post<S['Task']>(`/generation-plans/${segment(planId)}/execute`, body, key),

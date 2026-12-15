@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useIsMutating, useMutation, useQueryClient } from '@tanstack/react-query';
 import type { components } from '../../generated/openapi';
 import { ApiClientError } from '../../api/client';
 import { alignTranscripts, audioState, formatMs, kindLabel, retranscribeErrors } from '../../domain/review';
+import { bodyProblem, createdNoteId, titleProblem } from '../../domain/personal-note';
 import { formatYuan, TASK_STATE_LABEL } from '../../domain/classroom';
 import { describeError, isConflict, readableCache, ReadOnlyWhile, useAppData, useCourse, useInvalidateAccount } from '../../features/data';
 import { isDefinitiveRejection, useClassroomShell, useClassSession, useDraft, useTasks } from '../../features/classroom';
+import { useRevocationVersion } from '../../features/operations';
 import { ALPHA_BETA } from '../../app/access';
 import { useReviewLibrary, useTranscriptSegments, useTranscriptVersions } from '../../features/review';
 import { DataSourceNote, Empty, Loading, OfflineBanner, QueryError } from '../common';
@@ -26,28 +28,37 @@ const answered = isDefinitiveRejection;
 export function ClassReview() {
   const { classId = '' } = useParams();
   const location = useLocation();
-  const session = useClassSession(classId);
-  const course = useCourse(session.data?.course_id ?? '', Boolean(session.data));
-  const documents = useReviewLibrary({ class_session_id: classId });
+  const { revocation } = useAppData();
+  useRevocationVersion();
+  const revoked = revocation?.isClassRevoked(classId);
+  const session = useClassSession(revoked ? '' : classId);
+  const data = readableCache(session);
+  const available = !revoked && data?.id === classId && data.deleted_at === null;
+  const course = useCourse(available ? data.course_id : '', available);
+  const documents = useReviewLibrary({ class_session_id: classId }, available);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus({ preventScroll: true }); }, [classId]);
-  if (session.isPending) return <main id="main-content" className={styles.page}><Loading label="正在读取课堂…" /></main>;
+  if (!revoked && session.isPending) return <main id="main-content" className={styles.page}><Loading label="正在读取课堂…" /></main>;
   // Cached content stays readable only after a transport failure, and then read-only (no server writes).
-  const data = readableCache(session);
-  if (!data) return <main id="main-content" className={styles.page}><QueryError error={session.error} /><Link to="/review">返回复习</Link></main>;
+  if (!available) return <main id="main-content" className={styles.page}>
+    {session.isError ? <QueryError error={session.error} /> : <p role="alert">该课堂已不可用。</p>}
+    <Link to="/review">返回复习</Link></main>;
+  const courseInfo = readableCache(course);
+  const library = readableCache(documents);
+  const entries = library?.items.filter(item => item.class_session_id === classId) ?? [];
   const from = `${location.pathname}${location.search}`;
   return <ReadOnlyWhile stale={session.isError}><main id="main-content" className={styles.page}>
     <div className={pages.heading}>
-      <div className={pages.wrap}><p>{course.data?.name ?? '课程'} · 课堂复习</p><h1 ref={heading} tabIndex={-1}>{data.title || '未命名课堂'}</h1></div>
+      <div className={pages.wrap}><p>{courseInfo?.id === data.course_id ? courseInfo.name : '课程'} · 课堂复习</p><h1 ref={heading} tabIndex={-1}>{data.title || '未命名课堂'}</h1></div>
       <div className={pages.row}>{ALPHA_BETA && <Link className={pages.buttonSecondary} to={`/classrooms/${classId}/live`}>返回课堂</Link>}<Link className={pages.buttonSecondary} to={`/classrooms/${classId}/record`}>课堂记录</Link><Link className={pages.buttonGhost} to="/review">全部复习</Link></div>
     </div>
     <DataSourceNote />
     {session.isError && <div className={`${pages.banner} ${pages.bannerWarning}`} role="status" data-testid="class-refresh-error">{describeError(session.error)} 以下为上次读取的内容，暂不能提交。</div>}
     <OfflineBanner scope="已加载的复习资料可以阅读；" />
     <section className={pages.panel} aria-labelledby="class-docs"><h2 id="class-docs">本课资料</h2>
-      {documents.isError && !documents.data ? <QueryError error={documents.error} retry={() => void documents.refetch()} /> : documents.isPending ? <Loading label="正在读取资料…" /> :
-        documents.data.items.length === 0 ? <Empty title="这节课还没有复习资料" description="生成课堂总结或保存个人笔记后会出现在这里。" /> :
-          <ul className={pages.list} data-testid="class-review-list">{documents.data.items.map(doc => <li key={doc.id} className={pages.listItem} data-document-id={doc.id}>
+      {documents.isError && !library ? <QueryError error={documents.error} retry={() => void documents.refetch()} /> : documents.isPending ? <Loading label="正在读取资料…" /> :
+        entries.length === 0 ? <Empty title="这节课还没有复习资料" description="生成课堂总结或保存个人笔记后会出现在这里。" /> :
+          <ul className={pages.list} data-testid="class-review-list">{entries.map(doc => <li key={doc.id} className={pages.listItem} data-document-id={doc.id}>
             <div><strong>{doc.title || '未命名'}</strong><p>{kindLabel[doc.kind]} · {docState(doc)} · {doc.understood ? '已理解' : '尚未理解'}</p></div>
             <Link to={`/review/items/${doc.id}`} state={{ from }}>打开</Link></li>)}</ul>}
       <NewNote classId={classId} />
@@ -63,17 +74,32 @@ export function NewNote({ classId }: { classId: string }) {
   const { drafts } = useClassroomShell();
   const [title, setTitle] = useDraft(classId, 'new-note-title');
   const [body, setBody] = useDraft(classId, 'new-note-body');
+  const titleError = titleProblem(title);
+  const bodyError = useMemo(() => bodyProblem(body), [body]);
+  const submitting = useRef(false);
   // The same in-page draft can be opened in the classroom and the review
   // library. An ambiguous write retains both identifiers across navigation.
   const intent = 'new-note-intent';
+  const mutationKey = ['account', app.accountKey, 'new-note', classId];
+  // React Query keeps a sent write alive across route changes. The other
+  // editor can change the next draft but must not replay an in-flight write.
+  const inFlight = useIsMutating({ mutationKey }) > 0;
   const create = useMutation({
+    mutationKey,
     mutationFn: async () => {
-      const key = drafts.get(classId, intent) || crypto.randomUUID();
+      if (app.revocation?.isClassRevoked(classId) || drafts.get(classId, 'new-note-title') !== title
+        || drafts.get(classId, 'new-note-body') !== body) throw new ApiClientError('stale');
+      const previous = drafts.get(classId, intent);
+      const key = previous || crypto.randomUUID();
       drafts.set(classId, intent, key);
       const payload: S['ReviewDocumentCreate'] = { class_session_id: classId, title, body_markdown: body, draft_id: key };
-      try { await app.api.createPersonalNote(payload, key); }
+      try {
+        const result = await app.api.createPersonalNote(payload, key);
+        if (!createdNoteId(result, classId)) throw new ApiClientError('invalid_response');
+      }
       catch (error) {
-        if (answered(error) && drafts.get(classId, intent) === key) drafts.set(classId, intent, '');
+        // A refusal of a replay does not settle the original attempt.
+        if (!previous && answered(error) && drafts.get(classId, intent) === key) drafts.set(classId, intent, '');
         throw error;
       }
       // A later edit made from another route must survive this response.
@@ -82,20 +108,32 @@ export function NewNote({ classId }: { classId: string }) {
       }
     },
     onSuccess: () => { void invalidate(); },
+    onSettled: () => { submitting.current = false; },
   });
   const edit = (set: typeof setTitle, value: string) => {
     drafts.set(classId, intent, ''); set(value, value ? 'new-note' : undefined); create.reset();
   };
-  return <form className={pages.form} style={{ maxWidth: 'none', marginTop: 14 }} onSubmit={event => { event.preventDefault(); create.mutate(); }} aria-labelledby="new-note-heading">
+  const saving = create.isPending || inFlight;
+  const ready = app.online && !saving && !titleError && !bodyError && !!title.trim() && !!body.trim();
+  const uncertain = !!drafts.get(classId, intent) && !saving;
+  return <form className={pages.form} style={{ maxWidth: 'none', marginTop: 14 }} onSubmit={event => {
+    event.preventDefault();
+    if (!ready || submitting.current) return;
+    submitting.current = true;
+    create.mutate();
+  }} aria-labelledby="new-note-heading">
     <h3 id="new-note-heading">新建个人笔记</h3>
-    {(title || body) && <p className={pages.small} role="status">尚未保存。切换页面时会保留这份草稿，刷新或退出后无法恢复。</p>}
+    {inFlight && !create.isPending && <p className={pages.small} role="status">上次保存仍在处理。现在修改的内容会保留为新草稿。</p>}
+    {(title || body) && !saving && !uncertain && <p className={pages.small} role="status">尚未保存。切换页面时会保留这份草稿，刷新或退出后无法恢复。</p>}
     <fieldset disabled={create.isPending} className={pages.stack} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-    <div className={pages.field}><label htmlFor="note-title">标题</label><input id="note-title" value={title} maxLength={200} onChange={event => edit(setTitle, event.target.value)} /></div>
-    <div className={pages.field}><label htmlFor="note-body">内容</label><textarea id="note-body" value={body} maxLength={120000} onChange={event => edit(setBody, event.target.value)} /></div>
+    <div className={pages.field}><label htmlFor="note-title">标题</label><input id="note-title" value={title} autoComplete="off" aria-invalid={!!titleError} onChange={event => edit(setTitle, event.target.value)} /></div>
+    <div className={pages.field}><label htmlFor="note-body">内容</label><textarea id="note-body" value={body} autoComplete="off" aria-invalid={!!bodyError} onChange={event => edit(setBody, event.target.value)} /></div>
     </fieldset>
-    {create.isError && <p role="alert" className={pages.error}>{describeError(create.error)}</p>}
+    {(titleError || bodyError) && <p role="alert" className={pages.error}>{titleError || bodyError}</p>}
+    {uncertain ? <p role="alert" className={pages.error}>保存结果待核对，请先查看本课资料。原样重试会沿用同一请求，改动后再保存可能生成重复笔记。刷新或退出会丢失重试记录。</p>
+      : create.isError && <p role="alert" className={pages.error}>{describeError(create.error)}</p>}
     {create.isSuccess && <p role="status" className={pages.success}>笔记已保存。</p>}
-    <div><button type="submit" className={pages.button} disabled={!app.online || create.isPending || !title.trim() || !body.trim()}>{create.isPending ? '正在保存…' : '保存笔记'}</button></div>
+    <div><button type="submit" className={pages.button} disabled={!ready}>{saving ? '正在保存…' : uncertain ? '使用原请求重试' : '保存笔记'}</button></div>
   </form>;
 }
 

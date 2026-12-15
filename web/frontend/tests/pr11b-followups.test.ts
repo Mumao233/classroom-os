@@ -29,6 +29,10 @@ const ISSUED = 'd0000000-0000-4000-8000-000000000101';
 const errorBody = (code: string, extra: Record<string, unknown> = {}) => ({ error: { code, message: 'm', request_id: '00000000-0000-4000-8000-000000000001', retryable: false, retry_after_seconds: null, current_revision: null, conflict_id: null, task_id: null, ...extra } });
 const httpError = (status: number, code: string, extra: Record<string, unknown> = {}) => new ApiClientError('http', status, errorBody(code, extra) as never);
 const networkError = () => new ApiClientError('network');
+const record = (id: string, reason: string): S['AuditRecord'] => ({
+  id, actor_id: 'c9000000-0000-4000-8000-000000000001', operation: 'adminUpdateSwitches',
+  target_type: 'platform', target_id: null, reason, created_at: '2026-10-28T08:00:00Z',
+});
 
 function harness(Page: () => ReturnType<typeof createElement>, onUnauthenticated?: () => void) {
   const backend = createMockBackend();
@@ -74,7 +78,7 @@ function harness(Page: () => ReturnType<typeof createElement>, onUnauthenticated
   const revocation = onUnauthenticated && createRevocationLedger({ client, accountKey: 'acct', hooks: { onUnauthenticated } });
   if (revocation) teardown.push(revocation.install());
   const value = { api, accountKey: 'acct', online: true, now: () => Date.now(), capture: {}, localRisk: {}, dataSourceLabel: null, adminReauth, revocation } as unknown as AppData;
-  const view = render(createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null, createElement(AppDataProvider, { value }, createElement(Page)))));
+  const view = render(createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null, createElement(AppDataProvider, { value, children: createElement(Page) }))));
   const invalidate = (...parts: string[]) => act(() => client.invalidateQueries({ queryKey: ['account', 'acct', 'admin', ...parts] }));
   return { backend, base, api, client, view, invalidate, elsewhere, user: userEvent.setup() };
 }
@@ -145,7 +149,6 @@ it('[P2] a projection refused again after the access re-check is not re-read aut
 
 it('[P2] audit pages kept from before a refusal stay hidden when only the first page is read again', async () => {
   const h = harness(AdminRuntime);
-  const record = (id: string, reason: string): S['AuditRecord'] => ({ id, actor_id: null, operation: 'adminUpdateSwitches', target_type: 'platform', target_id: null, reason, created_at: '2026-10-28T08:00:00Z' } as S['AuditRecord']);
   let olderPages: 'ok' | 'fail' = 'ok';
   h.api.adminAudit = (async (cursor: string | null) => {
     if (cursor === null) return { items: [record('0e000000-0000-4000-8000-000000000001', '合成：第一页')], next_cursor: 'page-2' };
@@ -305,7 +308,6 @@ it('[r0] a switch toggled back before a conflict is not carried onto the new rev
 
 it('[r0] an audit refetch whose later page is refused again is not re-read automatically', async () => {
   const h = harness(AdminRuntime);
-  const record = (id: string, reason: string) => ({ id, actor_id: null, operation: 'adminUpdateSwitches', target_type: 'platform', target_id: null, reason, created_at: '2026-10-28T08:00:00Z' });
   let refuseOlder = false;
   const older = vi.fn(async () => { if (refuseOlder) throw httpError(403, 'FORBIDDEN'); return { items: [record('0e000000-0000-4000-8000-000000000002', '合成：第二页')], next_cursor: null }; });
   h.api.adminAudit = (async (cursor: string | null) => cursor === null ? { items: [record('0e000000-0000-4000-8000-000000000001', '合成：第一页')], next_cursor: 'page-2' } : older()) as Method;

@@ -16,6 +16,24 @@ const items = <T>(reply: { body: unknown }) => (reply.body as { items: T[] }).it
 const err = (reply: { body: unknown }) => (reply.body as S['Error']).error;
 
 describe('mock backend failure modes used by PR-09b pages', () => {
+  it('accepts full-length Unicode semester and course metadata and rejects over-limit changes', () => {
+    const { call } = harness();
+    const term = { name: '𠮷'.repeat(100), academic_year: '𠮷'.repeat(30) };
+    const saved = call('A', 'POST', '/semesters', term);
+    expect(saved.status).toBe(201);
+    expect(saved.body).toMatchObject(term);
+    const semester = (saved.body as S['Semester']).id;
+    const fields = { semester_id: semester, name: '𠮷'.repeat(160), english_name: '𠮷'.repeat(200), room: '𠮷'.repeat(100), teacher: '𠮷'.repeat(100) };
+    const created = call('A', 'POST', '/courses', fields);
+    expect(created.status).toBe(201);
+    expect(created.body).toMatchObject(fields);
+    expect(call('A', 'PATCH', '/semesters/' + semester, { base_revision: 1, academic_year: term.academic_year + '年' }).status).toBe(400);
+    const path = '/courses/' + (created.body as S['Course']).id;
+    expect(call('A', 'PATCH', path, { base_revision: 1, room: fields.room + '室' }).status).toBe(400);
+    expect(call('A', 'PATCH', path, { base_revision: 1, teacher: '甲\0乙' }).status).toBe(400);
+    expect(call('A', 'GET', path).body).toMatchObject({ ...fields, revision: 1 });
+  });
+
   it('same-name courses get independent stable IDs; renaming keeps the ID', () => {
     const { call } = harness();
     const first = call('A', 'POST', '/courses', { semester_id: mockIds.fall, name: '线性代数' });
@@ -170,6 +188,21 @@ describe('mock backend failure modes used by PR-09b pages', () => {
     expect(err(call('A', 'POST', `/courses/${mockIds.mp}/delete`, { base_revision: 1, mode: 'cascade', confirmation_token: preview.confirmation_token })).code).toBe('PLAN_EXPIRED');
   });
 
+  it('matches the course material code point limits including non-BMP characters', () => {
+    const { call } = harness();
+    const path = '/courses/' + mockIds.la + '/materials';
+    const [material] = items<S['CourseMaterial']>(call('A', 'GET', path));
+    const row = { term: '𠮷'.repeat(160), meaning: '📚'.repeat(1000), language: 'zh' };
+    const body = { base_revision: material.revision, syllabus: '𠮷'.repeat(120_000), glossary: [row], language: 'zh' };
+    for (const invalid of [
+      { ...body, syllabus: body.syllabus + '末' },
+      { ...body, glossary: [{ ...row, term: row.term + '末' }] },
+      { ...body, glossary: [{ ...row, meaning: row.meaning + '末' }] },
+      { ...body, syllabus: '坏\0' },
+    ]) expect(call('A', 'POST', path, invalid).status).toBe(400);
+    expect(call('A', 'POST', path, body).status).toBe(201);
+  });
+
   it('course materials: CAS, validation, and language change stored for later defaults only', () => {
     const { call } = harness();
     const [material] = items<S['CourseMaterial']>(call('A', 'GET', `/courses/${mockIds.la}/materials`));
@@ -213,7 +246,7 @@ describe('typed client writes', () => {
     expect(transport).toHaveBeenCalledWith('/api/web/v1/courses/c%201', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ base_revision: 1, name: 'n' }), headers: expect.objectContaining({ 'Idempotency-Key': 'key-1', 'X-CSRF-Token': 'csrf-synthetic', 'Content-Type': 'application/json' }) }));
   });
   it('encodes list filters and omits empty values', async () => {
-    const transport = vi.fn(async () => Response.json({ items: [], next_cursor: null }));
+    const transport = vi.fn<typeof fetch>(async () => Response.json({ items: [], next_cursor: null }));
     const client = createApiClient({ epoch: 1, isCurrent: () => true }, transport);
     await client.courses({ semester_id: 's', q: '线 代&x', archived: false, sort: 'name' });
     await client.courses({ q: '' });

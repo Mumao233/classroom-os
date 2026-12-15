@@ -1,3 +1,5 @@
+import { contextLimit, validCloudText } from '../domain/cloud-text';
+
 /** Inclusive indices into the recorder's immutable list of finalized captions.
  * Times are offsets when a line was received, not word-level alignments. */
 export type Passage = { first: number; last: number };
@@ -24,10 +26,12 @@ const question = /[?？]["'”’）)]?$/;
 
 /** Bounded segments. A long interval between finals may also include speech or
  * transport lag. Keep short answers and connective phrases with their lead. */
-export function groupCaptions(lines: string[], times: number[]): Passage[] {
-  const result: Passage[] = [];
-  let start = 0, size = 0;
-  for (let i = 0; i < lines.length; i++) {
+export function groupCaptions(lines: string[], times: number[], prefix: Passage[] = []): Passage[] {
+  // Only pass a prefix from this recording when appending immutable finals.
+  // All boundaries except the last group are then fixed.
+  const result = prefix.slice(0, -1);
+  let start = prefix.at(-1)?.first ?? 0, size = 0;
+  for (let i = start; i < lines.length; i++) {
     if (i > start) {
       const previous = lines[i - 1].trimEnd(), text = lines[i].trimStart();
       const gap = times[i] - times[i - 1];
@@ -53,25 +57,37 @@ export function outline(lines: string[], passage: Passage) {
       .filter(part => part.text));
   const lead = phrases.find(item => question.test(item.text)) ?? phrases[0];
   const title = (lead?.text ?? '').split(/[，,：:]/, 1)[0];
-  const heading = [...title].length > 26 ? [...title].slice(0, 26).join('') + '…' : title;
+  const points = [...title];
+  const heading = points.length > 26 ? points.slice(0, 26).join('') + '…' : title;
   const key = [...phrases].reverse().find(item => /^(?:所以|因此|可见|结论|关键|重点|注意|也就是说|(?:therefore|in short)\b)/i.test(item.text));
   return { heading, phrases, key };
 }
 
+// WAV offsets are nondecreasing. Every line from one receipt shares an offset.
+function boundary(times: number[], offset: number, after: boolean) {
+  let low = 0, high = times.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    const value = times[mid];
+    if (value < offset || (after && value === offset)) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 export function recentRange(times: number[], elapsed: number, seconds: 30 | 120): Passage | null {
-  const first = times.findIndex(t => Number.isFinite(t) && t >= elapsed - seconds && t <= elapsed);
-  if (first < 0) return null;
-  let last = first;
-  while (last + 1 < times.length && times[last + 1] <= elapsed) last++;
-  return { first, last };
+  if (!Number.isFinite(elapsed)) return null;
+  const first = boundary(times, elapsed - seconds, false);
+  const last = boundary(times, elapsed, true) - 1;
+  return first <= last ? { first, last } : null;
 }
 
 /** Explicit selections are frozen now, never enlarged by subsequent captions. */
 export function attach(base: Quote, lines: string[], passage: Passage): Quote | null {
   const { first, last } = passage;
-  if (first < 0 || last < first || last >= lines.length) return null;
+  if (!Number.isInteger(first) || !Number.isInteger(last) || first < 0 || last < first || last >= lines.length) return null;
   if (base.sources.some(source => source.first <= first && source.last >= last)) return base;
   const source = lines.slice(first, last + 1).join('\n');
   const text = base.text ? base.text + '\n' + source : source;
-  return text.length > 4000 ? null : { text, sources: [...base.sources, passage] };
+  return validCloudText(text, contextLimit) ? { text, sources: [...base.sources, passage] } : null;
 }
