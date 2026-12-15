@@ -37,7 +37,7 @@ def test_template_and_single_destination(mail):
         parts = list(content.iter_parts())
         assert len(parts) == 2
         for part in parts:
-            assert '000007' in part.get_content() and '10 分钟' in part.get_content()
+            assert '000007' in part.get_content() and '有效期以注册页面为准' in part.get_content()
 
 
 def test_unconfirmed_delivery_no_retries(mail):

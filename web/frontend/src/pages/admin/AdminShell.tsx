@@ -12,7 +12,7 @@ import styles from '../pages.module.css';
 const tabs = [
   { to: '/admin/users', label: '用户' }, { to: '/admin/invites', label: '邀请' },
   { to: '/admin/usage', label: '用量' }, { to: '/admin/runtime', label: '运行状态' },
-  ...(ALPHA_BETA ? [{ to: '/admin/api', label: 'API 设置' }] : []),
+  ...(ALPHA_BETA ? [{ to: '/admin/api', label: 'API 设置' }, { to: '/admin/site', label: '站点设置' }] : []),
 ] as const;
 
 /**
@@ -30,7 +30,7 @@ export function AdminPage({ title, detail, children }: { title: string; detail: 
     <nav className={styles.tabs} aria-label="运营后台分区">{tabs.map(tab => <NavLink key={tab.to} className={styles.tab} to={tab.to}>{tab.label}</NavLink>)}</nav>
     <div className={styles.stack}>
       <p className={`${styles.small} ${styles.muted}`} data-testid="admin-boundary">后台只显示账号、{ALPHA_BETA ? '用量' : '额度'}和运行元数据，不提供查看学生课堂、笔记或录音的入口，也不能以其他用户身份登录。</p>
-      {ALPHA_BETA && <p className={styles.small}>停用或恢复学生账号时需填写理由。上述操作和 API 设置都需要密码与动态验证码。邀请和用量仅供查看。</p>}
+      {ALPHA_BETA && <p className={styles.small}>停用或恢复学生账号时需填写理由。上述操作、API 设置和站点设置都需要密码与动态验证码。邀请和用量仅供查看。</p>}
       <OfflineBanner scope="后台只读显示已加载的内容，管理操作已停用；" />
       {children}
     </div>

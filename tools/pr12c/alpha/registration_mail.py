@@ -41,13 +41,13 @@ def message(address, code):
     mail['Date'] = formatdate(usegmt=True)
     mail['Message-ID'] = make_msgid(domain='notify.mumao.cc')
     mail['Subject'] = '课间｜邮箱注册验证码'
-    mail.set_content(f'你正在注册课间账号。\n\n验证码是 {code}，10 分钟内有效。\n\n'
+    mail.set_content(f'你正在注册课间账号。\n\n验证码是 {code}，有效期以注册页面为准。\n\n'
                      '请只在 https://class.mumao.cc/ 输入。请勿分享验证码。\n'
                      '如果你没有申请注册，请忽略此邮件。')
     mail.add_alternative(f"""<!doctype html><html lang="zh-CN"><body style="margin:0;background:#eff5ff;color:#18263e">
 <div style="max-width:480px;margin:24px auto;background:#fff;padding:30px;border-radius:20px;font:16px/1.7 sans-serif">
 <b style="font-size:21px">课间</b><h1 style="font-size:22px">验证你的邮箱</h1>
-<p>你正在注册课间账号。请在 10 分钟内输入以下验证码。</p>
+<p>你正在注册课间账号。请输入以下验证码，有效期以注册页面为准。</p>
 <div style="padding:15px;background:#f2f7ff;color:#1356b4;letter-spacing:6px;text-align:center;
 font:bold 32px monospace;border-radius:12px">{code}</div>
 <p>请只在 https://class.mumao.cc/ 输入。请勿分享验证码。</p>

@@ -126,7 +126,7 @@ function Workspace({ api, recorder, classId, title, disabled, controlsTarget, vi
     const config = (await api.status(signal))[mode];
     if (signal.aborted || !visible()) return;
     if (!config.configured) {
-      setProblem({ mode, text: mode === 'asr' ? '实时转写尚未配置，仍可使用本机录音。' : 'AI 问答尚未配置，请联系管理员。' });
+      setProblem({ mode, text: mode === 'asr' ? '实时转写尚未配置或已暂停，仍可使用本机录音。' : 'AI 问答尚未配置或已暂停，请联系管理员。' });
       return;
     }
     setConfirmed(false);

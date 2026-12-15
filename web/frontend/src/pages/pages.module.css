@@ -4,8 +4,9 @@
 .spread { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; }
 .muted { color: var(--color-text-secondary); }
 p.muted[role="status"] { margin-block: 8px; font-size: .9375rem; overflow-wrap: anywhere; }
-.small { font-size: .875rem; }
+.small { font-size: var(--detail-size); }
 .stack > p.small { margin-block: 0; overflow-wrap: anywhere; }
+.stack > p.small:where(:not([role], .danger, .warning, .error, .success, .info)) { color: var(--color-text-secondary); }
 .wrap { overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
 .panel { min-width: 0; padding: var(--panel-padding); border: var(--surface-line); border-radius: var(--radius-hero); background: var(--color-card); box-shadow: var(--shadow-panel); overflow-wrap: anywhere; }
 .panel h2 { margin: 0 0 8px; font-size: var(--section-title); line-height: 1.4; font-weight: 680; letter-spacing: -.01em; }
@@ -14,25 +15,25 @@ p.muted[role="status"] { margin-block: 8px; font-size: .9375rem; overflow-wrap: 
 .sectionHead h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: var(--section-title); line-height: 1.4; font-weight: 680; }
 .sectionHead h2 svg { color: var(--color-primary); }
 .sectionHead a { display: inline-flex; align-items: center; gap: 2px; color: var(--color-primary); font-size: .875rem; font-weight: 600; text-decoration: none; }
-.heading { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 12px; margin: 0 0 20px; min-width: 0; }
+.heading { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 12px; margin: 0 0 var(--heading-space, 20px); min-width: 0; }
 .heading h1 { margin: 0 0 6px; font-size: var(--page-title); font-weight: 720; line-height: 1.3; letter-spacing: -.025em; overflow-wrap: anywhere; }
 .heading p { margin: 0; color: var(--color-text-secondary); font-size: .875rem; }
 .heading p svg { vertical-align: -.125em; }
-.button, .buttonSecondary, .buttonDanger, .buttonGhost { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: var(--button-height); padding: 9px 18px; border-radius: var(--radius-control); font: inherit; font-size: .9375rem; font-weight: 600; line-height: 1.3; text-decoration: none; cursor: pointer; max-width: 100%; text-align: center; overflow-wrap: anywhere; }
-.button { color: var(--color-on-primary); background: var(--color-primary); border: 1px solid var(--color-primary); }
+.button, .buttonSecondary, .buttonDanger, .buttonGhost { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: var(--button-height); padding: var(--button-padding); border-radius: var(--radius-control); font: inherit; font-size: var(--control-size); font-weight: 600; line-height: 1.3; text-decoration: none; cursor: pointer; max-width: 100%; text-align: center; overflow-wrap: anywhere; }
+.button { color: var(--color-on-primary); background: var(--action-sheen), var(--color-primary); border: 1px solid transparent; }
 .buttonSecondary { color: var(--color-text); background: var(--control-fill); border: var(--hairline); box-shadow: var(--shadow-control); }
 .buttonGhost { color: var(--color-text); background: transparent; border: 1px solid transparent; }
-.buttonDanger { color: var(--color-danger); background: color-mix(in srgb, var(--color-danger) 7%, var(--color-surface)); border: 1px solid var(--color-danger); }
+.buttonDanger { color: var(--color-danger); background: var(--danger-fill); border: 1px solid var(--color-danger); }
 .button:disabled, .buttonSecondary:disabled, .buttonDanger:disabled, .buttonGhost:disabled { cursor: not-allowed; opacity: .55; }
 @media (hover: hover) {
-  .button:not(:disabled):hover { background: color-mix(in srgb, var(--color-primary) 86%, var(--color-text)); }
+  .button:not(:disabled):hover { background-color: var(--action-hover); }
   .buttonSecondary:not(:disabled):hover, .buttonGhost:not(:disabled):hover { background: var(--color-surface-secondary); }
-  .buttonDanger:not(:disabled):hover { background: color-mix(in srgb, var(--color-danger) 13%, var(--color-surface)); }
+  .buttonDanger:not(:disabled):hover { background: var(--danger-hover); }
   .sectionHead a:hover, .table a:hover, .listItem a:hover { text-decoration: underline; text-underline-offset: 3px; }
 }
 @media (prefers-reduced-motion: no-preference) {
   :global(:root:not([data-effects='reduced'])) :is(.button, .buttonSecondary, .buttonDanger, .buttonGhost, .card, .tab, .segmented button, .settingsNav a, .choice, .field input, .field select, .field textarea) {
-    transition: background-color var(--motion-control), color var(--motion-control), border-color var(--motion-control), box-shadow var(--motion-control), transform var(--motion-control);
+    transition: var(--control-transition);
   }
   :global(:root:not([data-effects='reduced'])) :is(.button, .buttonSecondary, .buttonDanger, .buttonGhost, .card):not(:disabled):active { transform: translateY(1px); }
 }
@@ -76,8 +77,8 @@ p.muted[role="status"] { margin-block: 8px; font-size: .9375rem; overflow-wrap: 
 .tableWrap { overflow-x: auto; max-width: 100%; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-bottom: 14px; min-width: 0; }
 .field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
-.field label, .fieldLegend { font-size: .875rem; font-weight: 600; }
-.field input, .field select, .field textarea { min-height: var(--button-height); width: 100%; max-width: 100%; min-width: 0; padding: 8px 12px; border: 1px solid var(--color-control-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text); font: inherit; font-size: 1rem; box-sizing: border-box; }
+.field label, label.field, .fieldLegend { font-size: var(--control-size); font-weight: 600; }
+.field input, .field select, .field textarea { min-height: var(--button-height); width: 100%; max-width: 100%; min-width: 0; padding: var(--field-padding); border: 1px solid var(--color-control-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text); font: inherit; font-size: 1rem; font-weight: 400; box-sizing: border-box; }
 .field :is(input, select, textarea):focus { border-color: var(--color-focus); }
 .field :is(input, select, textarea):disabled { opacity: .7; background: var(--color-surface-secondary); }
 .field input[type="range"] { accent-color: var(--color-primary); padding-inline: 0; }
@@ -89,7 +90,7 @@ p.muted[role="status"] { margin-block: 8px; font-size: .9375rem; overflow-wrap: 
 .formGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .segmented, .tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; width: fit-content; max-width: 100%; border: var(--hairline); border-radius: calc(var(--radius-control) + 4px); background: var(--color-glass); }
 .segmented button, .tab { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; padding: 4px 12px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--color-text-secondary); font: inherit; font-size: .875rem; font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
-.segmented button:focus-visible { outline: 3px solid var(--color-focus); outline-offset: 1px; }
+.segmented button:focus-visible, .tab:focus-visible { outline: 3px solid var(--color-focus); outline-offset: -2px; }
 .tabs { margin: 0 0 16px; }
 .tab:hover, .segmented button:hover, .settingsNav a:hover { color: var(--color-text); background: var(--color-card); }
 .segmented button[aria-pressed='true'], .tab[aria-current='page'] { color: var(--color-primary); background: var(--control-fill); box-shadow: var(--shadow-control); }
@@ -137,6 +138,15 @@ p.muted[role="status"] { margin-block: 8px; font-size: .9375rem; overflow-wrap: 
   .panel { border-radius: var(--radius-card); }
   .tabs { gap: 2px; }
   .tab, .segmented button { padding-inline: 10px; }
+  /* Six operations sections form two even rows. Shorter course tabs retain
+     their compact layout, and long translations can still wrap. */
+  .tabs:has(> .tab:nth-child(6)) {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-1);
+  }
+  .tabs:has(> .tab:nth-child(6)) .tab { min-height: var(--button-height); padding-inline: 4px; }
   .toolbar .field { flex: 1 1 100%; }
   .listItem { flex-wrap: wrap; }
   .listItem > div { flex: 1 1 10rem; }

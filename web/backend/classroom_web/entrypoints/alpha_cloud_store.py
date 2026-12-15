@@ -122,6 +122,46 @@ def cloud_call(gateway, action, **params):
     return result
 
 
+_SITE_LIMITS = {
+    'mail': {'enabled': None, 'email_day': (1, 100), 'ip_hour': (1, 1000),
+             'site_day': (1, 10000), 'site_total': (1, 1000000000), 'cooldown_seconds': (30, 600),
+             'expires_in': (60, 600), 'max_attempts': (1, 5), 'verify_ip': (1, 300), 'verify_total': (1, 10000)},
+    'cloud': {'ai_enabled': None, 'asr_enabled': None, 'cloud_month': (0, 400), 'asr_month': (0, 160),
+              'ai_month': (0, 105), 'ai_requests': (0, 100000), 'asr_minutes': (0, 1440)},
+}
+
+
+def _valid_settings(section, values):
+    if type(values) is not dict or type(section) is not str:
+        return False
+    if section == 'help':
+        if values.keys() != {'guide', 'faq'}:
+            return False
+        for items in values.values():
+            if type(items) is not list or not 1 <= len(items) <= 16:
+                return False
+            for item in items:
+                if type(item) is not dict or item.keys() != {'title', 'body'}:
+                    return False
+                for key, maximum in (('title', 60), ('body', 1500)):
+                    text = item[key]
+                    if type(text) is not str or not text.strip() or len(text) > maximum or any(
+                            not c.isprintable() and c not in ('\n', '\u3000') for c in text):
+                        return False
+        return len(json.dumps(values, ensure_ascii=False, separators=(',', ':')).encode()) <= 47000
+    fields = _SITE_LIMITS.get(section)
+    if not fields or values.keys() != fields.keys():
+        return False
+    for name, bounds in fields.items():
+        value = values[name]
+        if bounds is None:
+            if type(value) is not bool:
+                return False
+        elif type(value) is not int or not bounds[0] <= value <= bounds[1]:
+            return False
+    return True
+
+
 class CloudStore:
     def __init__(self, config, auth, gateway):
         self._auth, self._gateway = auth, gateway
@@ -163,6 +203,31 @@ class CloudStore:
                 or (cursor is not None and not re.fullmatch('[0-9]{8}[0-9a-f]{64}', cursor))):
             raise AuthRejected('VALIDATION_FAILED', 422)
         return self._call('meters', token_hash=digest('session', ctx.session), month=month, cursor=cursor)
+
+    def site_settings(self, ctx):
+        session = self._auth.require_csrf(ctx, 'session')
+        if session['role'] != 'admin' or session['mfa_level'] != 'totp':
+            raise AuthRejected('FORBIDDEN', 403)
+        return self._call('settings', token_hash=digest('session', ctx.session))
+
+    def publish(self, ctx, *, section, values, revision, operation_id, password, mfa_code):
+        current = self.site_settings(ctx)
+        if (type(revision) is not int or not 0 <= revision < 9007199254740991
+                or type(mfa_code) is not str or not re.fullmatch('[0-9]{6}', mfa_code)
+                or not _valid_settings(section, values)):
+            raise AuthRejected('VALIDATION_FAILED', 422)
+        if revision != current['revision']:
+            raise AuthRejected('REVISION_CONFLICT', 409)
+        auth = self._auth
+        token = digest('session', ctx.session)
+        scalar_password(password, 1)
+        row = auth._need(auth._call('locate_auth', dict(lookup='session', token_hash=token), verifier=True))
+        auth.check_current_password(row, password, ctx.source)
+        params = dict(token_hash=token, op=_uuid(operation_id), section=section, values=values, revision=revision)
+        binding = auth.crypto.commitment('operation', dict(purpose='alphaSitePublish', **params))
+        with auth.failure_budget(('mfa_fail', row['owner_id'])):
+            proof, _ = auth._attest(row, 'reauth', binding=binding, code=mfa_code)
+        return self._call('publish', **params, proof_hash=proof, commitment=binding)
 
     def configure(self, ctx, *, kind, model, api_url, key, password, mfa_code, revision, operation_id,
                   price_confirmed):

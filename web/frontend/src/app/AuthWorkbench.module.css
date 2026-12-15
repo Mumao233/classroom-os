@@ -24,7 +24,27 @@
 form.signup { gap: 14px; }
 .verification { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px; }
 .verification button { padding-inline: 12px; }
-.privacy { font-size: .9rem; line-height: 1.6; color: var(--color-text-secondary); }
-.privacy summary { color: var(--color-primary); cursor: pointer; font-weight: 600; }
-.privacy p { padding-top: .5rem; }
+.agreementLinks, .agreementRow { display: flex; align-items: center; flex-wrap: wrap; }
+.agreementLinks { gap: 0 6px; }
+.entry + .agreementLinks { justify-content: center; padding-top: 6px; border-top: var(--hairline); }
+.agreementLinks button, .agreementRow button.agreementButton {
+  min-height: 36px;
+  padding: 5px 6px;
+  color: var(--color-primary);
+  font-size: .875rem;
+}
+.agreementChecks { display: grid; gap: 2px; }
+.agreementRow label {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  gap: 9px;
+  cursor: pointer;
+  font-size: .875rem;
+  font-weight: 500;
+}
+.agreementRow input { margin: 0; width: 17px; height: 17px; accent-color: var(--color-primary); }
+.agreementRow button.agreementButton { padding-inline: 0; }
+.agreementText h3 { margin: 0 0 6px; font-size: 1rem; font-weight: 650; }
+.agreementText p { margin: 0 0 20px; color: var(--color-text); font-size: .9375rem; line-height: 1.75; }
 @media (max-width: 340px) { .verification { grid-template-columns: minmax(0, 1fr); } }

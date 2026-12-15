@@ -50,9 +50,9 @@
   font: inherit;
   line-height: inherit;
 }
-.studio :where(button):disabled { opacity: .58; }
-.studio :focus-visible { outline: 2px solid var(--color-focus); outline-offset: -2px; }
-.studio svg { width: 1.2em; height: 1.2em; stroke-width: 1.65; flex: none; }
+.studio :where(button):disabled { opacity: .55; cursor: not-allowed; }
+.studio :focus-visible { outline: 3px solid var(--color-focus); outline-offset: -3px; }
+.studio svg { width: 1.2em; height: 1.2em; stroke-width: var(--icon-stroke); flex: none; }
 .heading, .tools, .captionHead, .follow, .noteActions, .sendRow, .material > div {
   display: flex;
   align-items: center;
@@ -74,7 +74,6 @@
   line-height: 1.32;
   color: var(--color-text);
 }
-.heading h2 svg { stroke-width: 1.5; }
 .tools, .text, .pill, .choices, .tabs, .noteActions, .citations, .sendRow {
   font-size: clamp(14px, 1.06cqw, 17px);
 }
@@ -214,7 +213,7 @@
   max-width: 100%;
   overflow: hidden;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-control);
   box-shadow: var(--shadow-control);
   background: var(--control-fill);
 }
@@ -255,7 +254,7 @@
   max-height: 60%;
   overflow: auto;
 }
-.composer:focus-within { border-color: var(--blue); }
+.composer:focus-within { border-color: var(--color-focus); }
 .composer textarea {
   display: block;
   width: 100%;
@@ -268,7 +267,7 @@
   border: 0;
   border-radius: 6px;
 }
-.composer textarea:focus-visible { outline: 1px solid var(--color-border); }
+.composer textarea:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .composer textarea::placeholder { color: var(--muted); }
 .material { border-bottom: 1px solid var(--line); margin-bottom: .5em; padding-bottom: .5em; }
 .material > div { justify-content: space-between; color: var(--muted); font-size: .85em; }
@@ -281,7 +280,7 @@
   width: clamp(38px, 2.85cqw, 46px);
   aspect-ratio: 1;
   border-radius: 32%;
-  background: var(--blue);
+  background: var(--action-sheen), var(--blue);
   color: var(--color-on-primary);
 }
 .send svg { width: 1.55em; height: 1.55em; stroke-width: 2; }
@@ -291,6 +290,7 @@
   .caption:not(:hover,:focus-within) .addLine { opacity: 0; }
   .studio :is(.pill,.choices button,.icon,.captionHead button):enabled:hover { background: var(--color-selected); }
   .studio :is(.text,.noteActions button,.citations button):enabled:hover { text-decoration: underline; }
+  .sendRow .send:enabled:hover { background-color: var(--action-hover); }
   .caption:not([data-active="true"]):hover { background: var(--color-canvas); }
 }
 @container studio (max-width: 990px) {
@@ -299,12 +299,13 @@
     display: flex;
     padding: 4px;
     margin: 12px 14px 0;
-    border-radius: 12px;
-    background: var(--color-canvas);
+    border-radius: calc(var(--radius-control) + 4px);
+    border: var(--hairline);
+    background: var(--color-glass);
   }
-  .tabs button { flex: 1; border-radius: 9px; min-height: 36px; }
+  .tabs button { flex: 1; border-radius: var(--radius-control); min-height: 38px; min-width: 0; font-weight: 600; color: var(--color-text-secondary); }
   .tabs button[aria-pressed="true"] {
-    background: var(--color-surface);
+    background: var(--control-fill);
     color: var(--color-primary);
     box-shadow: var(--shadow-control);
   }
@@ -318,10 +319,15 @@
   .heading { margin-bottom: .25em; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .pill, .caption, .addLine, .send { transition: background-color var(--motion-control), opacity var(--motion-control); }
-  .caption:last-of-type, .turn:last-of-type { animation: arrive var(--motion-control) ease-out; }
+  .pill, .caption, .addLine, .send, .composer, .tabs button { transition: var(--control-transition), opacity var(--motion-control); }
+  :global(:root:not([data-effects='reduced'])) :is(.caption:last-of-type, .turn:last-of-type) { animation: arrive var(--motion-control) ease-out; }
+  :global(:root:not([data-effects='reduced'])) :is(.pill, .send):enabled:active { transform: translateY(1px); }
   @container studio (max-width: 990px) {
-    .original, .notes, .chat { animation: arrive var(--motion-panel) ease-out; }
+    :global(:root:not([data-effects='reduced'])) :is(.original, .notes, .chat) { animation: arrive var(--motion-panel) ease-out; }
   }
 }
 @keyframes arrive { from { opacity: .4; transform: translateY(3px); } }
+@media (forced-colors: active) {
+  .studio [aria-pressed="true"], .caption[data-active="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
+  .sendRow .send { border: 1px solid ButtonText; }
+}

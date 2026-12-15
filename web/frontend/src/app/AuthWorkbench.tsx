@@ -70,6 +70,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
   const [mode,setMode]=useState<'login'|'register'|'forgot'|'reset'|'verify'|'confirm_email'>('login'),[linkToken,setLinkToken]=useState('');
   const [registering,setRegistering]=useState(false),[registered,setRegistered]=useState(false);
   const [resendAt,setResendAt]=useState(0);
+  const [verifyOnly,setVerifyOnly]=useState(false);
   const [mailIntent,setMailIntent]=useState<{mode:'reset'|'verify'|'confirm_email';token:string}|null>(null);
   const last=useRef<{user:string;session:string}|null>(null);
   const adopt=useCallback((value:S['SessionContext'])=>{
@@ -565,7 +566,7 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
       </div>
       <main id="main-content" className={signIn.center}>
         {screen==='login'&&registering?<AlphaRegistration client={client()} initialEmail={email}
-          resendAt={resendAt} setResendAt={setResendAt}
+          resendAt={resendAt} setResendAt={setResendAt} verifyOnly={verifyOnly}
           back={(address,completed)=>{setRegistering(false);setEmail(address);setRegistered(completed);}}
           expired={()=>{setRegistering(false);void restartLogin();}}/>:
         <form key={first?first.session_id:screen} className={signIn.form} method="post" onSubmit={first?change:submit}>
@@ -585,7 +586,8 @@ export default function AuthWorkbench({workspace}:{workspace?:(host:WorkspaceHos
             <Button disabled={busy} variant="ghost" onClick={()=>void endSession('logout',{recheck})}>退出登录</Button></>:
             screen==='login'?<Button type="submit" disabled={busy}>{busy?'正在登录…':'登录'} <IconArrowRight size={19} aria-hidden/></Button>:
               screen==='mfa'?<><Button type="submit" disabled={busy}>验证</Button><Button variant="ghost" disabled={busy} onClick={()=>void restartLogin()}>返回登录</Button></>:null}
-          {screen==='login'&&<RegistrationAccess disabled={busy} start={()=>{
+          {screen==='login'&&<RegistrationAccess disabled={busy} start={limited=>{
+            setVerifyOnly(limited);
             setPassword('');setMessage('');setRegistered(false);setRegistering(true);
           }}/>}
         </form>}
