@@ -69,9 +69,10 @@ export function useRegistrationStatus() {
       if (response.status !== 200) throw new Error();
       const data = await response.json();
       const enabled = data?.enabled;
+      const verifyOnly = data?.verify_only === true;
       if (data?.privacy_version !== privacyVersion || data.terms_version !== termsVersion
         || typeof enabled !== 'boolean' || !validTiming(data)) throw new Error();
-      if (active) setState(enabled ? 'open' : data.verify_only === true ? 'verify' : 'closed');
+      if (active) setState(enabled ? 'open' : verifyOnly ? 'verify' : 'closed');
     }).catch(() => { if (active) setState('unavailable'); }).finally(() => window.clearTimeout(timer));
     return () => { active = false; window.clearTimeout(timer); controller.abort(); };
   }, []);
